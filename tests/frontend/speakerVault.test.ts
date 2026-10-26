@@ -59,7 +59,7 @@ const deletes = () => calls.filter((c) => c.cmd === "delete_speaker_from_vault")
 
 test("Delete asks first; Cancel keeps the person", async () => {
     const { handle, settle } = await open();
-    await byTest(handle.current, "speaker-vault-delete-p1").props.onClick();
+    byTest(handle.current, "speaker-vault-more-p1").props.onClick({ currentTarget: {} }); await settle(); await byTest(handle.current, "speaker-vault-delete-p1").props.onClick();
     await settle();
     expect(deletes()).toHaveLength(0);
     expect(flat(byTest(handle.current, "speaker-vault-delete-confirm-p1"))).toBe("Delete Alice?");
@@ -71,7 +71,7 @@ test("Delete asks first; Cancel keeps the person", async () => {
 
 test("confirming deletes that person only and refreshes the list", async () => {
     const { handle, settle } = await open();
-    await byTest(handle.current, "speaker-vault-delete-p1").props.onClick();
+    byTest(handle.current, "speaker-vault-more-p1").props.onClick({ currentTarget: {} }); await settle(); await byTest(handle.current, "speaker-vault-delete-p1").props.onClick();
     await settle();
     await byTest(handle.current, "speaker-vault-delete-confirm-p1").props.onClick();
     await settle();
@@ -83,9 +83,9 @@ test("confirming deletes that person only and refreshes the list", async () => {
 
 test("confirming one person's delete never deletes another", async () => {
     const { handle, settle } = await open();
-    await byTest(handle.current, "speaker-vault-delete-p1").props.onClick();
+    byTest(handle.current, "speaker-vault-more-p1").props.onClick({ currentTarget: {} }); await settle(); await byTest(handle.current, "speaker-vault-delete-p1").props.onClick();
     await settle();
-    await byTest(handle.current, "speaker-vault-delete-p2").props.onClick(); // switches the question to Sam
+    byTest(handle.current, "speaker-vault-more-p2").props.onClick({ currentTarget: {} }); await settle(); await byTest(handle.current, "speaker-vault-delete-p2").props.onClick(); // switches the question to Sam
     await settle();
     expect(byTest(handle.current, "speaker-vault-delete-confirm-p1")).toBeUndefined();
     expect(byTest(handle.current, "speaker-vault-delete-confirm-p2")).toBeDefined();
@@ -95,7 +95,7 @@ test("confirming one person's delete never deletes another", async () => {
 test("a failed delete is shown and the person stays", async () => {
     failures.delete_speaker_from_vault = "database is locked";
     const { handle, settle } = await open();
-    await byTest(handle.current, "speaker-vault-delete-p1").props.onClick();
+    byTest(handle.current, "speaker-vault-more-p1").props.onClick({ currentTarget: {} }); await settle(); await byTest(handle.current, "speaker-vault-delete-p1").props.onClick();
     await settle();
     await byTest(handle.current, "speaker-vault-delete-confirm-p1").props.onClick();
     await settle();
