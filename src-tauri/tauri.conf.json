@@ -37,6 +37,7 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Abdullah Usmani",
     "targets": "all",
     "icon": [
       "icons/32x32.png",
