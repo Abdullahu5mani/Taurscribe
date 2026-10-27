@@ -27,10 +27,24 @@ export function speakerCountHint(value: string): number | null {
 }
 
 /** One word of a turn with an estimated time span. */
-export interface TimedWord { text: string; start_ms: number; end_ms: number }
+export interface TimedWord { text: string; start_ms: number; end_ms: number; refined?: boolean }
 
-/** Spreads a turn's words over its time span in proportion to their length, which
- * is within a few hundred ms for turns this short and needs no stored word times. */
+/** Silence between real word spans must not keep the last word highlighted. */
+export function wordAt(words: TimedWord[], ms: number): number {
+  return words.findIndex(word => word.start_ms <= ms && ms < word.end_ms);
+}
+
+/** A timing cache is reusable only for this exact text, range and word order. */
+export function wordsForTurn(turn: DiarizedTurn, measured?: TimedWord[]): TimedWord[] {
+  const tokens = turn.text.split(/\s+/).filter(Boolean);
+  const valid = measured?.length === tokens.length && measured.every((w, i) =>
+    w.text === tokens[i] && Number.isFinite(w.start_ms) && Number.isFinite(w.end_ms)
+    && w.start_ms >= turn.start_ms && w.end_ms > w.start_ms && w.end_ms <= turn.end_ms
+    && (i === 0 || measured[i - 1].end_ms <= w.start_ms));
+  return valid ? measured : interpolateWords(turn.text, turn.start_ms, turn.end_ms);
+}
+
+/** Proportional estimates only: these do not locate speech boundaries. */
 export function interpolateWords(text: string, start_ms: number, end_ms: number): TimedWord[] {
   const words = text.split(/\s+/).filter(Boolean);
   if (words.length === 0) return [];
