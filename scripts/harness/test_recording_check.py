@@ -7,7 +7,36 @@ from unittest.mock import Mock, patch
 import recording_check
 
 
+class AccessibleMeterTests(unittest.TestCase):
+    def test_live_channels_are_independent_and_normalized(self):
+        snapshot={'elements':[
+            {'text':'Microphone audio level','role':'AXLevelIndicator','value':'.75','value_min':'0','value_max':'1'},
+            {'text':'Call audio level','role':'AXLevelIndicator','value':'10','value_description':'10%'}]}
+        self.assertEqual(recording_check.mic_meter(snapshot),75)
+        self.assertEqual(recording_check.call_meter(snapshot),10)
+
+    def test_transcript_text_is_not_a_meter_and_invalid_values_are_unknown(self):
+        for element in [{'text':'Call audio level','role':'AXStaticText','value':'100'},
+                        {'text':'Call audio level','role':'AXLevelIndicator','value':'NaN'}]:
+            self.assertIsNone(recording_check.call_meter({'elements':[element]}))
+
+
 class ModelPreflightTests(unittest.TestCase):
+    def test_current_picker_loads_selected_model_without_an_old_load_button(self):
+        ready={'elements':[{'text':'Switch engine or model; status READY'}]}
+        snapshots=[{'elements':[{'index':1,'text':'Switch engine or model; status LOAD REQUIRED'}]},
+            {'elements':[{'index':2,'text':'Engine Whisper, active'}]},
+            {'elements':[{'index':3,'role':'AXRadioButton','text':'Select model Base English, size 57 MB','checked':True}]},ready,ready]
+        checks=[]
+        with patch.object(recording_check,'app_snapshot',side_effect=snapshots), \
+             patch.object(recording_check.ax_driver,'press') as press, \
+             patch.object(recording_check.time,'sleep'):
+            recording_check.ensure_model_loaded(SimpleNamespace(pid=123),
+                SimpleNamespace(find_load_model_control=lambda snap:None),
+                SimpleNamespace(log=lambda *args:None,check=lambda ok,*args:checks.append(ok)))
+        self.assertEqual([call.args[1] for call in press.call_args_list],[1,2,3])
+        self.assertTrue(all(checks))
+
     def test_ready_model_does_not_request_another_load(self):
         ready = {"elements": [{"text": "Engine status READY"}]}
         checked = []
@@ -65,6 +94,16 @@ class ContinuationOracleTests(unittest.TestCase):
 
 
 class SelectedMeetingOracleTests(unittest.TestCase):
+    def test_current_transcript_tab_scopes_text_after_catalog_and_summary(self):
+        snap={'elements':[{'text':'Old meeting words','role':'AXStaticText'},
+            {'text':'Transcript','role':'AXRadioButton'}, {'text':'The current conversation','role':'AXStaticText'}]}
+        text=recording_check.visible_meeting_transcript(snap)
+        self.assertIn('current conversation',text)
+        self.assertNotIn('Old meeting words',text)
+
+    def test_transcript_word_in_static_content_is_not_a_tab(self):
+        self.assertEqual(recording_check.visible_meeting_transcript({'elements':[{'text':'Transcript','role':'AXStaticText'}]}),'')
+
     def test_similar_transcript_in_an_older_meeting_is_rejected(self):
         snapshot = {'elements': [{'role': 'AXTextField', 'text': 'Meeting title', 'value': 'Old room'}]}
         self.assertFalse(recording_check.saved_meeting_is_selected(snapshot, {'title': 'New room'}))

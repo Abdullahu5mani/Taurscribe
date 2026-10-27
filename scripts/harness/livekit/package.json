@@ -1,0 +1,11 @@
+{
+  "name": "taurscribe-local-meeting-lab",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "node server.mjs", "test": "node --test wav.test.mjs" },
+  "dependencies": {
+    "@livekit/rtc-node": "1.2.1",
+    "livekit-client": "2.15.13",
+    "livekit-server-sdk": "2.15.0"
+  }
+}

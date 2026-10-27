@@ -58,6 +58,18 @@ class DecisionRegressionTests(unittest.TestCase):
                              element(4, "People panel is open", "AXStaticText"), element(5, "Leave call")]}
         self.assertEqual(self.decider.decide_host(snap).operation, "WAIT")
 
+    def test_current_real_meet_guest_waiting_popup_opens_people(self):
+        snap={'elements':[element(30,'1 guest waiting','AXPopUpButton'),element(31,'People','AXPopUpButton'),
+            element(45,'Leave call'),element(57,"Someone wants to join this call. Use 'People' to admit or deny.",'AXStaticText')]}
+        self.assertEqual(self.decider.decide_host(snap).target,30)
+
+    def test_current_real_meet_people_popup_is_an_opener_not_admission(self):
+        snap={'elements':[element(31,'People','AXPopUpButton'),element(45,'Leave call'),
+            element(57,'Someone wants to join this call.','AXStaticText')]}
+        self.assertEqual(self.decider.decide_host(snap).target,31)
+        snap['elements'].append(element(58,'People','AXHeading'))
+        self.assertEqual(self.decider.decide_host(snap).operation,'WAIT')
+
     def test_plan_uses_furthest_visible_step(self):
         plan = [PlanStep("First", "^Open$"), PlanStep("Second", "^Join now$")]
         self.assertEqual(self.decider.decide_plan({"elements": [element(1, "Open"), element(2, "Join now")]}, plan).target, 2)

@@ -401,7 +401,9 @@ class MeetingDecider:
 
         texts = [e.get("text", "") for e in snapshot.get("elements", [])]
         panel_open = any(re.search(r"^(waiting to join|people panel is open|participants)$", t, re.I) for t in texts)
-        knocking = any(re.search(r"waiting in (the )?lobby|wants to join|asking to join|waiting to be admitted|^admit \w+ guests?$", t, re.I)
+        panel_open = panel_open or any(e.get('role') in ('AXHeading','heading') and e.get('text')=='People'
+                                      for e in snapshot.get('elements',[]))
+        knocking = any(re.search(r"waiting in (the )?lobby|wants to join|asking to join|waiting to be admitted|^admit \w+ guests?$|^\d+ guests? waiting$", t, re.I)
                        for t in texts)
         if knocking and not panel_open:
             # Openers that lead to an Admit button, most specific first:
@@ -409,7 +411,7 @@ class MeetingDecider:
             #   any   — the People/participants button
             # Never "View": in Teams that is the call layout menu.
             # (A Teams lobby toast is NOT an opener: pressing it just dismisses it.)
-            for pattern, plain in ((r"^admit\b", False), (r"^people$", True)):
+            for pattern, plain in ((r"^admit\b", False), (r"^\d+ guests? waiting$",False), (r"^people$", None)):
                 for el in self._enabled(snapshot):
                     role = el.get("role", "").lower()
                     if "button" not in role:

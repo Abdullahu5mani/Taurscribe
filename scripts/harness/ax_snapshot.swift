@@ -45,6 +45,9 @@ struct Element: Codable {
     let value: String
     let disabled: Bool
     let checked: Bool
+    let value_description: String
+    let value_min: String
+    let value_max: String
 }
 
 // Roles worth reporting: interactive controls plus text, so Decider can read labels
@@ -52,7 +55,7 @@ struct Element: Codable {
 let reportRoles: Set<String> = [
     "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton",
     "AXTextField", "AXTextArea", "AXLink", "AXStaticText", "AXHeading", "AXTab",
-    "AXSwitch", "AXMenuItem", "AXProgressIndicator", "AXDisclosureTriangle",
+    "AXSwitch", "AXMenuItem", "AXProgressIndicator", "AXLevelIndicator", "AXDisclosureTriangle",
 ]
 let textRoles: Set<String> = ["AXStaticText", "AXHeading"]
 
@@ -293,7 +296,9 @@ func walk(_ el: AXUIElement, depth: Int) {
             let checked = ["AXCheckBox", "AXSwitch", "AXRadioButton"].contains(role) && value == "1"
             elements.append(Element(
                 index: elements.count + 1, role: role, text: text, value: value,
-                disabled: !enabled, checked: checked))
+                disabled: !enabled, checked: checked,
+                value_description: str(el,"AXValueDescription"),
+                value_min: str(el,"AXMinValue"),value_max: str(el,"AXMaxValue")))
             nodes.append(el)
         }
     }

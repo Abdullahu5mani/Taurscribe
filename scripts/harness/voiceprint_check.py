@@ -123,7 +123,7 @@ def vault() -> List[Dict[str, Any]]:
 
 def post(path: str, body: dict) -> dict:
     import urllib.request
-    req = urllib.request.Request("http://127.0.0.1:8766" + path, data=json.dumps(body).encode(), method="POST",
+    req = urllib.request.Request("http://127.0.0.1:" + os.environ.get("TAURSCRIBE_CONTROL_PORT", "8766") + path, data=json.dumps(body).encode(), method="POST",
                                  headers={"Authorization": "Bearer " + os.environ["TAURSCRIBE_CONTROL_TOKEN"], "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=120) as r:
         return json.loads(r.read().decode())

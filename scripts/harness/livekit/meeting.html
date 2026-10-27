@@ -1,0 +1,47 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<title>Taurscribe Local Lab</title>
+<style>body{background:#181818;color:#eee;font:18px system-ui;max-width:760px;margin:80px auto}button{font:inherit;padding:12px;margin-right:12px}pre{white-space:pre-wrap}small{color:#aaa}</style>
+<h1>Taurscribe Local Lab</h1>
+<p>Local WebRTC fixture · provider: local_lab</p>
+<button id="join">Join local call</button><button id="leave" disabled>Leave local call</button>
+<pre id="status" role="status">Ready to join</pre>
+<small>This fixture exercises capture and transcription. Provider detection is tested separately against real Google Meet.</small>
+<div id="audio"></div>
+<script>
+const token = new URLSearchParams(location.search).get('token');
+const script = document.createElement('script'); script.src = '/client.js?token=' + encodeURIComponent(token); document.head.append(script);
+window.lab = { connected:false, subscriptions:0, rmsPeak:0, events:[], error:null };
+function note(type, data={}) { lab.events.push({type, utc_ms:Date.now(), monotonic_ms:performance.now(), ...data}); }
+let room, context, monitors=[];
+document.querySelector('#join').onclick = async () => {
+  try {
+    if (!window.LivekitClient) throw Error('LiveKit browser SDK not loaded');
+    lab.rmsPeak=0; lab.subscriptions=0;
+    context = new AudioContext(); await context.resume();
+    room = new LivekitClient.Room();
+    room.on(LivekitClient.RoomEvent.TrackSubscribed, (track) => {
+      if (track.kind !== 'audio') return;
+      const el = track.attach(); document.querySelector('#audio').append(el);
+      el.play().catch(e => { lab.error=String(e); });
+      const analyser=context.createAnalyser(), source=context.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
+      source.connect(analyser); analyser.fftSize=1024;
+      const samples=new Float32Array(analyser.fftSize);
+      monitors.push(setInterval(() => { analyser.getFloatTimeDomainData(samples); lab.rmsPeak=Math.max(lab.rmsPeak,Math.sqrt(samples.reduce((s,x)=>s+x*x,0)/samples.length)); },20));
+      lab.subscriptions++; note('track_subscribed');
+    });
+    room.on(LivekitClient.RoomEvent.Disconnected, () => { lab.connected=false; note('disconnected'); document.querySelector('#status').textContent='Call ended'; });
+    const response=await fetch('/token?token='+encodeURIComponent(token)), config=await response.json();
+    if (!response.ok) throw Error(config.error);
+    await room.connect(config.url,config.token); await room.startAudio();
+    lab.connected=true; lab.error=null; note('joined'); document.title='Taurscribe Local Lab · In call';
+    document.querySelector('#status').textContent='In local call';
+    document.querySelector('#join').disabled=true; document.querySelector('#leave').disabled=false;
+  } catch(e) { lab.error=String(e); document.querySelector('#status').textContent=lab.error; }
+};
+document.querySelector('#leave').onclick = async () => {
+  await room?.disconnect(); monitors.forEach(clearInterval); monitors=[];
+  await context?.close(); document.querySelectorAll('audio').forEach(e=>e.remove());
+  lab.connected=false; note('left'); document.title='Taurscribe Local Lab';
+  document.querySelector('#join').disabled=false; document.querySelector('#leave').disabled=true;
+};
+</script></html>

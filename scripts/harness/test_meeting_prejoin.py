@@ -9,6 +9,7 @@ import re
 import time
 
 from meeting_decider import MeetingDecider
+from platforms import GoogleMeet
 from test_decider_meeting_detection import AppObserver, ChromeHostAX, Report, api_get
 
 
@@ -25,7 +26,7 @@ def run(url, windows=1):
             host = ChromeHostAX(decider, report)
             hosts.append(host)
             host.open_window(url)
-            host.window = url.rstrip("/").rsplit("/", 1)[-1]
+            host.window = GoogleMeet.room_re.fullmatch(url).group(1)
             host.wait_window(timeout=30)
             deadline = time.monotonic() + 30
             snap = {}
@@ -46,8 +47,8 @@ def run(url, windows=1):
         report.check(verdict["detected"] is False and not verdict.get("timed_out"),
                      "Native app remains clear for the whole observation window")
         status = api_get("/api/status")
-        report.check(not status["detector"]["active_meetings"] and not status["detector"]["scanned_meetings"],
-                     "Detector and scanner both reject pre-join pages")
+        report.check(not status["detector"]["active_meetings"], "Watcher rejects pre-join pages")
+        report.check(not api_get("/api/scan")["scanned_meetings"], "Explicit scanner rejects pre-join pages")
         report.check(not status["recording"]["is_recording"], "No recording was started")
         report.finish(True)
         return True
@@ -65,6 +66,6 @@ if __name__ == "__main__":
     parser.add_argument("--url", required=True, help="Disposable Google Meet room URL")
     parser.add_argument("--windows", type=int, choices=[1, 2], default=1)
     args = parser.parse_args()
-    if not re.fullmatch(r"https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}/?", args.url):
+    if not GoogleMeet.room_re.fullmatch(args.url):
         parser.error("Expected a Google Meet room URL")
     raise SystemExit(0 if run(args.url, args.windows) else 1)
