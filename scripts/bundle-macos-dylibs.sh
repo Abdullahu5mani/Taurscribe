@@ -200,6 +200,22 @@ if ls "$DYLIB_DIR"/*.dylib 1>/dev/null 2>&1; then
   done
   FRAMEWORKS_JSON="${FRAMEWORKS_JSON%,}]"
   MACOS_CONF="$SRC_TAURI/tauri.macos.conf.json"
-  echo "{\"bundle\":{\"macOS\":{\"frameworks\":$FRAMEWORKS_JSON}}}" > "$MACOS_CONF"
+  # MLX links its GPU kernels separately from the executable. A developer's
+  # cached metallib makes local runs succeed even when an installed app is
+  # missing it. Ship the exact library path compiled into this binary next to
+  # the executable, where MLX looks before trying that developer-only path.
+  FILES_JSON='{}'
+  if lipo -archs "$BINARY" | grep -q arm64; then
+    MLX_METALLIB_SOURCE="$(strings "$BINARY" | sed -n '/^\/.*\/mlx\.metallib$/p' | sort -u)"
+    if [ ! -f "$MLX_METALLIB_SOURCE" ]; then
+      echo "bundle-macos-dylibs: ERROR - Cannot find the MLX Metal library used by $BINARY"
+      echo "  Rebuild mlx-sys to regenerate its compiled kernel library."
+      exit 1
+    fi
+    cp -f "$MLX_METALLIB_SOURCE" "$DYLIB_DIR/mlx.metallib"
+    FILES_JSON='{"Resources/mlx.metallib":"./macos-dylibs/mlx.metallib"}'
+    echo "bundle-macos-dylibs: Bundled MLX GPU kernels from $MLX_METALLIB_SOURCE"
+  fi
+  echo "{\"bundle\":{\"macOS\":{\"frameworks\":$FRAMEWORKS_JSON,\"files\":$FILES_JSON}}}" > "$MACOS_CONF"
   echo "bundle-macos-dylibs: Wrote $MACOS_CONF"
 fi
