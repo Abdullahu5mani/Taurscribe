@@ -16,7 +16,6 @@ mock.module("@tauri-apps/api/core", () => ({
 
 const { useFileHistory, FILE_HISTORY_PAGE_SIZE } = await import("../../src/hooks/useFileHistory");
 const { saveFileHistory, importMethodLabel } = await import("../../src/utils/fileHistory");
-const { FileHistory } = await import("../../src/components/FileHistory");
 const record = (id: number): FileHistoryRecord => ({
     id, created_at: "2026-09-30T14:01:02.000Z", transcript: `Saved transcript ${id}`,
     engine: "qwen3", model_id: "qwen3-asr-0.6b", audio_source: "notes.wav",
@@ -158,46 +157,19 @@ test("legacy entries show unknown import method instead of guessing", () => {
     expect(importMethodLabel("picker")).toBe("Selected with file picker");
 });
 
-// Inspect the rendered element tree through the same small hook runtime used
-// above. Hidden long transcripts should not become DOM children until opened.
-function elements(tree: any): any[] {
-    if (tree == null || typeof tree !== "object") return [];
-    if (Array.isArray(tree)) return tree.flatMap(elements);
-    return [tree, ...elements(tree.props?.children)];
-}
-function textIn(tree: any): string {
-    if (tree == null || typeof tree === "boolean") return "";
-    if (typeof tree === "string" || typeof tree === "number") return String(tree);
-    if (Array.isArray(tree)) return tree.map(textIn).join(" ");
-    return textIn(tree.props?.children);
-}
-
-test("history renders transcript contents only when the row is expanded", async () => {
-    const saved = { ...record(1), transcript: "A long transcript should load only on demand." };
-    respond = () => [saved];
-    const { handle, settle } = renderHook(() => FileHistory({ refreshKey: 0 }));
-    await settle();
-    expect(textIn(handle.current)).not.toContain(saved.transcript);
-    expect(textIn(handle.current)).toContain("notes.wav");
-    let row = elements(handle.current).find(element => element.type === "details");
-    row.props.onToggle({ currentTarget: { open: true } });
-    await settle();
-    expect(textIn(handle.current)).toContain(saved.transcript);
-    expect(textIn(handle.current)).toContain(saved.source_path!);
-    expect(textIn(handle.current)).toContain("Dragged and dropped");
-    row = elements(handle.current).find(element => element.type === "details");
-    row.props.onToggle({ currentTarget: { open: false } });
-    await settle();
-    expect(textIn(handle.current)).not.toContain(saved.transcript);
+test("Files rejects microphone and meeting rows even if a response contains them", async () => {
+    respond = () => [record(1), { ...record(2), kind: "dictation" }, { ...record(3), kind: "meeting" }];
+    const h = renderHook(() => useFileHistory(0)); await h.settle();
+    expect(h.handle.current.records.map(row => row.id)).toEqual([1]);
+    h.unmount();
 });
 
-test("expanded legacy history remains readable and labels absent metadata honestly", async () => {
-    respond = () => [{ ...record(2), source_path: null, import_method: null, model_id: null }];
-    const { handle, settle } = renderHook(() => FileHistory({ refreshKey: 0 }));
-    await settle();
-    elements(handle.current).find(element => element.type === "details").props.onToggle({ currentTarget: { open: true } });
-    await settle();
-    expect(textIn(handle.current)).toContain("Saved transcript 2");
-    expect(textIn(handle.current)).toContain("Not recorded for this older entry");
-    expect(textIn(handle.current)).toContain("Unknown (older entry)");
+test("hidden Files waits until opened and releases saved transcript pages when hidden", async () => {
+    let enabled = false;
+    respond = () => [record(1)];
+    const h = renderHook(() => useFileHistory(0, enabled));
+    await h.settle(); expect(calls).toHaveLength(0);
+    enabled = true; h.rerender(); await h.settle(); expect(h.handle.current.records).toHaveLength(1);
+    enabled = false; h.rerender(); await h.settle(); expect(h.handle.current.records).toHaveLength(0);
+    h.unmount();
 });
