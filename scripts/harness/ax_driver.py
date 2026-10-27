@@ -104,8 +104,17 @@ def frame(pid: int, window: Optional[str] = None) -> Dict[str, int]:
 
 
 def screenshot(pid: int, out_path: Path, window: Optional[str] = None) -> Optional[Path]:
-    """Captures the window itself (by CGWindowID, so it works even when covered);
-    falls back to the window's screen rectangle."""
+    """Activate before capture: covered WKWebViews can return stale GPU frames.
+
+    AX can describe the current DOM while the window image still shows an old
+    page. Give the foreground webview a paint opportunity before capturing it.
+    """
+    focused = subprocess.run(['osascript', '-e',
+        f'tell application "System Events" to set frontmost of (first process whose unix id is {int(pid)}) to true'],
+        capture_output=True, text=True, timeout=10)
+    if focused.returncode:
+        raise AXError('Cannot activate the test window for screenshot: ' + focused.stderr.strip())
+    time.sleep(.4)
     if window is None:
         try:
             wid = _run(["windowid", str(pid)]).strip()

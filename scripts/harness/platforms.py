@@ -95,7 +95,7 @@ class PlatformAdapter:
 class GoogleMeet(PlatformAdapter):
     key = "meet"
     display_name = "Google Meet"
-    room_re = re.compile(r"meet\.google\.com/([a-z]{3}-[a-z]{4}-[a-z]{3})")
+    room_re = re.compile(r"^https://meet\.google\.com/(?:meet/)?([a-z]{3}-[a-z]{4}-[a-z]{3})/?(?:[?#][^\s]*)?$", re.I)
 
     def is_meeting_window(self, title: str) -> bool:
         return bool(re.search(r"^Meet [–-] [a-z]{3}-[a-z]{4}-[a-z]{3}|^Google Meet\b", title))
@@ -261,7 +261,7 @@ class Zoom(PlatformAdapter):
                         time.sleep(4)
                         continue
                 raise NotSignedIn("Zoom is not signed in for the test host. Sign in once in the Mac test Chrome "
-                                  "(profile ~/.taurscribe-harness/host-chrome); the VM copies that login")
+                                  "(profile ~/.taurscribe-harness/host-chrome)")
             time.sleep(1.5)
         else:
             raise NotSignedIn("Zoom web client never showed 'New meeting'")
