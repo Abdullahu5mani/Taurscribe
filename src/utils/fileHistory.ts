@@ -34,5 +34,6 @@ export async function saveFileHistory(item: CompletedFile): Promise<void> {
 export function importMethodLabel(method: string | null): string {
     if (method === "drop") return "Dragged and dropped";
     if (method === "picker") return "Selected with file picker";
+    if (method === "meeting") return "Moved from Meetings";
     return "Unknown (older entry)";
 }

@@ -1,4 +1,4 @@
-export type FileImportMethod = "drop" | "picker";
+export type FileImportMethod = "drop" | "picker" | "meeting";
 
 export interface FileHistoryRecord {
     id: number;
@@ -13,4 +13,7 @@ export interface FileHistoryRecord {
     processing_time_ms: number | null;
     grammar_llm_used: boolean;
     kind: string;
+    /** The Files job that saved this entry (newer entries only). */
+    job_id?: string | null;
+    display_name?: string | null;
 }
