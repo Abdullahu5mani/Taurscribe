@@ -1,0 +1,30 @@
+[package]
+authors = ["Hoang Vo"]
+categories = ["multimedia::audio", "os::macos-apis", "os::windows-apis"]
+description = "System-audio and microphone capture with meeting detection for macOS and Windows"
+documentation = "https://docs.rs/meeting-record"
+edition = "2021"
+homepage = "https://github.com/hoangvvo/meeting-record"
+include = [
+  "/src/**",
+  "/tests/**",
+  "/native/**",
+  "/build.rs",
+  "/README.md",
+  "/LICENSE.md",
+]
+keywords = ["audio", "recording", "meeting", "macos", "windows"]
+license = "MIT"
+links = "meetingrecord"
+name = "meeting-record"
+publish = ["crates-io"]
+readme = "README.md"
+repository = "https://github.com/hoangvvo/meeting-record"
+version = "0.1.0"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
