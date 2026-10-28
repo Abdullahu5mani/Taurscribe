@@ -10,7 +10,8 @@
         "minHeight": 620,
         "decorations": false,
         "visible": false,
-        "devtools": true
+        "devtools": true,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-gpu --renderer-process-limit=1"
       },
       {
         "label": "overlay",
@@ -24,7 +25,8 @@
         "shadow": false,
         "visible": false,
         "resizable": false,
-        "focus": false
+        "focus": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-gpu --renderer-process-limit=1"
       }
     ]
   },
