@@ -6,6 +6,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { IconFileText, IconX } from "./Icons";
 import { chronologicalRecordings, moveRecording, recordingWarnings, nearbyRecordingGroups, recordingGroupKey, planRecordingImports, type RecordingSource } from "../utils/meetingImport";
 import { speakerCountHint } from "../utils/meetingTimeline";
+import { finishImportBatch, importStopRequested, setFailedImportActions, startImportBatch, stopRemainingImports, updateImportItem } from "../utils/importBatch";
+import { waitWhileBusy } from "../utils/waitWhileBusy";
 import "./MeetingRecordingImport.css";
 
 interface Props {
@@ -15,10 +17,17 @@ interface Props {
   useGpu?: boolean;
   dropTargetRef?: React.RefObject<HTMLDivElement | null>;
   blocked?: boolean;
+  /** Shown on the Import button while it's disabled, so it never looks dead. */
+  blockedReason?: string;
   hasDiarizationModel?: boolean;
   onProcessingChange?: (busy: boolean) => void;
   onComplete: (meetingId: number) => void;
+  /** Recordings sent from elsewhere (Files → "Process as meeting…"). The import
+   * dialog opens with them as soon as importing isn't blocked. */
+  request?: MeetingImportRequest | null;
 }
+
+export interface MeetingImportRequest { id: number; paths: string[]; title?: string }
 
 function ModalLayer({ children }: { children: React.ReactNode }) {
   return typeof document !== "undefined" && document.body ? createPortal(children, document.body) : children;
@@ -28,7 +37,7 @@ export function recordingDate(value: string | null): string {
   return value ? new Date(value).toLocaleString() : "Unknown recording time";
 }
 
-export function MeetingRecordingImport({ compact = false, isVisible = true, blocked = false, hasDiarizationModel = true, onProcessingChange, onComplete, dropTargetRef, modelId, useGpu }: Props) {
+export function MeetingRecordingImport({ compact = false, isVisible = true, blocked = false, blockedReason, hasDiarizationModel = true, onProcessingChange, onComplete, dropTargetRef, modelId, useGpu, request }: Props) {
   const [modalOpen, setModalOpen] = useState(false);
   const [sources, setSources] = useState<RecordingSource[]>([]);
   const [expectedSpeakers, setExpectedSpeakers] = useState("");
@@ -41,6 +50,8 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
   const [stoppedNotice,setStoppedNotice] = useState("");
+  /** The recordings waiting here are ones the last import failed on. */
+  const [failedLeftover, setFailedLeftover] = useState(false);
   const zone = useRef<HTMLDivElement>(null);
   const modal = useRef<HTMLDivElement>(null);
   const modalOpenRef = useRef(false);
@@ -68,6 +79,17 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
     setModalOpen(false);
     setDragging(false);
   }, []);
+
+  const clearSources = useCallback(() => {
+    setSources([]); setTitle(""); setExpectedSpeakers(""); setError(""); setFailedLeftover(false);
+    manualOrder.current = false; setApprovedGroups(new Set());
+  }, []);
+
+  // Meetings' import card retries or forgets the recordings a batch failed on.
+  useEffect(() => {
+    setFailedImportActions({ retry: openModal, discard: () => { if (!busy.current) clearSources(); } });
+    return () => setFailedImportActions(null);
+  }, [openModal, clearSources]);
 
   useEffect(() => {
     if (!modalOpen || typeof document === "undefined") return;
@@ -123,6 +145,16 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
     });
   }, []);
 
+  // A request waits while importing is blocked (a recording, another import, a
+  // file being transcribed) and opens the dialog once, when it can.
+  const handledRequest = useRef<number | null>(null);
+  useEffect(() => {
+    if (!request || handledRequest.current === request.id || blocked || !isVisible || busy.current) return;
+    handledRequest.current = request.id;
+    if (request.title) setTitle(request.title);
+    addPaths(request.paths);
+  }, [request, blocked, isVisible, addPaths]);
+
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
@@ -160,37 +192,54 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
     busy.current = true;
     // Close directly: the busy guard intentionally prevents reopening during the job.
     modalOpenRef.current = false; setModalOpen(false);
-    setImporting(true); setError("");
+    setImporting(true); setError(""); setFailedLeftover(false);
     callbacks.current.onProcessingChange?.(true);
     const jobs = planRecordingImports(sources, combineAll, approvedGroups);
     setBatchProgress({ completed: 0, total: jobs.length });
-    const failed: RecordingSource[] = [], errors: string[] = [];
+    const jobTitles = jobs.map(job => combineAll || sources.length === 1 ? title.trim() : job[0].name.replace(/\.[^.]+$/, ""));
+    startImportBatch(jobs.map((job, index) => ({ title: jobTitles[index], files: job.length })));
+    const failed: RecordingSource[] = [];
     let lastId: number | null = null;
     let completed = 0; let stopped = false;
     setStoppedNotice("");
     try {
       for (let index = 0; index < jobs.length; index++) {
         const job = jobs[index];
-        const jobTitle = combineAll || sources.length === 1 ? title.trim() : job[0].name.replace(/\.[^.]+$/, "");
+        const jobTitle = jobTitles[index];
+        updateImportItem(index, { status: "processing" });
         try {
-          lastId = await invoke<number>("import_meeting_recordings", { paths: job.map(s => s.path), title: jobTitle, expectedSpeakers: count, modelId, useGpu });
+          // Another long job (e.g. NuExtract naming meetings) may hold the
+          // lock: wait for it rather than failing this and every later file.
+          lastId = await waitWhileBusy(
+            () => invoke<number>("import_meeting_recordings", { paths: job.map(s => s.path), title: jobTitle, expectedSpeakers: count, modelId, useGpu }),
+            { shouldStop: () => importStopRequested() || !mounted.current, onWait: () => updateImportItem(index, { status: "waiting", queued: true }) },
+          );
           completed++;
+          updateImportItem(index, { status: "done", meetingId: lastId, queued: false });
         } catch (reason) {
-          failed.push(...job); errors.push(`${job[0].name}: ${String(reason)}`);
-          if (String(reason).includes("Meeting processing stopped")) {failed.push(...jobs.slice(index+1).flat());stopped=true;break;}
+          failed.push(...job);
+          if (String(reason).includes("Meeting processing stopped") || importStopRequested()) {failed.push(...jobs.slice(index+1).flat());stopped=true;stopRemainingImports();break;}
+          updateImportItem(index, { status: "failed", error: String(reason) });
         }
         if (mounted.current) setBatchProgress({ completed: index + 1, total: jobs.length });
       }
       if (mounted.current) {
-        setSources(failed);
-        if (failed.length && !combineAll) setTitle(failed[0].name.replace(/\.[^.]+$/, ""));
-        if (!failed.length) { setTitle(""); setExpectedSpeakers(""); manualOrder.current = false; setApprovedGroups(new Set()); }
-        if (stopped) {setError("");setStoppedNotice(`${completed} of ${jobs.length} meetings imported. Processing stopped. Remaining recordings are ready to retry.`);}
-        else if (errors.length) setError(`${completed} of ${jobs.length} meetings imported. Failed files are ready to retry.\n${errors.join("\n")}`);
+        // Stopping cancels the batch: nothing stays queued (the recordings are
+        // untouched and can be imported again). Failures stay, ready to retry.
+        const keep = stopped ? [] : failed;
+        setSources(keep);
+        if (keep.length && !combineAll) setTitle(keep[0].name.replace(/\.[^.]+$/, ""));
+        if (!keep.length) { setTitle(""); setExpectedSpeakers(""); manualOrder.current = false; setApprovedGroups(new Set()); }
+        setFailedLeftover(keep.length > 0);
+        // Failures are reported once, by Meetings' import card (with Retry and
+        // Dismiss); a single stopped meeting by its "processing stopped" card.
+        setError("");
+        if (stopped && jobs.length > 1) setStoppedNotice(`${completed} of ${jobs.length} meetings imported before you stopped. Import the rest again whenever you like.`);
         if (lastId !== null) callbacks.current.onComplete(lastId);
       }
     }
     finally {
+      finishImportBatch();
       busy.current = false;
       // Parent busy state must last until the backend finishes, even after unmount.
       callbacks.current.onProcessingChange?.(false);
@@ -219,10 +268,16 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
       <div className="meeting-import-launcher-copy"><strong>{importing ? `Importing meetings · ${batchProgress.completed}/${batchProgress.total}` : sources.length ? `${sources.length} recording${sources.length === 1 ? "" : "s"} ready to import` : "Add a meeting recording"}</strong>
         {importing && <p>You can keep using the app.</p>}
       </div>
-      <button id="meeting-import-open" data-testid="meeting-import-open" type="button" className="meeting-vault-btn" onClick={openModal} disabled={disabled}>{importing ? "Importing…" : sources.length ? "Review import" : compact ? "Import" : "Import recordings"}</button>
+      <span className="meeting-import-open-wrap" title={blocked && !importing ? blockedReason : undefined}><button id="meeting-import-open" data-testid="meeting-import-open" type="button" className="meeting-vault-btn" onClick={openModal} disabled={disabled}>{importing ? "Importing…" : sources.length ? `Import · ${sources.length}` : compact ? "Import" : "Import recordings"}</button></span>
     </div>
-    {stoppedNotice && !modalOpen && <p id="meeting-import-stopped-notice" data-testid="meeting-import-stopped-notice" className="meeting-import-notice" role="status">{stoppedNotice}</p>}
-    {error && !modalOpen && <p id="meeting-import-error" data-testid="meeting-import-error" className="meeting-import-error" role="alert">{error} — choose Review import to retry.</p>}
+    {stoppedNotice && !modalOpen && <p id="meeting-import-stopped-notice" data-testid="meeting-import-stopped-notice" className="meeting-import-notice" role="status">
+      {stoppedNotice}
+      <button id="meeting-recording-import-button-1" data-testid="meeting-recording-import-button-1" type="button" className="meeting-import-notice-dismiss" aria-label="Dismiss" onClick={() => setStoppedNotice("")}><IconX size={12} /></button>
+    </p>}
+    {error && !modalOpen && <p id="meeting-import-error" data-testid="meeting-import-error" className="meeting-import-error meeting-import-error--inline" role="alert" title={error}>
+      <span>{error}</span>
+      <button id="meeting-recording-import-button-2" data-testid="meeting-recording-import-button-2" type="button" className="meeting-import-notice-dismiss" aria-label="Dismiss" onClick={() => setError("")}><IconX size={12} /></button>
+    </p>}
     <ModalLayer>{modalOpen && <div className="meeting-import-overlay" data-testid="meeting-import-overlay" onClick={event => { if (event.target === event.currentTarget) closeModal(); }}>
       <div id="meeting-import-modal" data-testid="meeting-import-modal" ref={modal} className={`meeting-import-modal ${dragging ? "meeting-import--dragging" : ""}`} role="dialog" aria-modal="true" aria-labelledby="meeting-import-dialog-title" aria-describedby="meeting-import-dialog-description" tabIndex={-1} aria-busy={importing || inspecting} {...dropHandlers}>
         <header className="meeting-import-modal-header">
@@ -250,8 +305,12 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
             })}
             {(combineAll || sources.length === 1) && <label className="meeting-import-title">Meeting title<input id="meeting-import-title" data-testid="meeting-import-title" aria-label="Meeting title" value={title} onChange={event => setTitle(event.target.value)} disabled={disabled} /></label>}
             {warnings.map((warning, index) => <p id={`meeting-import-warning-${index}`} data-testid={`meeting-import-warning-${index}`} className="meeting-import-warning" role="status" key={index}>{warning}</p>)}
+            {failedLeftover && <p id="meeting-import-failed-note" data-testid="meeting-import-failed-note" className="meeting-import-notice">These recordings failed to import last time. Fix what went wrong (Meetings shows why), then import them again.</p>}
             <div className="meeting-import-order"><span>Selected files · {sources.length} recording{sources.length === 1 ? "" : "s"}</span>
+              <span className="meeting-import-order-actions">
+              <button id="meeting-import-clear" data-testid="meeting-import-clear" type="button" onClick={clearSources} disabled={disabled || inspecting}>Clear all</button>
               <button id="meeting-import-sort" data-testid="meeting-import-sort" type="button" onClick={() => { manualOrder.current = false; setSources(chronologicalRecordings); }} disabled={disabled || inspecting}>Sort by recording time</button>
+              </span>
             </div>
             <ol className="meeting-import-files">{sources.map((source, index) => <li key={source.path}>
               <div className="meeting-import-file-info"><strong>{source.name}</strong><span title={source.timestamp_source || "No recording timestamp"}>{Math.round(source.duration_ms / 1000)} seconds{source.recorded_start ? ` · ${recordingDate(source.recorded_start)}` : ""}</span>
@@ -269,7 +328,10 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
             </details>
           </>}
           {blocked && !importing && <p className="meeting-import-notice">Finish the current audio or model operation before importing.</p>}
-          {error && <p id="meeting-import-modal-error" data-testid="meeting-import-modal-error" className="meeting-import-error" role="alert">{error}</p>}
+          {error && <p id="meeting-import-modal-error" data-testid="meeting-import-modal-error" className="meeting-import-error meeting-import-error--dismissable" role="alert">
+            <span>{error}</span>
+            <button id="meeting-import-modal-error-dismiss" data-testid="meeting-import-modal-error-dismiss" type="button" className="meeting-import-notice-dismiss" aria-label="Dismiss" onClick={() => setError("")}><IconX size={12} /></button>
+          </p>}
         </div>
         <footer className="meeting-import-modal-footer">
           <button id="meeting-import-footer-close-btn" data-testid="meeting-import-footer-close-btn" type="button" className="meeting-vault-btn" onClick={closeModal} disabled={importing}>Close</button>

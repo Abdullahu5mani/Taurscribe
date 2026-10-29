@@ -21,6 +21,7 @@ mock.module("@tauri-apps/plugin-dialog", () => ({ ...realDialog, open: async () 
 const realWebview = { ...(await import("@tauri-apps/api/webview")) };
 mock.module("@tauri-apps/api/webview", () => ({ ...realWebview, getCurrentWebview: () => ({ onDragDropEvent: async (fn: any) => { drops.add(fn); return () => drops.delete(fn); } }) }));
 const { MeetingRecordingImport } = await import("../../src/components/MeetingRecordingImport");
+const { dismissImportBatch, getImportBatch, importBatchCounts, retryFailedImports } = await import("../../src/utils/importBatch");
 const nodes = (root: any): any[] => root == null || typeof root !== "object" ? [] : Array.isArray(root) ? root.flatMap(nodes) : [root, ...nodes(root.props?.children)];
 const byTest = (root: any, id: string) => nodes(root).find(n => n.props?.["data-testid"] === id);
 const byLabel = (root: any, label: string) => nodes(root).find(n => n.props?.["aria-label"] === label);
@@ -65,8 +66,11 @@ test("failed processing preserves the draft and two immediate clicks start only 
   const pending = submit(); void submit(); await view.settle();
   expect(calls.filter(c => c.cmd === "import_meeting_recordings")).toHaveLength(1);
   reject(new Error("Recording retained after ASR failure")); await pending; await view.settle();
-  expect(content(view.handle.current)).toContain("Recording retained after ASR failure");
-  byTest(view.handle.current, "meeting-import-open").props.onClick(); await view.settle();
+  // The reason is reported once, by Meetings' import card, not under the toolbar.
+  expect(getImportBatch()?.items[0].error).toContain("Recording retained after ASR failure");
+  expect(byTest(view.handle.current, "meeting-import-error")).toBeUndefined();
+  retryFailedImports(); await view.settle();
+  expect(byTest(view.handle.current, "meeting-import-failed-note")).toBeDefined();
   expect(content(view.handle.current)).toContain("earlier.wav"); expect(view.completed).toEqual([]);
   expect(view.busy).toEqual([true, false]);
 });
@@ -203,7 +207,7 @@ test("batch continues after a bad recording; retry excludes successful files", a
  await byTest(view.handle.current,"meeting-import-submit").props.onClick();await view.settle();
  expect(calls.filter(c=>c.cmd==="import_meeting_recordings")).toHaveLength(2);
  expect(view.completed).toEqual([47]);
- expect(content(view.handle.current)).toContain("1 of 2 meetings imported");
+ expect(importBatchCounts(getImportBatch()!.items)).toMatchObject({done:1,failed:1});
  importFailures.clear();
  byTest(view.handle.current,"meeting-import-open").props.onClick();await view.settle();
  await byTest(view.handle.current,"meeting-import-submit").props.onClick();await view.settle();
@@ -211,7 +215,7 @@ test("batch continues after a bad recording; retry excludes successful files", a
  expect(calls.filter(c=>c.cmd==="import_meeting_recordings")).toHaveLength(3);
 });
 
-test("stopping a batch leaves the current and remaining recordings ready to retry", async () => {
+test("stopping cancels the import: nothing stays queued and nothing lingers", async () => {
  let reject!: (error: Error) => void;
  importResult=new Promise((_,r)=>{reject=r;});
  const view=fixture();await view.settle();
@@ -221,6 +225,38 @@ test("stopping a batch leaves the current and remaining recordings ready to retr
  reject(new Error("Meeting processing stopped; original recordings are unchanged"));await pending;await view.settle();
  expect(calls.filter(c=>c.cmd==="import_meeting_recordings")).toHaveLength(1);
  expect(view.completed).toEqual([]);expect(view.busy).toEqual([true,false]);
+ // The launcher is back to its empty state: no queued recordings, no discard button.
+ expect(content(byTest(view.handle.current,"meeting-import-open"))).toBe("Import recordings");
+});
+
+test("recordings left after a failure are retried or forgotten from Meetings' import card", async () => {
+ importResult=Promise.reject(new Error("decode failed")); importResult.catch(()=>{});
+ const view=fixture();await view.settle();
  byTest(view.handle.current,"meeting-import-open").props.onClick();await view.settle();
- expect(content(view.handle.current)).toContain("earlier.wav");expect(content(view.handle.current)).toContain("later.wav");
+ await byTest(view.handle.current,"meeting-import-browse").props.onClick();await view.settle();
+ await byTest(view.handle.current,"meeting-import-submit").props.onClick();await view.settle();
+ expect(content(byTest(view.handle.current,"meeting-import-open"))).toBe("Import · 2");
+ expect(byTest(view.handle.current,"meeting-import-discard")).toBeUndefined();
+ dismissImportBatch();await view.settle();
+ expect(content(byTest(view.handle.current,"meeting-import-open"))).toBe("Import recordings");
+ expect(getImportBatch()).toBeNull();
+ expect(byTest(view.handle.current,"meeting-import-error")).toBeUndefined();
+});
+
+test("a recording sent from Files opens the import once importing is free, with its title", async () => {
+ inspection = { recordings: [source("lecture.m4a", "2026-10-10T12:00:00Z")], errors: [] };
+ let blocked = true;
+ let request: any = { id: 1, paths: ["/audio/lecture.m4a"], title: "Lecture 7" };
+ const view = renderHook(() => MeetingRecordingImport({ blocked, request, onComplete: () => {} }));
+ await view.settle();
+ // Blocked (say a file is still transcribing): the request waits.
+ expect(calls.filter(c => c.cmd === "inspect_meeting_recordings")).toHaveLength(0);
+ blocked = false; view.rerender(); await view.settle();
+ expect(calls.filter(c => c.cmd === "inspect_meeting_recordings").at(-1)?.args.paths).toEqual(["/audio/lecture.m4a"]);
+ expect(byTest(view.handle.current, "meeting-import-modal")).toBeDefined();
+ await byTest(view.handle.current, "meeting-import-submit").props.onClick(); await view.settle();
+ expect(calls.filter(c => c.cmd === "import_meeting_recordings").at(-1)?.args.title).toBe("Lecture 7");
+ // The same request isn't replayed on later renders.
+ request = { ...request }; request.id = 1; view.rerender(); await view.settle();
+ expect(calls.filter(c => c.cmd === "inspect_meeting_recordings")).toHaveLength(1);
 });
