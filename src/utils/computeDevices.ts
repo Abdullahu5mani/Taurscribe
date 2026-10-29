@@ -33,8 +33,15 @@ export interface DeviceSpeed {
     flowscribe_device_id: string | null;
     /** Seconds of audio per second of compute. */
     realtime: number;
+    /** Average transcription after the GPU idled, as while someone talks (0 or absent: not measured). */
+    after_idle_s?: number;
+    /** Average transcription with "Keep GPU ready while recording" on (0 or absent: not measured). */
+    kept_ready_s?: number;
     error: string | null;
 }
+
+/** settings.json key read by the backend at each recording start (see gpu_ready.rs). */
+export const KEEP_GPU_READY_KEY = "keep_gpu_ready";
 
 export interface SpeedReport {
     engine: string;

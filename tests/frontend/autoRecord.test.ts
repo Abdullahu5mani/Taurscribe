@@ -25,11 +25,12 @@ describe("scheduleAutoRecord", () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
 
-  test("counts down and starts recording", async () => {
+  test("starts recording at once, then counts down the window to discard it", async () => {
     const { settings, calls } = setup();
     settings.resolve([true, 3]);
     await settings.promise;
     await Promise.resolve();
+    expect(calls.start).toBe(1);
     expect(calls.countdown).toEqual([3]);
     jest.advanceTimersByTime(3000);
     await Promise.resolve();
@@ -37,15 +38,16 @@ describe("scheduleAutoRecord", () => {
     expect(calls.start).toBe(1);
   });
 
-  test("a zero delay starts immediately", async () => {
+  test("a zero window starts with nothing to count down", async () => {
     const { settings, calls } = setup();
     settings.resolve([true, 0]);
     await settings.promise;
     await Promise.resolve();
     expect(calls.start).toBe(1);
+    expect(calls.countdown).toEqual([]);
   });
 
-  test("cancelling while settings load prevents a later countdown", async () => {
+  test("cancelling while settings load prevents a later start", async () => {
     const { settings, calls, cancel } = setup();
     cancel();
     settings.resolve([true, 3]);
@@ -65,7 +67,7 @@ describe("scheduleAutoRecord", () => {
     expect(calls.start).toBe(0);
   });
 
-  test("cancelling mid-countdown stops it", async () => {
+  test("cancelling closes the discard window", async () => {
     const { settings, calls, cancel } = setup();
     settings.resolve([true, 5]);
     await settings.promise;
@@ -73,8 +75,8 @@ describe("scheduleAutoRecord", () => {
     jest.advanceTimersByTime(2000);
     cancel();
     jest.advanceTimersByTime(10_000);
-    expect(calls.start).toBe(0);
-    expect(calls.countdown.at(-1)).toBeNull();
+    expect(calls.start).toBe(1);
+    expect(calls.countdown).toEqual([5, 4, 3, null]);
   });
 
   test("does nothing when disabled or already recording", async () => {
@@ -89,7 +91,7 @@ describe("scheduleAutoRecord", () => {
     expect(off.calls.countdown).toEqual([]);
   });
 
-  test("uses the default delay when none is saved", async () => {
+  test("uses the default window when none is saved", async () => {
     const { settings, calls } = setup();
     settings.resolve([true, undefined]);
     await settings.promise;
@@ -109,30 +111,5 @@ describe("scheduleAutoRecord", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(calls.start).toBe(0);
-  });
-
-  test("cancellation also covers the final settings recheck", async () => {
-    const finalCheck = deferred<[boolean, number | undefined]>();
-    let reads = 0, starts = 0;
-    const cancel = scheduleAutoRecord({
-      loadSettings: () => ++reads === 1 ? Promise.resolve([true, 1]) : finalCheck.promise,
-      defaultDelay: 1, isRecording: () => false, start: () => starts++, onCountdown: () => {},
-    });
-    await Promise.resolve();
-    jest.advanceTimersByTime(1000);
-    expect(reads).toBe(2);
-    cancel(); finalCheck.resolve([true, 1]); await Promise.resolve();
-    expect(starts).toBe(0);
-  });
-
-  test("a failed final settings check does not start recording", async () => {
-    let reads = 0, starts = 0;
-    scheduleAutoRecord({
-      loadSettings: () => ++reads === 1 ? Promise.resolve([true, 1]) : Promise.reject(new Error("backend unavailable")),
-      defaultDelay: 1, isRecording: () => false, start: () => starts++, onCountdown: () => {},
-    });
-    await Promise.resolve(); jest.advanceTimersByTime(1000);
-    await Promise.resolve(); await Promise.resolve();
-    expect(reads).toBe(2); expect(starts).toBe(0);
   });
 });

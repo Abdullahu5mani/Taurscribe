@@ -1,18 +1,21 @@
 /**
- * Auto-record countdown for a detected meeting.
+ * Auto-record for a detected meeting.
  *
- * The settings it needs arrive asynchronously, so cancelling has to cover
- * both the countdown and the still-pending settings read: a banner dismissed
- * (or a call that ended) while settings were loading must not start a timer
- * or a recording afterwards.
+ * Recording starts as soon as the call is detected, so the start of a meeting
+ * is never lost to a countdown. The saved delay is now a window in which the
+ * user can still discard that recording (✕ on the banner).
+ *
+ * The settings it needs arrive asynchronously, so cancelling has to cover the
+ * still-pending settings read as well as the window: a banner dismissed (or a
+ * call that ended) while settings were loading must not start a recording.
  */
 export interface AutoRecordOptions {
-    /** Resolves to [auto-record enabled, saved delay in seconds]. */
+    /** Resolves to [auto-record enabled, seconds in which it can be discarded]. */
     loadSettings: () => Promise<[boolean, number | undefined]>;
     defaultDelay: number;
     isRecording: () => boolean;
     start: () => void;
-    /** Seconds left, or null when no countdown is showing. */
+    /** Seconds left to discard the new recording, or null when that window is closed. */
     onCountdown: (secondsLeft: number | null) => void;
 }
 
@@ -31,11 +34,9 @@ export function scheduleAutoRecord(opts: AutoRecordOptions): () => void {
     opts.loadSettings()
         .then(([autoRecord, savedDelay]) => {
             if (cancelled || !autoRecord || opts.isRecording()) return;
+            opts.start();
             let timeLeft = savedDelay ?? opts.defaultDelay;
-            if (timeLeft <= 0) {
-                opts.start();
-                return;
-            }
+            if (timeLeft <= 0) return;
             opts.onCountdown(timeLeft);
             timer = setInterval(() => {
                 if (cancelled) return;
@@ -43,11 +44,6 @@ export function scheduleAutoRecord(opts: AutoRecordOptions): () => void {
                 if (timeLeft <= 0) {
                     stopTimer();
                     opts.onCountdown(null);
-                    // The preference can change after the countdown starts.
-                    // Recheck the backend even if its change event was missed.
-                    opts.loadSettings().then(([enabled]) => {
-                        if (!cancelled && enabled && !opts.isRecording()) opts.start();
-                    }).catch(() => {});
                 } else {
                     opts.onCountdown(timeLeft);
                 }
