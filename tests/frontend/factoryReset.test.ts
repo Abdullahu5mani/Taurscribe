@@ -126,3 +126,54 @@ test("a restart that never happens tells the user the reset will retry on next l
     expect(textOf(handle.current)).toContain("the pending reset will retry on next launch");
     expect(byTest(handle.current, "factory-reset-btn")).toBeDefined();
 });
+
+test("a dev-build reset also empties the webview's storage, where meeting drafts live", async () => {
+    reset = async () => false;
+    const kept = new Map([["taurscribe.actionDrafts.1", "[\"old draft\"]"]]);
+    const memory = { clear: () => kept.clear() };
+    (globalThis as any).localStorage = memory;
+    try {
+        const { handle, settle } = await open();
+        await byTest(handle.current, "factory-reset-btn").props.onClick();
+        await settle();
+        await byTest(handle.current, "factory-reset-confirm-btn").props.onClick();
+        await settle();
+        expect(kept.size).toBe(0);
+    } finally {
+        delete (globalThis as any).localStorage;
+    }
+});
+
+test("a refused reset keeps the webview's storage", async () => {
+    reset = async () => { throw "Stop the current recording before running a factory reset."; };
+    const kept = new Map([["taurscribe.actionDrafts.1", "[\"draft\"]"]]);
+    (globalThis as any).localStorage = { clear: () => kept.clear() };
+    try {
+        const { handle, settle } = await open();
+        await byTest(handle.current, "factory-reset-btn").props.onClick();
+        await settle();
+        await byTest(handle.current, "factory-reset-confirm-btn").props.onClick();
+        await settle();
+        expect(kept.size).toBe(1);
+    } finally {
+        delete (globalThis as any).localStorage;
+    }
+});
+
+test("Run setup again opens setup without resetting, and waits while recording", async () => {
+    let opened = 0;
+    const idle = renderHook(() => AboutTab({ onRunSetup: () => { opened++; } }));
+    await idle.settle();
+    const button = byTest(idle.handle.current, "run-setup-btn");
+    expect(button.props.disabled).toBe(false);
+    button.props.onClick();
+    expect(opened).toBe(1);
+    expect(calls).not.toContain("factory_reset_app_data");
+    idle.unmount();
+
+    const busy = renderHook(() => AboutTab({ onRunSetup: () => { opened++; }, runSetupBlockedReason: "Stop recording first." }));
+    await busy.settle();
+    expect(byTest(busy.handle.current, "run-setup-btn").props.disabled).toBe(true);
+    expect(textOf(byTest(busy.handle.current, "run-setup-blocked"))).toBe("Stop recording first.");
+    busy.unmount();
+});

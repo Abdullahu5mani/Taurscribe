@@ -100,17 +100,26 @@ test("an old Pause tray response cannot change the phase after Stop", async () =
     expect(h.phases.at(-1)).not.toBe("paused");
 });
 
-test("a Stop waiting on tray state cannot stop a newer externally started capture", async () => {
+// Stop no longer waits on the tray: it is sent the moment it is pressed, so it
+// reaches the backend before any newer capture exists. The stopped dictation
+// then finishes in the background (it still pastes) while the newer capture
+// keeps the app's status.
+test("a Stop slowed by the tray stops only its own capture and leaves a newer one running", async () => {
     const tray = deferred<void>();
     const h = fixture({ tray: async (s) => { if (s === "processing_speech") await tray.promise; } });
     await h.handle.current.handleStartRecording();
     const stopping = h.handle.current.handleStopRecording(); await h.settle();
+    const stopsBeforeNewCapture = calls.filter(c => c === "stop_recording").length;
     fire("recording-state", { is_recording: false, is_dual_channel: false });
     fire("recording-state", { is_recording: true, is_dual_channel: true }); await h.settle();
     tray.resolve(); await stopping; await h.settle();
     trace("final.superseded-stop", { commands: calls, recording: h.handle.current.isRecording });
-    expect(calls.filter(c => c === "stop_recording")).toHaveLength(0);
+    expect(stopsBeforeNewCapture).toBe(1);
+    expect(calls.filter(c => c === "stop_recording")).toHaveLength(1);
     expect(h.handle.current.isRecording).toBe(true);
+    expect(h.handle.current.isDualChannelRecording).toBe(true);
+    expect(h.handle.current.pendingDictations).toBe(0);
+    expect(h.phases.at(-1)).toBe("recording");
 });
 
 test("a failed Start waiting on cleanup cannot clear a newer external recording", async () => {
