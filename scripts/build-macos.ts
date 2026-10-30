@@ -16,10 +16,11 @@
  * Or: bun run build:macos
  */
 import { platform } from "os";
+import { existsSync } from "fs";
 import { spawnSync } from "child_process";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { ggmlStackEnv } from "./ggml-stack";
+import { ggmlStackEnv, hasWhisperGgml } from "./ggml-stack";
 
 if (platform() !== "darwin") {
   console.error("build-macos: This script is for macOS only.");
@@ -35,7 +36,7 @@ if (targetIdx !== -1 && rawArgs[targetIdx + 1]) {
   targetTriple = rawArgs[targetIdx + 1];
 }
 
-const cargoArgs = ["build", "--release"];
+const cargoArgs = ["build", "--release", "--features", "tauri/custom-protocol"];
 const tauriArgs = ["run", "tauri", "build"];
 if (targetTriple) {
   cargoArgs.push("--target", targetTriple);
@@ -60,6 +61,12 @@ run("bun", ["run", "build"]);
 
 console.log(`build-macos: Building Rust binary${targetTriple ? ` for ${targetTriple}` : ""}...`);
 run("cargo", cargoArgs, { cwd: join(root, "src-tauri") });
+// Two ggml versions in one binary abort Qwen3-ASR loads (scripts/ggml-stack.ts).
+const binary = join(root, "src-tauri", "target", ...(targetTriple ? [targetTriple] : []), "release", "taurscribe");
+if (hasWhisperGgml(binary)) {
+  console.error(`build-macos: ${binary} contains whisper.cpp's own ggml as well as the shared one. Run \`cargo clean -p whisper-rs-sys --release\` and build again.`);
+  process.exit(1);
+}
 
 console.log("build-macos: Bundling dylibs (dylibbundler)...");
 run("bun", ["scripts/bundle-macos-dylibs.ts"], { cwd: root, env: buildEnv });
@@ -76,3 +83,8 @@ console.log("build-macos: Verifying app signature and meeting audio permission m
 run("codesign", ["--verify", "--deep", "--strict", appBundle]);
 run("plutil", ["-extract", "NSAudioCaptureUsageDescription", "raw", "-o", "/dev/null", join(appBundle, "Contents", "Info.plist")]);
 
+
+if ((!targetTriple && process.arch === "arm64") || targetTriple.startsWith("aarch64")) {
+  const kernels = join(appBundle, "Contents", "Resources", "mlx.metallib");
+  if (!existsSync(kernels)) throw new Error("Packaged app is missing MLX GPU kernels: " + kernels);
+}
