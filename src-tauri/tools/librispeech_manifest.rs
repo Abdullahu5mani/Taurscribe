@@ -91,9 +91,9 @@ fn visit_trans_txt(dir: &Path, rows: &mut Vec<ManifestRow>) -> std::io::Result<(
 }
 
 fn parse_trans_txt(path: &Path, rows: &mut Vec<ManifestRow>) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "trans.txt has no parent")
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "trans.txt has no parent"))?;
     let text = std::fs::read_to_string(path)?;
     for line in text.lines() {
         let line = line.trim();

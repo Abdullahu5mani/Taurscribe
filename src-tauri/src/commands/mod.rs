@@ -1,31 +1,40 @@
-mod benchmark;
-mod file_transcription;
-mod meeting_import;
-mod history;
-mod llm;
+//! The Tauri commands, one module per area. Refer to them by module path
+//! (`commands::meetings::list_meetings`), as `lib.rs` registers them.
+//!
+//! Threading rules for commands:
+//! - An `async` command never blocks: no `std::thread::sleep`, blocking file or
+//!   database work, or inference on the async thread. Wait with
+//!   `tokio::time::sleep`.
+//! - Disk, database and other CPU work runs in `tauri::async_runtime::spawn_blocking`;
+//!   model inference runs in `crate::memory::spawn_inference_worker`.
+//! - Long-lived workers (capture, writers, watchers) run on their own
+//!   `std::thread`s and are stopped through a flag or a channel.
+pub mod align;
+pub mod benchmark;
+pub mod devices;
+pub mod diagnostics;
+pub mod file_transcription;
+pub mod history;
+pub mod llm;
+pub mod meeting_actions;
+pub mod meeting_import;
+pub mod meeting_video;
 pub mod misc;
-pub mod permissions;
 pub mod model_registry;
-mod models;
-mod my_voice;
-mod recording;
-mod settings;
-
-pub use benchmark::*;
-pub use file_transcription::*;
-pub use meeting_import::*;
-pub use history::*;
-pub use llm::*;
-pub use misc::*;
-pub use permissions::*;
-pub use models::*;
-pub use my_voice::*;
-pub use recording::*;
-pub use settings::*;
+pub mod models;
+pub mod my_voice;
+pub mod permissions;
+pub mod recording;
+pub mod reset;
+pub mod settings;
+pub mod window;
 
 pub mod downloader;
-pub use downloader::*;
 pub mod meetings;
-pub use meetings::*;
 pub mod voice_bank;
-pub use voice_bank::*;
+
+#[cfg(test)]
+mod ipc_payloads;
+pub mod library;
+#[cfg(test)]
+mod upgrade_tests;

@@ -49,16 +49,10 @@ const ORPHAN_MS: u64 = 2_500;
 /// An orphan turn follows a neighbour no further away than this.
 const ORPHAN_REACH_MS: u64 = 3_000;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RefineOptions {
     /// The caller's guess of how many speakers there are (a soft limit).
     pub expected: Option<usize>,
-}
-
-impl Default for RefineOptions {
-    fn default() -> Self {
-        Self { expected: None }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -105,7 +99,10 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 
 /// One speaker's pooled speech: its longest turns, back to back, up to the cap.
 fn pooled_audio(turns: &[SpeakerTurn], speaker: usize, pcm: &[f32]) -> (Vec<f32>, u64) {
-    let mut mine: Vec<&SpeakerTurn> = turns.iter().filter(|t| t.speaker == speaker && dur(t) >= MIN_POOL_TURN_MS).collect();
+    let mut mine: Vec<&SpeakerTurn> = turns
+        .iter()
+        .filter(|t| t.speaker == speaker && dur(t) >= MIN_POOL_TURN_MS)
+        .collect();
     mine.sort_by_key(|t| std::cmp::Reverse(dur(t)));
     let (mut audio, mut ms) = (Vec::new(), 0u64);
     for t in mine {
@@ -134,7 +131,9 @@ pub fn pooled_prints(
     ids.into_iter()
         .filter_map(|id| {
             let (audio, ms) = pooled_audio(turns, id, pcm);
-            (ms >= MIN_PRINT_MS).then(|| voiceprint(&audio).and_then(|e| normalized(&e)).map(|p| (id, (p, ms)))).flatten()
+            (ms >= MIN_PRINT_MS)
+                .then(|| voiceprint(&audio).and_then(|e| normalized(&e)).map(|p| (id, (p, ms))))
+                .flatten()
         })
         .collect()
 }
@@ -195,7 +194,9 @@ pub fn refine(
         let mut best: Option<(usize, usize, f32)> = None;
         for (i, &a) in ids.iter().enumerate() {
             for &b in &ids[i + 1..] {
-                let (Some(pa), Some(pb)) = (prints.get(&a), prints.get(&b)) else { continue };
+                let (Some(pa), Some(pb)) = (prints.get(&a), prints.get(&b)) else {
+                    continue;
+                };
                 let sim = cosine(pa, pb);
                 let (fragment, other) = if speech[&a] < speech[&b] { (a, b) } else { (b, a) };
                 let (mut need, margin) = rule(speech[&fragment]);
@@ -303,7 +304,11 @@ mod tests {
     use super::*;
 
     fn turn(speaker: usize, a: u64, b: u64) -> SpeakerTurn {
-        SpeakerTurn { start_ms: a, end_ms: b, speaker }
+        SpeakerTurn {
+            start_ms: a,
+            end_ms: b,
+            speaker,
+        }
     }
 
     /// Audio whose first sample says which voice it is (one-hot print below).
@@ -402,7 +407,12 @@ mod tests {
     #[test]
     fn a_single_speaker_is_returned_as_is() {
         let turns = vec![turn(0, 0, 5_000), turn(0, 6_000, 9_000)];
-        let (out, report) = refine(turns.clone(), &vec![0.1; 9_000 * 16], &mut print, &RefineOptions::default());
+        let (out, report) = refine(
+            turns.clone(),
+            &vec![0.1; 9_000 * 16],
+            &mut print,
+            &RefineOptions::default(),
+        );
         assert_eq!(out, turns);
         assert_eq!(report.speakers_out, 1);
     }

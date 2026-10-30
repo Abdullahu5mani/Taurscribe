@@ -65,7 +65,11 @@ impl Linear {
     fn load(w: &Weights, prefix: &str, bias: bool) -> Result<Self, Exception> {
         Ok(Self {
             weight_t: get(w, &format!("{prefix}.weight"))?.transpose_axes(&[1, 0])?,
-            bias: if bias { Some(get(w, &format!("{prefix}.bias"))?) } else { None },
+            bias: if bias {
+                Some(get(w, &format!("{prefix}.bias"))?)
+            } else {
+                None
+            },
         })
     }
 
@@ -85,7 +89,10 @@ struct LayerNorm {
 
 impl LayerNorm {
     fn load(w: &Weights, prefix: &str) -> Result<Self, Exception> {
-        Ok(Self { weight: get(w, &format!("{prefix}.weight"))?, bias: get(w, &format!("{prefix}.bias"))? })
+        Ok(Self {
+            weight: get(w, &format!("{prefix}.weight"))?,
+            bias: get(w, &format!("{prefix}.bias"))?,
+        })
     }
 
     fn forward(&self, x: &Array) -> Result<Array, Exception> {
@@ -100,7 +107,8 @@ fn relu(x: &Array) -> Result<Array, Exception> {
 /// Exact (erf) GELU, as `mlx.nn.gelu`.
 fn gelu(x: &Array) -> Result<Array, Exception> {
     let inner = ops::erf(x.multiply(Array::from_f32(std::f32::consts::FRAC_1_SQRT_2))?)?;
-    x.multiply(inner.add(Array::from_f32(1.0))?)?.multiply(Array::from_f32(0.5))
+    x.multiply(inner.add(Array::from_f32(1.0))?)?
+        .multiply(Array::from_f32(0.5))
 }
 
 struct Block {
@@ -127,14 +135,18 @@ impl Block {
 
     fn forward(&self, x: &Array, mask: &Array) -> Result<Array, Exception> {
         let t = x.shape()[1];
-        let qkv = self.qkv.forward(&self.norm1.forward(x)?)?.reshape(&[1, t, 3, N_HEADS, HEAD_DIM])?;
-        let part = |i: i32| -> Result<Array, Exception> {
-            qkv.index((.., .., i)).transpose_axes(&[0, 2, 1, 3])
-        };
+        let qkv = self
+            .qkv
+            .forward(&self.norm1.forward(x)?)?
+            .reshape(&[1, t, 3, N_HEADS, HEAD_DIM])?;
+        let part = |i: i32| -> Result<Array, Exception> { qkv.index((.., .., i)).transpose_axes(&[0, 2, 1, 3]) };
         let rope = |a: &Array| fast::rope(a, HEAD_DIM, false, 10_000.0f32, 1.0, 0, None);
         let (q, k, v) = (rope(&part(0)?)?, rope(&part(1)?)?, part(2)?);
         let a = fast::scaled_dot_product_attention(&q, &k, &v, (HEAD_DIM as f32).powf(-0.5), mask, None)?;
-        let x = x.add(self.out.forward(&a.transpose_axes(&[0, 2, 1, 3])?.reshape(&[1, t, D_MODEL])?)?)?;
+        let x = x.add(
+            self.out
+                .forward(&a.transpose_axes(&[0, 2, 1, 3])?.reshape(&[1, t, D_MODEL])?)?,
+        )?;
         let h = self.ff2.forward(&gelu(&self.ff1.forward(&self.norm2.forward(&x)?)?)?)?;
         x.add(h)
     }
@@ -152,8 +164,8 @@ pub struct NemotronDiarMlx {
     to_spks: Linear,
     sil_emb: Array,
     dtype: Dtype,
-    window: Vec<f32>,   // 400-tap Hann, centred in N_FFT
-    mel_fb: Vec<f32>,   // (N_MELS, N_FFT/2+1)
+    window: Vec<f32>, // 400-tap Hann, centred in N_FFT
+    mel_fb: Vec<f32>, // (N_MELS, N_FFT/2+1)
 }
 
 /// Streaming state; embeddings stay on the GPU, predictions on the CPU.
@@ -188,14 +200,20 @@ impl NemotronDiarMlx {
         Ok(Self {
             proj,
             embed_norm: LayerNorm::load(&w, "encoder.embed_norm").map_err(ex)?,
-            blocks: (0..N_LAYERS).map(|i| Block::load(&w, i)).collect::<Result<_, _>>().map_err(ex)?,
+            blocks: (0..N_LAYERS)
+                .map(|i| Block::load(&w, i))
+                .collect::<Result<_, _>>()
+                .map_err(ex)?,
             final_norm: LayerNorm::load(&w, "encoder.final_norm").map_err(ex)?,
             encoder_proj: Linear::load(&w, "sortformer_modules.encoder_proj", true).map_err(ex)?,
             upsample_w: get(&w, "sortformer_modules.subpixel_upsample.weight").map_err(ex)?,
             upsample_b: get(&w, "sortformer_modules.subpixel_upsample.bias").map_err(ex)?,
             hidden: Linear::load(&w, "sortformer_modules.first_hidden_to_hidden", true).map_err(ex)?,
             to_spks: Linear::load(&w, "sortformer_modules.single_hidden_to_spks", true).map_err(ex)?,
-            sil_emb: get(&w, "sortformer_modules.learnable_sil_emb").map_err(ex)?.reshape(&[1, 1, D_MODEL]).map_err(ex)?,
+            sil_emb: get(&w, "sortformer_modules.learnable_sil_emb")
+                .map_err(ex)?
+                .reshape(&[1, 1, D_MODEL])
+                .map_err(ex)?,
             dtype,
             window,
             mel_fb,
@@ -249,9 +267,19 @@ impl NemotronDiarMlx {
 
     /// NeMo log-mels for frames `start..start+count`, row-major (count, N_MELS),
     /// split across CPU cores.
-    fn log_mel(&self, x: &[f32], start: usize, count: usize, valid: usize, fft: &std::sync::Arc<dyn rustfft::Fft<f32>>) -> Vec<f32> {
+    fn log_mel(
+        &self,
+        x: &[f32],
+        start: usize,
+        count: usize,
+        valid: usize,
+        fft: &std::sync::Arc<dyn rustfft::Fft<f32>>,
+    ) -> Vec<f32> {
         let mut out = vec![0.0f32; count * N_MELS];
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8);
         let rows_per = count.div_ceil(threads).max(1);
         std::thread::scope(|scope| {
             for (i, part) in out.chunks_mut(rows_per * N_MELS).enumerate() {
@@ -262,36 +290,47 @@ impl NemotronDiarMlx {
         });
         out
     }
-
 }
 
-fn log_mel_rows(window: &[f32], mel_fb: &[f32], x: &[f32], first: usize, out: &mut [f32], valid: usize, fft: &dyn rustfft::Fft<f32>) {
-        let bins = N_FFT / 2 + 1;
-        let n = x.len() as i64;
-        let at = |p: i64| if p >= 0 && p < n { x[p as usize] } else { 0.0 };
-        let mut buf = vec![Complex::new(0.0f32, 0.0); N_FFT];
-        let mut power = vec![0.0f32; bins];
-        for (row, dst) in out.chunks_mut(N_MELS).enumerate() {
-            let t = first + row;
-            if t >= valid {
-                continue; // zeroed, as the reference masks padding frames
-            }
-            for (i, c) in buf.iter_mut().enumerate() {
-                let p = (t * HOP + i) as i64 - (N_FFT / 2) as i64;
-                let v = if p >= 0 && p < n { at(p) - PREEMPH * at(p - 1) } else { 0.0 };
-                *c = Complex::new(v * window[i], 0.0);
-            }
-            fft.process(&mut buf);
-            for (k, pw) in power.iter_mut().enumerate() {
-                *pw = buf[k].norm_sqr();
-            }
-            for (m, d) in dst.iter_mut().enumerate() {
-                let fb = &mel_fb[m * bins..(m + 1) * bins];
-                let e: f32 = fb.iter().zip(&power).map(|(a, b)| a * b).sum();
-                *d = (e + 2f32.powi(-24)).ln();
-            }
+fn log_mel_rows(
+    window: &[f32],
+    mel_fb: &[f32],
+    x: &[f32],
+    first: usize,
+    out: &mut [f32],
+    valid: usize,
+    fft: &dyn rustfft::Fft<f32>,
+) {
+    let bins = N_FFT / 2 + 1;
+    let n = x.len() as i64;
+    let at = |p: i64| if p >= 0 && p < n { x[p as usize] } else { 0.0 };
+    let mut buf = vec![Complex::new(0.0f32, 0.0); N_FFT];
+    let mut power = vec![0.0f32; bins];
+    for (row, dst) in out.chunks_mut(N_MELS).enumerate() {
+        let t = first + row;
+        if t >= valid {
+            continue; // zeroed, as the reference masks padding frames
+        }
+        for (i, c) in buf.iter_mut().enumerate() {
+            let p = (t * HOP + i) as i64 - (N_FFT / 2) as i64;
+            let v = if p >= 0 && p < n {
+                at(p) - PREEMPH * at(p - 1)
+            } else {
+                0.0
+            };
+            *c = Complex::new(v * window[i], 0.0);
+        }
+        fft.process(&mut buf);
+        for (k, pw) in power.iter_mut().enumerate() {
+            *pw = buf[k].norm_sqr();
+        }
+        for (m, d) in dst.iter_mut().enumerate() {
+            let fb = &mel_fb[m * bins..(m + 1) * bins];
+            let e: f32 = fb.iter().zip(&power).map(|(a, b)| a * b).sum();
+            *d = (e + 2f32.powi(-24)).ln();
         }
     }
+}
 
 impl NemotronDiarMlx {
     /// One offline window: `feats` holds `window` mel frames; returns the
@@ -308,9 +347,9 @@ impl NemotronDiarMlx {
         let w8 = window.div_ceil(FACTOR);
         let mut stacked = vec![0.0f32; w8 * FACTOR * N_MELS];
         stacked[..feats.len()].copy_from_slice(feats);
-        let chunk = self.proj.forward(
-            &Array::from_slice(&stacked, &[1, w8 as i32, (FACTOR * N_MELS) as i32]).as_dtype(self.dtype)?,
-        )?;
+        let chunk = self
+            .proj
+            .forward(&Array::from_slice(&stacked, &[1, w8 as i32, (FACTOR * N_MELS) as i32]).as_dtype(self.dtype)?)?;
         let chunk_len = feature_length.div_ceil(FACTOR);
 
         let cache_len = st.spkcache.shape()[1] as usize;
@@ -365,8 +404,11 @@ impl NemotronDiarMlx {
         if fifo_now > FIFO_LEN {
             let pop = fifo_now.min(UPDATE_PERIOD.max(fifo_now - FIFO_LEN));
             st.spkcache = ops::concatenate(&[&st.spkcache, &st.fifo.index((.., ..pop as i32))], 1)?;
-            let mut preds: Vec<[f32; N_SPK]> =
-                if st.compressed { std::mem::take(&mut st.spkcache_preds) } else { (0..cache_len).map(low).collect() };
+            let mut preds: Vec<[f32; N_SPK]> = if st.compressed {
+                std::mem::take(&mut st.spkcache_preds)
+            } else {
+                (0..cache_len).map(low).collect()
+            };
             preds.extend_from_slice(&st.fifo_preds[..pop]);
             st.spkcache_preds = preds;
             st.fifo = st.fifo.index((.., pop as i32..));
@@ -376,8 +418,12 @@ impl NemotronDiarMlx {
                 let n = st.spkcache.shape()[1];
                 // Disabled slots read the learned silence embedding, appended as row n.
                 let ext = ops::concatenate(&[&st.spkcache, &self.sil_emb], 1)?;
-                let rows: Vec<i32> = idx.iter().zip(&disabled).map(|(&i, &d)| if d { n } else { i as i32 }).collect();
-                st.spkcache = take_axis(&ext, &Array::from_slice(&rows, &[rows.len() as i32]), 1)?;
+                let rows: Vec<i32> = idx
+                    .iter()
+                    .zip(&disabled)
+                    .map(|(&i, &d)| if d { n } else { i as i32 })
+                    .collect();
+                st.spkcache = take_axis(&ext, Array::from_slice(&rows, &[rows.len() as i32]), 1)?;
                 st.spkcache_preds = idx
                     .iter()
                     .zip(&disabled)
@@ -425,7 +471,8 @@ fn aosc_select(preds: &[[f32; N_SPK]]) -> (Vec<usize>, Vec<bool>) {
     let pos_count: [usize; N_SPK] = std::array::from_fn(|k| scores.iter().filter(|s| s[k] > 0.0).count());
     for (s, p) in scores.iter_mut().zip(preds) {
         for k in 0..N_SPK {
-            if pos_count[k] >= min_pos && !(s[k] > 0.0) && p[k] > 0.5 {
+            // NaN counts as "not positive", as before.
+            if pos_count[k] >= min_pos && s[k].partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) && p[k] > 0.5 {
                 s[k] = f32::NEG_INFINITY;
             }
         }
@@ -441,6 +488,8 @@ fn aosc_select(preds: &[[f32; N_SPK]]) -> (Vec<usize>, Vec<bool>) {
     // 4-5. Guarantee each speaker a minimum share (strong, then weak boost).
     for (k_boost, scale) in [(strong, 2.0f32), (weak, 1.0)] {
         let k_boost = k_boost.min(n);
+        // `spk` picks a column of the frames × speakers score table.
+        #[allow(clippy::needless_range_loop)]
         for spk in 0..N_SPK {
             for f in top_k(n, k_boost, |f| scores[f][spk]) {
                 if scores[f][spk] > f32::NEG_INFINITY {
@@ -453,7 +502,11 @@ fn aosc_select(preds: &[[f32; N_SPK]]) -> (Vec<usize>, Vec<bool>) {
     let rows = n + SIL_FRAMES_PER_SPK;
     let flat = |i: usize| -> f32 {
         let (spk, f) = (i / rows, i % rows);
-        if f >= n { f32::INFINITY } else { scores[f][spk] }
+        if f >= n {
+            f32::INFINITY
+        } else {
+            scores[f][spk]
+        }
     };
     let k = SPKCACHE_LEN.min(N_SPK * rows);
     const MAX_INDEX: usize = usize::MAX;
@@ -476,7 +529,12 @@ fn aosc_select(preds: &[[f32; N_SPK]]) -> (Vec<usize>, Vec<bool>) {
 /// Indices of the `k` largest values among `0..n`, ties to the lower index.
 fn top_k(n: usize, k: usize, value: impl Fn(usize) -> f32) -> Vec<usize> {
     let mut ids: Vec<usize> = (0..n).collect();
-    ids.sort_by(|&a, &b| value(b).partial_cmp(&value(a)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    ids.sort_by(|&a, &b| {
+        value(b)
+            .partial_cmp(&value(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
     ids.truncate(k);
     ids
 }
@@ -490,7 +548,11 @@ fn probs_to_turns(probs: &[[f32; N_SPK]]) -> Vec<SpeakerTurn> {
             match (p[spk] > ACTIVITY_THRESHOLD, start) {
                 (true, None) => start = Some(i),
                 (false, Some(s)) => {
-                    turns.push(SpeakerTurn { start_ms: s as u64 * 10, end_ms: i as u64 * 10, speaker: spk });
+                    turns.push(SpeakerTurn {
+                        start_ms: s as u64 * 10,
+                        end_ms: i as u64 * 10,
+                        speaker: spk,
+                    });
                     start = None;
                 }
                 _ => {}
@@ -532,9 +594,20 @@ mod tests {
             p[1] = 0.8;
         }
         let t = probs_to_turns(&probs);
-        assert_eq!(t, vec![
-            SpeakerTurn { start_ms: 100, end_ms: 400, speaker: 0 },
-            SpeakerTurn { start_ms: 500, end_ms: 1000, speaker: 1 },
-        ]);
+        assert_eq!(
+            t,
+            vec![
+                SpeakerTurn {
+                    start_ms: 100,
+                    end_ms: 400,
+                    speaker: 0
+                },
+                SpeakerTurn {
+                    start_ms: 500,
+                    end_ms: 1000,
+                    speaker: 1
+                },
+            ]
+        );
     }
 }

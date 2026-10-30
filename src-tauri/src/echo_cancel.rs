@@ -36,13 +36,21 @@ impl Default for EchoCanceller {
 impl EchoCanceller {
     pub fn new() -> Self {
         let mut apm = AudioProcessing::builder()
-            .config(Config { echo_canceller: Some(AecConfig::default()), ..Default::default() })
+            .config(Config {
+                echo_canceller: Some(AecConfig::default()),
+                ..Default::default()
+            })
             .capture_config(StreamConfig::new(RATE, 1))
             .render_config(StreamConfig::new(RATE, 1))
             .build();
         // AEC3 estimates the actual delay itself; this is only its starting point.
         let _ = apm.set_stream_delay_ms(0);
-        Self { apm, mic: VecDeque::new(), sys: VecDeque::new(), rendered: 0 }
+        Self {
+            apm,
+            mic: VecDeque::new(),
+            sys: VecDeque::new(),
+            rendered: 0,
+        }
     }
 
     /// Takes equal-length spans of mic and callers audio, and returns the
@@ -163,6 +171,9 @@ mod tests {
         let silent = vec![0.0f32; near.len()];
         let (m, _) = run(&mut aec, &near, &silent);
         let tail = m.len() - 48_000;
-        assert!(rms(&m[tail..]) > rms(&near[tail..]) * 0.5, "local speech was suppressed");
+        assert!(
+            rms(&m[tail..]) > rms(&near[tail..]) * 0.5,
+            "local speech was suppressed"
+        );
     }
 }

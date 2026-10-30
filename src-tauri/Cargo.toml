@@ -1,8 +1,8 @@
 [package]
 name = "taurscribe"
 version = "0.2.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Local speech-to-text dictation and meeting transcription"
+authors = ["Abdullah Usmani"]
 edition = "2021"
 default-run = "taurscribe"
 
@@ -22,8 +22,6 @@ gpu-nvidia = ["whisper-rs/cuda", "transcribe-cpp/cuda", "llama-cpp-2/cuda"]
 gpu-amd = ["whisper-rs/hipblas", "transcribe-cpp/rocm", "llama-cpp-2/rocm"]
 gpu-vulkan = ["whisper-rs/vulkan", "transcribe-cpp/vulkan", "llama-cpp-2/vulkan"]
 gpu-adreno = ["llama-cpp-2/opencl"]
-# Old name of gpu-nvidia, kept for existing build scripts.
-windows-nvidia = ["gpu-nvidia"]
 
 [[bin]]
 name = "audio_pipeline_bench"
@@ -69,8 +67,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+cc = "1"
 
 [dependencies]
+log = "0.4"
 tauri = { version = "2", features = ["tray-icon", "image-png", "devtools", "protocol-asset"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
@@ -84,7 +84,6 @@ hound = "3.5"
 chrono = "0.4"
 # whisper-rs with CUDA + Vulkan (includes 12x iGPU performance boost from whisper.cpp v1.8.3)
 # Update periodically: cargo update -p whisper-rs
-# NOTE: Disabled CUDA/Vulkan for now - enable if you have CUDA Toolkit and Vulkan SDK installed
 # --- General Dependencies (Required on ALL platforms) ---
 rubato = "0.14"
 half = "2"
@@ -313,6 +312,14 @@ ort = { version = "2.0.0-rc.12", features = ["download-binaries", "xnnpack", "ha
 [dev-dependencies]
 proptest = "1"
 
+# Release: one codegen unit with thin LTO for faster Rust code and a smaller
+# binary, symbols stripped. Panics still unwind (no panic = "abort"): commands
+# rely on a panic failing one command, not the whole app.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
 # Speed up dev builds by optimizing dependencies but not your code
 [profile.dev]
 opt-level = 0 # Don't optimize your code (fast builds)
@@ -325,3 +332,13 @@ overflow-checks = false
 # If you want even faster dev builds, uncomment this (but slower runtime):
 # [profile.dev.package."*"]
 # opt-level = 0
+
+[[bin]]
+name = "windows_desktop_smoke"
+path = "tools/windows_desktop_smoke.rs"
+required-features = ["dev-tools"]
+
+# meeting-record 0.1.0 with one fix in its macOS permission probe (waits for the
+# probe tap's first IO before destroying it; see native/macos/Permissions.swift).
+[patch.crates-io]
+meeting-record = { path = "vendor/meeting-record" }

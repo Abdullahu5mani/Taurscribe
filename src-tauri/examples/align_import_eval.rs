@@ -4,7 +4,11 @@
 //! text each strategy yields (JSON on stdout) for WER scoring elsewhere.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() {
-    use taurscribe_lib::{gguf_asr::GgufAsrManager, meeting_transcript::{chunk_ranges, TimedTranscript}, neural_diarizer};
+    use taurscribe_lib::{
+        gguf_asr::GgufAsrManager,
+        meeting_transcript::{chunk_ranges, TimedTranscript},
+        neural_diarizer,
+    };
     let a: Vec<String> = std::env::args().collect();
     let (pcm, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(std::path::Path::new(&a[2])).unwrap();
     assert_eq!(rate, 16_000);

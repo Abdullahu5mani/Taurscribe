@@ -1,0 +1,4 @@
+# The code base is written with long lines; 120 keeps `cargo fmt` from
+# rewrapping most of it. Format with `cargo fmt`, check with `cargo fmt --check`.
+edition = "2021"
+max_width = 120

@@ -96,23 +96,13 @@ pub(crate) fn strip_whitelisted_sound_captions(text: &str) -> String {
     collapse_spaces_trim(&s)
 }
 
-fn strip_labeled_regions(
-    text: &str,
-    re: &Regex,
-    open: char,
-    close: char,
-    is_tag: fn(&str) -> bool,
-) -> String {
+fn strip_labeled_regions(text: &str, re: &Regex, open: char, close: char, is_tag: fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
     for m in re.find_iter(text) {
         out.push_str(&text[last..m.start()]);
         let frag = m.as_str();
-        if frag.len() >= 2
-            && frag.starts_with(open)
-            && frag.ends_with(close)
-            && is_tag(&frag[1..frag.len() - 1])
-        {
+        if frag.len() >= 2 && frag.starts_with(open) && frag.ends_with(close) && is_tag(&frag[1..frag.len() - 1]) {
             // drop
         } else {
             out.push_str(frag);
@@ -139,17 +129,12 @@ fn is_whitelisted_sound_caption_inner(inner: &str) -> bool {
             return true;
         }
     }
-    let stripped =
-        n.trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | '…'));
+    let stripped = n.trim_end_matches(['.', ',', '!', '?', ':', ';', '…']);
     stripped != n.as_str() && set.contains(stripped)
 }
 
 fn normalize_sound_tag_inner(s: &str) -> String {
-    s.trim()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 fn sound_caption_whitelist() -> &'static HashSet<String> {
@@ -355,14 +340,10 @@ fn remove_repetitions(text: &str) -> String {
 /// Helper: Find or create the directory to save recordings
 pub fn get_recordings_dir() -> Result<std::path::PathBuf, String> {
     // Get the standard AppData folder (C:\Users\Name\AppData\Local)
-    let app_data = dirs::data_local_dir().ok_or("Could not find AppData directory")?;
-
-    // Append our specific folder: ...\Taurscribe\temp
-    let recordings_dir = app_data.join("Taurscribe").join("temp");
+    let recordings_dir = crate::storage::app_data_root()?.join("temp");
 
     // Create folder if it doesn't exist
-    std::fs::create_dir_all(&recordings_dir)
-        .map_err(|e| format!("Failed to create recordings directory: {}", e))?;
+    std::fs::create_dir_all(&recordings_dir).map_err(|e| format!("Failed to create recordings directory: {}", e))?;
 
     Ok(recordings_dir)
 }
@@ -379,7 +360,13 @@ mod repetition_tests {
 
     #[test]
     fn spoken_repetition_is_kept() {
-        for text in ["one one one", "No. No.", "No. No. No.", "That is very very very important.", "no no no no"] {
+        for text in [
+            "one one one",
+            "No. No.",
+            "No. No. No.",
+            "That is very very very important.",
+            "no no no no",
+        ] {
             assert_eq!(remove_repetitions(text), text);
         }
     }
@@ -387,12 +374,18 @@ mod repetition_tests {
     #[test]
     fn hallucination_loops_are_collapsed() {
         assert_eq!(remove_repetitions("you you you you you you you you"), "you");
-        assert_eq!(remove_repetitions("I said thank thank thank thank thank you"), "I said thank you");
+        assert_eq!(
+            remove_repetitions("I said thank thank thank thank thank you"),
+            "I said thank you"
+        );
         assert_eq!(
             remove_repetitions("Thanks for watching. Thanks for watching. Thanks for watching. Thanks for watching."),
             "Thanks for watching."
         );
-        assert_eq!(remove_repetitions("Hello. Bye. Bye. Bye. Bye. Bye. See you."), "Hello. Bye. See you.");
+        assert_eq!(
+            remove_repetitions("Hello. Bye. Bye. Bye. Bye. Bye. See you."),
+            "Hello. Bye. See you."
+        );
     }
 }
 
@@ -401,12 +394,21 @@ mod clean_transcript_tests {
     #[test]
     fn cleanup_keeps_the_space_before_a_word_that_starts_with_punctuation() {
         assert_eq!(super::clean_transcript("I use .NET daily"), "I use .NET daily");
-        assert_eq!(super::clean_transcript("rename it to .gitignore please"), "Rename it to .gitignore please");
+        assert_eq!(
+            super::clean_transcript("rename it to .gitignore please"),
+            "Rename it to .gitignore please"
+        );
         assert_eq!(super::clean_transcript("about ,5 or ?x"), "About ,5 or ?x");
         // Floating punctuation is still attached to the word before it.
-        assert_eq!(super::clean_transcript("hello , world . done ! 50 %"), "Hello, world. done! 50%");
+        assert_eq!(
+            super::clean_transcript("hello , world . done ! 50 %"),
+            "Hello, world. done! 50%"
+        );
         assert_eq!(super::clean_transcript("is it ?"), "Is it?");
-        assert_eq!(super::clean_transcript("she said \"stop !\" (then left .)"), "She said \"stop!\" (then left.)");
+        assert_eq!(
+            super::clean_transcript("she said \"stop !\" (then left .)"),
+            "She said \"stop!\" (then left.)"
+        );
     }
 
     use super::clean_transcript;
@@ -415,7 +417,12 @@ mod clean_transcript_tests {
     fn first_letter_is_capitalised_unless_the_word_has_its_own_casing() {
         assert_eq!(clean_transcript("hello there ."), "Hello there.");
         assert_eq!(clean_transcript("élan , mostly"), "Élan, mostly");
-        for text in ["iPhone sales are up.", "macOS needs an update", "eBay sent the refund", "mRNA vaccines work"] {
+        for text in [
+            "iPhone sales are up.",
+            "macOS needs an update",
+            "eBay sent the refund",
+            "mRNA vaccines work",
+        ] {
             assert_eq!(clean_transcript(text), text);
         }
     }

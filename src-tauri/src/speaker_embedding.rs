@@ -26,8 +26,7 @@ pub const SPEAKER_EMBEDDING_DIM: usize = 192;
 pub const DEFAULT_MATCH_THRESHOLD: f32 = 0.60;
 
 /// User-adjustable match threshold (Settings → Meetings), stored as f32 bits.
-static MATCH_THRESHOLD_BITS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0x3F19_999A); // 0.60
+static MATCH_THRESHOLD_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F19_999A); // 0.60
 
 /// Current cosine threshold for recognising a vault person.
 pub fn match_threshold() -> f32 {
@@ -37,7 +36,11 @@ pub fn match_threshold() -> f32 {
 /// Sets the vault match threshold, clamped to a range that stays usable
 /// (below 0.45 different people merge; above 0.85 nobody matches).
 pub fn set_match_threshold(value: f32) -> f32 {
-    let v = if value.is_finite() { value.clamp(0.45, 0.85) } else { DEFAULT_MATCH_THRESHOLD };
+    let v = if value.is_finite() {
+        value.clamp(0.45, 0.85)
+    } else {
+        DEFAULT_MATCH_THRESHOLD
+    };
     MATCH_THRESHOLD_BITS.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
     v
 }
@@ -67,28 +70,41 @@ pub fn campplus_frame_count(n_frames: usize) -> usize {
 pub fn embedding_from_wav(path: &str) -> Option<Vec<f32>> {
     let mut r = hound::WavReader::open(path).ok()?;
     let spec = r.spec();
-    if spec.channels == 0 || spec.sample_rate == 0 { return None; }
+    if spec.channels == 0 || spec.sample_rate == 0 {
+        return None;
+    }
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => r.samples::<f32>().collect::<Result<Vec<_>, _>>().ok()?,
         hound::SampleFormat::Int => {
             let max_val = (1i64 << (spec.bits_per_sample.max(1) - 1)) as f32;
             r.samples::<i32>()
-                .collect::<Result<Vec<_>, _>>().ok()?.into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?
+                .into_iter()
                 .map(|s| (s as f32 / max_val).clamp(-1.0, 1.0))
                 .collect()
         }
     };
     let channels = spec.channels.max(1) as usize;
-    if samples.len() % channels != 0 || samples.iter().any(|s| !s.is_finite()) { return None; }
+    if !samples.len().is_multiple_of(channels) || samples.iter().any(|s| !s.is_finite()) {
+        return None;
+    }
     let mono: Vec<f32> = if channels == 1 {
         samples
     } else {
-        samples.chunks(channels).map(|c| c.iter().sum::<f32>() / channels as f32).collect()
+        samples
+            .chunks(channels)
+            .map(|c| c.iter().sum::<f32>() / channels as f32)
+            .collect()
     };
     if (mono.len() as f32 / spec.sample_rate.max(1) as f32) < MIN_VOICEPRINT_SECONDS {
         return None;
     }
-    get_speaker_engine().lock().ok()?.compute_embedding(&mono, spec.sample_rate).ok()
+    get_speaker_engine()
+        .lock()
+        .ok()?
+        .compute_embedding(&mono, spec.sample_rate)
+        .ok()
 }
 
 static MEL_FILTERBANK_80: OnceLock<Array2<f32>> = OnceLock::new();
@@ -120,7 +136,6 @@ fn hann_window(len: usize) -> Vec<f32> {
 fn hz_to_mel(hz: f32) -> f32 {
     2595.0 * (1.0 + hz / 700.0).log10()
 }
-
 
 /// Computes an 80-channel triangular mel filterbank matrix [80, 201] for 16kHz audio
 /// Kaldi `MelBanks`: 80 triangles spaced evenly on the mel scale between 20 Hz
@@ -199,8 +214,8 @@ pub fn extract_80_fbank(audio: &[f32], sample_rate: u32) -> Array2<f32> {
         // Kaldi frame processing: int16-scale samples, remove the DC offset,
         // pre-emphasis 0.97, povey window, zero-pad to the FFT size.
         let mut frame = [0.0f32; SPEAKER_WIN_LENGTH];
-        for i in 0..SPEAKER_WIN_LENGTH {
-            frame[i] = pcm_16k.get(start + i).copied().unwrap_or(0.0) * 32768.0;
+        for (i, value) in frame.iter_mut().enumerate() {
+            *value = pcm_16k.get(start + i).copied().unwrap_or(0.0) * 32768.0;
         }
         let dc = frame.iter().sum::<f32>() / SPEAKER_WIN_LENGTH as f32;
         frame.iter_mut().for_each(|v| *v -= dc);
@@ -209,7 +224,11 @@ pub fn extract_80_fbank(audio: &[f32], sample_rate: u32) -> Array2<f32> {
         }
         frame[0] -= 0.97 * frame[0];
         for i in 0..SPEAKER_N_FFT {
-            let v = if i < SPEAKER_WIN_LENGTH { frame[i] * window[i] } else { 0.0 };
+            let v = if i < SPEAKER_WIN_LENGTH {
+                frame[i] * window[i]
+            } else {
+                0.0
+            };
             buf[i] = Complex::new(v, 0.0f32);
         }
         fft.process(&mut buf);
@@ -362,7 +381,11 @@ pub fn extract_acoustic_fallback_embedding(audio: &[f32], sample_rate: u32) -> V
             }
         }
     }
-    let pitch_hz = if best_lag > 0 { sample_rate as f32 / best_lag as f32 } else { 120.0 };
+    let pitch_hz = if best_lag > 0 {
+        sample_rate as f32 / best_lag as f32
+    } else {
+        120.0
+    };
     embedding[161] = pitch_hz / 350.0;
 
     // Subband ratios (spectral tilt)
@@ -386,9 +409,19 @@ pub struct SpeakerEmbeddingEngine {
     session_stamp: Option<(u64, Option<std::time::SystemTime>)>,
 }
 
+impl Default for SpeakerEmbeddingEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SpeakerEmbeddingEngine {
     pub fn new() -> Self {
-        Self { model_path: None, session: None, session_stamp: None }
+        Self {
+            model_path: None,
+            session: None,
+            session_stamp: None,
+        }
     }
 
     /// True when a neural speaker model (CAM++ / ERes2Net ONNX) is installed.
@@ -440,12 +473,7 @@ impl SpeakerEmbeddingEngine {
         Ok(emb)
     }
 
-    fn run_onnx_inference(
-        &mut self,
-        audio: &[f32],
-        sample_rate: u32,
-        model_path: &Path,
-    ) -> Result<Vec<f32>, String> {
+    fn run_onnx_inference(&mut self, audio: &[f32], sample_rate: u32, model_path: &Path) -> Result<Vec<f32>, String> {
         let fbank = extract_80_fbank(audio, sample_rate);
         let n_frames = campplus_frame_count(fbank.shape()[0]);
         if n_frames == 0 {
@@ -464,26 +492,22 @@ impl SpeakerEmbeddingEngine {
         let metadata = std::fs::metadata(model_path).map_err(|e| e.to_string())?;
         let stamp = (metadata.len(), metadata.modified().ok());
         if self.session.is_none() || self.session_stamp != Some(stamp) {
-            let mut builder = ort::session::Session::builder()
-                .map_err(|e| format!("Failed to create ORT builder: {}", e))?;
-            let session = {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            {
-                if let Ok(mut b) = builder.clone().with_execution_providers([ort::ep::CoreML::default().build()]) {
-                    b.commit_from_file(model_path)
-                } else {
-                    builder.commit_from_file(model_path)
-                }
-            }
-            // Elsewhere (Windows included) the CPU: DirectML rejects CAM++'s
-            // segment pooling for many input lengths ("AveragePool … The
-            // parameter is incorrect"), failing those voiceprints, and the
-            // model is small enough that the CPU takes milliseconds.
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            {
-                builder.commit_from_file(model_path)
-            }
-            }.map_err(|e| format!("Failed to load speaker embedding model from {}: {}", model_path.display(), e))?;
+            // CAM++ is small and uses varying snippet lengths. CoreML retains
+            // compiled graphs for those shapes; the CPU provider avoids that
+            // growing cache and its arena need not survive the current run.
+            let session = ort::session::Session::builder()
+                .map_err(|e| format!("Failed to create ORT builder: {e}"))?
+                .with_memory_pattern(false)
+                .map_err(|e| e.to_string())?
+                .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+                .map_err(|e| e.to_string())?
+                .commit_from_file(model_path)
+                .map_err(|e| {
+                    format!(
+                        "Failed to load speaker embedding model from {}: {e}",
+                        model_path.display()
+                    )
+                })?;
             self.session = Some(session);
             self.session_stamp = Some(stamp);
         }
@@ -492,7 +516,10 @@ impl SpeakerEmbeddingEngine {
         let input_val = ort::value::Value::from_array((shape, flat))
             .map_err(|e| format!("Failed to create input tensor: {}", e))?;
 
-        let outputs = self.session.as_mut().expect("speaker session initialized")
+        let outputs = self
+            .session
+            .as_mut()
+            .expect("speaker session initialized")
             .run(ort::inputs![input_val])
             .map_err(|e| format!("Inference error: {}", e))?;
 
@@ -514,31 +541,91 @@ impl SpeakerEmbeddingEngine {
     }
 }
 
+/// Release the auxiliary model when a meeting has finished. Never interrupt an
+/// embedding already in progress; future use reloads from the same model path.
+pub(crate) fn release_speaker_session_if_idle() {
+    let Some(engine) = GLOBAL_SPEAKER_ENGINE.get() else {
+        return;
+    };
+    let Ok(mut engine) = engine.try_lock() else {
+        return;
+    };
+    if engine.session.take().is_some() {
+        engine.session_stamp = None;
+        log::info!("[SPEAKER] Released idle recognition model");
+    }
+}
+
 pub fn get_speaker_engine() -> &'static Mutex<SpeakerEmbeddingEngine> {
-    GLOBAL_SPEAKER_ENGINE.get_or_init(|| {
-        let mut engine = SpeakerEmbeddingEngine::new();
-        if let Some(path) = SpeakerEmbeddingEngine::default_model_path() {
-            engine.set_model_path(path);
-        }
-        Mutex::new(engine)
-    })
+    let engine = GLOBAL_SPEAKER_ENGINE.get_or_init(|| Mutex::new(SpeakerEmbeddingEngine::new()));
+    // Storage settings and external-drive availability can change after first use.
+    refresh_model_path(engine, SpeakerEmbeddingEngine::default_model_path());
+    engine
+}
+
+fn refresh_model_path(engine: &Mutex<SpeakerEmbeddingEngine>, path: Option<PathBuf>) {
+    let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+    if engine.model_path != path {
+        engine.session = None;
+        engine.session_stamp = None;
+        engine.model_path = path;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn speaker_model_follows_storage_moves_and_drive_reconnection() {
+        let root = std::env::temp_dir().join(format!("speaker-storage-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let old = root.join("old.onnx");
+        let new = root.join("new.onnx");
+        std::fs::write(&old, b"model").unwrap();
+        let engine = Mutex::new(SpeakerEmbeddingEngine::new());
+        refresh_model_path(&engine, Some(old.clone()));
+        assert!(engine.lock().unwrap().uses_neural_model());
+        engine.lock().unwrap().session_stamp = Some((5, None));
+        std::fs::rename(&old, &new).unwrap();
+        refresh_model_path(&engine, Some(new.clone()));
+        assert!(engine.lock().unwrap().uses_neural_model());
+        assert_eq!(engine.lock().unwrap().session_stamp, None);
+        refresh_model_path(&engine, None);
+        assert!(!engine.lock().unwrap().uses_neural_model());
+        refresh_model_path(&engine, Some(new));
+        assert!(engine.lock().unwrap().uses_neural_model());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn person(id: &str, embedding: Vec<f32>) -> VaultSpeakerEmbedding {
-        VaultSpeakerEmbedding { speaker_id: id.into(), display_name: id.into(), embedding, snippet_path: None }
+        VaultSpeakerEmbedding {
+            speaker_id: id.into(),
+            display_name: id.into(),
+            embedding,
+            snippet_path: None,
+        }
     }
 
     #[test]
     fn speaker_matching_rejects_empty_zero_mismatched_and_nonfinite_embeddings() {
         let vault = [person("valid", vec![1.0, 0.0])];
-        for query in [vec![], vec![0.0, 0.0], vec![1.0], vec![f32::NAN, 0.0], vec![f32::INFINITY, 0.0]] {
+        for query in [
+            vec![],
+            vec![0.0, 0.0],
+            vec![1.0],
+            vec![f32::NAN, 0.0],
+            vec![f32::INFINITY, 0.0],
+        ] {
             assert!(match_speaker_against_vault(&query, &vault, 0.6).is_none());
         }
-        for invalid in [vec![], vec![0.0, 0.0], vec![1.0], vec![f32::NAN, 0.0], vec![f32::INFINITY, 0.0]] {
+        for invalid in [
+            vec![],
+            vec![0.0, 0.0],
+            vec![1.0],
+            vec![f32::NAN, 0.0],
+            vec![f32::INFINITY, 0.0],
+        ] {
             assert!(match_speaker_against_vault(&[1.0, 0.0], &[person("invalid", invalid)], 0.6).is_none());
         }
     }
@@ -548,7 +635,8 @@ mod tests {
         let vault = [person("caller", vec![3.0, 4.0])];
         for scale in [0.001, 1.0, 100.0] {
             let found = match_speaker_against_vault(&[3.0 * scale, 4.0 * scale], &vault, 0.6).unwrap();
-            assert_eq!(found.0, "caller"); assert!((found.2 - 1.0).abs() < 0.00001);
+            assert_eq!(found.0, "caller");
+            assert!((found.2 - 1.0).abs() < 0.00001);
         }
         assert!(match_speaker_against_vault(&[-3.0, -4.0], &vault, 0.6).is_none());
     }
@@ -556,7 +644,8 @@ mod tests {
     #[test]
     fn speaker_matching_selects_best_voice_independent_of_vault_order() {
         let query = [1.0, 0.0];
-        let first = person("weaker", vec![0.8, 0.6]); let second = person("stronger", vec![1.0, 0.0]);
+        let first = person("weaker", vec![0.8, 0.6]);
+        let second = person("stronger", vec![1.0, 0.0]);
         for vault in [vec![first.clone(), second.clone()], vec![second.clone(), first.clone()]] {
             assert_eq!(match_speaker_against_vault(&query, &vault, 0.6).unwrap().0, "stronger");
         }
@@ -566,7 +655,8 @@ mod tests {
     #[test]
     fn deleted_speaker_model_clears_neural_status_and_uses_unmatched_fallback() {
         let path = std::env::temp_dir().join(format!("missing-speaker-model-{}.onnx", rand::random::<u64>()));
-        let mut engine = SpeakerEmbeddingEngine::new(); engine.set_model_path(path);
+        let mut engine = SpeakerEmbeddingEngine::new();
+        engine.set_model_path(path);
         assert!(!engine.uses_neural_model());
         let fallback = engine.compute_embedding(&vec![0.1; 16000], 16000).unwrap();
         assert_eq!(fallback.len(), SPEAKER_EMBEDDING_DIM);
@@ -578,33 +668,72 @@ mod tests {
     fn broken_installed_speaker_model_cannot_silently_become_a_trusted_voiceprint() {
         let path = std::env::temp_dir().join(format!("broken-speaker-model-{}.onnx", rand::random::<u64>()));
         std::fs::write(&path, b"invalid ONNX model").unwrap();
-        let mut engine = SpeakerEmbeddingEngine::new(); engine.set_model_path(path.clone());
+        let mut engine = SpeakerEmbeddingEngine::new();
+        engine.set_model_path(path.clone());
         assert!(engine.uses_neural_model());
         let result = engine.compute_embedding(&vec![0.1; 16000], 16000);
         std::fs::remove_file(path).unwrap();
-        assert!(result.is_err(), "an installed but failed neural model must not return acoustic fallback as a neural voiceprint");
+        assert!(
+            result.is_err(),
+            "an installed but failed neural model must not return acoustic fallback as a neural voiceprint"
+        );
     }
 
     #[test]
     fn truncated_voice_sample_is_rejected_instead_of_enrolling_partial_audio() {
         let path = std::env::temp_dir().join(format!("truncated-voice-{}.wav", rand::random::<u64>()));
-        let mut w = hound::WavWriter::create(&path, hound::WavSpec { channels: 1, sample_rate: 16000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float }).unwrap();
-        for i in 0..96000 { w.write_sample((i as f32 * 0.05).sin() * 0.2).unwrap(); } w.finalize().unwrap();
+        let mut w = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for i in 0..96000 {
+            w.write_sample((i as f32 * 0.05).sin() * 0.2).unwrap();
+        }
+        w.finalize().unwrap();
         let len = std::fs::metadata(&path).unwrap().len();
-        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len - 4).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 4)
+            .unwrap();
         let result = embedding_from_wav(&path.to_string_lossy());
         std::fs::remove_file(path).unwrap();
-        assert!(result.is_none(), "corrupt samples must not be silently skipped before enrollment");
+        assert!(
+            result.is_none(),
+            "corrupt samples must not be silently skipped before enrollment"
+        );
     }
 
     #[test]
     fn nonfinite_voice_sample_is_rejected_before_model_inference() {
         let path = std::env::temp_dir().join(format!("nonfinite-voice-{}.wav", rand::random::<u64>()));
-        let mut w = hound::WavWriter::create(&path, hound::WavSpec { channels: 1, sample_rate: 16000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float }).unwrap();
-        for _ in 0..96000 { w.write_sample(f32::NAN).unwrap(); } w.finalize().unwrap();
+        let mut w = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for _ in 0..96000 {
+            w.write_sample(f32::NAN).unwrap();
+        }
+        w.finalize().unwrap();
         let result = embedding_from_wav(&path.to_string_lossy());
         std::fs::remove_file(path).unwrap();
-        assert!(result.is_none(), "nonfinite input must never enter voiceprint enrollment");
+        assert!(
+            result.is_none(),
+            "nonfinite input must never enter voiceprint enrollment"
+        );
     }
 
     #[test]

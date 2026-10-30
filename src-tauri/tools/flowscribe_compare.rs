@@ -26,7 +26,10 @@ fn main() -> anyhow::Result<()> {
             engine: s("engine", "whisper"),
             level: s("level", "clean"),
             app: s("app", "generic"),
-            vocab: row["vocab"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
+            vocab: row["vocab"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
             prev: row["prev"].as_str().map(String::from),
         };
         let t0 = std::time::Instant::now();

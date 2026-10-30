@@ -7,7 +7,11 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let load = |p: &str| {
         let (x, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(Path::new(p)).unwrap();
-        if rate == 16_000 { x } else { taurscribe_lib::audio_preprocess::resample_mono_to_16k(&x, rate).unwrap() }
+        if rate == 16_000 {
+            x
+        } else {
+            taurscribe_lib::audio_preprocess::resample_mono_to_16k(&x, rate).unwrap()
+        }
     };
 
     let t = std::time::Instant::now();
@@ -21,14 +25,17 @@ fn main() {
         _ => transcribe_cpp::Backend::Auto,
     };
     // PROBE_DEVICE=<n> picks the n-th device of that backend (e.g. a second GPU).
-    let device = std::env::var("PROBE_DEVICE").ok().and_then(|n| n.parse::<usize>().ok()).map(|n| {
-        let kind = format!("{backend:?}").to_lowercase();
-        transcribe_cpp::devices()
-            .into_iter()
-            .filter(|d| format!("{d:?}").to_lowercase().contains(&kind))
-            .nth(n)
-            .expect("no such device")
-    });
+    let device = std::env::var("PROBE_DEVICE")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .map(|n| {
+            let kind = format!("{backend:?}").to_lowercase();
+            transcribe_cpp::devices()
+                .into_iter()
+                .filter(|d| format!("{d:?}").to_lowercase().contains(&kind))
+                .nth(n)
+                .expect("no such device")
+        });
     for d in transcribe_cpp::devices() {
         println!("device: {d:?}");
     }

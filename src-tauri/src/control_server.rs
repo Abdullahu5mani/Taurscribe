@@ -5,9 +5,10 @@
 //! 2. **Test Mode** — the server only starts with `TAURSCRIBE_TEST_MODE=1`.
 //! 3. **Bearer Token** — every route requires an explicitly configured token.
 
+use crate::lock::Recover as _;
 use axum::{
     extract::{Json, Path, State},
-    http::{HeaderMap, StatusCode, Request},
+    http::{HeaderMap, Request, StatusCode},
     middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
@@ -26,11 +27,13 @@ pub struct ServerState {
 }
 
 pub fn is_test_mode() -> bool {
-    std::env::var("TAURSCRIBE_TEST_MODE").as_deref() == Ok("1")
+    cfg!(debug_assertions) && std::env::var("TAURSCRIBE_TEST_MODE").as_deref() == Ok("1")
 }
 
 pub fn control_token() -> Option<String> {
-    std::env::var("TAURSCRIBE_CONTROL_TOKEN").ok().filter(|token| !token.is_empty())
+    std::env::var("TAURSCRIBE_CONTROL_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
 }
 
 pub fn control_port() -> u16 {
@@ -44,10 +47,7 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    left.iter()
-        .zip(right.iter())
-        .fold(0u8, |acc, (l, r)| acc | (l ^ r))
-        == 0
+    left.iter().zip(right.iter()).fold(0u8, |acc, (l, r)| acc | (l ^ r)) == 0
 }
 
 fn authorize_control(headers: &HeaderMap) -> Option<(StatusCode, &'static str)> {
@@ -126,30 +126,36 @@ async fn health_handler() -> impl IntoResponse {
         "mutations_enabled": is_test_mode(),
         "port": control_port(),
         "pid": std::process::id(),
+        "profile": crate::test_profile::identifier().ok().flatten(),
+        "data_dir": crate::storage::app_data_root().ok(),
+        "settings_dir": crate::test_profile::settings_dir().ok(),
+        "diagnostics_read_only": true,
     }))
 }
 
 async fn status_handler(State(state): State<ServerState>) -> impl IntoResponse {
     let audio_state = state.app_handle.state::<AudioState>();
-    let is_recording = audio_state.recording_handle.lock().unwrap().is_some();
+    let is_recording = audio_state.recording_handle.lock_or_recover().is_some();
     let is_paused = audio_state.recording_paused.load(Ordering::Relaxed);
-    let active_engine = format!("{:?}", *audio_state.active_engine.lock().unwrap());
+    let active_engine = format!("{:?}", *audio_state.active_engine.lock_or_recover());
     let is_dual_channel = audio_state.last_recording_is_dual_channel.load(Ordering::SeqCst);
     let detector = audio_state.meeting_detector.get_status();
-    let scanned = audio_state.meeting_detector.scan();
 
     Json(serde_json::json!({
         "recording": {
             "is_recording": is_recording,
             "is_paused": is_paused,
+            "transition_active": audio_state.recording_transition_active(),
+            "engine_loading": audio_state.engine_loading.load(Ordering::Acquire),
             "active_engine": active_engine,
             "is_dual_channel": is_dual_channel,
-            "selected_input_device": audio_state.selected_input_device.lock().unwrap().clone(),
+            "selected_input_device": audio_state.selected_input_device.lock_or_recover().clone(),
         },
         "detector": {
+            "explicit_scan_count": audio_state.meeting_detector.explicit_scan_count(),
             "is_watching": detector.is_watching,
             "active_meetings": detector.active_meetings,
-            "scanned_meetings": scanned,
+            "observation_source": "watcher_cache",
         },
         "capture": crate::audio_dual_channel::capture_diagnostics(),
         "processing": crate::meeting_audio::last_processing_diagnostics(),
@@ -171,7 +177,10 @@ async fn scan_handler(State(state): State<ServerState>) -> impl IntoResponse {
 async fn meetings_handler() -> impl IntoResponse {
     match crate::commands::meetings::list_meetings(None, None, None, Some(100), Some(0)).await {
         Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        ),
     }
 }
 
@@ -185,7 +194,10 @@ async fn meeting_detail_handler(Path(id): Path<i64>) -> impl IntoResponse {
 async fn vault_handler() -> impl IntoResponse {
     match crate::commands::meetings::list_speaker_vault().await {
         Ok(speakers) => (StatusCode::OK, Json(serde_json::json!(speakers))),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        ),
     }
 }
 
@@ -197,6 +209,7 @@ struct SimulateEventBody {
     platform: Option<String>,
     app_name: Option<String>,
     url: Option<String>,
+    pid: Option<u32>,
 }
 
 async fn simulate_event_handler(
@@ -217,9 +230,15 @@ async fn simulate_event_handler(
                 platform: None,
                 app_name: None,
                 url: None,
+                pid: None,
             });
             let info = MeetingInfo {
-                pid: 99999,
+                // Local fixture identity; never counted as provider detection.
+                pid: if b.platform.as_deref() == Some("local_lab") {
+                    b.pid.unwrap_or(99999)
+                } else {
+                    99999
+                },
                 app_name: b.app_name.unwrap_or_else(|| "Google Chrome".into()),
                 title: b.title.unwrap_or_else(|| "Architecture Review - Google Meet".into()),
                 url: b.url.unwrap_or_else(|| "https://meet.google.com/test-sync-123".into()),
@@ -229,7 +248,9 @@ async fn simulate_event_handler(
                 is_using_mic: true,
                 is_playing_audio: true,
             };
-            audio_state.meeting_detector.inject_test_meeting(&state.app_handle, info.clone());
+            audio_state
+                .meeting_detector
+                .inject_test_meeting(&state.app_handle, info.clone());
             success_response("Simulated meeting joined", Some(serde_json::to_value(info).unwrap()))
         }
         "meeting-leave" => {
@@ -240,7 +261,10 @@ async fn simulate_event_handler(
         "unmute" => success_response("Simulated unmute applied", None),
         other => error_response(
             StatusCode::BAD_REQUEST,
-            format!("Unknown event '{}'; expected meeting-join, meeting-leave, mute, unmute", other),
+            format!(
+                "Unknown event '{}'; expected meeting-join, meeting-leave, mute, unmute",
+                other
+            ),
         ),
     }
 }
@@ -249,6 +273,8 @@ async fn simulate_event_handler(
 struct CaptureStartBody {
     audio_source: Option<String>,
     denoise: Option<bool>,
+    model_id: Option<String>,
+    engine: Option<String>,
 }
 
 async fn capture_start_handler(
@@ -265,14 +291,31 @@ async fn capture_start_handler(
         .and_then(|b| b.audio_source.clone())
         .or_else(|| Some("dual_channel".into()));
     let denoise = body.as_ref().and_then(|b| b.denoise);
+    let model_id = body.as_ref().and_then(|b| b.model_id.clone());
+    let engine = body.as_ref().and_then(|b| b.engine.clone());
 
     let audio_state = state.app_handle.state::<AudioState>();
-    match crate::commands::start_recording(state.app_handle.clone(), audio_state, denoise, audio_source, None, None, None, None).await {
+    match crate::commands::recording::start_recording(
+        state.app_handle.clone(),
+        audio_state,
+        denoise,
+        audio_source,
+        model_id,
+        Some(false),
+        engine,
+        Some(false),
+        None,
+    )
+    .await
+    {
         Ok(res) => {
             if res.ok {
                 success_response("Capture started", res.data.map(|d| serde_json::json!(d)))
             } else {
-                error_response(StatusCode::BAD_REQUEST, res.error.map(|e| e.message).unwrap_or_default())
+                error_response(
+                    StatusCode::BAD_REQUEST,
+                    res.error.map(|e| e.message).unwrap_or_default(),
+                )
             }
         }
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -285,15 +328,30 @@ async fn capture_stop_handler(headers: HeaderMap, State(state): State<ServerStat
     }
 
     let audio_state = state.app_handle.state::<AudioState>();
-    match crate::commands::stop_recording(audio_state, state.app_handle.clone()).await {
+    match crate::commands::recording::stop_recording(audio_state, state.app_handle.clone()).await {
         Ok(res) => {
             if res.ok {
                 success_response("Capture stopped", res.data.map(|d| serde_json::json!(d)))
             } else {
-                error_response(StatusCode::BAD_REQUEST, res.error.map(|e| e.message).unwrap_or_default())
+                error_response(
+                    StatusCode::BAD_REQUEST,
+                    res.error.map(|e| e.message).unwrap_or_default(),
+                )
             }
         }
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn capture_cancel_handler(State(state): State<ServerState>) -> impl IntoResponse {
+    let audio_state = state.app_handle.state::<AudioState>();
+    match crate::commands::recording::cancel_recording(audio_state, state.app_handle.clone()).await {
+        Ok(res) if res.ok => success_response("Capture cancelled", None),
+        Ok(res) => error_response(
+            StatusCode::BAD_REQUEST,
+            res.error.map(|e| e.message).unwrap_or_default(),
+        ),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
 
@@ -313,16 +371,19 @@ fn capture_pause_or_resume(headers: HeaderMap, state: ServerState, resume: bool)
     }
     let audio_state = state.app_handle.state::<AudioState>();
     let result = if resume {
-        crate::commands::resume_recording(audio_state)
+        crate::commands::recording::resume_recording(audio_state)
     } else {
-        crate::commands::pause_recording(audio_state)
+        crate::commands::recording::pause_recording(audio_state)
     };
     match result {
         Ok(res) if res.ok => success_response(
             if resume { "Capture resumed" } else { "Capture paused" },
             res.data.map(|data| serde_json::json!(data)),
         ),
-        Ok(res) => error_response(StatusCode::BAD_REQUEST, res.error.map(|e| e.message).unwrap_or_default()),
+        Ok(res) => error_response(
+            StatusCode::BAD_REQUEST,
+            res.error.map(|e| e.message).unwrap_or_default(),
+        ),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
@@ -334,9 +395,12 @@ async fn capture_my_voice_handler(headers: HeaderMap, State(state): State<Server
         return error_response(status, msg);
     }
     let audio_state = state.app_handle.state::<AudioState>();
-    match crate::commands::record_my_voice(state.app_handle.clone(), audio_state).await {
+    match crate::commands::my_voice::record_my_voice(state.app_handle.clone(), audio_state).await {
         Ok(res) if res.ok => success_response("Voice saved", res.data.map(|d| serde_json::json!(d))),
-        Ok(res) => error_response(StatusCode::BAD_REQUEST, res.error.map(|e| e.message).unwrap_or_default()),
+        Ok(res) => error_response(
+            StatusCode::BAD_REQUEST,
+            res.error.map(|e| e.message).unwrap_or_default(),
+        ),
         Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
@@ -359,18 +423,21 @@ async fn capture_input_handler(
         Ok(transition) => transition,
         Err(error) => return error_response(StatusCode::CONFLICT, error),
     };
-    if audio_state.recording_handle.lock().unwrap().is_some() {
+    if audio_state.recording_handle.lock_or_recover().is_some() {
         return error_response(StatusCode::CONFLICT, "Stop capture before changing the test input");
     }
     if let Some(name) = body.name.as_ref() {
-        if !crate::commands::list_input_devices().await.contains(name) {
+        if !crate::commands::devices::list_input_devices().await.contains(name) {
             return error_response(StatusCode::BAD_REQUEST, "Input device unavailable");
         }
     }
     // Fixture setup changes only the next capture's native input. It neither
     // edits the user's settings store nor drives an unreliable native menu.
-    crate::commands::set_input_device(audio_state, body.name.clone());
-    success_response("Test capture input selected", Some(serde_json::json!({"name": body.name})))
+    crate::commands::settings::set_input_device(audio_state, body.name.clone());
+    success_response(
+        "Test capture input selected",
+        Some(serde_json::json!({"name": body.name})),
+    )
 }
 
 #[derive(Deserialize)]
@@ -423,8 +490,15 @@ async fn feed_meeting_handler(
         meeting_timestamp,
     ) {
         Ok(turns) => turns,
-        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Meeting processing failed: {e}; recording retained at {}", dest_path.display())),
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "Meeting processing failed: {e}; recording retained at {}",
+                    dest_path.display()
+                ),
+            )
+        }
     };
 
     let duration_ms = if let Ok(reader) = hound::WavReader::open(&dest_path) {
@@ -437,7 +511,9 @@ async fn feed_meeting_handler(
 
     let audio_path = crate::meeting_audio::keep_playback_copy(&dest_path);
 
-    let title = body.title.unwrap_or_else(|| format!("Simulated Meeting {}", meeting_timestamp));
+    let title = body
+        .title
+        .unwrap_or_else(|| format!("Simulated Meeting {}", meeting_timestamp));
     let platform = body.platform.unwrap_or_else(|| "meet".into());
     let app_name = body.app_name.unwrap_or_else(|| "Google Chrome".into());
 
@@ -446,21 +522,23 @@ async fn feed_meeting_handler(
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
-    match crate::commands::meetings::insert_completed_meeting(
+    match crate::commands::meetings::insert_meeting(
         &conn,
-        &title,
-        &platform,
-        &app_name,
-        "",
-        duration_ms,
-        Some(&audio_path.to_string_lossy()),
-        &body.transcript,
-        &turns,
+        &crate::commands::meetings::NewMeeting {
+            title: &title,
+            platform: &platform,
+            app_name: &app_name,
+            duration_ms,
+            audio_path: Some(&audio_path.to_string_lossy()),
+            transcript_raw: &body.transcript,
+            turns: &turns,
+            ..Default::default()
+        },
     ) {
         Ok(id) => {
             use tauri::Emitter;
             let _ = state.app_handle.emit(
-                "meeting-processing-complete",
+                crate::events::MEETING_PROCESSING_COMPLETE,
                 serde_json::json!({
                     "meeting_id": id,
                     "transcript": body.transcript,
@@ -485,10 +563,7 @@ struct CycleTurnBody {
     speaker_id: String,
 }
 
-async fn cycle_turn_snippet_handler(
-    headers: HeaderMap,
-    Json(body): Json<CycleTurnBody>,
-) -> impl IntoResponse {
+async fn cycle_turn_snippet_handler(headers: HeaderMap, Json(body): Json<CycleTurnBody>) -> impl IntoResponse {
     if let Some((status, msg)) = authorize_control(&headers) {
         return error_response(status, msg);
     }
@@ -507,10 +582,7 @@ struct CycleVaultBody {
     speaker_id: String,
 }
 
-async fn cycle_vault_snippet_handler(
-    headers: HeaderMap,
-    Json(body): Json<CycleVaultBody>,
-) -> impl IntoResponse {
+async fn cycle_vault_snippet_handler(headers: HeaderMap, Json(body): Json<CycleVaultBody>) -> impl IntoResponse {
     if let Some((status, msg)) = authorize_control(&headers) {
         return error_response(status, msg);
     }
@@ -533,22 +605,13 @@ struct RenameSpeakerBody {
     update_vault: Option<bool>,
 }
 
-async fn rename_speaker_handler(
-    headers: HeaderMap,
-    Json(body): Json<RenameSpeakerBody>,
-) -> impl IntoResponse {
+async fn rename_speaker_handler(headers: HeaderMap, Json(body): Json<RenameSpeakerBody>) -> impl IntoResponse {
     if let Some((status, msg)) = authorize_control(&headers) {
         return error_response(status, msg);
     }
 
     let update_vault = body.update_vault.unwrap_or(true);
-    match crate::commands::meetings::rename_speaker(
-        body.meeting_id,
-        body.speaker_id,
-        body.new_name,
-        update_vault,
-    )
-    .await
+    match crate::commands::meetings::rename_speaker(body.meeting_id, body.speaker_id, body.new_name, update_vault).await
     {
         Ok(()) => success_response("Speaker renamed successfully", None),
         Err(e) => error_response(StatusCode::BAD_REQUEST, e),
@@ -583,6 +646,7 @@ pub fn build_router(app_handle: AppHandle) -> Router {
             .route("/api/simulate/{event}", post(simulate_event_handler))
             .route("/api/capture/start", post(capture_start_handler))
             .route("/api/capture/stop", post(capture_stop_handler))
+            .route("/api/capture/cancel", post(capture_cancel_handler))
             .route("/api/capture/pause", post(capture_pause_handler))
             .route("/api/capture/resume", post(capture_resume_handler))
             .route("/api/capture/input", post(capture_input_handler))
@@ -603,7 +667,7 @@ pub fn spawn_control_server(app_handle: AppHandle) {
         return;
     }
     if control_token().is_none() {
-        eprintln!("[control-server] TAURSCRIBE_CONTROL_TOKEN is required in test mode; server disabled");
+        log::warn!("[control-server] TAURSCRIBE_CONTROL_TOKEN is required in test mode; server disabled");
         return;
     }
     tauri::async_runtime::spawn(async move {
@@ -614,19 +678,18 @@ pub fn spawn_control_server(app_handle: AppHandle) {
         let listener = match tokio::net::TcpListener::bind(addr).await {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("[control-server] Failed to bind to 127.0.0.1:{}: {}", port, e);
+                log::warn!("[control-server] Failed to bind to 127.0.0.1:{}: {}", port, e);
                 return;
             }
         };
 
-        println!(
-            "[control-server] listening on http://127.0.0.1:{} (mutations {})",
-            port,
-            "enabled"
+        log::info!(
+            "[control-server] listening on http://127.0.0.1:{} (mutations enabled)",
+            port
         );
 
         if let Err(e) = axum::serve(listener, app).await {
-            eprintln!("[control-server] Server error: {}", e);
+            log::warn!("[control-server] Server error: {}", e);
         }
     });
 }
@@ -654,7 +717,10 @@ mod tests {
         assert_eq!(msg, "missing bearer token");
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer wrong-token".parse().unwrap());
-        assert_eq!(authorize_bearer(&headers, "test-token"), Some((StatusCode::UNAUTHORIZED, "invalid bearer token")));
+        assert_eq!(
+            authorize_bearer(&headers, "test-token"),
+            Some((StatusCode::UNAUTHORIZED, "invalid bearer token"))
+        );
         headers.insert("authorization", "Bearer test-token".parse().unwrap());
         assert!(authorize_bearer(&headers, "test-token").is_none());
     }

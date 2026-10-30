@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 
 use taurscribe_lib::audio_decode;
 use taurscribe_lib::audio_preprocess;
-use taurscribe_lib::librispeech_wer;
 use taurscribe_lib::gguf_asr::GgufAsrManager;
+use taurscribe_lib::librispeech_wer;
 use taurscribe_lib::utils::clean_transcript;
 use taurscribe_lib::whisper::WhisperManager;
 
@@ -78,12 +78,7 @@ fn parse_args() -> Args {
             "--out" => out_csv = it.next().unwrap_or_else(|| usage()),
             "--engines" => engines_str = Some(it.next().unwrap_or_else(|| usage())),
             "--limit" => {
-                limit = Some(
-                    it.next()
-                        .unwrap_or_else(|| usage())
-                        .parse()
-                        .unwrap_or_else(|_| usage()),
-                );
+                limit = Some(it.next().unwrap_or_else(|| usage()).parse().unwrap_or_else(|_| usage()));
             }
             "--audio-root" => {
                 audio_root = Some(PathBuf::from(it.next().unwrap_or_else(|| usage())));
@@ -217,8 +212,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     writeln!(out, "utt_id,engine,wer,ref_word_count,hyp_snippet")?;
 
     let force = args.force_cpu;
-    let mut summary: Vec<(Engine, Vec<f64>)> =
-        args.engines.iter().map(|e| (*e, Vec::new())).collect();
+    let mut summary: Vec<(Engine, Vec<f64>)> = args.engines.iter().map(|e| (*e, Vec::new())).collect();
 
     for eng in &args.engines {
         eprintln!("[eval] loading {} ...", eng.as_str());
@@ -236,11 +230,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut w = WhisperManager::new();
                 w.initialize(Some(id), force)?;
                 for row in &rows {
-                    let flac = librispeech_wer::resolve_librispeech_flac(
-                        &row.flac_path,
-                        &row.utt_id,
-                        audio_root.as_deref(),
-                    );
+                    let flac =
+                        librispeech_wer::resolve_librispeech_flac(&row.flac_path, &row.utt_id, audio_root.as_deref());
                     let pcm = match pcm_for_eval(&flac) {
                         Ok(p) => p,
                         Err(e) => {
@@ -281,17 +272,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if models.is_empty() {
                     return Err("Granite: no ONNX bundle in models dir".into());
                 }
-                let id = granite_id
-                    .as_deref()
-                    .filter(|id| models.iter().any(|m| m.id == *id));
+                let id = granite_id.as_deref().filter(|id| models.iter().any(|m| m.id == *id));
                 let mut p = GgufAsrManager::granite();
                 p.initialize(id, force)?;
                 for row in &rows {
-                    let flac = librispeech_wer::resolve_librispeech_flac(
-                        &row.flac_path,
-                        &row.utt_id,
-                        audio_root.as_deref(),
-                    );
+                    let flac =
+                        librispeech_wer::resolve_librispeech_flac(&row.flac_path, &row.utt_id, audio_root.as_deref());
                     let pcm = match pcm_for_eval(&flac) {
                         Ok(p) => p,
                         Err(e) => {
@@ -338,13 +324,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mean = wers.iter().sum::<f64>() / wers.len() as f64;
         let med = median(wers.clone());
-        eprintln!(
-            "{}: mean={:.4} median={:.4} n={}",
-            e.as_str(),
-            mean,
-            med,
-            wers.len()
-        );
+        eprintln!("{}: mean={:.4} median={:.4} n={}", e.as_str(), mean, med, wers.len());
     }
     eprintln!("Wrote {}", args.out_csv);
     Ok(())

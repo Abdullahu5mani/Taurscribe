@@ -18,8 +18,16 @@ fn main() {
             None => eprintln!("alignment unavailable"),
         }
     } else {
-        eprintln!("clip longer than one chunk ({} chunks); use a <=30 s clip", ranges.len());
+        eprintln!(
+            "clip longer than one chunk ({} chunks); use a <=30 s clip",
+            ranges.len()
+        );
     }
-    eprintln!("{} words aligned in {:.2}s (of {})", all.len(), t.elapsed().as_secs_f32(), words.len());
+    eprintln!(
+        "{} words aligned in {:.2}s (of {})",
+        all.len(),
+        t.elapsed().as_secs_f32(),
+        words.len()
+    );
     println!("{}", serde_json::to_string(&all).unwrap());
 }

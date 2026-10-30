@@ -49,26 +49,15 @@ fn main() {
 
     println!(
         "[audio-bench] old: decode={}ms total={}ms mono_samples={} final_samples={} rss={}MB private={}MB",
-        old.decode_ms,
-        old.total_ms,
-        old.mono_samples,
-        old.final_samples,
-        old.working_set_mb,
-        old.private_mb
+        old.decode_ms, old.total_ms, old.mono_samples, old.final_samples, old.working_set_mb, old.private_mb
     );
     println!(
         "[audio-bench] new: decode={}ms total={}ms mono_samples={} final_samples={} rss={}MB private={}MB",
-        new.decode_ms,
-        new.total_ms,
-        new.mono_samples,
-        new.final_samples,
-        new.working_set_mb,
-        new.private_mb
+        new.decode_ms, new.total_ms, new.mono_samples, new.final_samples, new.working_set_mb, new.private_mb
     );
 
     if old.total_ms > 0 {
-        let speed_delta =
-            ((old.total_ms as f64 - new.total_ms as f64) / old.total_ms as f64) * 100.0;
+        let speed_delta = ((old.total_ms as f64 - new.total_ms as f64) / old.total_ms as f64) * 100.0;
         println!("[audio-bench] total_time_delta={speed_delta:.1}% positive=faster");
     }
 
@@ -139,12 +128,7 @@ fn run_new_pipeline(path: &Path) -> Result<BenchStats, String> {
     ))
 }
 
-fn snapshot(
-    decode_ms: u128,
-    total_ms: u128,
-    mono_samples: usize,
-    final_samples: usize,
-) -> BenchStats {
+fn snapshot(decode_ms: u128, total_ms: u128, mono_samples: usize, final_samples: usize) -> BenchStats {
     let mem = process_memory_stats();
     BenchStats {
         decode_ms,

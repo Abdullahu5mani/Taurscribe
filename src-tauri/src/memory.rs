@@ -62,7 +62,7 @@ fn print_process_memory_line(label: &str, stats: &ProcessMemoryStats, sizes: &[(
             .join(" | ");
         format!(" | {joined}")
     };
-    println!(
+    log::info!(
         "[MEMORY] {} | {}={:.1} MiB | private={} | virtual={} | peak_ws={} | source={}{}",
         label,
         stats.memory_metric_name(),
@@ -109,7 +109,7 @@ pub fn trim_process_memory() {
             if !handle.is_null() {
                 let result = EmptyWorkingSet(handle);
                 if result == 0 {
-                    eprintln!("[MEMORY] EmptyWorkingSet failed");
+                    log::warn!("[MEMORY] EmptyWorkingSet failed");
                 }
             }
         }
@@ -131,10 +131,7 @@ pub fn trim_process_memory() {
         unsafe {
             #[link(name = "c")]
             extern "C" {
-                fn malloc_zone_pressure_relief(
-                    zone: *mut std::ffi::c_void,
-                    goal: usize,
-                ) -> usize;
+                fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
             }
             let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
@@ -210,9 +207,6 @@ fn darwin_process_memory_stats() -> Option<ProcessMemoryStats> {
 }
 
 fn sysinfo_process_memory_stats() -> ProcessMemoryStats {
-    let mut system = sysinfo::System::new_all();
-    system.refresh_all();
-
     let pid = match sysinfo::get_current_pid() {
         Ok(pid) => pid,
         Err(_) => {
@@ -225,6 +219,13 @@ fn sysinfo_process_memory_stats() -> ProcessMemoryStats {
             }
         }
     };
+    // Only this process's memory, not every process on the machine.
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        true,
+        sysinfo::ProcessRefreshKind::new().with_memory(),
+    );
 
     let Some(process) = system.process(pid) else {
         return ProcessMemoryStats {
@@ -306,5 +307,110 @@ fn windows_process_memory_stats() -> Option<ProcessMemoryStats> {
             peak_working_set_bytes: Some(counters.peak_working_set_size as u64),
             source: "windows_psapi".to_string(),
         })
+    }
+}
+
+/// Rust workers do not have AppKit's run-loop autorelease pool. Drain temporary
+/// Objective-C/Metal objects after each inference, including error paths.
+pub(crate) fn with_platform_pool<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| work())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        work()
+    }
+}
+
+/// Finish native inference on a disposable thread. Accelerate/Metal retain
+/// thread-local scratch memory; shared Tokio workers can otherwise keep it
+/// alive while servicing unrelated periodic tasks long after model unload.
+pub(crate) fn spawn_inference_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tauri::async_runtime::JoinHandle<T> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let worker = std::thread::Builder::new()
+            .name("inference".into())
+            .spawn(move || with_platform_pool(work))
+            .expect("create inference worker");
+        match worker.join() {
+            Ok(value) => value,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+// Some native allocators finish retiring buffers after inference returns. The
+// existing idle watchdog makes two later reclamation attempts, then stops.
+static IDLE_RECLAIMS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) fn request_idle_reclaim() {
+    IDLE_RECLAIMS.store(2, std::sync::atomic::Ordering::Release);
+}
+pub(crate) fn reclaim_idle(state: &crate::state::AudioState) {
+    use std::sync::atomic::Ordering;
+    if IDLE_RECLAIMS.load(Ordering::Acquire) == 0
+        || state.any_asr_loaded()
+        || state.recording_transition_active()
+        || state.engine_loading.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let Ok(_idle) = state.begin_model_operation() else {
+        return;
+    };
+    if IDLE_RECLAIMS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        with_platform_pool(crate::speaker_embedding::release_speaker_session_if_idle);
+        trim_process_memory();
+    }
+}
+
+/// Configure the GUI process before native inference initializes. Modern Darwin
+/// can leave freed large buffers charged to the process via deferred reclaim.
+/// libmalloc reads this option before main, so changing it in-place is too late.
+/// An exec preserves the PID, arguments and launch environment, without creating
+/// a second application instance. Explicit allocator overrides are respected.
+pub fn prepare_app_allocator() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("MallocLargeCache").is_none() {
+        use std::os::unix::process::CommandExt;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let error = std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env("MallocLargeCache", "0")
+            .exec();
+        return Err(format!("Could not restart with memory-efficient allocation: {error}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod worker_memory_tests {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    struct ThreadScratch(Arc<AtomicBool>);
+    impl Drop for ThreadScratch {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    thread_local! { static SCRATCH: std::cell::RefCell<Option<ThreadScratch>> = const { std::cell::RefCell::new(None) }; }
+    #[tokio::test]
+    async fn inference_completion_waits_until_native_thread_scratch_has_been_destroyed() {
+        let released = Arc::new(AtomicBool::new(false));
+        let signal = released.clone();
+        let result = super::spawn_inference_worker(move || {
+            SCRATCH.with(|s| *s.borrow_mut() = Some(ThreadScratch(signal)));
+            42
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, 42);
+        assert!(released.load(Ordering::Acquire));
     }
 }

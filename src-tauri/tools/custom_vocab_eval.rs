@@ -200,13 +200,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  Target Terms: {:?}", tc.target_terms);
         println!("  Reference:    {}", tc.ref_text);
         println!("  Prompt Sent:  {:?}", dynamic_prompt);
-        println!("  Baseline:     \"{}\" (WER: {:.2}%, Terms Found: {}/{})", hyp_baseline, wer_baseline * 100.0, base_hit, term_count);
-        println!("  Injected:     \"{}\" (WER: {:.2}%, Terms Found: {}/{})", hyp_injected, wer_injected * 100.0, inj_hit, term_count);
-        
+        println!(
+            "  Baseline:     \"{}\" (WER: {:.2}%, Terms Found: {}/{})",
+            hyp_baseline,
+            wer_baseline * 100.0,
+            base_hit,
+            term_count
+        );
+        println!(
+            "  Injected:     \"{}\" (WER: {:.2}%, Terms Found: {}/{})",
+            hyp_injected,
+            wer_injected * 100.0,
+            inj_hit,
+            term_count
+        );
+
         if inj_hit > base_hit {
-            println!("  Result:       >>> ACCURACY BOOST! (Term accuracy increased from {}/{} to {}/{})", base_hit, term_count, inj_hit, term_count);
+            println!(
+                "  Result:       >>> ACCURACY BOOST! (Term accuracy increased from {}/{} to {}/{})",
+                base_hit, term_count, inj_hit, term_count
+            );
         } else if wer_injected < wer_baseline {
-            println!("  Result:       >>> WER IMPROVED! ({:.2}% -> {:.2}%)", wer_baseline * 100.0, wer_injected * 100.0);
+            println!(
+                "  Result:       >>> WER IMPROVED! ({:.2}% -> {:.2}%)",
+                wer_baseline * 100.0,
+                wer_injected * 100.0
+            );
         } else {
             println!("  Result:       >>> Maintained baseline parity");
         }
@@ -222,13 +241,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let avg_wer_injected = (injected_wers.iter().sum::<f64>() / injected_wers.len() as f64) * 100.0;
 
     println!("Target Terms Evaluated:        {}", total_target_terms);
-    println!("Baseline Term Accuracy:        {:.1}% ({}/{} detected)", baseline_term_acc, baseline_hits, total_target_terms);
-    println!("Custom Vocab Term Accuracy:    {:.1}% ({}/{} detected)", injected_term_acc, injected_hits, total_target_terms);
-    println!("Term Accuracy Delta:           +{:.1}%", injected_term_acc - baseline_term_acc);
+    println!(
+        "Baseline Term Accuracy:        {:.1}% ({}/{} detected)",
+        baseline_term_acc, baseline_hits, total_target_terms
+    );
+    println!(
+        "Custom Vocab Term Accuracy:    {:.1}% ({}/{} detected)",
+        injected_term_acc, injected_hits, total_target_terms
+    );
+    println!(
+        "Term Accuracy Delta:           +{:.1}%",
+        injected_term_acc - baseline_term_acc
+    );
     println!("-------------------------------------------------------------------------------");
     println!("Mean Baseline WER:             {:.2}%", avg_wer_baseline);
     println!("Mean Custom Vocab WER:         {:.2}%", avg_wer_injected);
-    println!("WER Relative Reduction:        {:.1}%", (avg_wer_baseline - avg_wer_injected) / avg_wer_baseline * 100.0);
+    println!(
+        "WER Relative Reduction:        {:.1}%",
+        (avg_wer_baseline - avg_wer_injected) / avg_wer_baseline * 100.0
+    );
     println!("===============================================================================\n");
 
     whisper.unload();

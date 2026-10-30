@@ -62,8 +62,26 @@ const EXIT_NOT_RUNNING: i32 = 3;
 pub fn is_cli_command(arg: &str) -> bool {
     matches!(
         arg,
-        "start" | "stop" | "toggle" | "transcribe" | "status" | "benchmark" | "history" | "search" | "show" | "meeting" | "import-meeting" | "stop-meeting" | "meeting-processing"
-            | "install-cli" | "uninstall-cli" | "help" | "--help" | "-h" | "--version" | "-V"
+        "start"
+            | "stop"
+            | "toggle"
+            | "transcribe"
+            | "status"
+            | "benchmark"
+            | "history"
+            | "search"
+            | "show"
+            | "meeting"
+            | "import-meeting"
+            | "stop-meeting"
+            | "meeting-processing"
+            | "install-cli"
+            | "uninstall-cli"
+            | "help"
+            | "--help"
+            | "-h"
+            | "--version"
+            | "-V"
     )
 }
 
@@ -90,9 +108,27 @@ pub fn run(args: Vec<String>) -> i32 {
         "transcribe" => cmd_transcribe(&o),
         "import-meeting" => cmd_import_meeting(&o),
         "stop-meeting" | "meeting-processing" => o.check().and_then(|()| {
-            if !o.pos.is_empty() || o.print || o.limit.is_some() || o.kind.is_some(){return Err(Fail::Usage("this command takes only --json".into()));}
-            let result=request(cmd,Value::Null,Some(Duration::from_secs(10)))?;
-            if o.json {println!("{result}");} else {println!("{}",if cmd=="stop-meeting" {if result["cancelled"]==true {"Stopping meeting processing…".into()} else {"No cancellable meeting is processing".into()}} else {result.to_string()});}Ok(())
+            if !o.pos.is_empty() || o.print || o.limit.is_some() || o.kind.is_some() {
+                return Err(Fail::Usage("this command takes only --json".into()));
+            }
+            let result = request(cmd, Value::Null, Some(Duration::from_secs(10)))?;
+            if o.json {
+                println!("{result}");
+            } else {
+                println!(
+                    "{}",
+                    if cmd == "stop-meeting" {
+                        if result["cancelled"] == true {
+                            "Stopping meeting processing…".into()
+                        } else {
+                            "No cancellable meeting is processing".into()
+                        }
+                    } else {
+                        result.to_string()
+                    }
+                );
+            }
+            Ok(())
         }),
         "history" => cmd_history(&o),
         "search" => cmd_search(&o),
@@ -141,22 +177,51 @@ struct Opts {
     limit: Option<i64>,
     kind: Option<String>,
     bad: Option<String>,
-    model: Option<String>, speakers: Option<usize>, title: Option<String>, combine: bool, cpu: bool,
+    model: Option<String>,
+    speakers: Option<usize>,
+    title: Option<String>,
+    combine: bool,
+    cpu: bool,
 }
 
 impl Opts {
     fn parse(args: &[String]) -> Self {
-        let mut o = Opts { pos: Vec::new(), json: false, print: false, limit: None, kind: None, bad: None, model:None,speakers:None,title:None,combine:false,cpu:false };
+        let mut o = Opts {
+            pos: Vec::new(),
+            json: false,
+            print: false,
+            limit: None,
+            kind: None,
+            bad: None,
+            model: None,
+            speakers: None,
+            title: None,
+            combine: false,
+            cpu: false,
+        };
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--json" => o.json = true,
                 "--print" => o.print = true,
-                "--combine"=>o.combine=true,
-                "--cpu"=>o.cpu=true,
-                "--model"=>match it.next(){Some(value)=>o.model=Some(value.clone()),None=>o.bad=Some("--model needs an ID".into())},
-                "--title"=>match it.next(){Some(value)=>o.title=Some(value.clone()),None=>o.bad=Some("--title needs a name".into())},
-                "--speakers"=>match it.next().and_then(|value|value.parse::<usize>().ok()).filter(|n|(1..=32).contains(n)){Some(n)=>o.speakers=Some(n),None=>o.bad=Some("--speakers needs a number from 1 to 32".into())},
+                "--combine" => o.combine = true,
+                "--cpu" => o.cpu = true,
+                "--model" => match it.next() {
+                    Some(value) => o.model = Some(value.clone()),
+                    None => o.bad = Some("--model needs an ID".into()),
+                },
+                "--title" => match it.next() {
+                    Some(value) => o.title = Some(value.clone()),
+                    None => o.bad = Some("--title needs a name".into()),
+                },
+                "--speakers" => match it
+                    .next()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|n| (1..=32).contains(n))
+                {
+                    Some(n) => o.speakers = Some(n),
+                    None => o.bad = Some("--speakers needs a number from 1 to 32".into()),
+                },
                 "--limit" | "-n" => match it.next().and_then(|v| v.parse().ok()) {
                     Some(n) => o.limit = Some(n),
                     None => o.bad = Some("--limit needs a number".into()),
@@ -181,7 +246,9 @@ impl Opts {
         Ok(())
     }
     fn check(&self) -> Result<(), Fail> {
-        if self.model.is_some() || self.speakers.is_some() || self.title.is_some() || self.combine || self.cpu {return Err(Fail::Usage("meeting options require import-meeting".into()));}
+        if self.model.is_some() || self.speakers.is_some() || self.title.is_some() || self.combine || self.cpu {
+            return Err(Fail::Usage("meeting options require import-meeting".into()));
+        }
         match &self.bad {
             Some(m) => Err(Fail::Usage(m.clone())),
             None => Ok(()),
@@ -205,7 +272,9 @@ fn request(cmd: &str, args: Value, timeout: Option<Duration>) -> Result<Value, F
     let line = json!({ "token": ep.token, "cmd": cmd, "args": args }).to_string() + "\n";
     sock.write_all(line.as_bytes()).map_err(|_| Fail::NotRunning)?;
     let mut reply = String::new();
-    BufReader::new(sock).read_line(&mut reply).map_err(|e| format!("no reply from Taurscribe: {e}"))?;
+    BufReader::new(sock)
+        .read_line(&mut reply)
+        .map_err(|e| format!("no reply from Taurscribe: {e}"))?;
     // Another program on a reused port won't speak this protocol.
     let resp: CliResponse = serde_json::from_str(&reply).map_err(|_| Fail::NotRunning)?;
     if resp.ok {
@@ -264,11 +333,22 @@ fn launch_app() -> Result<(), String> {
     // macOS: go through LaunchServices so the app gets its normal bundle context.
     #[cfg(target_os = "macos")]
     if let Some(bundle) = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")) {
-        let ok = std::process::Command::new("open").arg("-a").arg(bundle).status().map_err(|e| e.to_string())?.success();
-        return if ok { Ok(()) } else { Err("`open` could not start Taurscribe".into()) };
+        let ok = std::process::Command::new("open")
+            .arg("-a")
+            .arg(bundle)
+            .status()
+            .map_err(|e| e.to_string())?
+            .success();
+        return if ok {
+            Ok(())
+        } else {
+            Err("`open` could not start Taurscribe".into())
+        };
     }
     let mut cmd = std::process::Command::new(&exe);
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     // Its own process group, so Ctrl+C (or a hangup) aimed at this command in
     // the terminal doesn't also kill the app it just started.
     #[cfg(unix)]
@@ -282,7 +362,9 @@ fn launch_app() -> Result<(), String> {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         cmd.creation_flags(DETACHED_PROCESS);
     }
-    cmd.spawn().map(|_| ()).map_err(|e| format!("could not start Taurscribe: {e}"))
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not start Taurscribe: {e}"))
 }
 
 // ── commands ────────────────────────────────────────────────────────────────
@@ -301,9 +383,17 @@ fn cmd_benchmark(o: &Opts) -> Result<(), Fail> {
         println!("{report}");
         return Ok(());
     }
-    println!("{} · {}", report["engine"].as_str().unwrap_or("?"), report["model"].as_str().unwrap_or("?"));
+    println!(
+        "{} · {}",
+        report["engine"].as_str().unwrap_or("?"),
+        report["model"].as_str().unwrap_or("?")
+    );
     for r in report["results"].as_array().into_iter().flatten() {
-        let device = format!("{} ({})", r["name"].as_str().unwrap_or("?"), r["backend"].as_str().unwrap_or("?"));
+        let device = format!(
+            "{} ({})",
+            r["name"].as_str().unwrap_or("?"),
+            r["backend"].as_str().unwrap_or("?")
+        );
         match r["error"].as_str() {
             Some(e) => println!("  {device:<44} failed: {e}"),
             None => println!(
@@ -316,7 +406,9 @@ fn cmd_benchmark(o: &Opts) -> Result<(), Fail> {
         }
     }
     if let Some(error) = report["restore_error"].as_str() {
-        return Err(Fail::Other(format!("Speed test finished, but restoring the model failed: {error}")));
+        return Err(Fail::Other(format!(
+            "Speed test finished, but restoring the model failed: {error}"
+        )));
     }
     Ok(())
 }
@@ -339,7 +431,11 @@ fn cmd_status(o: &Opts) -> Result<(), Fail> {
     let s = |k: &str| st[k].as_str().unwrap_or("").to_string();
     println!("Taurscribe {} · running (pid {})", s("version"), st["pid"]);
     let rec = if st["recording"].as_bool() == Some(true) {
-        if st["paused"].as_bool() == Some(true) { "paused" } else { "yes" }
+        if st["paused"].as_bool() == Some(true) {
+            "paused"
+        } else {
+            "yes"
+        }
     } else {
         "no"
     };
@@ -365,7 +461,11 @@ fn cmd_dictate(cmd: &str, o: &Opts) -> Result<(), Fail> {
         ensure_running()?;
         false
     };
-    let before = if o.print { crate::mcp_server::latest_transcript().map(|(id, _)| id) } else { None };
+    let before = if o.print {
+        crate::mcp_server::latest_transcript().map(|(id, _)| id)
+    } else {
+        None
+    };
     let r = request("dictate", json!({ "action": cmd }), Some(Duration::from_secs(10)))?;
     let started = r["was_recording"].as_bool() != Some(true);
     wait_for_recording(started)?;
@@ -383,13 +483,14 @@ fn cmd_dictate(cmd: &str, o: &Opts) -> Result<(), Fail> {
         // The app saves the recognized text as it stops; the UI then replaces it
         // with its final text (dictionary, grammar correction, snippets) and
         // pastes. Read the entry once the UI is done with it.
-        let nothing = || Fail::Other("no transcript was saved (the recording may have been too short, or silent)".into());
+        let nothing =
+            || Fail::Other("no transcript was saved (the recording may have been too short, or silent)".into());
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut done_without_text = 0;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(300));
-            let ui_done = try_status()?.map_or(true, |s| s["ui_ready"].as_bool() == Some(true));
-            let latest = crate::mcp_server::latest_transcript().filter(|(id, _)| before.map_or(true, |b| *id > b));
+            let ui_done = try_status()?.is_none_or(|s| s["ui_ready"].as_bool() == Some(true));
+            let latest = crate::mcp_server::latest_transcript().filter(|(id, _)| before.is_none_or(|b| *id > b));
             match (latest, ui_done) {
                 (Some((_, text)), true) => {
                     println!("{text}");
@@ -436,44 +537,181 @@ fn wait_for_recording(want: bool) -> Result<(), Fail> {
     }))
 }
 
-fn meeting_files(inputs:&[String])->Result<Vec<PathBuf>,String>{
-    fn visit(path:&Path,files:&mut Vec<PathBuf>)->Result<(),String>{
-        if path.is_dir(){
-            for entry in std::fs::read_dir(path).map_err(|e|format!("{}: {e}",path.display()))? {
-                let entry=entry.map_err(|e|e.to_string())?;
-                if !entry.file_type().map_err(|e|e.to_string())?.is_symlink(){visit(&entry.path(),files)?;}
+fn meeting_files(inputs: &[String]) -> Result<Vec<PathBuf>, String> {
+    fn visit(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if !entry.file_type().map_err(|e| e.to_string())?.is_symlink() {
+                    visit(&entry.path(), files)?;
+                }
             }
-        }else if path.is_file(){
-            let ext=path.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase();
-            if crate::recording_import::EXTENSIONS.contains(&ext.as_str()){files.push(std::path::absolute(path).map_err(|e|e.to_string())?);}
-        }else{return Err(format!("no such path: {}",path.display()));}Ok(())
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if crate::recording_import::EXTENSIONS.contains(&ext.as_str()) {
+                files.push(std::path::absolute(path).map_err(|e| e.to_string())?);
+            }
+        } else {
+            return Err(format!("no such path: {}", path.display()));
+        }
+        Ok(())
     }
-    let mut files=Vec::new();for input in inputs {visit(Path::new(input),&mut files)?;}files.sort();files.dedup();
-    if files.is_empty(){return Err("No supported meeting recordings found".into());}Ok(files)
+    let mut files = Vec::new();
+    for input in inputs {
+        visit(Path::new(input), &mut files)?;
+    }
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        return Err("No supported meeting recordings found".into());
+    }
+    Ok(files)
 }
-fn cmd_import_meeting(o:&Opts)->Result<(),Fail>{
-    if let Some(bad)=o.bad.as_ref(){return Err(Fail::Usage(bad.clone()));}
-    if o.pos.is_empty() || o.print || o.limit.is_some() || o.kind.is_some(){return Err(Fail::Usage("import-meeting needs recording files or a directory".into()));}
-    let files=meeting_files(&o.pos)?;
-    if o.title.is_some() && !o.combine && files.len()>1 {return Err(Fail::Usage("--title requires one recording or --combine".into()));}
-    ensure_running()?;
-    let jobs:Vec<Vec<PathBuf>>=if o.combine {vec![files]}else{files.into_iter().map(|file|vec![file]).collect()};
-    let mut failed=0;
-    for(index,paths)in jobs.iter().enumerate(){
-        let title=o.title.clone().unwrap_or_else(||paths[0].file_stem().unwrap_or_default().to_string_lossy().into_owned());
-        eprintln!("Importing meeting {}/{}: {title}…",index+1,jobs.len());
-        let begin=Instant::now();
-        match request("import-meeting",json!({"paths":paths,"title":title,"model":o.model,"speakers":o.speakers,"use_gpu":if o.cpu{Some(false)}else{None}}),None){
-            Ok(result)=>if o.json{println!("{result}");}else{println!("Saved meeting {}: {} ({:.1}s)",result["meeting_id"],title,begin.elapsed().as_secs_f64());},
-            Err(Fail::Other(error))=>{
-                if o.json{println!("{}",json!({"title":title,"error":error,"processing_ms":begin.elapsed().as_millis()}));}
-                eprintln!("taurscribe: {title}: {error}");
-                if error.contains(crate::meeting_job::STOPPED){return Err(Fail::Other(format!("{}; remaining meetings were not started",crate::meeting_job::STOPPED)));}failed+=1;
+/// Prints the running import's stage and transcription percentage to stderr
+/// while one meeting imports, so a long batch shows where each meeting is.
+/// Polls the app's own status; stdout (and `--json`) is unchanged.
+struct ImportProgress {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ImportProgress {
+    fn watch(prefix: String) -> Self {
+        use std::sync::atomic::Ordering;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut last = String::new();
+            while !flag.load(Ordering::Relaxed) {
+                for _ in 0..20 {
+                    if flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let Ok(status) = request("meeting-processing", json!({}), Some(Duration::from_secs(5))) else {
+                    continue;
+                };
+                if let Some(line) = import_progress_line(&status) {
+                    if line != last {
+                        eprintln!("  {prefix} {line}");
+                        last = line;
+                    }
+                }
             }
-            Err(error)=>return Err(error),
+        });
+        Self {
+            stop,
+            thread: Some(thread),
         }
     }
-    if failed>0{return Err(Fail::Other(format!("{failed} of {} meeting imports failed",jobs.len())));}Ok(())
+}
+
+impl Drop for ImportProgress {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// "Transcribing audio — 40%" from the app's import status; the percentage is
+/// rounded down to tens so a long meeting prints a handful of lines, not hundreds.
+fn import_progress_line(status: &Value) -> Option<String> {
+    if !status["running"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let stage = status["stage"].as_str().unwrap_or("Preparing").trim();
+    let preview = &status["preview"];
+    let (done, total) = (
+        preview["completed_ms"].as_u64().unwrap_or(0),
+        preview["total_ms"].as_u64().unwrap_or(0),
+    );
+    Some(if total > 0 && stage.starts_with("Transcribing") {
+        format!("{stage} — {}%", (done.min(total) * 100 / total) / 10 * 10)
+    } else {
+        stage.to_string()
+    })
+}
+
+fn cmd_import_meeting(o: &Opts) -> Result<(), Fail> {
+    if let Some(bad) = o.bad.as_ref() {
+        return Err(Fail::Usage(bad.clone()));
+    }
+    if o.pos.is_empty() || o.print || o.limit.is_some() || o.kind.is_some() {
+        return Err(Fail::Usage(
+            "import-meeting needs recording files or a directory".into(),
+        ));
+    }
+    let files = meeting_files(&o.pos)?;
+    if o.title.is_some() && !o.combine && files.len() > 1 {
+        return Err(Fail::Usage("--title requires one recording or --combine".into()));
+    }
+    ensure_running()?;
+    let jobs: Vec<Vec<PathBuf>> = if o.combine {
+        vec![files]
+    } else {
+        files.into_iter().map(|file| vec![file]).collect()
+    };
+    let mut failed = 0;
+    for (index, paths) in jobs.iter().enumerate() {
+        let title = o
+            .title
+            .clone()
+            .unwrap_or_else(|| paths[0].file_stem().unwrap_or_default().to_string_lossy().into_owned());
+        eprintln!("Importing meeting {}/{}: {title}…", index + 1, jobs.len());
+        let begin = Instant::now();
+        let watcher = ImportProgress::watch(format!("[{}/{}]", index + 1, jobs.len()));
+        let outcome = request(
+            "import-meeting",
+            json!({"paths":paths,"title":title,"model":o.model,"speakers":o.speakers,"use_gpu":if o.cpu{Some(false)}else{None}}),
+            None,
+        );
+        drop(watcher);
+        match outcome {
+            Ok(result) => {
+                if o.json {
+                    println!("{result}");
+                } else {
+                    println!(
+                        "Saved meeting {}: {} ({:.1}s)",
+                        result["meeting_id"],
+                        title,
+                        begin.elapsed().as_secs_f64()
+                    );
+                }
+            }
+            Err(Fail::Other(error)) => {
+                if o.json {
+                    println!(
+                        "{}",
+                        json!({"title":title,"error":error,"processing_ms":begin.elapsed().as_millis()})
+                    );
+                }
+                eprintln!("taurscribe: {title}: {error}");
+                if error.contains(crate::meeting_job::STOPPED) {
+                    return Err(Fail::Other(format!(
+                        "{}; remaining meetings were not started",
+                        crate::meeting_job::STOPPED
+                    )));
+                }
+                failed += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if failed > 0 {
+        return Err(Fail::Other(format!(
+            "{failed} of {} meeting imports failed",
+            jobs.len()
+        )));
+    }
+    Ok(())
 }
 
 fn cmd_transcribe(o: &Opts) -> Result<(), Fail> {
@@ -504,7 +742,9 @@ fn cmd_transcribe(o: &Opts) -> Result<(), Fail> {
         let load_deadline = Instant::now() + Duration::from_secs(180);
         let reply = loop {
             match request("transcribe", json!({ "path": shown, "defer_unload": defer }), None) {
-                Err(Fail::Other(e)) if e.starts_with("ASR model is still loading") && Instant::now() < load_deadline => {
+                Err(Fail::Other(e))
+                    if e.starts_with("ASR model is still loading") && Instant::now() < load_deadline =>
+                {
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 other => break other,
@@ -549,7 +789,11 @@ fn tool_args(o: &Opts) -> Value {
 
 fn cmd_history(o: &Opts) -> Result<(), Fail> {
     o.check()?;
-    let tool = if o.kind.as_deref() == Some("meeting") { "list_meetings" } else { "list_transcripts" };
+    let tool = if o.kind.as_deref() == Some("meeting") {
+        "list_meetings"
+    } else {
+        "list_transcripts"
+    };
     println!("{}", crate::mcp_server::run_tool(tool, &tool_args(o))?);
     Ok(())
 }
@@ -611,7 +855,12 @@ pub fn install_status() -> InstallStatus {
         let installed = points_to_us(Path::new(LINK));
         let note = (!installed && Path::new(LINK).exists())
             .then(|| format!("{LINK} already exists and points somewhere else; installing replaces it"));
-        InstallStatus { installed, location: LINK.into(), note, managed: false }
+        InstallStatus {
+            installed,
+            location: LINK.into(),
+            note,
+            managed: false,
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -637,7 +886,10 @@ pub fn install_status() -> InstallStatus {
     }
     #[cfg(windows)]
     {
-        let dir = app_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_default();
+        let dir = app_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf))
+            .unwrap_or_default();
         let installed = windows_user_path().is_ok_and(|p| p.split(';').any(|d| same_dir(d, &dir)));
         InstallStatus {
             installed,
@@ -647,7 +899,12 @@ pub fn install_status() -> InstallStatus {
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    InstallStatus { installed: false, location: String::new(), note: Some("not supported on this platform".into()), managed: false }
+    InstallStatus {
+        installed: false,
+        location: String::new(),
+        note: Some("not supported on this platform".into()),
+        managed: false,
+    }
 }
 
 pub fn install() -> Result<String, String> {
@@ -672,13 +929,24 @@ pub fn install() -> Result<String, String> {
                 "do shell script \"{}\" with prompt \"Taurscribe wants to install the taurscribe command.\" with administrator privileges",
                 sh.replace('\\', "\\\\").replace('"', "\\\"")
             );
-            let out = std::process::Command::new("osascript").arg("-e").arg(script).output().map_err(|e| e.to_string())?;
+            let out = std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .output()
+                .map_err(|e| e.to_string())?;
             if !out.status.success() {
                 let err = String::from_utf8_lossy(&out.stderr);
-                return Err(if err.contains("-128") { "Cancelled.".into() } else { format!("Could not install: {}", err.trim()) });
+                return Err(if err.contains("-128") {
+                    "Cancelled.".into()
+                } else {
+                    format!("Could not install: {}", err.trim())
+                });
             }
         }
-        Ok(format!("Installed: {LINK} → {}. Open a new terminal and run `taurscribe help`.", exe.display()))
+        Ok(format!(
+            "Installed: {LINK} → {}. Open a new terminal and run `taurscribe help`.",
+            exe.display()
+        ))
     }
     #[cfg(target_os = "linux")]
     {
@@ -708,7 +976,10 @@ pub fn install() -> Result<String, String> {
         let d = dir.to_string_lossy().to_string();
         parts.push(&d);
         set_windows_user_path(&parts.join(";"))?;
-        Ok(format!("Added {} to your PATH. Open a new terminal and run `taurscribe help`.", dir.display()))
+        Ok(format!(
+            "Added {} to your PATH. Open a new terminal and run `taurscribe help`.",
+            dir.display()
+        ))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
@@ -729,9 +1000,16 @@ pub fn uninstall() -> Result<String, String> {
                 "do shell script \"rm -f {}\" with prompt \"Taurscribe wants to remove the taurscribe command.\" with administrator privileges",
                 sh_quote(LINK).replace('\\', "\\\\").replace('"', "\\\"")
             );
-            let out = std::process::Command::new("osascript").arg("-e").arg(script).output().map_err(|e| e.to_string())?;
+            let out = std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .output()
+                .map_err(|e| e.to_string())?;
             if !out.status.success() {
-                return Err(format!("Could not remove {LINK}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+                return Err(format!(
+                    "Could not remove {LINK}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
             }
         }
         Ok(format!("Removed {LINK}."))
@@ -752,7 +1030,10 @@ pub fn uninstall() -> Result<String, String> {
     {
         let dir = app_exe()?.parent().ok_or("no install folder")?.to_path_buf();
         let current = windows_user_path()?;
-        let kept: Vec<&str> = current.split(';').filter(|d| !d.is_empty() && !same_dir(d, &dir)).collect();
+        let kept: Vec<&str> = current
+            .split(';')
+            .filter(|d| !d.is_empty() && !same_dir(d, &dir))
+            .collect();
         if kept.len() == current.split(';').filter(|d| !d.is_empty()).count() {
             return Ok("Nothing to remove.".into());
         }
@@ -775,7 +1056,10 @@ fn dir_on_path(dir: &Path) -> bool {
 
 #[cfg(windows)]
 fn same_dir(entry: &str, dir: &Path) -> bool {
-    entry.trim().trim_end_matches('\\').eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches('\\'))
+    entry
+        .trim()
+        .trim_end_matches('\\')
+        .eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches('\\'))
 }
 
 /// The user's own PATH (not the merged system + user value), read from
@@ -787,19 +1071,39 @@ fn same_dir(entry: &str, dir: &Path) -> bool {
 fn windows_user_path() -> Result<String, String> {
     use windows::core::w;
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
     let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
-    let fail = |e: windows::Win32::Foundation::WIN32_ERROR| format!("could not read your PATH ({})", windows::core::Error::from(e));
+    let fail = |e: windows::Win32::Foundation::WIN32_ERROR| {
+        format!("could not read your PATH ({})", windows::core::Error::from(e))
+    };
     unsafe {
         let mut bytes = 0u32;
-        match RegGetValueW(HKEY_CURRENT_USER, w!("Environment"), w!("Path"), flags, None, None, Some(&mut bytes)) {
+        match RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Environment"),
+            w!("Path"),
+            flags,
+            None,
+            None,
+            Some(&mut bytes),
+        ) {
             e if e == ERROR_FILE_NOT_FOUND => return Ok(String::new()),
             e if e.is_err() => return Err(fail(e)),
             _ => {}
         }
         let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
         let mut bytes = (buf.len() * 2) as u32;
-        let e = RegGetValueW(HKEY_CURRENT_USER, w!("Environment"), w!("Path"), flags, None, Some(buf.as_mut_ptr().cast()), Some(&mut bytes));
+        let e = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Environment"),
+            w!("Path"),
+            flags,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        );
         if e.is_err() {
             return Err(fail(e));
         }
@@ -815,13 +1119,30 @@ fn set_windows_user_path(value: &str) -> Result<(), String> {
     use windows::core::w;
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_EXPAND_SZ};
-    use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
     let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        RegSetKeyValueW(HKEY_CURRENT_USER, w!("Environment"), w!("Path"), REG_EXPAND_SZ.0, Some(data.as_ptr().cast()), (data.len() * 2) as u32)
-            .ok()
-            .map_err(|e| format!("could not update your PATH: {e}"))?;
-        let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("Environment").as_ptr() as isize), SMTO_ABORTIFHUNG, 5000, None);
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            w!("Environment"),
+            w!("Path"),
+            REG_EXPAND_SZ.0,
+            Some(data.as_ptr().cast()),
+            (data.len() * 2) as u32,
+        )
+        .ok()
+        .map_err(|e| format!("could not update your PATH: {e}"))?;
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(w!("Environment").as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            5000,
+            None,
+        );
     }
     Ok(())
 }
@@ -838,6 +1159,28 @@ fn attach_console() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn import_progress_lines_show_stage_and_rounded_percent() {
+        use serde_json::json;
+        assert_eq!(super::import_progress_line(&json!({"running":false,"stage":"x"})), None);
+        assert_eq!(
+            super::import_progress_line(&json!({"running":true,"stage":"Converting and joining recordings"}))
+                .as_deref(),
+            Some("Converting and joining recordings")
+        );
+        let line = super::import_progress_line(
+            &json!({"running":true,"stage":"Transcribing audio — text appears as it is ready","preview":{"completed_ms":47_000,"total_ms":100_000}}),
+        );
+        assert_eq!(
+            line.as_deref(),
+            Some("Transcribing audio — text appears as it is ready — 40%")
+        );
+        let done = super::import_progress_line(
+            &json!({"running":true,"stage":"Transcribing audio","preview":{"completed_ms":120_000,"total_ms":100_000}}),
+        );
+        assert_eq!(done.as_deref(), Some("Transcribing audio — 100%"));
+    }
+
     use super::*;
 
     fn opts(a: &[&str]) -> Opts {
@@ -846,7 +1189,24 @@ mod tests {
 
     #[test]
     fn only_known_subcommands_run_the_cli() {
-        for c in ["start", "stop", "toggle", "transcribe", "status", "benchmark", "history", "search", "show", "meeting", "import-meeting", "stop-meeting", "meeting-processing", "install-cli", "help", "--version"] {
+        for c in [
+            "start",
+            "stop",
+            "toggle",
+            "transcribe",
+            "status",
+            "benchmark",
+            "history",
+            "search",
+            "show",
+            "meeting",
+            "import-meeting",
+            "stop-meeting",
+            "meeting-processing",
+            "install-cli",
+            "help",
+            "--version",
+        ] {
             assert!(is_cli_command(c), "{c}");
         }
         // Anything else (no args, macOS -psn_ args, stray paths) still opens the app.
@@ -875,17 +1235,29 @@ mod tests {
 
     #[test]
     fn imports_more_than_100_recordings_recursively_without_duplicates() {
-        let dir = std::env::temp_dir().join(format!("meeting-cli-test-{:032x}",rand::random::<u128>()));
+        let dir = std::env::temp_dir().join(format!("meeting-cli-test-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&dir).unwrap();
-        let nested = dir.join("nested"); std::fs::create_dir(&nested).unwrap();
-        for index in 0..105 { std::fs::write(nested.join(format!("{index}.flac")), b"fixture").unwrap(); }
+        let nested = dir.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        for index in 0..105 {
+            std::fs::write(nested.join(format!("{index}.flac")), b"fixture").unwrap();
+        }
         std::fs::write(nested.join("notes.txt"), b"not audio").unwrap();
-        let root=dir.to_string_lossy().into_owned();
-        assert_eq!(meeting_files(&[root.clone(),root]).unwrap().len(),105);
+        let root = dir.to_string_lossy().into_owned();
+        assert_eq!(meeting_files(&[root.clone(), root]).unwrap().len(), 105);
         std::fs::remove_dir_all(dir).unwrap();
-        let o=opts(&["--model","granite-speech-5-nc","--speakers","2","--cpu","--json","input.wav"]);
-        assert_eq!(o.model.as_deref(),Some("granite-speech-5-nc"));
-        assert_eq!(o.speakers,Some(2)); assert!(o.cpu && o.json);
+        let o = opts(&[
+            "--model",
+            "granite-speech-5-nc",
+            "--speakers",
+            "2",
+            "--cpu",
+            "--json",
+            "input.wav",
+        ]);
+        assert_eq!(o.model.as_deref(), Some("granite-speech-5-nc"));
+        assert_eq!(o.speakers, Some(2));
+        assert!(o.cpu && o.json);
     }
 
     #[test]

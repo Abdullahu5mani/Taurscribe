@@ -35,14 +35,22 @@ fn main() {
             let mut w = WhisperManager::new();
             let t = Instant::now();
             let backend = w.initialize(Some(model), cpu).expect("whisper init");
-            println!("[bench] whisper {model}: {backend} · load {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            println!(
+                "[bench] whisper {model}: {backend} · load {:.0} ms",
+                t.elapsed().as_secs_f64() * 1e3
+            );
             let pcm = w.load_audio(audio).expect("audio");
             let secs = pcm.len() as f64 / 16_000.0;
             for i in 0..runs {
                 let t = Instant::now();
                 let text = w.transcribe_audio_data(&pcm, None).expect("transcribe");
                 let dt = t.elapsed().as_secs_f64();
-                println!("[bench] run {i}: {:.0} ms · {:.1}x real time · {} words", dt * 1e3, secs / dt, text.split_whitespace().count());
+                println!(
+                    "[bench] run {i}: {:.0} ms · {:.1}x real time · {} words",
+                    dt * 1e3,
+                    secs / dt,
+                    text.split_whitespace().count()
+                );
                 if i + 1 == runs {
                     println!("[bench] text: {}", text.trim());
                 }
@@ -51,19 +59,39 @@ fn main() {
         Some("llm") => {
             let t = Instant::now();
             let mut e = LLMEngine::new(!cpu).expect("llm init");
-            println!("[bench] flowscribe gpu={} · load {:.0} ms", !cpu, t.elapsed().as_secs_f64() * 1e3);
-            let req = FlowRequest { engine: "whisper".into(), level: "clean".into(), app: "other".into(), vocab: vec![], prev: None };
+            println!(
+                "[bench] flowscribe gpu={} · load {:.0} ms",
+                !cpu,
+                t.elapsed().as_secs_f64() * 1e3
+            );
+            let req = FlowRequest {
+                engine: "whisper".into(),
+                level: "clean".into(),
+                app: "other".into(),
+                vocab: vec![],
+                prev: None,
+            };
             for i in 0..runs {
                 let t = Instant::now();
                 let out = e.clean_transcript(LLM_TEXT, &req).expect("llm");
-                println!("[bench] run {i}: {:.0} ms · {} chars out", t.elapsed().as_secs_f64() * 1e3, out.len());
+                println!(
+                    "[bench] run {i}: {:.0} ms · {} chars out",
+                    t.elapsed().as_secs_f64() * 1e3,
+                    out.len()
+                );
             }
         }
         Some("models-dir") => {
-            println!("{}", taurscribe_lib::utils::get_models_dir().expect("models dir").display());
+            println!(
+                "{}",
+                taurscribe_lib::utils::get_models_dir().expect("models dir").display()
+            );
         }
         Some("gpu") => {
-            println!("{}", serde_json::to_string_pretty(&taurscribe_lib::gpu::report()).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&taurscribe_lib::gpu::report()).unwrap()
+            );
         }
         _ => {
             eprintln!("usage: engine_bench whisper <model_id> <audio> [--cpu] | llm [--cpu]");

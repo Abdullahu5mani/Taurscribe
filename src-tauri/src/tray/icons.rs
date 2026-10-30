@@ -38,19 +38,19 @@ pub fn update_tray_model_item(app: &AppHandle, loaded: bool) {
     };
     let is_recording = state.recording_handle.lock().map(|h| h.is_some()).unwrap_or(false);
     let meeting = state.meeting_detector.get_status().active_meetings.into_iter().next();
-    update_tray_menu(app, loaded, meeting.as_ref().map(|m| (m.platform.as_str(), m.pid)), is_recording);
+    update_tray_menu(
+        app,
+        loaded,
+        meeting.as_ref().map(|m| (m.platform.as_str(), m.pid)),
+        is_recording,
+    );
     if !is_recording && meeting.is_none() {
         let _ = super::status::render(app);
     }
 }
 
 /// Replaces the tray context menu with meeting and recording metadata.
-pub fn update_tray_menu(
-    app: &AppHandle,
-    loaded: bool,
-    meeting_info: Option<(&str, u32)>,
-    is_recording: bool,
-) {
+pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&str, u32)>, is_recording: bool) {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     let Some(tray) = app.tray_by_id("main-tray") else {
         return;
@@ -90,7 +90,13 @@ pub fn update_tray_menu(
             let _ = menu.append(&item);
         }
         if !is_recording {
-            if let Ok(item) = MenuItem::with_id(app, "meeting_record", format!("Record {} Call", plat), true, None::<&str>) {
+            if let Ok(item) = MenuItem::with_id(
+                app,
+                "meeting_record",
+                format!("Record {} Call", plat),
+                true,
+                None::<&str>,
+            ) {
                 let _ = menu.append(&item);
             }
         }
@@ -102,13 +108,7 @@ pub fn update_tray_menu(
     if let Ok(show_item) = MenuItem::with_id(app, "show", "Show Taurscribe", true, None::<&str>) {
         let _ = menu.append(&show_item);
     }
-    if let Ok(unload_item) = MenuItem::with_id(
-        app,
-        "unload",
-        model_action_label,
-        model_action_enabled,
-        None::<&str>,
-    ) {
+    if let Ok(unload_item) = MenuItem::with_id(app, "unload", model_action_label, model_action_enabled, None::<&str>) {
         let _ = menu.append(&unload_item);
     }
     // Separator above Exit, as in the startup menu (it used to trail after Exit).
@@ -138,21 +138,20 @@ fn do_unload(app: &AppHandle) {
 
     // Guard: refuse to unload while loading is in progress
     if state.engine_loading.load(Ordering::Relaxed) {
-        eprintln!("[TRAY] Unload requested while engine is loading — ignoring");
+        log::warn!("[TRAY] Unload requested while engine is loading — ignoring");
         return;
     }
 
     if let Err(e) = state.unload_all_loaded_asr() {
-        eprintln!("[TRAY] Unload failed: {e}");
+        log::warn!("[TRAY] Unload failed: {e}");
         return;
     }
     reconcile_model_loaded_tray(app, &state);
-    let _ = app.emit("model-unloaded", ());
+    let _ = app.emit(crate::events::MODEL_UNLOADED, ());
     let _ = crate::tray::update_tray_icon(app, AppState::Ready);
 }
 
 /// Setup the system tray icon and menu (called from `setup()` closure)
-#[allow(dead_code)]
 pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 
@@ -168,7 +167,6 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .menu(&menu)
         .show_menu_on_left_click(false);
 
-
     let _tray = builder
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
@@ -181,10 +179,7 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 use crate::state::AudioState;
                 // If model is loaded → unload it; otherwise open the window so
                 // the user can click the Load Model button in the UI.
-                let loaded = app
-                    .state::<AudioState>()
-                    .model_loaded
-                    .load(Ordering::Relaxed);
+                let loaded = app.state::<AudioState>().model_loaded.load(Ordering::Relaxed);
                 if loaded {
                     do_unload(app);
                 } else if let Some(window) = app.get_webview_window("main") {
@@ -193,7 +188,7 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     use tauri::Emitter;
                     let _ = window.show();
                     let _ = window.set_focus();
-                    let _ = window.emit("tray-load-model", ());
+                    let _ = window.emit(crate::events::TRAY_LOAD_MODEL, ());
                 }
             }
             "meeting_record" => {
@@ -201,7 +196,7 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.show();
                     let _ = window.set_focus();
-                    let _ = window.emit("start-meeting-recording", ());
+                    let _ = window.emit(crate::events::START_MEETING_RECORDING, ());
                 }
             }
             "quit" => app.exit(0),
@@ -223,12 +218,12 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(window) = tray.app_handle().get_webview_window("main") {
                     let _ = window.show();
                     let _ = window.set_focus();
-                    let _ = window.emit("window-restored", ());
+                    let _ = window.emit(crate::events::WINDOW_RESTORED, ());
                 }
             }
         })
         .build(app)?;
 
-    println!("[INFO] System tray icon created");
+    log::info!("[INFO] System tray icon created");
     Ok(())
 }

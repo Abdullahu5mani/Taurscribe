@@ -42,13 +42,18 @@ impl CaptureMode {
 }
 
 /// Keeps track of the tools needed while recording involves.
+/// Transcribes the part of a dictation the live preview hadn't reached at Stop,
+/// into the given transcript. The final pass reads the whole recording, so this
+/// runs only when that pass can't.
+pub type TailFlush = Box<dyn FnOnce(&Arc<std::sync::Mutex<String>>) + Send>;
+
 pub struct RecordingHandle {
     pub capture_loss: Arc<CaptureLoss>,
     pub stream: Option<SendStream>, // The actual connection to the microphone hardware (None in dual-channel mode)
     pub file_tx: Sender<Vec<f32>>,  // Pipe to send audio to the "File Writer" thread
     pub whisper_tx: Sender<Vec<f32>>, // Pipe to send audio to the "Whisper AI" thread
     pub writer_thread: std::thread::JoinHandle<Result<(), String>>,
-    pub transcriber_thread: std::thread::JoinHandle<()>,
+    pub transcriber_thread: std::thread::JoinHandle<Option<TailFlush>>,
     pub level_stop: Arc<AtomicBool>, // Signal the level-emitter thread to exit
     pub level_thread: std::thread::JoinHandle<()>,
     pub mode: CaptureMode,
@@ -71,15 +76,16 @@ pub struct CaptureLoss {
 impl CaptureLoss {
     pub fn warn_meeting(&self, warning: String) {
         if let Ok(mut warnings) = self.meeting_warnings.lock() {
-            if !warnings.contains(&warning) { warnings.push(warning); }
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
         }
     }
     /// Returns true only for the first failed write-queue send, so the callback
     /// can notify the UI once without blocking or flooding its event queue.
     pub fn send_file(&self, tx: &Sender<Vec<f32>>, samples: Vec<f32>, channels: usize) -> bool {
         let frames = samples.len() / channels.max(1);
-        tx.try_send(samples).is_err()
-            && self.file_frames.fetch_add(frames as u64, Ordering::Relaxed) == 0
+        tx.try_send(samples).is_err() && self.file_frames.fetch_add(frames as u64, Ordering::Relaxed) == 0
     }
 
     /// Audio that was lost. Silence recorded for a track that delivered nothing
@@ -123,7 +129,10 @@ pub fn wav_capacity_label(spec: &hound::WavSpec) -> String {
 /// Error for a WAV that would hold more than `wav_sample_capacity` samples.
 pub fn ensure_wav_fits(spec: &hound::WavSpec, samples: u64, what: &str) -> Result<(), String> {
     if samples > wav_sample_capacity(spec) {
-        return Err(format!("{what} is longer than a single recording file can hold ({})", wav_capacity_label(spec)));
+        return Err(format!(
+            "{what} is longer than a single recording file can hold ({})",
+            wav_capacity_label(spec)
+        ));
     }
     Ok(())
 }
@@ -131,7 +140,10 @@ pub fn ensure_wav_fits(spec: &hound::WavSpec, samples: u64, what: &str) -> Resul
 /// Sample formats `build_input_stream_f32` can open (everything it converts).
 pub fn is_supported_input_format(format: cpal::SampleFormat) -> bool {
     use cpal::SampleFormat as F;
-    matches!(format, F::F32 | F::F64 | F::I8 | F::I16 | F::I32 | F::I64 | F::U8 | F::U16 | F::U32 | F::U64)
+    matches!(
+        format,
+        F::F32 | F::F64 | F::I8 | F::I16 | F::I32 | F::I64 | F::U8 | F::U16 | F::U32 | F::U64
+    )
 }
 
 /// Converts device samples to f32 in `out` (cleared first).
@@ -164,7 +176,12 @@ where
     use cpal::SampleFormat as F;
     let mut on_data = on_data;
     match format {
-        F::F32 => device.build_input_stream(config, move |data: &[f32], _: &cpal::InputCallbackInfo| on_data(data), on_error, None),
+        F::F32 => device.build_input_stream(
+            config,
+            move |data: &[f32], _: &cpal::InputCallbackInfo| on_data(data),
+            on_error,
+            None,
+        ),
         F::F64 => build_converted::<f64, _, _>(device, config, on_data, on_error),
         F::I8 => build_converted::<i8, _, _>(device, config, on_data, on_error),
         F::I16 => build_converted::<i16, _, _>(device, config, on_data, on_error),
@@ -209,7 +226,12 @@ mod tests {
 
     #[test]
     fn wav_capacity_matches_the_u32_data_length() {
-        let call = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let call = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
         assert!(wav_sample_capacity(&call) * 4 <= u32::MAX as u64);
         assert_eq!(wav_capacity_label(&call), "about 3.1 hours");
         let import = hound::WavSpec { channels: 1, ..call };
@@ -218,7 +240,7 @@ mod tests {
         assert!(ensure_wav_fits(&import, wav_sample_capacity(&import) + 1, "Import").is_err());
     }
 
-        #[test]
+    #[test]
     fn full_file_queue_counts_frames_and_notifies_once() {
         let loss = CaptureLoss::default();
         let (tx, _rx) = crossbeam_channel::bounded(1);
@@ -261,7 +283,7 @@ mod tests {
         assert!(!file_text.contains("0 input frames"), "{file_text}");
     }
 
-        #[test]
+    #[test]
     fn disconnected_writer_is_audio_loss_but_recoverable_preview_loss_is_not() {
         let loss = CaptureLoss::default();
         loss.preview_frames.store(5000, Ordering::Relaxed);
@@ -300,5 +322,41 @@ mod tests {
         for f in [F::F32, F::I16, F::I32, F::U16, F::U8] {
             assert!(is_supported_input_format(f), "{f:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod capture_loss_tests {
+    use super::CaptureLoss;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_complete_recording_has_no_warning() {
+        assert!(CaptureLoss::default().warnings().is_empty());
+    }
+
+    #[test]
+    fn lost_frames_are_reported_in_one_sentence_after_meeting_warnings() {
+        let loss = CaptureLoss::default();
+        loss.warn_meeting("Call audio was unavailable for 3 s.".into());
+        loss.warn_meeting("Call audio was unavailable for 3 s.".into());
+        loss.file_frames.store(480, Ordering::Relaxed);
+        loss.input_frames.store(96, Ordering::Relaxed);
+        assert_eq!(
+            loss.warnings(),
+            [
+                "Call audio was unavailable for 3 s.",
+                "Recording is incomplete: 480 frames could not be written and 96 input frames were lost.",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_first_failed_write_asks_to_notify_the_user() {
+        let loss = CaptureLoss::default();
+        let (tx, _rx) = crossbeam_channel::bounded(0);
+        assert!(loss.send_file(&tx, vec![0.0; 4], 2));
+        assert!(!loss.send_file(&tx, vec![0.0; 4], 2));
+        assert_eq!(loss.file_frames.load(Ordering::Relaxed), 4);
     }
 }

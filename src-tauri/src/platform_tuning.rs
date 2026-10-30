@@ -81,11 +81,7 @@ pub fn compute_topology_from_cores(cores: &[(u8, usize)]) -> Option<HybridCpuTop
 
     Some(HybridCpuTopology {
         is_hybrid,
-        p_core_affinity_mask: if is_hybrid && p_mask != 0 {
-            Some(p_mask)
-        } else {
-            None
-        },
+        p_core_affinity_mask: if is_hybrid && p_mask != 0 { Some(p_mask) } else { None },
         p_core_count: if is_hybrid { p_count } else { cores.len() },
         e_core_count: if is_hybrid { e_count } else { 0 },
         total_cores: cores.len(),
@@ -109,7 +105,9 @@ pub fn parse_processor_info_bytes(buffer: &[u8]) -> Option<Vec<(u8, usize)>> {
             let group_count = u16::from_ne_bytes(buffer[offset + 30..offset + 32].try_into().ok()?);
             if group_count > 0 && offset + 32 + std::mem::size_of::<usize>() <= buffer.len() {
                 let mask = usize::from_ne_bytes(
-                    buffer[offset + 32..offset + 32 + std::mem::size_of::<usize>()].try_into().ok()?,
+                    buffer[offset + 32..offset + 32 + std::mem::size_of::<usize>()]
+                        .try_into()
+                        .ok()?,
                 );
                 cores.push((eff, mask));
             }
@@ -144,14 +142,12 @@ pub fn build_synthetic_core_record(efficiency_class: u8, mask: usize) -> Vec<u8>
 mod windows_impl {
     use super::*;
     use windows::Win32::System::SystemInformation::{
-        GetLogicalProcessorInformationEx, RelationProcessorCore,
-        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+        GetLogicalProcessorInformationEx, RelationProcessorCore, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadAffinityMask, SetThreadInformation, SetThreadPriority,
-        ThreadPowerThrottling, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
-        THREAD_PRIORITY_ABOVE_NORMAL,
+        GetCurrentThread, SetThreadAffinityMask, SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_ABOVE_NORMAL,
     };
 
     /// Queries Windows system information for all physical core relationships.
@@ -180,11 +176,7 @@ mod windows_impl {
                 if item.Relationship == RelationProcessorCore {
                     let proc = &item.Anonymous.Processor;
                     let eff = proc.EfficiencyClass;
-                    let mask = if proc.GroupCount > 0 {
-                        proc.GroupMask[0].Mask
-                    } else {
-                        0
-                    };
+                    let mask = if proc.GroupCount > 0 { proc.GroupMask[0].Mask } else { 0 };
                     cores.push((eff, mask));
                 }
                 if item.Size == 0 {
@@ -221,17 +213,18 @@ mod windows_impl {
             // 1. Thread affinity pinning (if hybrid CPU detected)
             if let Some(mask) = get_performance_core_affinity_mask() {
                 let prev_mask = SetThreadAffinityMask(thread, mask);
-                println!(
+                log::info!(
                     "[PERF] Windows P-core thread affinity applied (mask={:#x}, previous={:#x})",
-                    mask, prev_mask
+                    mask,
+                    prev_mask
                 );
             }
 
             // 2. Thread priority elevation
             if let Err(e) = SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL) {
-                eprintln!("[WARN] Failed to set thread priority ABOVE_NORMAL: {:?}", e);
+                log::warn!("[WARN] Failed to set thread priority ABOVE_NORMAL: {:?}", e);
             } else {
-                println!("[PERF] Windows thread priority set to ABOVE_NORMAL");
+                log::info!("[PERF] Windows thread priority set to ABOVE_NORMAL");
             }
 
             // 3. Disable EcoQoS power throttling
@@ -247,9 +240,9 @@ mod windows_impl {
                 std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
             );
             if let Err(e) = res {
-                eprintln!("[WARN] Failed to disable Windows thread power throttling: {:?}", e);
+                log::warn!("[WARN] Failed to disable Windows thread power throttling: {:?}", e);
             } else {
-                println!("[PERF] Windows EcoQoS power throttling disabled for worker thread");
+                log::info!("[PERF] Windows EcoQoS power throttling disabled for worker thread");
             }
         }
     }
@@ -257,8 +250,7 @@ mod windows_impl {
 
 #[cfg(target_os = "windows")]
 pub use windows_impl::{
-    apply_thread_performance_affinity, get_performance_core_affinity_mask,
-    query_logical_processor_cores,
+    apply_thread_performance_affinity, get_performance_core_affinity_mask, query_logical_processor_cores,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -417,7 +409,11 @@ mod tests {
         }
 
         let mask = compute_hybrid_p_core_mask(&cores);
-        assert_eq!(mask, Some(p_expected_mask), "Must isolate only highest EfficiencyClass (eff=2)");
+        assert_eq!(
+            mask,
+            Some(p_expected_mask),
+            "Must isolate only highest EfficiencyClass (eff=2)"
+        );
 
         let topo = compute_topology_from_cores(&cores).unwrap();
         assert!(topo.is_hybrid);

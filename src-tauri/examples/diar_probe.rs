@@ -13,13 +13,20 @@ fn main() {
     let t = std::time::Instant::now();
     let probs = m.speaker_probs(&x).unwrap();
     let run = t.elapsed().as_secs_f64();
-    eprintln!("load {load:.2}s  run {run:.2}s  ({:.0}x realtime)  frames {}", x.len() as f64 / 16_000.0 / run, probs.len());
+    eprintln!(
+        "load {load:.2}s  run {run:.2}s  ({:.0}x realtime)  frames {}",
+        x.len() as f64 / 16_000.0 / run,
+        probs.len()
+    );
     if let Some(out) = a.get(3) {
         let bytes: Vec<u8> = probs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(out, bytes).unwrap();
     }
     let turns = m.diarize(&x).unwrap();
-    let rows: Vec<_> = turns.iter().map(|t| (t.start_ms as f64 / 1e3, t.end_ms as f64 / 1e3, t.speaker)).collect();
+    let rows: Vec<_> = turns
+        .iter()
+        .map(|t| (t.start_ms as f64 / 1e3, t.end_ms as f64 / 1e3, t.speaker))
+        .collect();
     println!("{}", serde_json::to_string(&rows).unwrap());
 }
 

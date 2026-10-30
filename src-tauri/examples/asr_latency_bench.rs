@@ -14,7 +14,13 @@ fn main() {
     const STOP_SILENCE: usize = 6400; // 400 ms appended on release, as the app does
 
     let a: Vec<String> = std::env::args().collect();
-    let (engine, model_dir, libri, n, out) = (a[1].as_str(), Path::new(&a[2]), Path::new(&a[3]), a[4].parse::<usize>().unwrap(), &a[5]);
+    let (engine, model_dir, libri, n, out) = (
+        a[1].as_str(),
+        Path::new(&a[2]),
+        Path::new(&a[3]),
+        a[4].parse::<usize>().unwrap(),
+        &a[5],
+    );
     assert!(matches!(engine, "granite" | "qwen3"), "expected granite or qwen3");
 
     // Deterministic utterance pick: every k-th file of the sorted corpus.
@@ -36,7 +42,12 @@ fn main() {
     let step = (all.len() / n).max(1);
     let picks: Vec<_> = all.iter().step_by(step).take(n).cloned().collect();
 
-    let mem = || taurscribe_lib::memory::process_memory_stats().private_bytes.unwrap_or(0) as f64 / 1e6;
+    let mem = || {
+        taurscribe_lib::memory::process_memory_stats()
+            .private_bytes
+            .unwrap_or(0) as f64
+            / 1e6
+    };
     let base_mb = mem();
 
     let t = Instant::now();
@@ -73,8 +84,10 @@ fn main() {
         compute_s += total;
         worst_step = worst_step.max(step_max);
         release.push(rel);
-        rows.push(serde_json::json!({"file": path.file_name().unwrap().to_string_lossy(), "secs": secs,
-            "compute_ms": total * 1e3, "release_ms": rel * 1e3, "wer": wer, "text": text.trim(), "ref": reference}));
+        rows.push(
+            serde_json::json!({"file": path.file_name().unwrap().to_string_lossy(), "secs": secs,
+            "compute_ms": total * 1e3, "release_ms": rel * 1e3, "wer": wer, "text": text.trim(), "ref": reference}),
+        );
     }
     release.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let pct = |p: f64| release[((release.len() - 1) as f64 * p).round() as usize] * 1e3;
@@ -88,7 +101,11 @@ fn main() {
         "memory_mb_loaded": loaded_mb - base_mb, "memory_mb_peak": peak_mb - base_mb,
     });
     println!("{}", serde_json::to_string_pretty(&summary).unwrap());
-    std::fs::write(out, serde_json::to_string_pretty(&serde_json::json!({"summary": summary, "rows": rows})).unwrap()).unwrap();
+    std::fs::write(
+        out,
+        serde_json::to_string_pretty(&serde_json::json!({"summary": summary, "rows": rows})).unwrap(),
+    )
+    .unwrap();
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]

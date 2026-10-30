@@ -44,15 +44,39 @@ struct Word<'a> {
 /// English words for a whole number, so "42" aligns as "forty two".
 fn spell_number(mut n: u64) -> String {
     const ONES: [&str; 20] = [
-        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
-        "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
     ];
-    const TENS: [&str; 10] = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
+    const TENS: [&str; 10] = [
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
     if n < 20 {
         return ONES[n as usize].to_string();
     }
     let mut parts: Vec<String> = Vec::new();
-    for (unit, name) in [(1_000_000_000u64, "billion"), (1_000_000, "million"), (1_000, "thousand")] {
+    for (unit, name) in [
+        (1_000_000_000u64, "billion"),
+        (1_000_000, "million"),
+        (1_000, "thousand"),
+    ] {
         if n >= unit {
             parts.push(format!("{} {name}", spell_number(n / unit)));
             n %= unit;
@@ -64,7 +88,11 @@ fn spell_number(mut n: u64) -> String {
     }
     if n >= 20 {
         let t = TENS[(n / 10) as usize];
-        parts.push(if n % 10 > 0 { format!("{t} {}", ONES[(n % 10) as usize]) } else { t.to_string() });
+        parts.push(if !n.is_multiple_of(10) {
+            format!("{t} {}", ONES[(n % 10) as usize])
+        } else {
+            t.to_string()
+        });
     } else if n > 0 {
         parts.push(ONES[n as usize].to_string());
     }
@@ -74,7 +102,10 @@ fn spell_number(mut n: u64) -> String {
 /// The alignable letters of one transcript word.
 fn spoken_form(word: &str) -> String {
     let digits: String = word.chars().filter(|c| c.is_ascii_digit()).collect();
-    let letters: String = word.chars().filter(|c| c.is_alphabetic() || *c == '\'' || *c == '’').collect();
+    let letters: String = word
+        .chars()
+        .filter(|c| c.is_alphabetic() || *c == '\'' || *c == '’')
+        .collect();
     if letters.is_empty() && !digits.is_empty() {
         if let Ok(n) = digits.parse::<u64>() {
             return spell_number(n);
@@ -87,9 +118,33 @@ fn vocab_ids() -> std::collections::HashMap<char, usize> {
     // wav2vec2-base-960h: <pad>=0 <s>=1 </s>=2 <unk>=3 |=4, then letters by
     // frequency. Read from vocab.json when present, else the published table.
     let table: &[(char, usize)] = &[
-        ('\'', 27), ('A', 7), ('B', 24), ('C', 19), ('D', 14), ('E', 5), ('F', 20), ('G', 21), ('H', 11),
-        ('I', 10), ('J', 29), ('K', 26), ('L', 15), ('M', 17), ('N', 9), ('O', 8), ('P', 23), ('Q', 30),
-        ('R', 13), ('S', 12), ('T', 6), ('U', 16), ('V', 25), ('W', 18), ('X', 28), ('Y', 22), ('Z', 31),
+        ('\'', 27),
+        ('A', 7),
+        ('B', 24),
+        ('C', 19),
+        ('D', 14),
+        ('E', 5),
+        ('F', 20),
+        ('G', 21),
+        ('H', 11),
+        ('I', 10),
+        ('J', 29),
+        ('K', 26),
+        ('L', 15),
+        ('M', 17),
+        ('N', 9),
+        ('O', 8),
+        ('P', 23),
+        ('Q', 30),
+        ('R', 13),
+        ('S', 12),
+        ('T', 6),
+        ('U', 16),
+        ('V', 25),
+        ('W', 18),
+        ('X', 28),
+        ('Y', 22),
+        ('Z', 31),
     ];
     table.iter().copied().collect()
 }
@@ -118,7 +173,12 @@ fn tokenize<'a>(text: &'a str) -> Vec<Word<'a>> {
 
 /// CTC Viterbi forced alignment. `log_probs` is `frames x vocab`, row-major.
 /// Returns, for each label, the first and last frame it occupies.
-pub fn ctc_force_align(log_probs: &[f32], frames: usize, vocab: usize, labels: &[usize]) -> Option<Vec<(usize, usize)>> {
+pub fn ctc_force_align(
+    log_probs: &[f32],
+    frames: usize,
+    vocab: usize,
+    labels: &[usize],
+) -> Option<Vec<(usize, usize)>> {
     let l = labels.len();
     if l == 0 || frames == 0 || log_probs.len() != frames * vocab {
         return None;
@@ -129,7 +189,7 @@ pub fn ctc_force_align(log_probs: &[f32], frames: usize, vocab: usize, labels: &
     if frames < l + repeats {
         return None;
     }
-    let state_label = |i: usize| if i % 2 == 0 { BLANK } else { labels[i / 2] };
+    let state_label = |i: usize| if i.is_multiple_of(2) { BLANK } else { labels[i / 2] };
     let lp = |t: usize, i: usize| log_probs[t * vocab + state_label(i)];
     const NEG: f32 = f32::NEG_INFINITY;
     let mut dp = vec![NEG; frames * s];
@@ -159,7 +219,11 @@ pub fn ctc_force_align(log_probs: &[f32], frames: usize, vocab: usize, labels: &
         }
     }
     let last = (frames - 1) * s;
-    let mut state = if s > 1 && dp[last + s - 2] >= dp[last + s - 1] { s - 2 } else { s - 1 };
+    let mut state = if s > 1 && dp[last + s - 2] >= dp[last + s - 1] {
+        s - 2
+    } else {
+        s - 1
+    };
     if dp[last + state] == NEG {
         return None;
     }
@@ -186,7 +250,9 @@ pub fn ctc_force_align(log_probs: &[f32], frames: usize, vocab: usize, labels: &
     const CONFIDENT: f32 = -2.3; // p > 0.1
     for (k, span) in spans.iter_mut().enumerate() {
         let label = labels[k];
-        let sure: Vec<usize> = (span.0..=span.1).filter(|&t| log_probs[t * vocab + label] > CONFIDENT).collect();
+        let sure: Vec<usize> = (span.0..=span.1)
+            .filter(|&t| log_probs[t * vocab + label] > CONFIDENT)
+            .collect();
         *span = match (sure.first(), sure.last()) {
             (Some(&a), Some(&b)) => (a, b),
             _ => {
@@ -276,7 +342,11 @@ where
     }
     let times = word_times(&words, &spans, total_ms);
     // Plausibility: the speech should not be squeezed into a sliver of the clip.
-    let covered = times.last().map(|t| t.1).unwrap_or(0).saturating_sub(times.first().map(|t| t.0).unwrap_or(0));
+    let covered = times
+        .last()
+        .map(|t| t.1)
+        .unwrap_or(0)
+        .saturating_sub(times.first().map(|t| t.0).unwrap_or(0));
     if covered * 5 < total_ms.min(labels.len() as u64 * 60) {
         return None;
     }
@@ -284,7 +354,11 @@ where
         words
             .iter()
             .zip(times)
-            .map(|(w, (s, e))| TimedText { start_ms: s, end_ms: e.min(total_ms.max(s + FRAME_MS)), text: w.original.to_string() })
+            .map(|(w, (s, e))| TimedText {
+                start_ms: s,
+                end_ms: e.min(total_ms.max(s + FRAME_MS)),
+                text: w.original.to_string(),
+            })
             .collect(),
     )
 }
@@ -366,7 +440,10 @@ mod tests {
     #[test]
     fn words_keep_their_original_text_and_drop_punctuation_only_tokens() {
         let w = tokenize("Hello, world — it's 3 PM.");
-        assert_eq!(w.iter().map(|x| x.original).collect::<Vec<_>>(), ["Hello,", "world", "—", "it's", "3", "PM."]);
+        assert_eq!(
+            w.iter().map(|x| x.original).collect::<Vec<_>>(),
+            ["Hello,", "world", "—", "it's", "3", "PM."]
+        );
         assert!(w[2].tokens.is_empty());
         assert_eq!(w[0].tokens.len(), 5);
         assert_eq!(w[3].tokens.len(), 4); // I T ' S
@@ -377,9 +454,9 @@ mod tests {
     fn synthetic(labels: &[usize], frames_per: usize, gap: usize, vocab: usize) -> (Vec<f32>, usize) {
         let mut rows: Vec<usize> = Vec::new();
         for (i, &l) in labels.iter().enumerate() {
-            rows.extend(std::iter::repeat(l).take(frames_per));
+            rows.extend(std::iter::repeat_n(l, frames_per));
             if i + 1 < labels.len() {
-                rows.extend(std::iter::repeat(BLANK).take(gap));
+                rows.extend(std::iter::repeat_n(BLANK, gap));
             }
         }
         let mut lp = vec![-8.0f32; rows.len() * vocab];
@@ -416,7 +493,10 @@ mod tests {
         let (lp, frames) = synthetic(&labels, 4, 1, 32);
         let pcm = vec![0.1f32; frames * 320];
         let out = align_words_with(&pcm, "ab — cd", |_| Some((lp.clone(), frames, 32))).unwrap();
-        assert_eq!(out.iter().map(|u| u.text.as_str()).collect::<Vec<_>>(), ["ab", "—", "cd"]);
+        assert_eq!(
+            out.iter().map(|u| u.text.as_str()).collect::<Vec<_>>(),
+            ["ab", "—", "cd"]
+        );
         for w in out.windows(2) {
             assert!(w[0].end_ms <= w[1].start_ms, "{out:?}");
         }

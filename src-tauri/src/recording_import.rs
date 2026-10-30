@@ -11,7 +11,9 @@ use symphonia::core::{
     probe::Hint,
 };
 
-pub const EXTENSIONS: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "mp4", "mov", "mkv", "webm"];
+pub const EXTENSIONS: &[&str] = &[
+    "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "mp4", "mov", "mkv", "webm",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordingSource {
@@ -39,10 +41,7 @@ fn parse_date(value: &str) -> Option<DateTime<Utc>> {
     // A year or a date without a time is not precise enough to order recordings.
     for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
         if let Ok(date) = NaiveDateTime::parse_from_str(value, format) {
-            return Local
-                .from_local_datetime(&date)
-                .single()
-                .map(|d| d.with_timezone(&Utc));
+            return Local.from_local_datetime(&date).single().map(|d| d.with_timezone(&Utc));
         }
     }
     None
@@ -67,6 +66,26 @@ fn tag_date(tags: &[Tag]) -> Option<DateTime<Utc>> {
 /// Only reads bounded headers, seeking over media payloads (never loading a video).
 /// BWF dates describe capture; MP4 creation dates describe the container and
 /// are explicitly labelled as such in the import UI.
+/// A start time written into the file name, as phone and NAS recorders do:
+/// "70-2026-09-14-11-02-30.mp3", "Recording 2026-09-14 11.02.30.m4a",
+/// "20260914_110230.wav". Read as local time; used only when the file has no
+/// embedded date.
+pub(crate) fn filename_date(path: &Path) -> Option<(DateTime<Utc>, String)> {
+    let name = path.file_stem()?.to_string_lossy();
+    let pattern = regex::Regex::new(
+        r"(?:^|\D)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])[-_ T.]?([01]\d|2[0-3])[-_.:h]?([0-5]\d)[-_.:m]?([0-5]\d)(?:\D|$)",
+    )
+    .ok()?;
+    let c = pattern.captures(&name)?;
+    let text = format!("{}-{}-{} {}:{}:{}", &c[1], &c[2], &c[3], &c[4], &c[5], &c[6]);
+    let naive = NaiveDateTime::parse_from_str(&text, "%Y-%m-%d %H:%M:%S").ok()?;
+    let local = Local.from_local_datetime(&naive).earliest()?;
+    Some((
+        local.with_timezone(&Utc),
+        "Date and time in the file name (local time)".into(),
+    ))
+}
+
 fn container_date(path: &Path) -> Option<(DateTime<Utc>, String)> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -134,9 +153,7 @@ fn container_date(path: &Path) -> Option<(DateTime<Utc>, String)> {
                 if seconds == 0 {
                     return None;
                 }
-                let date = Utc
-                    .timestamp_opt(seconds.checked_sub(2_082_844_800)?, 0)
-                    .single()?;
+                let date = Utc.timestamp_opt(seconds.checked_sub(2_082_844_800)?, 0).single()?;
                 if date.timestamp() > 0 && date <= Utc::now() + chrono::Duration::days(1) {
                     return Some(date);
                 }
@@ -145,12 +162,7 @@ fn container_date(path: &Path) -> Option<(DateTime<Utc>, String)> {
         }
         None
     }
-    atoms(&mut file, 0, len, 0).map(|d| {
-        (
-            d,
-            "MP4/MOV container creation time (may be export time)".into(),
-        )
-    })
+    atoms(&mut file, 0, len, 0).map(|d| (d, "MP4/MOV container creation time (may be export time)".into()))
 }
 
 pub fn inspect(path: &Path) -> Result<RecordingSource, String> {
@@ -199,13 +211,7 @@ pub fn inspect(path: &Path) -> Result<RecordingSource, String> {
         .metadata
         .get()
         .and_then(|m| m.current().and_then(|r| tag_date(r.tags())))
-        .or_else(|| {
-            probe
-                .format
-                .metadata()
-                .current()
-                .and_then(|r| tag_date(r.tags()))
-        });
+        .or_else(|| probe.format.metadata().current().and_then(|r| tag_date(r.tags())));
     let start = tag_start
         .map(|d| {
             (
@@ -213,13 +219,13 @@ pub fn inspect(path: &Path) -> Result<RecordingSource, String> {
                 "Embedded recording/date tag (timezone-less dates use local timezone)".into(),
             )
         })
-        .or_else(|| container_date(path));
+        .or_else(|| container_date(path))
+        .or_else(|| filename_date(path));
     // Some formats have no duration header. Decode in bounded packets to count it.
     let duration_ms = if let Some(ms) = duration {
         ms
     } else {
-        let (frames, rate) =
-            crate::audio_decode::decode_audio_mono_stream_strict(path, |_, _, _, _| Ok(()))?;
+        let (frames, rate) = crate::audio_decode::decode_audio_mono_stream_strict(path, |_, _, _, _| Ok(()))?;
         frames * 1000 / rate.max(1) as u64
     };
     if duration_ms == 0 {
@@ -227,19 +233,11 @@ pub fn inspect(path: &Path) -> Result<RecordingSource, String> {
     }
     let recorded_end = start
         .as_ref()
-        .and_then(|(date, _)| {
-            date.checked_add_signed(chrono::Duration::milliseconds(
-                i64::try_from(duration_ms).ok()?,
-            ))
-        })
+        .and_then(|(date, _)| date.checked_add_signed(chrono::Duration::milliseconds(i64::try_from(duration_ms).ok()?)))
         .map(|d| d.to_rfc3339());
     Ok(RecordingSource {
         path: path.to_string_lossy().into_owned(),
-        name: path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
+        name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         duration_ms,
         recorded_start: start.as_ref().map(|(d, _)| d.to_rfc3339()),
         recorded_end,
@@ -256,7 +254,11 @@ pub fn join(paths: &[String], dest: &Path) -> Result<Vec<RecordingSource>, Strin
     join_cancellable(paths, dest, || Ok(()))
 }
 
-pub fn join_cancellable(paths: &[String], dest: &Path, check: impl Fn() -> Result<(),String>) -> Result<Vec<RecordingSource>,String> {
+pub fn join_cancellable(
+    paths: &[String],
+    dest: &Path,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<Vec<RecordingSource>, String> {
     check()?;
     if paths.is_empty() {
         return Err("Choose at least one recording".into());
@@ -291,17 +293,14 @@ pub fn join_cancellable(paths: &[String], dest: &Path, check: impl Fn() -> Resul
                 total_frames += samples.len() as u64;
                 Ok(())
             };
-            crate::audio_decode::decode_audio_mono_stream_strict(
-                Path::new(&source.path),
-                |samples, rate, _, _| {
-                    if resampler.is_none() {
-                        resampler = Some(crate::audio_preprocess::StreamingResampler::with_target(
-                            rate, 48_000, 10_240,
-                        )?);
-                    }
-                    write(&resampler.as_mut().unwrap().push(samples)?)
-                },
-            )
+            crate::audio_decode::decode_audio_mono_stream_strict(Path::new(&source.path), |samples, rate, _, _| {
+                if resampler.is_none() {
+                    resampler = Some(crate::audio_preprocess::StreamingResampler::with_target(
+                        rate, 48_000, 10_240,
+                    )?);
+                }
+                write(&resampler.as_mut().unwrap().push(samples)?)
+            })
             .map_err(|e| format!("{}: {e}", source.name))?;
             if let Some(mut resampler) = resampler {
                 write(&resampler.finish()?)?;
@@ -339,14 +338,35 @@ mod tests {
     use super::*;
     #[test]
     fn stopped_join_removes_partial_output_and_preserves_original() {
-        let dir=std::env::temp_dir().join(format!("ts-import-stop-{:016x}",rand::random::<u64>()));
-        std::fs::create_dir_all(&dir).unwrap();let input=dir.join("original.wav");let dest=dir.join("partial.wav");
-        let spec=hound::WavSpec{channels:1,sample_rate:48000,bits_per_sample:16,sample_format:hound::SampleFormat::Int};
-        let mut writer=hound::WavWriter::create(&input,spec).unwrap();
-        for _ in 0..48000 {writer.write_sample(1000i16).unwrap();}writer.finalize().unwrap();
-        let before=std::fs::read(&input).unwrap();let checks=std::cell::Cell::new(0);
-        let result=join_cancellable(&[input.to_string_lossy().into_owned()],&dest,||{let n=checks.get()+1;checks.set(n);if n>=3{Err(crate::meeting_job::STOPPED.into())}else{Ok(())}});
-        assert!(result.unwrap_err().contains(crate::meeting_job::STOPPED));assert!(!dest.exists());assert_eq!(std::fs::read(&input).unwrap(),before);
+        let dir = std::env::temp_dir().join(format!("ts-import-stop-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("original.wav");
+        let dest = dir.join("partial.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&input, spec).unwrap();
+        for _ in 0..48000 {
+            writer.write_sample(1000i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let before = std::fs::read(&input).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let result = join_cancellable(&[input.to_string_lossy().into_owned()], &dest, || {
+            let n = checks.get() + 1;
+            checks.set(n);
+            if n >= 3 {
+                Err(crate::meeting_job::STOPPED.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.unwrap_err().contains(crate::meeting_job::STOPPED));
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read(&input).unwrap(), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -355,9 +375,7 @@ mod tests {
         assert!(parse_date("2026").is_none());
         assert!(parse_date("2026-10-09").is_none());
         assert_eq!(
-            parse_date("2026-10-09T12:30:00-04:00")
-                .unwrap()
-                .to_rfc3339(),
+            parse_date("2026-10-09T12:30:00-04:00").unwrap().to_rfc3339(),
             "2026-10-09T16:30:00+00:00"
         );
     }
@@ -366,9 +384,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ts-import-large-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.wav");
-        let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
         let mut writer = hound::WavWriter::create(&input, spec).unwrap();
-        for _ in 0..480 { writer.write_sample(1000i16).unwrap(); }
+        for _ in 0..480 {
+            writer.write_sample(1000i16).unwrap();
+        }
         writer.finalize().unwrap();
         let paths = vec![input.to_string_lossy().to_string(); 151];
         let dest = dir.join("joined.wav");
@@ -420,8 +445,7 @@ mod tests {
     }
     #[test]
     fn invalid_later_source_does_not_leave_partial_join() {
-        let dir =
-            std::env::temp_dir().join(format!("ts-import-bad-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("ts-import-bad-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         let bad = dir.join("bad.wav");
         std::fs::write(&bad, b"broken").unwrap();
@@ -433,8 +457,7 @@ mod tests {
     }
     #[test]
     fn broadcast_wav_capture_dates_are_read_without_using_filesystem_dates() {
-        let dir =
-            std::env::temp_dir().join(format!("ts-import-bwf-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("ts-import-bwf-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dated.wav");
         let spec = hound::WavSpec {
@@ -475,8 +498,7 @@ mod tests {
     }
     #[test]
     fn mp4_creation_time_and_malformed_atom_bounds() {
-        let dir =
-            std::env::temp_dir().join(format!("ts-import-mp4-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("ts-import-mp4-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("dated.m4a");
         let date = parse_date("2026-10-08T12:00:00Z").unwrap();
@@ -498,8 +520,7 @@ mod tests {
     }
     #[test]
     fn truncated_wav_is_not_imported_as_a_complete_recording() {
-        let dir =
-            std::env::temp_dir().join(format!("ts-import-short-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("ts-import-short-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("short.wav");
         let spec = hound::WavSpec {
@@ -529,30 +550,75 @@ mod offered_format_tests {
     use super::*;
     #[test]
     fn every_new_picker_format_can_be_inspected_and_imported_without_changing_originals() {
-        let fixtures=Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let root=std::env::temp_dir().join(format!("taurscribe-formats-{:016x}",rand::random::<u64>()));std::fs::create_dir_all(&root).unwrap();
-        for (source,extension) in [("opus-1ch.ogg","opus"),("audit-opus.webm","webm"),("audit-opus.webm","mkv")] {
-            let input=root.join(format!("original.{extension}"));std::fs::copy(fixtures.join(source),&input).unwrap();
-            let before=std::fs::read(&input).unwrap();
-            assert!(inspect(&input).unwrap().duration_ms>0);
-            let output=root.join(format!("joined-{extension}.wav"));
-            let result=join_cancellable(&[input.to_string_lossy().into_owned()],&output,||Ok(())).unwrap();
-            assert_eq!(result.len(),1);assert!(result[0].duration_ms>0);
-            assert!(hound::WavReader::open(output).unwrap().duration()>0);
-            assert_eq!(std::fs::read(&input).unwrap(),before);
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let root = std::env::temp_dir().join(format!("taurscribe-formats-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        for (source, extension) in [
+            ("opus-1ch.ogg", "opus"),
+            ("audit-opus.webm", "webm"),
+            ("audit-opus.webm", "mkv"),
+        ] {
+            let input = root.join(format!("original.{extension}"));
+            std::fs::copy(fixtures.join(source), &input).unwrap();
+            let before = std::fs::read(&input).unwrap();
+            assert!(inspect(&input).unwrap().duration_ms > 0);
+            let output = root.join(format!("joined-{extension}.wav"));
+            let result = join_cancellable(&[input.to_string_lossy().into_owned()], &output, || Ok(())).unwrap();
+            assert_eq!(result.len(), 1);
+            assert!(result[0].duration_ms > 0);
+            assert!(hound::WavReader::open(output).unwrap().duration() > 0);
+            assert_eq!(std::fs::read(&input).unwrap(), before);
         }
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    #[ignore = "requires tests/fixtures/audit-full.mp3, which is kept out of the repo"]
     fn corrupt_mp3_import_removes_partial_join_and_keeps_the_original() {
-        let source=Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit-full.mp3");
-        let root=std::env::temp_dir().join(format!("taurscribe-corrupt-import-{:016x}",rand::random::<u64>()));std::fs::create_dir_all(&root).unwrap();
-        let bytes=std::fs::read(source).unwrap();let truncated=&bytes[..bytes.len()/2];
-        let input=root.join("broken.mp3");std::fs::write(&input,truncated).unwrap();
-        let output=root.join("joined.wav");
-        assert!(join_cancellable(&[input.to_string_lossy().into_owned()],&output,||Ok(())).unwrap_err().contains("MP3 ended early"));
-        assert!(!output.exists());assert_eq!(std::fs::read(&input).unwrap(),truncated);
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit-full.mp3");
+        let root = std::env::temp_dir().join(format!("taurscribe-corrupt-import-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let bytes = std::fs::read(source).unwrap();
+        let truncated = &bytes[..bytes.len() / 2];
+        let input = root.join("broken.mp3");
+        std::fs::write(&input, truncated).unwrap();
+        let output = root.join("joined.wav");
+        assert!(
+            join_cancellable(&[input.to_string_lossy().into_owned()], &output, || Ok(()))
+                .unwrap_err()
+                .contains("MP3 ended early")
+        );
+        assert!(!output.exists());
+        assert_eq!(std::fs::read(&input).unwrap(), truncated);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_names_with_a_timestamp_give_the_recording_date() {
+        let local = |text: &str| {
+            Local
+                .from_local_datetime(&NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap())
+                .earliest()
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        for (name, expected) in [
+            ("70-2026-09-14-11-02-30.mp3", "2026-09-14 11:02:30"),
+            ("Recording 2026-09-14 11.02.30.m4a", "2026-09-14 11:02:30"),
+            ("20260914_110230.wav", "2026-09-14 11:02:30"),
+            ("call_2025-01-31T23-59-59.opus", "2025-01-31 23:59:59"),
+        ] {
+            assert_eq!(
+                filename_date(Path::new(name)).map(|(d, _)| d),
+                Some(local(expected)),
+                "{name}"
+            );
+        }
+        for name in [
+            "meeting.mp3",
+            "2026-09-14.mp3",
+            "track 12345678901234.wav",
+            "2026-13-40-25-61-61.mp3",
+        ] {
+            assert!(filename_date(Path::new(name)).is_none(), "{name}");
+        }
     }
 }

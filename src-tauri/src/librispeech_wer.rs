@@ -9,20 +9,12 @@ pub fn librispeech_flac_relative_path(utt_id: &str) -> Option<PathBuf> {
     if parts.len() != 3 {
         return None;
     }
-    Some(
-        PathBuf::from(parts[0])
-            .join(parts[1])
-            .join(format!("{utt_id}.flac")),
-    )
+    Some(PathBuf::from(parts[0]).join(parts[1]).join(format!("{utt_id}.flac")))
 }
 
 /// Prefer the manifest `flac_path` when it still exists; otherwise look under `audio_root`
 /// using the standard LibriSpeech directory layout (portable across machines).
-pub fn resolve_librispeech_flac(
-    flac_path: &str,
-    utt_id: &str,
-    audio_root: Option<&Path>,
-) -> PathBuf {
+pub fn resolve_librispeech_flac(flac_path: &str, utt_id: &str, audio_root: Option<&Path>) -> PathBuf {
     let p = Path::new(flac_path);
     if p.is_file() {
         return p.to_path_buf();
@@ -43,13 +35,7 @@ pub fn normalize_for_wer(text: &str) -> Vec<String> {
     let lower = text.to_lowercase();
     let cleaned: String = lower
         .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '\'' {
-                c
-            } else {
-                ' '
-            }
-        })
+        .map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' })
         .collect();
     cleaned
         .split_whitespace()

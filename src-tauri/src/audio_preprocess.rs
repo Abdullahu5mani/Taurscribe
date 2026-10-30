@@ -7,9 +7,7 @@
 //! when the noise heuristic fires.
 
 use crate::denoise::Denoiser;
-use rubato::{
-    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
-};
+use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
 use std::borrow::Cow;
 
 // ── Policy thresholds (tunable) ─────────────────────────────────────────────
@@ -73,14 +71,8 @@ impl StreamingResampler {
             None
         } else {
             Some(
-                SincFixedIn::<f32>::new(
-                    to_rate as f64 / from_rate as f64,
-                    2.0,
-                    SINC_PARAMS,
-                    chunk,
-                    1,
-                )
-                .map_err(|e| format!("Resampler init failed: {e:?}"))?,
+                SincFixedIn::<f32>::new(to_rate as f64 / from_rate as f64, 2.0, SINC_PARAMS, chunk, 1)
+                    .map_err(|e| format!("Resampler init failed: {e:?}"))?,
             )
         };
         Ok(Self {
@@ -129,7 +121,7 @@ impl StreamingResampler {
             return Ok(Vec::new());
         }
         self.input[0].clear();
-        self.input[0].extend(self.pending.drain(..));
+        self.input[0].append(&mut self.pending);
         self.input[0].resize(self.chunk, 0.0);
         let block = self
             .resampler
@@ -155,15 +147,36 @@ pub(crate) fn resample_mono_ratio(samples: &[f32], from_rate: u32, to_rate: u32)
         return Ok(Vec::new());
     }
 
-    let mut resampler = SincFixedIn::<f32>::new(
-        to_rate as f64 / from_rate as f64,
-        2.0,
-        SINC_PARAMS,
-        RESAMPLE_CHUNK,
-        1,
-    )
-    .map_err(|e| format!("Resampler init failed: {:?}", e))?;
+    // Building a sinc resampler computes its filter table; live dictation
+    // resamples every chunk, so each thread keeps one per rate pair and resets it.
+    RESAMPLERS.with(|cell| {
+        let mut resamplers = cell.borrow_mut();
+        let resampler = match resamplers.entry((from_rate, to_rate)) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let resampler = entry.into_mut();
+                resampler.reset();
+                resampler
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                SincFixedIn::<f32>::new(to_rate as f64 / from_rate as f64, 2.0, SINC_PARAMS, RESAMPLE_CHUNK, 1)
+                    .map_err(|e| format!("Resampler init failed: {:?}", e))?,
+            ),
+        };
+        resample_with(resampler, samples, from_rate, to_rate)
+    })
+}
 
+thread_local! {
+    static RESAMPLERS: std::cell::RefCell<std::collections::HashMap<(u32, u32), SincFixedIn<f32>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn resample_with(
+    resampler: &mut SincFixedIn<f32>,
+    samples: &[f32],
+    from_rate: u32,
+    to_rate: u32,
+) -> Result<Vec<f32>, String> {
     // The last chunk is zero-padded to a full chunk, which used to leave up to
     // ~0.2 s of silence after every resampled buffer (every live chunk and every
     // file). Keep exactly len * ratio samples; feed silence if the resampler has
@@ -191,6 +204,16 @@ pub(crate) fn resample_mono_ratio(samples: &[f32], from_rate: u32, to_rate: u32)
 /// Resample mono f32 PCM to 16 kHz (shared with file import).
 pub fn resample_mono_to_16k(samples: &[f32], from_rate: u32) -> Result<Vec<f32>, String> {
     resample_mono_ratio(samples, from_rate, 16000)
+}
+
+/// Audio at 16 kHz, borrowed when it already is: a whole meeting is read at
+/// 16 kHz, and copying it was 1.4 GB per copy for a six-hour recording.
+pub fn mono_16k(samples: &[f32], from_rate: u32) -> Result<std::borrow::Cow<'_, [f32]>, String> {
+    if from_rate == 16000 {
+        Ok(std::borrow::Cow::Borrowed(samples))
+    } else {
+        resample_mono_to_16k(samples, from_rate).map(std::borrow::Cow::Owned)
+    }
 }
 
 /// Downmix interleaved multi-channel audio to mono f32 by averaging across channels.
@@ -304,10 +327,10 @@ fn highpass_80hz_16k(samples: &mut [f32]) {
     let alpha = rc / (rc + dt);
     let mut y_prev = 0.0_f32;
     let mut x_prev = samples[0];
-    for i in 0..samples.len() {
-        let x = samples[i];
+    for sample in samples.iter_mut() {
+        let x = *sample;
         let y = alpha * (y_prev + x - x_prev);
-        samples[i] = y;
+        *sample = y;
         y_prev = y;
         x_prev = x;
     }
@@ -315,7 +338,7 @@ fn highpass_80hz_16k(samples: &mut [f32]) {
 
 fn apply_level_assist(samples: &mut [f32]) {
     let rms = global_rms(samples);
-    if rms < 1e-6 || rms >= QUIET_RMS_THRESHOLD {
+    if !(1e-6..QUIET_RMS_THRESHOLD).contains(&rms) {
         return;
     }
     let gain = (LEVEL_TARGET_RMS / rms).min(MAX_GAIN_LINEAR);
@@ -443,21 +466,21 @@ pub fn preprocess_live_transcribe_chunk(
         return Vec::new();
     }
 
-    let working: Cow<[f32]> =
-        if user_wants_denoise && sample_rate == 48000 && should_apply_denoise(chunk, sample_rate) {
-            if let Some(d) = denoiser {
-                Cow::Owned(d.process(chunk))
-            } else {
-                Cow::Borrowed(chunk)
-            }
+    let working: Cow<[f32]> = if user_wants_denoise && sample_rate == 48000 && should_apply_denoise(chunk, sample_rate)
+    {
+        if let Some(d) = denoiser {
+            Cow::Owned(d.process(chunk))
         } else {
             Cow::Borrowed(chunk)
-        };
+        }
+    } else {
+        Cow::Borrowed(chunk)
+    };
 
     let mut pcm16 = match resample_mono_to_16k(&working, sample_rate) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("[AUDIO_PRE] Live chunk resample failed: {}", e);
+            log::warn!("[AUDIO_PRE] Live chunk resample failed: {}", e);
             if sample_rate == 16000 {
                 working.into_owned()
             } else {
@@ -525,7 +548,11 @@ mod tests {
         // Loud speech is never turned down, and peaks never clip.
         let loud = tone(0.5);
         assert_eq!(balance_turn_level(&loud), loud);
-        let spiky: Vec<f32> = tone(0.01).into_iter().enumerate().map(|(i, s)| if i == 100 { 0.6 } else { s }).collect();
+        let spiky: Vec<f32> = tone(0.01)
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| if i == 100 { 0.6 } else { s })
+            .collect();
         assert!(balance_turn_level(&spiky).iter().all(|s| s.abs() <= 0.951));
     }
     use super::*;
@@ -543,16 +570,32 @@ mod tests {
             .collect();
         remove_dc(&mut samples);
         let mean = samples.iter().map(|&s| s as f64).sum::<f64>() / samples.len() as f64;
-        assert!(
-            mean.abs() < 0.000001,
-            "residual bias distorts quiet speech: {mean}"
-        );
+        assert!(mean.abs() < 0.000001, "residual bias distorts quiet speech: {mean}");
         assert!(samples[0] > 0.00099 && samples[1] < -0.00099);
     }
 
     #[test]
+    fn audio_already_at_16k_is_borrowed_not_copied() {
+        let pcm = vec![0.25f32; 16_000 * 3];
+        let same = mono_16k(&pcm, 16_000).unwrap();
+        assert!(matches!(same, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(same.as_ptr(), pcm.as_ptr());
+        let at_48k = vec![0.25f32; 48_000];
+        let resampled = mono_16k(&at_48k, 48_000).unwrap();
+        assert!(matches!(resampled, std::borrow::Cow::Owned(_)));
+        assert_eq!(resampled.len(), 16_000);
+    }
+
+    #[test]
     fn resampled_length_matches_the_duration() {
-        for (rate, len) in [(48_000u32, 48_000usize), (48_000, 288_000), (44_100, 44_100), (44_100, 12_345), (8_000, 8_000), (22_050, 1)] {
+        for (rate, len) in [
+            (48_000u32, 48_000usize),
+            (48_000, 288_000),
+            (44_100, 44_100),
+            (44_100, 12_345),
+            (8_000, 8_000),
+            (22_050, 1),
+        ] {
             let input = vec![0.1f32; len];
             let out = resample_mono_to_16k(&input, rate).unwrap();
             let expected = (len as f64 * 16_000.0 / rate as f64).round() as usize;
@@ -621,7 +664,11 @@ mod tests {
         padded.extend(&speech);
         padded.extend(silence(1000));
         let trimmed = trim_file_edges_16k(&padded);
-        assert!(trimmed.len() >= speech.len() && trimmed.len() < speech.len() + 16 * 60, "{}", trimmed.len());
+        assert!(
+            trimmed.len() >= speech.len() && trimmed.len() < speech.len() + 16 * 60,
+            "{}",
+            trimmed.len()
+        );
 
         let mut short = silence(200);
         short.extend(&speech);
@@ -674,18 +721,14 @@ mod tests {
             .collect();
         preprocess_assembled_speech_16k(&mut v);
         assert_eq!(v.len(), 16000);
-        assert!(v
-            .iter()
-            .all(|&x| x.is_finite() && (-1.0..=1.0).contains(&x)));
+        assert!(v.iter().all(|&x| x.is_finite() && (-1.0..=1.0).contains(&x)));
     }
 
     #[test]
     fn streaming_resampler_keeps_filter_state_across_irregular_packets() {
         for source_rate in [44_100, 48_000] {
             let source: Vec<f32> = (0..source_rate * 5 + 12_345)
-                .map(|i| {
-                    (2.0 * std::f32::consts::PI * 440.0 * i as f32 / source_rate as f32).sin() * 0.2
-                })
+                .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / source_rate as f32).sin() * 0.2)
                 .collect();
             let mut stream = StreamingResampler::new(source_rate).unwrap();
             let mut output = Vec::new();
@@ -693,11 +736,43 @@ mod tests {
                 output.extend(stream.push(packet).unwrap());
             }
             output.extend(stream.finish().unwrap());
-            let expected_len = ((source.len() as u128 * 16_000 + source_rate as u128 / 2)
-                / source_rate as u128) as usize;
+            let expected_len =
+                ((source.len() as u128 * 16_000 + source_rate as u128 / 2) / source_rate as u128) as usize;
             assert_eq!(output.len(), expected_len);
             let whole = resample_mono_to_16k(&source, source_rate).unwrap();
             assert_eq!(output, whole[..expected_len]);
         }
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::{estimate_noise_floor_rms, preprocess_assembled_speech_16k};
+
+    #[test]
+    fn preprocessing_keeps_out_of_range_audio_finite_and_within_unit_range() {
+        let mut audio = vec![1.5f32, -2.0, 0.5, 10.0, -15.0, 50.0, -100.0];
+        preprocess_assembled_speech_16k(&mut audio);
+        assert!(!audio.is_empty());
+        assert!(
+            audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "{audio:?}"
+        );
+    }
+
+    #[test]
+    fn a_reused_resampler_gives_the_same_output_as_a_fresh_one() {
+        let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        let first = super::resample_mono_to_16k(&tone, 48_000).unwrap();
+        // Something else in between, then the same input again.
+        let _ = super::resample_mono_to_16k(&tone[..7_000], 48_000).unwrap();
+        let again = super::resample_mono_to_16k(&tone, 48_000).unwrap();
+        assert_eq!(first.len(), 16_000);
+        assert_eq!(first, again);
+    }
+
+    #[test]
+    fn an_empty_slice_has_no_noise_floor() {
+        assert_eq!(estimate_noise_floor_rms(&[], 16_000), 0.0);
     }
 }

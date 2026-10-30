@@ -1,3 +1,4 @@
+use crate::lock::RecoverRw as _;
 use crate::types::{HotkeyBinding, RecordingMode};
 use rdev::{listen, Event, EventType, Key};
 use std::sync::{
@@ -16,6 +17,36 @@ enum HotkeyAction {
 }
 
 /// Which combo keys are down, and what the combo already did.
+#[derive(Default)]
+struct BookmarkCombo {
+    keys: std::collections::HashSet<Key>,
+    fired: bool,
+}
+impl BookmarkCombo {
+    fn on_event(&mut self, event: &EventType, suppressed: bool) -> bool {
+        match event {
+            EventType::KeyPress(key) if !suppressed => {
+                self.keys.insert(*key);
+            }
+            EventType::KeyRelease(key) => {
+                self.keys.remove(key);
+            }
+            _ => {}
+        }
+        if suppressed {
+            self.keys.clear();
+            self.fired = false;
+            return false;
+        }
+        let down = self.keys.contains(&Key::KeyB)
+            && (self.keys.contains(&Key::ControlLeft) || self.keys.contains(&Key::ControlRight))
+            && (self.keys.contains(&Key::ShiftLeft) || self.keys.contains(&Key::ShiftRight));
+        let fire = down && !self.fired;
+        self.fired = down;
+        fire
+    }
+}
+
 struct ComboState {
     held: Vec<&'static str>,
     /// Prevents keyboard auto-repeat from firing the action multiple times per physical press.
@@ -107,7 +138,6 @@ fn key_physically_down(code: &str) -> Option<bool> {
 fn key_physically_down(_code: &str) -> Option<bool> {
     None
 }
-
 
 impl ComboState {
     fn on_event(&mut self, event: &EventType, config: &HotkeyBinding, suppressed: bool) -> Option<HotkeyAction> {
@@ -220,47 +250,52 @@ pub fn start_hotkey_listener(
         let accessibility_trusted = macos_accessibility_trusted(false);
         let input_monitoring_trusted = macos_input_monitoring_trusted();
         if !accessibility_trusted || !input_monitoring_trusted {
-            eprintln!(
+            log::warn!(
                 "[WARN] Hotkey permissions missing — accessibility: {}, input monitoring: {}",
-                accessibility_trusted, input_monitoring_trusted
+                accessibility_trusted,
+                input_monitoring_trusted
             );
-            eprintln!(
+            log::warn!(
                 "[WARN] Grant Taurscribe access in System Settings → Privacy & Security → Accessibility and Input Monitoring."
             );
-            let _ = app_handle.emit("accessibility-missing", ());
+            let _ = app_handle.emit(crate::events::ACCESSIBILITY_MISSING, ());
         } else {
-            println!("[INFO] Hotkey permissions granted");
+            log::info!("[INFO] Hotkey permissions granted");
         }
     }
 
     let mut combo = ComboState::default();
+    let mut bookmark = BookmarkCombo::default();
     let app_c = app_handle.clone();
     let config_c = hotkey_config.clone();
     let suppressed_c = hotkey_suppressed.clone();
 
     let callback = move |event: Event| {
+        if bookmark.on_event(&event.event_type, suppressed_c.load(Ordering::SeqCst)) {
+            let _ = app_c.emit(crate::events::HOTKEY_BOOKMARK, ());
+        }
         let action = {
-            let config = config_c.read().unwrap();
+            let config = config_c.read_or_recover();
             combo.on_event(&event.event_type, &config, suppressed_c.load(Ordering::SeqCst))
         };
         match action {
             Some(HotkeyAction::Start) => {
-                println!("[HOTKEY] Hold — starting recording");
-                let _ = app_c.emit("hotkey-start-recording", ());
+                log::info!("[HOTKEY] Hold — starting recording");
+                let _ = app_c.emit(crate::events::HOTKEY_START_RECORDING, ());
             }
             Some(HotkeyAction::Stop) => {
-                println!("[HOTKEY] Hold — stopping recording");
-                let _ = app_c.emit("hotkey-stop-recording", ());
+                log::info!("[HOTKEY] Hold — stopping recording");
+                let _ = app_c.emit(crate::events::HOTKEY_STOP_RECORDING, ());
             }
             Some(HotkeyAction::Toggle) => {
-                let _ = app_c.emit("hotkey-toggle-recording", ());
+                let _ = app_c.emit(crate::events::HOTKEY_TOGGLE_RECORDING, ());
             }
             None => {}
         }
     };
 
     if let Err(e) = listen(callback) {
-        eprintln!("[ERROR] Hotkey listener error: {:?}", e);
+        log::error!("[ERROR] Hotkey listener error: {:?}", e);
     }
 }
 
@@ -305,7 +340,10 @@ mod tests {
     use super::*;
 
     fn binding(mode: RecordingMode) -> HotkeyBinding {
-        HotkeyBinding { keys: vec!["ControlLeft".into(), "AltLeft".into()], mode }
+        HotkeyBinding {
+            keys: vec!["ControlLeft".into(), "AltLeft".into()],
+            mode,
+        }
     }
     fn press(s: &mut ComboState, c: &HotkeyBinding, key: Key, suppressed: bool) -> Option<HotkeyAction> {
         s.on_event(&EventType::KeyPress(key), c, suppressed)
@@ -333,7 +371,10 @@ mod tests {
     fn a_key_whose_release_was_missed_does_not_complete_the_combo() {
         let c = binding(RecordingMode::Toggle);
         // The OS says Control is up: its release was never delivered.
-        let mut s = ComboState { is_down: |code| Some(code != "ControlLeft"), ..ComboState::default() };
+        let mut s = ComboState {
+            is_down: |code| Some(code != "ControlLeft"),
+            ..ComboState::default()
+        };
         press(&mut s, &c, Key::ControlLeft, false);
         // Screen locked; Control came up without an event. Option alone now:
         assert_eq!(press(&mut s, &c, Key::Alt, false), None);
@@ -361,7 +402,27 @@ mod tests {
                 release(&mut s, &c, Key::ControlLeft, false);
             }
             press(&mut s, &c, Key::ControlLeft, false);
-            assert!(press(&mut s, &c, Key::Alt, false).is_some(), "{mode:?}: the combo still works");
+            assert!(
+                press(&mut s, &c, Key::Alt, false).is_some(),
+                "{mode:?}: the combo still works"
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod bookmark_tests {
+    use super::*;
+    #[test]
+    fn bookmark_shortcut_fires_once_per_press_and_respects_suppression() {
+        let mut c = BookmarkCombo::default();
+        assert!(!c.on_event(&EventType::KeyPress(Key::ControlLeft), false));
+        assert!(!c.on_event(&EventType::KeyPress(Key::ShiftRight), false));
+        assert!(c.on_event(&EventType::KeyPress(Key::KeyB), false));
+        assert!(!c.on_event(&EventType::KeyPress(Key::KeyB), false));
+        c.on_event(&EventType::KeyRelease(Key::KeyB), false);
+        assert!(c.on_event(&EventType::KeyPress(Key::KeyB), false));
+        assert!(!c.on_event(&EventType::KeyPress(Key::KeyB), true));
+        assert!(!c.on_event(&EventType::KeyPress(Key::KeyB), false));
     }
 }

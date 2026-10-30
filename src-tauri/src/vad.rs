@@ -107,8 +107,7 @@ impl VADManager {
                         below_offset_frames += 1;
                         if below_offset_frames > padding_frames {
                             if consecutive_speech >= MIN_SPEECH_FRAMES {
-                                let start_idx =
-                                    speech_start.unwrap().saturating_sub(padding_frames);
+                                let start_idx = speech_start.unwrap().saturating_sub(padding_frames);
                                 let end_idx = i;
                                 segments.push((
                                     (start_idx * CHUNK_SIZE) as f32 / SAMPLE_RATE,
@@ -145,7 +144,7 @@ impl VADManager {
             merged.push(seg);
         }
 
-        println!(
+        log::info!(
             "[VAD] Found {} speech segment(s) (onset={}, offset={}, max_prob={:.3}, frames={})",
             merged.len(),
             onset,
@@ -160,10 +159,7 @@ impl VADManager {
 
 /// Run **energy-based** VAD on the full audio, collect speech-only segments, and concatenate
 /// them into a single buffer for the ASR. Silent sections are omitted.
-pub fn assemble_speech_audio(
-    mono: &[f32],
-    cancel: Option<&Arc<AtomicBool>>,
-) -> Result<Vec<f32>, String> {
+pub fn assemble_speech_audio(mono: &[f32], cancel: Option<&Arc<AtomicBool>>) -> Result<Vec<f32>, String> {
     const SAMPLE_RATE: f32 = 16000.0;
     const ENERGY_FRAME_SAMPLES: usize = 800; // 50ms at 16kHz
     const MIN_SILENCE_FRAMES: usize = 16; // 800ms hangover
@@ -204,9 +200,14 @@ pub fn assemble_speech_audio(
     // only drops digital silence.
     let energy_threshold = (p10 * 4.0).min(p95 * 0.1).max(p10 * 2.0).max(0.0003);
 
-    println!(
+    log::info!(
         "[FILE_TRANSCRIBE] Energy VAD: frames={}, p10={:.5} p25={:.5} p50={:.5} p75={:.5} threshold={:.5}",
-        frames.len(), p10, p25, p50, p75, energy_threshold
+        frames.len(),
+        p10,
+        p25,
+        p50,
+        p75,
+        energy_threshold
     );
 
     let mut segments: Vec<(usize, usize)> = Vec::new();
@@ -241,16 +242,11 @@ pub fn assemble_speech_audio(
     }
 
     if segments.is_empty() {
-        println!(
-            "[FILE_TRANSCRIBE] Energy VAD found no active speech — not sending silence to ASR"
-        );
+        log::info!("[FILE_TRANSCRIBE] Energy VAD found no active speech — not sending silence to ASR");
         return Ok(Vec::new());
     }
 
-    println!(
-        "[FILE_TRANSCRIBE] Energy VAD: {} segment(s)",
-        segments.len()
-    );
+    log::info!("[FILE_TRANSCRIBE] Energy VAD: {} segment(s)", segments.len());
 
     let mut assembled = Vec::new();
     let nseg = segments.len();
@@ -265,17 +261,16 @@ pub fn assemble_speech_audio(
         }
         let sample_start = fs.saturating_sub(PAD_FRAMES) * ENERGY_FRAME_SAMPLES;
         let sample_end = ((fe + PAD_FRAMES) * ENERGY_FRAME_SAMPLES).min(mono.len());
-        let log_line =
-            nseg <= LOG_EACH || i < LOG_EACH / 2 || i >= nseg.saturating_sub(LOG_EACH / 2);
+        let log_line = nseg <= LOG_EACH || i < LOG_EACH / 2 || i >= nseg.saturating_sub(LOG_EACH / 2);
         if log_line {
-            println!(
+            log::info!(
                 "  Energy segment {}: {:.2}s - {:.2}s",
                 i + 1,
                 sample_start as f32 / SAMPLE_RATE,
                 sample_end as f32 / SAMPLE_RATE
             );
         } else if i == LOG_EACH / 2 {
-            println!(
+            log::info!(
                 "  Energy segment ... ({} segments omitted) ...",
                 nseg.saturating_sub(LOG_EACH)
             );
@@ -333,7 +328,10 @@ mod tests {
         assert!((segs[0].0 - 0.8).abs() < 0.06, "{segs:?}");
         assert!(segs[0].1 > 2.0 && segs[0].1 < 2.4, "{segs:?}");
         assert!((segs[1].0 - 3.8).abs() < 0.06, "{segs:?}");
-        assert!((segs[1].1 - audio.len() as f32 / 16_000.0).abs() < 1e-3, "open segment runs to the end");
+        assert!(
+            (segs[1].1 - audio.len() as f32 / 16_000.0).abs() < 1e-3,
+            "open segment runs to the end"
+        );
     }
 
     #[test]
@@ -342,7 +340,10 @@ mod tests {
         let mut blip = silence(1.0);
         blip.extend(tone(0.05, 0.5));
         blip.extend(silence(1.0));
-        assert!(vad.get_speech_timestamps_hysteresis(&blip, 100, 0.5, 0.2).unwrap().is_empty());
+        assert!(vad
+            .get_speech_timestamps_hysteresis(&blip, 100, 0.5, 0.2)
+            .unwrap()
+            .is_empty());
 
         let mut gap = tone(1.0, 0.3);
         gap.extend(silence(0.1));
@@ -360,7 +361,11 @@ mod tests {
         audio.extend(silence(2.0));
         let speech = assemble_speech_audio(&audio, None).unwrap();
         // Two seconds of speech plus 100 ms padding each side and the 800 ms hangover edge.
-        assert!(speech.len() >= 32_000 && speech.len() <= 32_000 + 4 * 1_600 + 1_600, "{}", speech.len());
+        assert!(
+            speech.len() >= 32_000 && speech.len() <= 32_000 + 4 * 1_600 + 1_600,
+            "{}",
+            speech.len()
+        );
         assert!(speech.len() < audio.len() / 2);
     }
 

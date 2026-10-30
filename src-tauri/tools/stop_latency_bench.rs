@@ -40,20 +40,38 @@ fn build_recording(corpus: &Path, secs: usize) -> Recording {
     let target = secs * SR;
     let mut pcm = Vec::with_capacity(target + SR * 30);
     let mut reference = String::new();
-    let mut speakers: Vec<PathBuf> = std::fs::read_dir(corpus).expect("corpus").flatten().map(|e| e.path()).collect();
+    let mut speakers: Vec<PathBuf> = std::fs::read_dir(corpus)
+        .expect("corpus")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
     speakers.sort();
     'outer: for speaker in speakers {
-        let mut chapters: Vec<PathBuf> = std::fs::read_dir(&speaker).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        let mut chapters: Vec<PathBuf> = std::fs::read_dir(&speaker)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         chapters.sort();
         for chapter in chapters {
             let name = chapter.file_name().unwrap().to_string_lossy().to_string();
             let spk = speaker.file_name().unwrap().to_string_lossy().to_string();
             let trans = chapter.join(format!("{spk}-{name}.trans.txt"));
-            let Ok(text) = std::fs::read_to_string(&trans) else { continue };
+            let Ok(text) = std::fs::read_to_string(&trans) else {
+                continue;
+            };
             for line in text.lines() {
-                let Some((id, words)) = line.split_once(' ') else { continue };
-                let (mono, rate) = audio_decode::decode_audio_mono_f32(&chapter.join(format!("{id}.flac"))).expect("flac");
-                let mono = if rate as usize == SR { mono } else { audio_preprocess::resample_mono_to_16k(&mono, rate).unwrap() };
+                let Some((id, words)) = line.split_once(' ') else {
+                    continue;
+                };
+                let (mono, rate) =
+                    audio_decode::decode_audio_mono_f32(&chapter.join(format!("{id}.flac"))).expect("flac");
+                let mono = if rate as usize == SR {
+                    mono
+                } else {
+                    audio_preprocess::resample_mono_to_16k(&mono, rate).unwrap()
+                };
                 pcm.extend_from_slice(&mono);
                 pcm.extend(std::iter::repeat(0.0).take(GAP_SAMPLES));
                 reference.push_str(words);
@@ -106,7 +124,9 @@ fn whisper_old(w: &mut WhisperManager, pcm: &[f32]) -> String {
     audio_preprocess::preprocess_assembled_speech_16k(&mut audio);
     let mut vad = VADManager::new().unwrap();
     let (pad, thr) = if audio.len() < SR * 4 { (800, 0.2) } else { (500, 0.35) };
-    let ts = vad.get_speech_timestamps_hysteresis(&audio, pad, thr, thr * 0.5).unwrap();
+    let ts = vad
+        .get_speech_timestamps_hysteresis(&audio, pad, thr, thr * 0.5)
+        .unwrap();
     let mut clean = Vec::with_capacity(audio.len());
     if ts.is_empty() {
         clean.extend_from_slice(&audio);
@@ -199,26 +219,48 @@ fn measure(
 
 fn print_rows(label: &str, rows: &[Row]) {
     println!("\n== {label} ==");
-    println!("{:>7} | {:>10} | {:>10} | {:>7} | {:>6} | {:>13} | {:>7} | {:>7}", "audio", "old stop", "new stop", "speedup", "tail", "live speed", "old WER", "new WER");
+    println!(
+        "{:>7} | {:>10} | {:>10} | {:>7} | {:>6} | {:>13} | {:>7} | {:>7}",
+        "audio", "old stop", "new stop", "speedup", "tail", "live speed", "old WER", "new WER"
+    );
     for r in rows {
         println!(
             "{:>6.0}s | {:>8.0}ms | {:>8.0}ms | {:>6.1}x | {:>5.1}s | {:>11.0}x RT | {:>6.1}% | {:>6.1}%",
-            r.secs, r.old_ms, r.new_ms, r.old_ms / r.new_ms.max(1.0), r.tail_s, r.live_rtf, r.old_wer * 100.0, r.new_wer * 100.0
+            r.secs,
+            r.old_ms,
+            r.new_ms,
+            r.old_ms / r.new_ms.max(1.0),
+            r.tail_s,
+            r.live_rtf,
+            r.old_wer * 100.0,
+            r.new_wer * 100.0
         );
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let arg = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     let corpus = PathBuf::from(arg("--corpus").expect("--corpus <test-clean dir>"));
     let runs: usize = arg("--runs").and_then(|v| v.parse().ok()).unwrap_or(3);
-    let lengths: Vec<usize> = arg("--lengths").unwrap_or("15,30,60,120,240".into()).split(',').filter_map(|s| s.parse().ok()).collect();
+    let lengths: Vec<usize> = arg("--lengths")
+        .unwrap_or("15,30,60,120,240".into())
+        .split(',')
+        .filter_map(|s| s.parse().ok())
+        .collect();
     let recordings: Vec<Recording> = lengths.iter().map(|&s| build_recording(&corpus, s)).collect();
 
     if let Some(model) = arg("--whisper") {
         let w = std::cell::RefCell::new(WhisperManager::new());
-        let backend = w.borrow_mut().initialize(Some(&model), args.iter().any(|a| a == "--cpu")).expect("whisper init");
+        let backend = w
+            .borrow_mut()
+            .initialize(Some(&model), args.iter().any(|a| a == "--cpu"))
+            .expect("whisper init");
         println!("[bench] whisper {model}: {backend}");
         // Warm-up: first decode compiles GPU kernels.
         whisper_chunk(&mut w.borrow_mut(), &recordings[0].pcm[..SR * 5]);
@@ -239,7 +281,10 @@ fn main() {
 
     if args.iter().any(|a| a == "--granite") {
         let g = std::cell::RefCell::new(GgufAsrManager::granite());
-        let backend = g.borrow_mut().initialize(None, args.iter().any(|a| a == "--cpu")).expect("granite init");
+        let backend = g
+            .borrow_mut()
+            .initialize(None, args.iter().any(|a| a == "--cpu"))
+            .expect("granite init");
         println!("[bench] granite: {backend}");
         gguf_chunk(&mut g.borrow_mut(), &recordings[0].pcm[..SR * 5]);
         let rows: Vec<Row> = recordings
@@ -254,7 +299,11 @@ fn main() {
                         let mut audio = pcm.to_vec();
                         audio.extend(std::iter::repeat(0.0_f32).take(SR * 400 / 1000));
                         audio_preprocess::preprocess_assembled_speech_16k(&mut audio);
-                        clean_transcript(&g.borrow_mut().transcribe_chunk(&audio, SR as u32, None).expect("granite"))
+                        clean_transcript(
+                            &g.borrow_mut()
+                                .transcribe_chunk(&audio, SR as u32, None)
+                                .expect("granite"),
+                        )
                     },
                     &mut |seg| gguf_chunk(&mut g.borrow_mut(), seg),
                     &mut || {},

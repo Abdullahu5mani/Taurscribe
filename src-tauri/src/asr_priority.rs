@@ -1,11 +1,27 @@
-//! File inference yields to capture and its final pass at a chunk boundary.
+//! File inference yields to capture and its final pass at a chunk boundary,
+//! and stops there while the user has paused file transcription.
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Default)]
 struct Activity {
     foreground: usize,
+    /// Of `foreground`, the dictations: a meeting recording doesn't hold up
+    /// an earlier meeting's transcription.
+    dictations: usize,
     background: bool,
+    /// "Pause all" in Files: no file starts its next chunk until resumed.
+    user_paused: bool,
+}
+
+impl Activity {
+    fn file_must_wait(&self) -> bool {
+        self.foreground > 0 || self.background || self.user_paused
+    }
+    /// A meeting's transcription is not a file: "Pause all" in Files leaves it running.
+    fn meeting_must_wait(&self) -> bool {
+        self.dictations > 0 || self.background
+    }
 }
 #[derive(Default)]
 pub(crate) struct Priority {
@@ -19,6 +35,7 @@ pub(crate) fn shared() -> &'static Arc<Priority> {
 
 pub(crate) struct Foreground {
     priority: Arc<Priority>,
+    dictation: bool,
 }
 pub(crate) struct Background {
     priority: Arc<Priority>,
@@ -26,24 +43,40 @@ pub(crate) struct Background {
 impl Priority {
     /// Reserve before waiting, preventing the file from taking its next chunk.
     pub(crate) fn foreground(self: &Arc<Self>) -> Foreground {
-        self.activity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .foreground += 1;
+        let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        activity.foreground += 1;
+        activity.dictations += 1;
         Foreground {
             priority: self.clone(),
+            dictation: true,
         }
     }
     pub(crate) fn background(
         self: &Arc<Self>,
+        while_waiting: impl FnMut() -> Result<(), String>,
+    ) -> Result<Background, String> {
+        self.take_turn(Activity::file_must_wait, while_waiting)
+    }
+    /// One chunk (or speaker turn) of a meeting's transcription. It waits while
+    /// a dictation records or is finishing, so a stopped meeting being
+    /// transcribed in the background never holds the speech model from it.
+    pub(crate) fn meeting_chunk(
+        self: &Arc<Self>,
+        while_waiting: impl FnMut() -> Result<(), String>,
+    ) -> Result<Background, String> {
+        self.take_turn(Activity::meeting_must_wait, while_waiting)
+    }
+    fn take_turn(
+        self: &Arc<Self>,
+        must_wait: fn(&Activity) -> bool,
         mut while_waiting: impl FnMut() -> Result<(), String>,
     ) -> Result<Background, String> {
         let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
-        while activity.foreground > 0 || activity.background {
+        while must_wait(&activity) {
             drop(activity);
             while_waiting()?;
             activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
-            if activity.foreground > 0 || activity.background {
+            if must_wait(&activity) {
                 activity = self
                     .changed
                     .wait_timeout(activity, Duration::from_millis(50))
@@ -52,34 +85,50 @@ impl Priority {
             }
         }
         activity.background = true;
-        Ok(Background {
-            priority: self.clone(),
-        })
+        Ok(Background { priority: self.clone() })
     }
 }
+impl Priority {
+    /// Pauses or resumes file transcription at the next chunk boundary.
+    /// Recording is unaffected: it never waits on a paused file.
+    pub(crate) fn set_user_paused(&self, paused: bool) {
+        self.activity.lock().unwrap_or_else(|e| e.into_inner()).user_paused = paused;
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn user_paused(&self) -> bool {
+        self.activity.lock().unwrap_or_else(|e| e.into_inner()).user_paused
+    }
+}
+
 impl Foreground {
+    /// This recording is a meeting: files still wait for it, an earlier
+    /// meeting's transcription does not.
+    pub(crate) fn mark_meeting(&mut self) {
+        if std::mem::take(&mut self.dictation) {
+            self.priority
+                .activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dictations -= 1;
+            self.priority.changed.notify_all();
+        }
+    }
     pub(crate) fn wait_for_file_chunk(&self) {
-        let mut activity = self
-            .priority
-            .activity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut activity = self.priority.activity.lock().unwrap_or_else(|e| e.into_inner());
         while activity.background {
-            activity = self
-                .priority
-                .changed
-                .wait(activity)
-                .unwrap_or_else(|e| e.into_inner());
+            activity = self.priority.changed.wait(activity).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
 impl Drop for Foreground {
     fn drop(&mut self) {
-        self.priority
-            .activity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .foreground -= 1;
+        let mut activity = self.priority.activity.lock().unwrap_or_else(|e| e.into_inner());
+        activity.foreground -= 1;
+        if self.dictation {
+            activity.dictations -= 1;
+        }
+        drop(activity);
         self.priority.changed.notify_all();
     }
 }
@@ -121,6 +170,28 @@ mod tests {
         assert!(priority.background(|| panic!("file should resume")).is_ok());
     }
     #[test]
+    fn a_user_pause_holds_files_but_not_recordings() {
+        let priority = Arc::new(Priority::default());
+        priority.set_user_paused(true);
+        assert!(priority.user_paused());
+        assert_eq!(
+            priority.background(|| Err("still paused".into())).err().unwrap(),
+            "still paused"
+        );
+        // A dictation records and finishes while files are paused.
+        let recording = priority.foreground();
+        recording.wait_for_file_chunk();
+        drop(recording);
+        let waiter = {
+            let priority = priority.clone();
+            std::thread::spawn(move || priority.background(|| Ok(())).is_ok())
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!waiter.is_finished());
+        priority.set_user_paused(false);
+        assert!(waiter.join().unwrap());
+    }
+    #[test]
     fn detached_recording_worker_keeps_priority_and_releases_on_failure() {
         let priority = Arc::new(Priority::default());
         let recording = priority.foreground();
@@ -132,8 +203,41 @@ mod tests {
         assert!(priority.background(|| Err("paused".into())).is_err());
         tx.send(()).unwrap();
         worker.join().unwrap();
-        assert!(priority
-            .background(|| panic!("failure must release priority"))
-            .is_ok());
+        assert!(priority.background(|| panic!("failure must release priority")).is_ok());
+    }
+    #[test]
+    fn a_meeting_waits_for_dictation_but_not_for_a_files_pause() {
+        let priority = Arc::new(Priority::default());
+        priority.set_user_paused(true);
+        drop(
+            priority
+                .meeting_chunk(|| panic!("Pause all must not hold a meeting"))
+                .unwrap(),
+        );
+        priority.set_user_paused(false);
+        let dictation = priority.foreground();
+        assert_eq!(
+            priority.meeting_chunk(|| Err("waiting".into())).err().unwrap(),
+            "waiting"
+        );
+        let waiter = {
+            let priority = priority.clone();
+            std::thread::spawn(move || priority.meeting_chunk(|| Ok(())).is_ok())
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!waiter.is_finished());
+        drop(dictation);
+        assert!(waiter.join().unwrap());
+        // A meeting recording holds files back, not an earlier meeting.
+        let mut meeting = priority.foreground();
+        meeting.mark_meeting();
+        drop(
+            priority
+                .meeting_chunk(|| panic!("a meeting recording must not hold a meeting"))
+                .unwrap(),
+        );
+        assert!(priority.background(|| Err("file waits".into())).is_err());
+        drop(meeting);
+        assert!(priority.background(|| panic!("file should run")).is_ok());
     }
 }

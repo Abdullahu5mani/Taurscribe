@@ -15,7 +15,7 @@ pub fn start_models_watcher(app_handle: AppHandle) -> Result<(), String> {
     // Get the models directory path
     let models_dir = crate::utils::get_models_dir()?;
 
-    println!("[WATCHER] Starting file watcher for: {:?}", models_dir);
+    log::info!("[WATCHER] Starting file watcher for: {:?}", models_dir);
 
     // Create a channel to receive events
     let (tx, rx) = mpsc::channel();
@@ -61,20 +61,20 @@ pub fn start_models_watcher(app_handle: AppHandle) -> Result<(), String> {
             }
             match rx.recv_timeout(std::time::Duration::from_millis(100)) {
                 Ok(event) => {
-                    println!("[WATCHER] Model files changed: {:?}", event.paths);
+                    log::info!("[WATCHER] Model files changed: {:?}", event.paths);
                     pending = true;
                     last_change = std::time::Instant::now();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    println!("[WATCHER] Channel disconnected, stopping watcher");
+                    log::info!("[WATCHER] Channel disconnected, stopping watcher");
                     break;
                 }
             }
 
             if pending && last_change.elapsed() >= debounce_duration {
-                if let Err(e) = app_handle.emit("models-changed", ()) {
-                    eprintln!("[WATCHER] Failed to emit event: {}", e);
+                if let Err(e) = app_handle.emit(crate::events::MODELS_CHANGED, ()) {
+                    log::warn!("[WATCHER] Failed to emit event: {}", e);
                 }
                 if let Some(st) = app_handle.try_state::<crate::state::AudioState>() {
                     let loaded = st.model_loaded.load(Ordering::Relaxed);

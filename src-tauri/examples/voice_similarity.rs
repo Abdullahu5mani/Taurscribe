@@ -23,7 +23,12 @@ fn main() {
     for i in 0..files.len() {
         for j in (i + 1)..files.len() {
             let sim = taurscribe_lib::speaker_embedding::cosine_similarity(&embs[i], &embs[j]);
-            println!("{:>28} vs {:<28} {:.3}", files[i].rsplit('/').next().unwrap(), files[j].rsplit('/').next().unwrap(), sim);
+            println!(
+                "{:>28} vs {:<28} {:.3}",
+                files[i].rsplit('/').next().unwrap(),
+                files[j].rsplit('/').next().unwrap(),
+                sim
+            );
         }
     }
 }

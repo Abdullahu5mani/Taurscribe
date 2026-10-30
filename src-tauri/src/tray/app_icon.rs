@@ -1,7 +1,7 @@
 //! macOS: the icon of the app a meeting is captured from (Chrome, Zoom, Slack…),
 //! with a status dot, for the menu-bar tray icon.
 //!
-//! The icon comes from the app bundle's `.icns` (converted by `sips`, cached per
+//! The icon comes from the app bundle's `.icns` (decoded in process, cached per
 //! app), so no third-party logos ship with Taurscribe.
 
 use std::collections::HashMap;
@@ -54,10 +54,14 @@ fn bundle_for(pid: Option<u32>, app_name: Option<&str>) -> Option<PathBuf> {
         return None;
     }
     let home = dirs::home_dir().unwrap_or_default();
-    [PathBuf::from("/Applications"), PathBuf::from("/System/Applications"), home.join("Applications")]
-        .into_iter()
-        .map(|dir| dir.join(format!("{name}.app")))
-        .find(|p| p.exists())
+    [
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        home.join("Applications"),
+    ]
+    .into_iter()
+    .map(|dir| dir.join(format!("{name}.app")))
+    .find(|p| p.exists())
 }
 
 /// PNG bytes of the bundle's icon at PX×PX.
@@ -76,22 +80,79 @@ fn icon_png(bundle: &Path) -> Option<Vec<u8>> {
         name.push_str(".icns");
     }
     let icns = bundle.join("Contents/Resources").join(name);
-    let dest = std::env::temp_dir().join(format!(
-        "taurscribe-tray-{:x}.png",
-        fxhash(bundle.to_string_lossy().as_bytes())
-    ));
-    let ok = std::process::Command::new("/usr/bin/sips")
-        .args(["-s", "format", "png", "-z", &PX.to_string(), &PX.to_string()])
-        .arg(&icns)
-        .arg("--out")
-        .arg(&dest)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
-        return None;
+    image_png(&std::fs::read(icns).ok()?)
+}
+
+/// ImageIO runs inside Taurscribe. Do not invoke GUI-capable conversion helpers
+/// on meeting status changes: they can register another application with the Dock.
+fn image_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use core_foundation::{
+        base::{CFType, CFTypeRef, TCFType},
+        boolean::CFBoolean,
+        data::{CFData, CFDataCreateMutable},
+        dictionary::{CFDictionary, CFDictionaryRef},
+        number::CFNumber,
+        string::{CFString, CFStringRef},
+    };
+    use std::{ffi::c_void, ptr};
+    #[link(name = "ImageIO", kind = "framework")]
+    extern "C" {
+        fn CGImageSourceCreateWithData(data: *const c_void, options: CFDictionaryRef) -> CFTypeRef;
+        fn CGImageSourceCreateThumbnailAtIndex(source: CFTypeRef, index: usize, options: CFDictionaryRef) -> CFTypeRef;
+        fn CGImageDestinationCreateWithData(
+            data: *mut c_void,
+            kind: CFStringRef,
+            count: usize,
+            options: CFDictionaryRef,
+        ) -> CFTypeRef;
+        fn CGImageDestinationAddImage(dest: CFTypeRef, image: CFTypeRef, properties: CFDictionaryRef);
+        fn CGImageDestinationFinalize(dest: CFTypeRef) -> bool;
+        static kCGImageSourceCreateThumbnailFromImageAlways: CFStringRef;
+        static kCGImageSourceThumbnailMaxPixelSize: CFStringRef;
     }
-    std::fs::read(&dest).ok()
+    unsafe {
+        let data = CFData::from_buffer(bytes);
+        let raw = CGImageSourceCreateWithData(data.as_CFTypeRef(), ptr::null());
+        if raw.is_null() {
+            return None;
+        }
+        let source = CFType::wrap_under_create_rule(raw);
+        let options = CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::wrap_under_get_rule(kCGImageSourceCreateThumbnailFromImageAlways),
+                CFBoolean::true_value().as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kCGImageSourceThumbnailMaxPixelSize),
+                CFNumber::from(PX as i32).as_CFType(),
+            ),
+        ]);
+        let raw = CGImageSourceCreateThumbnailAtIndex(source.as_CFTypeRef(), 0, options.as_concrete_TypeRef());
+        if raw.is_null() {
+            return None;
+        }
+        let image = CFType::wrap_under_create_rule(raw);
+        let raw = CFDataCreateMutable(ptr::null(), 0);
+        if raw.is_null() {
+            return None;
+        }
+        let output = CFData::wrap_under_create_rule(raw as _);
+        let raw = CGImageDestinationCreateWithData(
+            raw as _,
+            CFString::new("public.png").as_concrete_TypeRef(),
+            1,
+            ptr::null(),
+        );
+        if raw.is_null() {
+            return None;
+        }
+        let dest = CFType::wrap_under_create_rule(raw);
+        CGImageDestinationAddImage(dest.as_CFTypeRef(), image.as_CFTypeRef(), ptr::null());
+        if !CGImageDestinationFinalize(dest.as_CFTypeRef()) {
+            return None;
+        }
+        Some(output.bytes().to_vec())
+    }
 }
 
 /// Decodes the icon and draws the status dot on it.
@@ -103,6 +164,18 @@ fn compose(png: &[u8], dot: Dot) -> Option<Image<'static>> {
     Some(Image::new_owned(rgba, w, h))
 }
 
-fn fxhash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_icon_conversion_preserves_transparency_and_size() {
+        let source = include_bytes!("../../icons/icon.icns");
+        let png = image_png(source).expect("native ICNS decoding");
+        let image = Image::from_bytes(&png).unwrap();
+        assert_eq!((image.width(), image.height()), (PX, PX));
+        assert!(image.rgba().chunks_exact(4).any(|p| p[3] == 0));
+        assert!(image.rgba().chunks_exact(4).any(|p| p[3] != 0));
+        assert!(compose(&png, Dot::Red).is_some());
+        assert!(image_png(b"not an image").is_none());
+    }
 }

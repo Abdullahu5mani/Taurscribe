@@ -79,7 +79,7 @@ impl SimdCapabilities {
 /// Logs the detected SIMD capabilities at startup.
 pub fn log_simd_capabilities() {
     let caps = SimdCapabilities::detect();
-    println!(
+    log::info!(
         "[CPU] SIMD Feature Detection: {} (INT8 Acceleration: {})",
         caps.summary(),
         if caps.has_int8_hardware_acceleration() {
