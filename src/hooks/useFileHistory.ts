@@ -4,7 +4,7 @@ import type { FileHistoryRecord } from "../types/fileHistory";
 
 export const FILE_HISTORY_PAGE_SIZE = 25;
 
-export function useFileHistory(refreshKey: number) {
+export function useFileHistory(refreshKey: number, enabled = true) {
     const [records, setRecords] = useState<FileHistoryRecord[]>([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
@@ -12,9 +12,11 @@ export function useFileHistory(refreshKey: number) {
     const offset = useRef(0);
     const generation = useRef(0);
     const busy = useRef(false);
+    const enabledRef = useRef(enabled);
+    enabledRef.current = enabled;
 
     const fetchPage = useCallback(async (reset: boolean) => {
-        if (!reset && busy.current) return;
+        if (!enabledRef.current || (!reset && busy.current)) return;
         const request = ++generation.current;
         const start = reset ? 0 : offset.current;
         busy.current = true;
@@ -26,11 +28,12 @@ export function useFileHistory(refreshKey: number) {
             });
             if (request !== generation.current) return;
             offset.current = start + page.length;
+            const fileRows = page.filter(row => row.kind === "file");
             setRecords(previous => {
-                if (reset) return page;
+                if (reset) return fileRows;
                 // A new save can shift offset pages; never show duplicate rows.
                 const ids = new Set(previous.map(row => row.id));
-                return [...previous, ...page.filter(row => !ids.has(row.id))];
+                return [...previous, ...fileRows.filter(row => !ids.has(row.id))];
             });
             setHasMore(page.length === FILE_HISTORY_PAGE_SIZE);
         } catch (cause) {
@@ -46,9 +49,11 @@ export function useFileHistory(refreshKey: number) {
     const refresh = useCallback(() => fetchPage(true), [fetchPage]);
     const loadMore = useCallback(() => fetchPage(false), [fetchPage]);
     useEffect(() => {
-        void refresh();
+        if (enabled) void refresh();
+        else { setRecords([]); offset.current = 0; setHasMore(false); setLoading(false); }
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- a counter bumped on cleanup so late async results are ignored
         return () => { ++generation.current; busy.current = false; };
-    }, [refresh, refreshKey]);
+    }, [refresh, refreshKey, enabled]);
 
     return { records, loading, error, hasMore, refresh, loadMore };
 }

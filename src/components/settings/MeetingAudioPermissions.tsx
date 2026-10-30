@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { MeetingPermissions } from '../../utils/meetingPermissions';
+import { recheckMicrophoneAccess, requestMicrophoneAccess } from '../../utils/microphonePermission';
 
 export function MeetingAudioPermissions() {
     const [isMac, setIsMac] = useState(false);
@@ -29,6 +30,7 @@ export function MeetingAudioPermissions() {
             void refresh();
             timer = setInterval(refresh, 1500);
         }).catch(() => {});
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- a counter bumped on cleanup so late async results are ignored
         return () => { disposed = true; refreshVersion.current++; clearInterval(timer); };
     }, []);
     if (!isMac) return null;
@@ -37,14 +39,13 @@ export function MeetingAudioPermissions() {
     const micOk = permissions?.microphone === 'granted';
     const label = (status?: string) => ({
         granted: 'Granted', not_required: 'Granted', denied: 'Blocked',
-        restricted: 'Restricted by policy', undetermined: 'Not enabled', unsupported: 'Unavailable',
+        restricted: 'Restricted by policy', undetermined: 'Not enabled', unsupported: 'Unavailable', error: 'Could not verify',
     }[status ?? ''] ?? 'Checking…');
     const request = async () => {
         setRequesting(true);
         try {
             if (!micOk) {
-                if (permissions?.microphone === 'denied' || permissions?.microphone === 'restricted') await invoke('open_microphone_settings');
-                else await invoke('request_microphone_permission');
+                await requestMicrophoneAccess();
             } else if (audio === 'denied') await invoke('open_system_audio_settings');
             else await invoke('request_system_audio_permission');
             await refresh();
@@ -64,6 +65,10 @@ export function MeetingAudioPermissions() {
                     onClick={request}>{requesting ? 'Requesting…' : 'Enable meeting audio'}</button>
             </>}
         {error && <p id="meeting-audio-permissions-error" data-testid="meeting-audio-permissions-error" role="alert" className="setting-card-desc">{error}</p>}
-        <button id="meeting-audio-check-again-btn" data-testid="meeting-audio-check-again-btn" type="button" className="ghost-btn" onClick={() => void refresh()}>Check again</button>
+        <button id="meeting-audio-check-again-btn" data-testid="meeting-audio-check-again-btn" type="button" className="ghost-btn" onClick={async () => {
+            // A plain read cannot clear the "Not enabled" a macOS update leaves behind.
+            if (permissions?.microphone === 'undetermined') await recheckMicrophoneAccess().catch(() => {});
+            await refresh();
+        }}>Check again</button>
     </div>;
 }

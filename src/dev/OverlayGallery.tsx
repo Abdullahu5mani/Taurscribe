@@ -27,6 +27,28 @@ export default function OverlayGallery() {
           </div>
         </div>
       ))}
+      {(["recording", "transcribing"] as Phase[]).map((phase) => (
+        <div key={`${phase}-queued`} style={{ display: "flex", alignItems: "center", gap: 16 }}>
+          <code style={{ width: 110, color: "#fff", opacity: 0.7, fontSize: 12 }}>{phase} +1 queued</code>
+          <div style={{ width: 236, height: 44 }}>
+            <OverlayPill phase={phase} elapsedMs={t * 60} latencyMs={820} levels={levels} queued={1} />
+          </div>
+        </div>
+      ))}
+      <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+        <code style={{ width: 110, color: "#fff", opacity: 0.7, fontSize: 12 }}>recording +1 ready</code>
+        <div style={{ width: 236, height: 44 }}>
+          <OverlayPill phase="recording" elapsedMs={t * 60} latencyMs={820} levels={levels} queued={1} waiting={1} />
+        </div>
+      </div>
+      {[["Janesh"], ["Janesh", "TMU", "Supabase"]].map((words) => (
+        <div key={words.join()} style={{ display: "flex", alignItems: "center", gap: 16 }}>
+          <code style={{ width: 110, color: "#fff", opacity: 0.7, fontSize: 12 }}>done +{words.length} words</code>
+          <div style={{ width: 236, height: 44 }}>
+            <OverlayPill phase="done" elapsedMs={0} latencyMs={820} levels={levels} words={words} />
+          </div>
+        </div>
+      ))}
     </div>
   );
 }

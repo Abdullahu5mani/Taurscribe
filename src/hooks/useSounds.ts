@@ -3,6 +3,7 @@ import { Store } from '@tauri-apps/plugin-store';
 import recStartUrl from '../assets/sounds/recStart.wav';
 import pasteUrl from '../assets/sounds/paste.wav';
 import errorUrl from '../assets/sounds/error.wav';
+import { settingsStore } from "../settings";
 
 export function useSounds() {
     const [volume, setVolumeState] = useState(0.7);
@@ -11,6 +12,18 @@ export function useSounds() {
     const volumeRef = useRef(0.7);
     const mutedRef = useRef(false);
     const storeRef = useRef<Store | null>(null);
+
+    const editedRef = useRef({ volume: false, muted: false });
+    const writesRef = useRef<Promise<void>>(Promise.resolve());
+    // Store writes must finish before save, and newer changes must stay last.
+    const persist = useCallback((key: string, value: unknown) => {
+        const store = storeRef.current;
+        if (!store) return;
+        writesRef.current = writesRef.current.catch(() => {}).then(async () => {
+            await store.set(key, value);
+            await store.save();
+        }).catch(() => {});
+    }, []);
 
     const recStartAudio = useRef<HTMLAudioElement | null>(null);
     const pasteAudio = useRef<HTMLAudioElement | null>(null);
@@ -23,42 +36,43 @@ export function useSounds() {
         errorAudio.current = new Audio(errorUrl);
     }, []);
 
-    // Load persisted settings and cache Store instance
+    // An early user change wins over a late read and is saved once the store opens.
     useEffect(() => {
-        Store.load('settings.json').then(store => {
+        let disposed = false;
+        settingsStore().then(store => {
+            if (disposed) return;
             storeRef.current = store;
-            store.get<number>('sound_volume').then(v => {
-                if (v != null) {
+            if (editedRef.current.volume) persist('sound_volume', volumeRef.current);
+            if (editedRef.current.muted) persist('sound_muted', mutedRef.current);
+            void store.get<number>('sound_volume').then(v => {
+                if (!disposed && !editedRef.current.volume && v != null) {
                     volumeRef.current = v;
                     setVolumeState(v);
                 }
-            });
-            store.get<boolean>('sound_muted').then(m => {
-                if (m != null) {
+            }).catch(() => {});
+            void store.get<boolean>('sound_muted').then(m => {
+                if (!disposed && !editedRef.current.muted && m != null) {
                     mutedRef.current = m;
                     setMutedState(m);
                 }
-            });
+            }).catch(() => {});
         }).catch(() => {});
-    }, []);
+        return () => { disposed = true; storeRef.current = null; };
+    }, [persist]);
 
     const setVolume = useCallback((v: number) => {
+        editedRef.current.volume = true;
         volumeRef.current = v;
         setVolumeState(v);
-        if (storeRef.current) {
-            storeRef.current.set('sound_volume', v);
-            storeRef.current.save();
-        }
-    }, []);
+        persist('sound_volume', v);
+    }, [persist]);
 
     const setMuted = useCallback((m: boolean) => {
+        editedRef.current.muted = true;
         mutedRef.current = m;
         setMutedState(m);
-        if (storeRef.current) {
-            storeRef.current.set('sound_muted', m);
-            storeRef.current.save();
-        }
-    }, []);
+        persist('sound_muted', m);
+    }, [persist]);
 
     const play = useCallback((audio: HTMLAudioElement | null): Promise<void> => {
         if (!audio || mutedRef.current) return Promise.resolve();

@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { Store } from '@tauri-apps/plugin-store';
+import { settingsStore } from "../settings";
 
 export type RecordingMode = 'hold' | 'toggle';
 export interface HotkeyBinding { keys: string[]; mode: RecordingMode; }
@@ -30,7 +30,7 @@ export const HOTKEY_CHANGED_EVENT = 'taurscribe:hotkey-changed';
 /** The saved hotkey, else the one the backend is using, else the default. */
 export async function loadHotkeyBinding(): Promise<HotkeyBinding> {
     try {
-        const store = await Store.load('settings.json');
+        const store = await settingsStore();
         const saved = await store.get<Partial<HotkeyBinding>>('hotkey_binding');
         if (saved?.keys?.length) return { keys: saved.keys, mode: saved.mode ?? 'hold' };
     } catch { /* fall through */ }

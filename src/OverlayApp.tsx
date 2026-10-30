@@ -1,8 +1,9 @@
+import { useAudioWaveform } from "./hooks/useAudioWaveform";
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import "./OverlayApp.css";
+import { EVENTS } from "./events";
 
 export type Phase =
     | "recording"
@@ -18,17 +19,20 @@ export type Phase =
     | "nothing_heard";
 
 interface Payload {
+    profile?: string;
     phase: Phase | "hidden";
     text?: string;
     ms?: number;
     engine?: string | null;
+    /** Earlier dictations not yet pasted behind this one. */
+    queued?: number;
+    /** Of `queued`, those already transcribed and only waiting to paste. */
+    waiting?: number;
+    /** The user's replacements and vocabulary terms a pasted dictation used. */
+    words?: string[];
 }
 
 const BAR_COUNT = 21;
-const ATTACK = 0.35;
-const DECAY = 0.12;
-const OVERLAY_WIDTH = 236;
-const OVERLAY_HEIGHT = 44;
 
 function formatElapsed(ms: number) {
     const totalSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -71,11 +75,14 @@ function getStatusLabel(phase: Phase) {
 
 export function OverlayApp() {
     const [phase, setPhase] = useState<Phase>("recording");
+    const [overlayActive, setOverlayActive] = useState(false);
+    const [profile, setProfile] = useState<string | undefined>();
+    const [queued, setQueued] = useState(0);
+    const [waiting, setWaiting] = useState(0);
+    const [words, setWords] = useState<string[]>([]);
     const [latencyMs, setLatencyMs] = useState<number | null>(null);
     const [elapsedMs, setElapsedMs] = useState(0);
-    const [levels, setLevels] = useState<number[]>(() => Array(BAR_COUNT).fill(0));
-
-    const smoothedRef = useRef<number[]>(Array(BAR_COUNT).fill(0));
+    const levels = useAudioWaveform(overlayActive && phase === "recording", BAR_COUNT);
     const sessionStartedAtRef = useRef(Date.now());
     const pauseStartedAtRef = useRef<number | null>(null);
     const pausedTotalMsRef = useRef(0);
@@ -83,38 +90,20 @@ export function OverlayApp() {
     const isOverlayActiveRef = useRef(false);
 
     useEffect(() => {
-        const win = getCurrentWindow();
-        const size = new LogicalSize(OVERLAY_WIDTH, OVERLAY_HEIGHT);
-
-        const applySize = async () => {
-            await win.setMinSize(null).catch(() => {});
-            await win.setMaxSize(null).catch(() => {});
-            await win.setSize(new LogicalSize(1, 1)).catch(() => {});
-            await new Promise((r) => setTimeout(r, 16));
-            await win.setSize(size).catch(() => {});
-            await win.setMinSize(size).catch(() => {});
-            await win.setMaxSize(size).catch(() => {});
-
-            if (isOverlayActiveRef.current) {
-                await new Promise((r) => setTimeout(r, 30));
-                invoke("show_overlay").catch(() => {});
-            }
-        };
-
-        applySize();
-    }, []);
-
-    useEffect(() => {
         let unlisten: (() => void) | undefined;
-        listen<Payload>("overlay-state", (event) => {
-            const payload = event.payload;
+        let disposed = false;
+        let revision = 0;
+        const applyPayload = (payload: Payload) => {
+            if (disposed) return;
             if (payload.phase === "hidden") {
                 isOverlayActiveRef.current = false;
+                setOverlayActive(false);
                 previousPhaseRef.current = "hidden";
                 return;
             }
 
             isOverlayActiveRef.current = true;
+            setOverlayActive(true);
 
             if (typeof payload.ms === "number") {
                 setLatencyMs(payload.ms);
@@ -131,8 +120,6 @@ export function OverlayApp() {
                     pausedTotalMsRef.current = 0;
                     pauseStartedAtRef.current = null;
                     setElapsedMs(0);
-                    smoothedRef.current = Array(BAR_COUNT).fill(0);
-                    setLevels(Array(BAR_COUNT).fill(0));
                 }
             }
 
@@ -146,10 +133,23 @@ export function OverlayApp() {
             }
 
             previousPhaseRef.current = payload.phase;
+            setProfile(payload.profile);
+            setQueued(payload.queued ?? 0);
+            setWaiting(payload.waiting ?? 0);
+            setWords(payload.phase === "done" ? payload.words ?? [] : []);
             setPhase(payload.phase);
-        }).then((fn) => { unlisten = fn; });
+        };
+        listen<Payload>(EVENTS.overlayState, event => { revision += 1; applyPayload(event.payload); }).then(fn => {
+            if (disposed) {fn();return;}
+            unlisten = fn;
+            const observed = revision;
+            void invoke<Payload | null>("get_overlay_state").then(payload => {
+                if (!disposed && revision === observed && payload) applyPayload(payload);
+            }).catch(() => {});
+        });
 
         return () => {
+            disposed = true;
             if (unlisten) unlisten();
         };
     }, []);
@@ -170,41 +170,10 @@ export function OverlayApp() {
         return () => clearInterval(interval);
     }, [phase]);
 
-    useEffect(() => {
-        let unlisten: (() => void) | undefined;
-        listen<number>("audio-level", (event) => {
-            const raw = phase === "recording" ? event.payload : 0;
-            const prev = smoothedRef.current;
-            const mid = Math.floor(BAR_COUNT / 2);
-            const centred = [...prev];
-
-            for (let i = 0; i < mid; i++) {
-                centred[i] = prev[i + 1];
-            }
-            for (let i = mid + 1; i < BAR_COUNT; i++) {
-                centred[i] = prev[i - 1];
-            }
-            centred[mid] = raw;
-
-            const smoothed = centred.map((value, index) => {
-                let oldValue;
-                if (index === mid) oldValue = prev[mid];
-                else if (index < mid) oldValue = prev[index + 1];
-                else oldValue = prev[index - 1];
-                const alpha = value > oldValue ? ATTACK : DECAY;
-                return oldValue + alpha * (value - oldValue);
-            });
-
-            smoothedRef.current = smoothed;
-            setLevels(smoothed);
-        }).then((fn) => { unlisten = fn; });
-
-        return () => {
-            if (unlisten) unlisten();
-        };
-    }, [phase]);
-
-    return <OverlayPill phase={phase} elapsedMs={elapsedMs} latencyMs={latencyMs} levels={levels} />;
+    // Hidden: draw nothing, so showing the window again never flashes the last
+    // dictation's result before the new state arrives.
+    if (!overlayActive) return null;
+    return <OverlayPill profile={profile} phase={phase} elapsedMs={elapsedMs} latencyMs={latencyMs} levels={levels} queued={queued} waiting={waiting} words={words} />;
 }
 
 const PROCESSING = new Set<Phase>(["transcribing", "correcting", "model_loading"]);
@@ -242,17 +211,32 @@ function PhaseGlyph({ phase }: { phase: Phase }) {
 }
 
 /** Pure view of the overlay capsule; also rendered by the dev preview. */
-export function OverlayPill({ phase, elapsedMs, latencyMs, levels }: {
+export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queued = 0, waiting = 0, words = [] }: {
+    profile?: string;
     phase: Phase;
     elapsedMs: number;
     latencyMs: number | null;
     levels: number[];
+    /** Earlier dictations not yet pasted. */
+    queued?: number;
+    /** Of `queued`, those already transcribed and only waiting to paste. */
+    waiting?: number;
+    /** Shown after "Pasted": the user's words this dictation used. */
+    words?: string[];
 }) {
+    const ready = Math.min(waiting, queued);
+    const queueTitle = ready === queued
+        ? `${queued} earlier ${queued === 1 ? "clip" : "clips"} transcribed, pasting when you stop`
+        : ready > 0
+            ? `${queued - ready} still transcribing, ${ready} transcribed and pasting when you stop`
+            : `${queued} earlier ${queued === 1 ? "clip" : "clips"} still transcribing`;
     const isLive = phase === "recording" || phase === "paused";
     const isDone = phase === "done";
     const tone = isLive ? "live" : PROCESSING.has(phase) ? "busy" : isDone ? "ok" : WARNING.has(phase) ? "warn" : "muted";
+    const usedWords = isDone ? words : [];
+    const wordsTitle = usedWords.length ? `Used your words: ${usedWords.join(", ")}` : undefined;
     const status = isDone
-        ? `Transcription finished in ${formatLatency(latencyMs)}`
+        ? `Transcription finished in ${formatLatency(latencyMs)}${wordsTitle ? `. ${wordsTitle}` : ""}`
         : isLive ? `Elapsed time ${formatElapsed(elapsedMs)}` : getStatusLabel(phase);
 
     return (
@@ -264,6 +248,7 @@ export function OverlayPill({ phase, elapsedMs, latencyMs, levels }: {
             aria-live="polite"
             aria-label={`Recording Overlay: ${getStatusLabel(phase)}`}
         >
+            {profile && <span style={{position:"absolute",bottom:2,left:40,fontSize:9,maxWidth:170,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{profile}</span>}
             <PhaseGlyph phase={phase} />
 
             {isLive ? (
@@ -272,21 +257,40 @@ export function OverlayPill({ phase, elapsedMs, latencyMs, levels }: {
                         <span
                             key={index}
                             className="ov-bar"
-                            style={{ transform: `scaleY(${Math.max(0.12, Math.min(1, level * 1.15))})` }}
+                            style={{ transform: `scaleY(${Math.max(0.08, Math.min(1, level))})` }}
                         />
                     ))}
                 </div>
             ) : (
-                <span className="ov-label" key={phase}>{getStatusLabel(phase)}</span>
+                <span className="ov-label" key={phase} title={wordsTitle} data-testid="overlay-label">
+                    {usedWords.length > 0
+                        // The check mark already says it pasted; the pill has room for the words.
+                        ? <>Used <span className="ov-words" data-testid="overlay-words">{usedWords.join(", ")}</span></>
+                        : phase === "transcribing" && queued > 0 ? `Transcribing ${queued + 1} clips…` : getStatusLabel(phase)}
+                </span>
+            )}
+
+            {isLive && queued > 0 && (
+                <span
+                    id="overlay-queue-badge"
+                    data-testid="overlay-queue-badge"
+                    className="ov-queue"
+                    title={queueTitle}
+                >
+                    {ready < queued
+                        ? <span className="ov-queue-spin" aria-hidden="true" />
+                        : <svg className="ov-queue-ready" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 10.4l3 2.9 6-6.2" /></svg>}
+                    {queued}
+                </span>
             )}
 
             <span
                 id="overlay-time-label"
                 data-testid="overlay-time-label"
-                className={`ov-meta${isLive || isDone ? "" : " ov-meta--empty"}`}
+                className={`ov-meta${isLive || (isDone && !usedWords.length) ? "" : " ov-meta--empty"}`}
                 aria-label={`Overlay status: ${status}`}
             >
-                {isDone ? formatLatency(latencyMs) : isLive ? formatElapsed(elapsedMs) : ""}
+                {isDone && !usedWords.length ? formatLatency(latencyMs) : isLive ? formatElapsed(elapsedMs) : ""}
             </span>
         </div>
     );

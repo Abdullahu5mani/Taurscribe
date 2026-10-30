@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Store } from "@tauri-apps/plugin-store";
+import { settingsStore } from "../settings";
 interface DuplicateReport { groups: { kind: string; meeting_ids: number[] }[]; checked_meetings: number; unavailable_audio: number }
 export function MeetingHistoryControls({ count, onSelect }: { count: number; onSelect: (id: number) => void }) {
     const [limit, setLimit] = useState<number | null>(null);
@@ -12,7 +12,7 @@ export function MeetingHistoryControls({ count, onSelect }: { count: number; onS
     const mutation = useRef(false);
     useEffect(() => {
         let active = true;
-        void Store.load("settings.json").then(store => store.get<number>("meeting_history_limit")).then(value => {
+        void settingsStore().then(store => store.get<number>("meeting_history_limit")).then(value => {
             if (!active) return;
             const valid = value != null && Number.isSafeInteger(value) && value > 0 ? value : null;
             setLimit(valid); setDraft(valid == null ? "" : String(valid)); setReady(true);
@@ -25,7 +25,7 @@ export function MeetingHistoryControls({ count, onSelect }: { count: number; onS
         if (value != null && (!Number.isSafeInteger(value) || value < 1)) { setError("Enter a positive whole number, or leave blank for unlimited."); return; }
         mutation.current = true; setBusy(true); setError("");
         try {
-            const store = await Store.load("settings.json"); await store.set("meeting_history_limit", value); await store.save(); setLimit(value);
+            const store = await settingsStore(); await store.set("meeting_history_limit", value); await store.save(); setLimit(value);
         } catch (err) { setError(String(err)); }
         finally { mutation.current = false; setBusy(false); }
     };
