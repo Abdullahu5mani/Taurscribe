@@ -17,9 +17,11 @@ interface ModelBenchmarkResult {
 
 const RESULTS: ModelBenchmarkResult[] = [];
 const SCREENSHOT_DIR = '/tmp/taurscribe_screenshots';
-const ARTIFACT_DIR = '/Users/abdullahusmani/.gemini/antigravity/brain/842a84bb-eafe-4f04-94bd-93f838fba900';
+// Screenshots for the report: TAURSCRIBE_ARTIFACTS_DIR, or the screenshot folder.
+const ARTIFACT_DIR = process.env.TAURSCRIBE_ARTIFACTS_DIR || SCREENSHOT_DIR;
 
 mkdirSync(SCREENSHOT_DIR, { recursive: true });
+mkdirSync(ARTIFACT_DIR, { recursive: true });
 
 async function captureScreenshot(driver: WebdriverIO.Browser, name: string) {
   const tmpPath = `${SCREENSHOT_DIR}/${name}`;

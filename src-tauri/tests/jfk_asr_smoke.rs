@@ -44,7 +44,11 @@ fn resolve_jfk_wav() -> Option<PathBuf> {
         }
     }
     let m = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for rel in ["../taurscribe-runtime/samples/jfk.wav", "tests/fixtures/jfk.wav", "../jfk.wav"] {
+    for rel in [
+        "../taurscribe-runtime/samples/jfk.wav",
+        "tests/fixtures/jfk.wav",
+        "../jfk.wav",
+    ] {
         let p = m.join(rel);
         if p.is_file() {
             return Some(p);
@@ -102,8 +106,7 @@ fn load_wav_mono_f32(path: &Path) -> Result<(Vec<f32>, u32), String> {
 
 /// Loads jfk.wav and runs the full pre-processing chain (resample → trim → preprocess).
 fn jfk_pcm16_preprocessed_for_asr() -> Result<Vec<f32>, String> {
-    let path = resolve_jfk_wav()
-        .ok_or("jfk.wav not found (tests/fixtures/jfk.wav, ../jfk.wav, or JFK_WAV)")?;
+    let path = resolve_jfk_wav().ok_or("jfk.wav not found (tests/fixtures/jfk.wav, ../jfk.wav, or JFK_WAV)")?;
     let (mono, rate) = load_wav_mono_f32(&path)?;
     if mono.is_empty() {
         return Err("jfk.wav has no samples".into());
@@ -128,7 +131,10 @@ fn jfk_audio_through_qwen3() {
     let pcm = jfk_pcm16_preprocessed_for_asr().unwrap_or_else(|e| panic!("{e}"));
     let mut manager = GgufAsrManager::qwen3();
     let models = manager.list_available_models().expect("list installed Qwen3 models");
-    assert!(!models.is_empty(), "install a Qwen3-ASR model before explicitly running this test");
+    assert!(
+        !models.is_empty(),
+        "install a Qwen3-ASR model before explicitly running this test"
+    );
     for model in models {
         manager.initialize(Some(&model.id), false).expect("initialize Qwen3");
         eprintln!("Qwen3 model: {}; backend: {}", model.id, manager.get_status().backend);
@@ -143,11 +149,7 @@ fn jfk_audio_through_qwen3() {
 #[ignore = "Needs installed Whisper and Granite models. Run with --ignored --nocapture."]
 fn jfk_audio_through_whisper_and_granite() {
     let pcm = jfk_pcm16_preprocessed_for_asr().unwrap_or_else(|e| panic!("{e}"));
-    assert!(
-        pcm.len() > 8000,
-        "jfk buffer too short: {} samples",
-        pcm.len()
-    );
+    assert!(pcm.len() > 8000, "jfk buffer too short: {} samples", pcm.len());
 
     let mut failures: Vec<String> = Vec::new();
 
@@ -159,16 +161,18 @@ fn jfk_audio_through_whisper_and_granite() {
             let mut w = WhisperManager::new();
             match w.initialize(Some(id.as_str()), true) {
                 Ok(_) => match w.transcribe_audio_data(&pcm, None) {
-                    Ok(text) => if let Err(e) = check_transcript("Whisper", &text) { failures.push(e); },
+                    Ok(text) => {
+                        if let Err(e) = check_transcript("Whisper", &text) {
+                            failures.push(e);
+                        }
+                    }
                     Err(e) => failures.push(format!("Whisper transcribe: {e}")),
                 },
                 Err(e) => failures.push(format!("Whisper init ({id}): {e}")),
             }
             w.unload();
         }
-        Ok(_) => {
-            failures.push("Whisper: no ggml-*.bin in models dir (download a Whisper model)".into())
-        }
+        Ok(_) => failures.push("Whisper: no ggml-*.bin in models dir (download a Whisper model)".into()),
         Err(e) => failures.push(format!("Whisper list_models: {e}")),
     }
 
@@ -180,15 +184,18 @@ fn jfk_audio_through_whisper_and_granite() {
             let mut p = GgufAsrManager::granite();
             match p.initialize(Some(id.as_str()), true) {
                 Ok(_) => match p.transcribe_chunk(&pcm, 16000, None) {
-                    Ok(text) => if let Err(e) = check_transcript("Granite", &text) { failures.push(e); },
+                    Ok(text) => {
+                        if let Err(e) = check_transcript("Granite", &text) {
+                            failures.push(e);
+                        }
+                    }
                     Err(e) => failures.push(format!("Granite transcribe: {e}")),
                 },
                 Err(e) => failures.push(format!("Granite init: {e}")),
             }
             p.unload();
         }
-        Ok(_) => failures
-            .push("Granite: no GGUF bundle in models dir (download Granite Speech 5)".into()),
+        Ok(_) => failures.push("Granite: no GGUF bundle in models dir (download Granite Speech 5)".into()),
         Err(e) => failures.push(format!("Granite list_models: {e}")),
     }
 

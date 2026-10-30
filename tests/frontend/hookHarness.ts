@@ -3,7 +3,7 @@
 // useRef, useEffect, useCallback, useMemo. Effects run after each render in
 // declaration order, as in React; state set during effects or async work
 // triggers another render on the next `settle()`.
-import { mock } from "bun:test";
+import { jest, mock } from "bun:test";
 
 type EffectSlot = { kind: "effect"; deps?: unknown[]; cleanup?: () => void; setup: () => void | (() => void) };
 type Runtime = { slots: any[]; cursor: number; pending: (() => void)[]; dirty: boolean; mounted: boolean };
@@ -63,7 +63,7 @@ const hooks = {
 };
 
 const realReact = { ...(await import("react")) };
-mock.module("react", () => ({ ...realReact, ...hooks, default: { ...realReact, ...hooks } }));
+mock.module("react", () => ({ ...realReact, ...hooks, useLayoutEffect: hooks.useEffect, default: { ...realReact, ...hooks, useLayoutEffect: hooks.useEffect } }));
 
 /** Renders `hook` and returns a handle whose `current` is the latest result. */
 export function renderHook<T>(hook: () => T, options: { strictEffects?: boolean } = {}) {
@@ -99,7 +99,10 @@ export function renderHook<T>(hook: () => T, options: { strictEffects?: boolean 
     const settle = async () => {
         for (let round = 0; round < 50; round++) {
             for (let t = 0; t < 10; t++) await Promise.resolve();
-            await new Promise((r) => setTimeout(r, 0));
+            // Under fake timers (which also stop real setTimeout in Bun) run
+            // what is due now instead of waiting for a timer tick.
+            if (jest.isFakeTimers()) jest.advanceTimersByTime(0);
+            else await new Promise((r) => setTimeout(r, 0));
             if (!r.mounted || !r.dirty) return;
             render();
         }

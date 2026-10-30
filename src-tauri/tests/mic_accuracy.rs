@@ -29,8 +29,8 @@ use std::sync::{Arc, Mutex};
 
 use taurscribe_lib::audio_decode;
 use taurscribe_lib::audio_preprocess;
-use taurscribe_lib::librispeech_wer;
 use taurscribe_lib::gguf_asr::GgufAsrManager;
+use taurscribe_lib::librispeech_wer;
 use taurscribe_lib::vad::VADManager;
 use taurscribe_lib::whisper::WhisperManager;
 
@@ -44,8 +44,7 @@ struct ManifestRow {
 }
 
 fn load_manifest(path: &str) -> Vec<ManifestRow> {
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("Cannot read manifest {path}: {e}"));
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("Cannot read manifest {path}: {e}"));
     text.lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("Bad manifest line: {e}\n{l}")))
@@ -85,8 +84,7 @@ where
     let total = chunks.len();
 
     for (i, chunk) in chunks.iter().enumerate() {
-        let pcm16 =
-            audio_preprocess::preprocess_live_transcribe_chunk(chunk, sample_rate, false, None);
+        let pcm16 = audio_preprocess::preprocess_live_transcribe_chunk(chunk, sample_rate, false, None);
         if pcm16.is_empty() {
             continue;
         }
@@ -98,7 +96,9 @@ where
             true
         } else {
             // Mirror recording.rs: scan full chunk, use peak prob.
-            let prob = vad.lock().map_err(|e| format!("VAD lock: {e}"))?
+            let prob = vad
+                .lock()
+                .map_err(|e| format!("VAD lock: {e}"))?
                 .max_speech_prob(&pcm16, usize::MAX);
             prob > VAD_THRESHOLD
         };
@@ -149,8 +149,7 @@ fn mic_sim_granite(
     let mut parts: Vec<String> = Vec::new();
 
     for chunk in samples.chunks(chunk_size) {
-        let mut pcm16 =
-            audio_preprocess::preprocess_live_transcribe_chunk(chunk, sample_rate, false, None);
+        let mut pcm16 = audio_preprocess::preprocess_live_transcribe_chunk(chunk, sample_rate, false, None);
         if pcm16.is_empty() {
             continue;
         }
@@ -197,20 +196,20 @@ fn mic_accuracy() {
         return;
     }
 
-    let manifest_path = std::env::var("TAURSCRIBE_EVAL_MANIFEST")
-        .expect("Set TAURSCRIBE_EVAL_MANIFEST to a .jsonl manifest path");
+    let manifest_path =
+        std::env::var("TAURSCRIBE_EVAL_MANIFEST").expect("Set TAURSCRIBE_EVAL_MANIFEST to a .jsonl manifest path");
     let rows = load_manifest(&manifest_path);
     assert!(!rows.is_empty(), "manifest is empty");
-    assert!(rows.iter().all(|row| !row.ref_text.trim().is_empty()), "reference text is empty");
+    assert!(
+        rows.iter().all(|row| !row.ref_text.trim().is_empty()),
+        "reference text is empty"
+    );
 
-    let audio_root: Option<std::path::PathBuf> = std::env::var("TAURSCRIBE_LIBRISPEECH_AUDIO_ROOT")
-        .ok()
-        .map(Into::into);
+    let audio_root: Option<std::path::PathBuf> =
+        std::env::var("TAURSCRIBE_LIBRISPEECH_AUDIO_ROOT").ok().map(Into::into);
 
     // One VAD per engine run; reset_state() called before each utterance
-    let vad = Arc::new(Mutex::new(
-        VADManager::new().expect("VADManager::new failed"),
-    ));
+    let vad = Arc::new(Mutex::new(VADManager::new().expect("VADManager::new failed")));
 
     let mut results: HashMap<&str, Vec<f64>> = HashMap::new();
 
@@ -239,15 +238,18 @@ fn mic_accuracy() {
                         }
 
                         let vad_ref = Arc::clone(&vad);
-                        let hyp = mic_sim_whisper(&samples, rate, &vad_ref, |pcm| {
-                            w.transcribe_chunk(pcm, 16000)
-                        }).unwrap_or_else(|e| panic!("[whisper] {} transcribe error: {e}", row.utt_id));
-                        assert!(!hyp.trim().is_empty(), "[whisper] {} produced no transcript", row.utt_id);
+                        let hyp = mic_sim_whisper(&samples, rate, &vad_ref, |pcm| w.transcribe_chunk(pcm, 16000))
+                            .unwrap_or_else(|e| panic!("[whisper] {} transcribe error: {e}", row.utt_id));
+                        assert!(
+                            !hyp.trim().is_empty(),
+                            "[whisper] {} produced no transcript",
+                            row.utt_id
+                        );
                         let w_val = wer(&row.ref_text, &hyp);
                         let snippet: String = hyp.chars().take(80).collect();
                         eprintln!(
                             "[whisper] {} | wer={:.3} | ref: {} | hyp: {}",
-                            row.utt_id, w_val, &row.ref_text, snippet
+                            row.utt_id, w_val, row.ref_text, snippet
                         );
                         wers.push(w_val);
                     }
@@ -282,12 +284,16 @@ fn mic_accuracy() {
                         };
                         let hyp = mic_sim_granite(&samples, rate, &mut p, config)
                             .unwrap_or_else(|e| panic!("[granite] {} transcribe error: {e}", row.utt_id));
-                        assert!(!hyp.trim().is_empty(), "[granite] {} produced no transcript", row.utt_id);
+                        assert!(
+                            !hyp.trim().is_empty(),
+                            "[granite] {} produced no transcript",
+                            row.utt_id
+                        );
                         let w_val = wer(&row.ref_text, &hyp);
                         let snippet: String = hyp.chars().take(80).collect();
                         eprintln!(
                             "[granite] {} | wer={:.3} | ref: {} | hyp: {}",
-                            row.utt_id, w_val, &row.ref_text, snippet
+                            row.utt_id, w_val, row.ref_text, snippet
                         );
                         wers.push(w_val);
                     }

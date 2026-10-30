@@ -1,4 +1,4 @@
-import { beforeEach, expect, mock, test } from "bun:test";
+import { beforeEach, expect, mock, test, jest } from "bun:test";
 import { renderHook } from "./hookHarness";
 
 const listeners = new Map<string, (event: { payload: any }) => void>();
@@ -37,22 +37,23 @@ function deferred<T>() {
     const promise = new Promise<T>((done) => { resolve = done; });
     return { promise, resolve };
 }
-function fixture(options: { grammar?: boolean; mute?: boolean; file?: boolean } = {}) {
-    const phases: string[] = [], notices: any[] = [], transcripts: string[] = [], headers: string[] = [];
+function fixture(options: { grammar?: boolean; mute?: boolean; file?: boolean; profiles?: any[]; overlay?: boolean } = {}) {
+    const phases: string[] = [], notices: any[] = [], transcripts: string[] = [], headers: string[] = [], loadedEngines: any[] = [];
     const noop = () => {};
     const hook = renderHook(() => useRecording({
+        profilesRef: { current: options.profiles ?? [] },
         activeEngineRef: { current: "granite" }, models: [], graniteModels: [{ id: "granite-test" }], qwen3Models: [],
         isFileTranscribingRef: { current: options.file ?? false },
         currentModel: null, currentGraniteModel: "granite-test", currentQwen3Model: null, asrBackend: "cpu",
-        setCurrentModel: noop, setLoadedEngine: noop, enableGrammarLMRef: { current: options.grammar ?? false },
-        enableDenoiseRef: { current: true }, enableOverlayRef: { current: false },
+        setCurrentModel: noop, setLoadedEngine: (engine: any) => loadedEngines.push(engine), enableGrammarLMRef: { current: options.grammar ?? false },
+        enableDenoiseRef: { current: true }, enableOverlayRef: { current: options.overlay ?? false },
         muteBackgroundAudioRef: { current: options.mute ?? false }, transcriptionStyleRef: { current: "Clean" },
         setHeaderStatus: (s: string) => headers.push(s), setTrayState: async () => {}, setIsSettingsOpen: noop,
         dictionaryRef: { current: [] }, snippetsRef: { current: [] },
         setSessionPhase: (s: string) => phases.push(s), setSessionNotice: (n: any) => notices.push(n),
         setSessionTranscript: (s: string) => transcripts.push(s),
     } as any));
-    return { ...hook, phases, notices, transcripts, headers };
+    return { ...hook, phases, notices, transcripts, headers, loadedEngines };
 }
 const fire = (event: string, payload: unknown) => listeners.get(event)!({ payload });
 beforeEach(() => { calls = []; argumentsByCommand = new Map(); responses = new Map(); listeners.clear(); });
@@ -66,8 +67,10 @@ test("double Stop sends one command and stays processing until it completes", as
     await h.settle();
     const count = calls.filter(c => c === "stop_recording").length;
     const processing = h.handle.current.isProcessingTranscript;
+    expect(h.handle.current.pendingDictations).toBe(1);
     pending.resolve(stopped()); await Promise.all([first, second]); await h.settle();
     expect(count).toBe(1); expect(processing).toBe(true);
+    expect(h.handle.current.pendingDictations).toBe(0);
     expect(calls.filter(c => c === "type_text")).toHaveLength(1);
 });
 
@@ -82,19 +85,48 @@ test("double Start while a model is loading opens devices only once", async () =
     expect(calls.filter(c => c === "start_recording")).toHaveLength(1);
 });
 
-test("a start during pending transcription cannot replace the active session", async () => {
+test("a dictation can start while the last one is transcribed, and they paste in order", async () => {
     const h = fixture(); await h.handle.current.handleStartRecording();
-    const pending = deferred<any>(); responses.set("stop_recording", () => pending.promise);
-    const stop = h.handle.current.handleStopRecording(); await h.settle();
-    await h.handle.current.handleStartRecording();
-    expect(calls.filter(c => c === "start_recording")).toHaveLength(1);
-    pending.resolve(stopped()); await stop;
+    const pasted: string[] = [];
+    responses.set("type_text", () => { pasted.push((argumentsByCommand.get("type_text") as any).text); return { ok: true, data: null, error: null }; });
+    const first = deferred<any>(); responses.set("stop_recording", () => first.promise);
+    const stopFirst = h.handle.current.handleStopRecording(); await h.settle();
+
+    // The second dictation starts at once, while the first is still transcribed.
+    await h.handle.current.handleStartRecording(); await h.settle();
+    expect(calls.filter(c => c === "start_recording")).toHaveLength(2);
+    expect(h.handle.current.isRecording).toBe(true);
+
+    // The first finishes while the second records: it waits for its turn.
+    first.resolve({ ...stopped(), data: { ...stopped().data, transcript: "first clip" } });
+    await h.settle();
+    expect(pasted).toEqual([]);
+
+    // The second stops and finishes quickly; the first still pastes first.
+    responses.set("stop_recording", () => ({ ...stopped(), data: { ...stopped().data, transcript: "second clip" } }));
+    const stopSecond = h.handle.current.handleStopRecording();
+    await Promise.all([stopFirst, stopSecond]); await h.settle();
+    expect(pasted).toEqual(["first clip", "second clip"]);
 });
 
 test("a manually started meeting shows both channels before any level event", async () => {
     const h = fixture({ mute: true }); await h.handle.current.handleStartRecording(false, "dual_channel"); await h.settle();
     expect(h.handle.current.isDualChannelRecording).toBe(true);
     expect(calls).not.toContain("mute_system_audio");
+});
+
+test("the hotkey may stop a dictation or a meeting it started, not a meeting started elsewhere", async () => {
+    const meeting = fixture();
+    await meeting.handle.current.handleStartRecording(false, "dual_channel"); await meeting.settle();
+    expect(meeting.handle.current.hotkeyMayStop()).toBe(false);
+
+    const byHotkey = fixture();
+    await byHotkey.handle.current.handleStartRecording(true, "in_person"); await byHotkey.settle();
+    expect(byHotkey.handle.current.hotkeyMayStop()).toBe(true);
+
+    const dictation = fixture();
+    await dictation.handle.current.handleStartRecording(false); await dictation.settle();
+    expect(dictation.handle.current.hotkeyMayStop()).toBe(true);
 });
 
 test("denied system audio never loads a model or starts a mic-only meeting", async () => {
@@ -164,6 +196,15 @@ test("a capture that cannot recover is not described as still reconnecting", asy
     expect(h.notices.at(-1).code).toBe("meeting_audio_failed");
 });
 
+test("a lost microphone says the call is still recording and stays up while call audio flows", async () => {
+    const h = fixture(); await h.handle.current.handleStartRecording(false, "dual_channel"); await h.settle();
+    fire("meeting-audio-status", { status: "mic_lost", message: "Your microphone stopped. Still recording the other participants." });
+    expect(h.notices.at(-1)).toMatchObject({ code: "meeting_mic_lost", title: "Your microphone stopped", level: "warning" });
+    fire("meeting-audio-status", { status: "restored", message: "Call audio is coming through." });
+    expect(h.notices.at(-1).code).toBe("meeting_mic_lost");
+    expect(h.handle.current.isRecording).toBe(true);
+});
+
 test("a finished meeting stop does not disarm or unmute a newer recording", async () => {
     const h = fixture({ mute: true });
     await h.handle.current.handleStartRecording(false, "dual_channel");
@@ -198,21 +239,26 @@ test("system-audio fallback stays visible during capture and clears on external 
 
 test("late meeting levels cannot restore meeting UI after backend Stop", async () => {
     const h = fixture();
-    fire("recording-state", { is_recording: true, is_dual_channel: true });
-    fire("dual-audio-levels", { mic: 0.3, system: 0.4 }); await h.settle();
-    expect(h.handle.current.dualLevels.system).toBe(0.4);
-    fire("recording-state", { is_recording: false, is_dual_channel: false });
-    fire("dual-audio-levels", { mic: 0.8, system: 0.9 }); await h.settle();
+    fire("recording-state", { is_recording: true, is_dual_channel: true }); await h.settle();
+    fire("recording-state", { is_recording: false, is_dual_channel: false }); await h.settle();
     expect(h.handle.current.isRecording).toBe(false);
     expect(h.handle.current.isDualChannelRecording).toBe(false);
-    expect(h.handle.current.dualLevels).toEqual({ mic: 0, system: 0 });
+    // Levels go straight to the meters (useDualLevels), never through recording state.
+    expect(listeners.has("dual-audio-levels")).toBe(false);
 });
 
-test("a dictation ignores delayed levels from an earlier meeting", async () => {
-    const h = fixture(); await h.handle.current.handleStartRecording();
-    fire("dual-audio-levels", { mic: 0.5, system: 0.7 }); await h.settle();
-    expect(h.handle.current.isDualChannelRecording).toBe(false);
-    expect(h.handle.current.dualLevels.system).toBe(0);
+const { useDualLevels } = await import("../../src/hooks/useDualLevels");
+
+test("meeting meters follow levels only while a call is recorded, and late levels after Stop are ignored", async () => {
+    let active = true;
+    const h = renderHook(() => useDualLevels(active));
+    await h.settle();
+    fire("dual-audio-levels", { mic: 0.3, system: 0.4 }); await h.settle();
+    expect(h.handle.current).toEqual({ mic: 0.3, system: 0.4 });
+    active = false; h.rerender(); await h.settle();
+    expect(h.handle.current).toEqual({ mic: 0, system: 0 });
+    expect(listeners.has("dual-audio-levels")).toBe(false);
+    h.unmount();
 });
 
 test("failed pause leaves capture live and accepts subsequent chunks", async () => {
@@ -408,9 +454,194 @@ test("a model that fails to load during a recording discards it and says why", a
     expect(h.headers.some(m => m.includes("model file is corrupt"))).toBe(true);
 });
 
+test("a model that loads before start_recording replies doesn't leave the loading status up", async () => {
+    responses.set("get_granite_status", () => ({ loaded: false, model_id: null }));
+    responses.set("start_recording", () => {
+        fire("recording-model-loading", { loading: false, model_id: "granite-test" });
+        return { ok: true, data: "ok" };
+    });
+    const h = fixture();
+    await h.handle.current.handleStartRecording();
+    await h.settle();
+    expect(h.handle.current.isRecording).toBe(true);
+    expect(h.headers.at(-1)).toBe("Model loaded — transcribing");
+    expect(h.headers.some(m => m.includes("keep talking"))).toBe(false);
+});
+
+test("a model that fails before start_recording replies still discards the dictation", async () => {
+    responses.set("get_granite_status", () => ({ loaded: false, model_id: null }));
+    responses.set("start_recording", () => {
+        fire("recording-model-loading", { loading: false, model_id: "granite-test", error: "model file is corrupt" });
+        return { ok: true, data: "ok" };
+    });
+    const h = fixture();
+    await h.handle.current.handleStartRecording();
+    await h.settle();
+    expect(calls).toContain("cancel_recording");
+    expect(h.headers.some(m => m.includes("model file is corrupt"))).toBe(true);
+});
+
+test("a model that loads while a start fails still shows as loaded", async () => {
+    responses.set("get_granite_status", () => ({ loaded: false, model_id: null }));
+    responses.set("start_recording", () => {
+        fire("recording-model-loading", { loading: false, model_id: "granite-test" });
+        return { ok: false, error: { code: "no_input_device", message: "No input device found." } };
+    });
+    const h = fixture();
+    await h.handle.current.handleStartRecording();
+    await h.settle();
+    expect(h.handle.current.isRecording).toBe(false);
+    expect(h.loadedEngines.at(-1)).toBe("granite");
+});
+
+test("a model that loads while an externally stopped start is in flight still shows as loaded", async () => {
+    responses.set("get_granite_status", () => ({ loaded: false, model_id: null }));
+    const pending = deferred<any>(); responses.set("start_recording", () => pending.promise);
+    const h = fixture();
+    const start = h.handle.current.handleStartRecording();
+    await h.settle();
+    fire("recording-state", { is_recording: false, is_dual_channel: false });
+    fire("recording-model-loading", { loading: false, model_id: "granite-test" });
+    pending.resolve({ ok: true, data: "ok" });
+    await start; await h.settle();
+    expect(h.handle.current.isRecording).toBe(false);
+    expect(h.loadedEngines.at(-1)).toBe("granite");
+});
+
 test("a loaded model keeps the normal start: no background load requested", async () => {
     const h = fixture();
     await h.handle.current.handleStartRecording();
     await h.settle();
     expect(argumentsByCommand.get("start_recording")).toMatchObject({ backgroundLoad: false });
+});
+
+
+test("app profile is snapshotted at Start and overrides cleanup and vocabulary",async()=>{
+ const profile={id:"work",name:"Project mail",pattern:"Mail",enabled:true,style:"Formatted",vocabulary:["Taurscribe"]};
+ responses.set("get_active_context_preview",()=>({active_window:"Mail — Project"}));
+ responses.set("correct_text",()=>"Cleaned text");
+ const h=fixture({grammar:true,profiles:[profile]});await h.handle.current.handleStartRecording();
+ expect(argumentsByCommand.get("start_recording").profileVocabulary).toEqual(["Taurscribe"]);
+ profile.style="Original";profile.vocabulary.push("Later");
+ await h.handle.current.handleStopRecording();
+ expect(argumentsByCommand.get("correct_text")).toMatchObject({style:"Formatted",vocabulary:["Taurscribe"],appContext:"Mail — Project"});
+ expect(argumentsByCommand.get("set_transcript_profile")).toEqual({id:1,name:"Project mail"});
+ h.unmount();
+});
+test("Original profile bypasses FlowScribe and no-match uses global cleanup",async()=>{
+ const profile={id:"terminal",name:"Terminal",pattern:"Terminal",enabled:true,style:"Original",vocabulary:[]};
+ responses.set("get_active_context_preview",()=>({active_window:"Terminal"}));
+ const h=fixture({grammar:true,profiles:[profile]});await h.handle.current.handleStartRecording();await h.handle.current.handleStopRecording();expect(calls).not.toContain("correct_text");h.unmount();
+ calls=[];responses.set("get_active_context_preview",()=>({active_window:"Notes"}));responses.set("correct_text",()=>"Cleaned text");
+ const j=fixture({grammar:true,profiles:[profile]});await j.handle.current.handleStartRecording();await j.handle.current.handleStopRecording();expect(argumentsByCommand.get("correct_text").style).toBe("Clean");j.unmount();
+});
+test("bookmark hotkey only marks meetings and excludes paused time",async()=>{
+ const h=fixture();await h.handle.current.handleStartRecording();await h.handle.current.handleAddBookmark();expect(calls).not.toContain("add_recording_bookmark");await h.handle.current.handleStopRecording();
+ await h.handle.current.handleStartRecording(false,"in_person");await h.settle();
+ await h.handle.current.handlePauseRecording();const at=h.handle.current.getRecordingMs();await new Promise(r=>setTimeout(r,15));
+ fire("hotkey-bookmark",null);await h.settle();expect(argumentsByCommand.get("add_recording_bookmark").atMs).toBe(at);
+ h.unmount();expect(listeners.has("hotkey-bookmark")).toBe(false);
+});
+
+test("a profile label failure does not claim the transcript edits were lost",async()=>{
+ responses.set("get_active_context_preview",()=>({active_window:"Mail"}));
+ responses.set("set_transcript_profile",()=>{throw new Error("label unavailable");});
+ const h=fixture({profiles:[{id:"mail",name:"Mail",pattern:"Mail",enabled:true,style:"Default",vocabulary:[]}]});
+ await h.handle.current.handleStartRecording();await h.handle.current.handleStopRecording();
+ expect(calls).toContain("update_transcript_history");expect(h.notices.filter(Boolean).some(n=>n.title==="Profile label not saved")).toBe(true);h.unmount();
+});
+
+
+test("an overlay stays processing after the first paste until the second clip pastes", async () => {
+    try {
+    const h = fixture({ overlay: true });
+    const overlayStates: any[] = [];
+    const pasted: string[] = [];
+    responses.set("set_overlay_state", () => { overlayStates.push({ ...argumentsByCommand.get("set_overlay_state") }); });
+    responses.set("type_text", () => { pasted.push(argumentsByCommand.get("type_text").text); return { ok: true, data: null }; });
+    await h.handle.current.handleStartRecording(true);
+    const first = deferred<any>(), second = deferred<any>();
+    responses.set("stop_recording", () => first.promise);
+    const stopFirst = h.handle.current.handleStopRecording(); await h.settle();
+    await h.handle.current.handleStartRecording(true); await h.settle();
+    responses.set("stop_recording", () => second.promise);
+    const stopSecond = h.handle.current.handleStopRecording(); await h.settle();
+    // Both captures are running (their starts wait on real timers); the overlay's
+    // hide delay from here on is driven by the fake clock.
+    jest.useFakeTimers();
+    first.resolve({ ...stopped(), data: { ...stopped().data, transcript: "first clip" } });
+    await stopFirst; await h.settle();
+    expect(pasted).toEqual(["first clip"]);
+    expect(overlayStates.at(-1).phase).toBe("transcribing");
+    jest.advanceTimersByTime(1600); await h.settle();
+    expect(calls).not.toContain("hide_overlay");
+    second.resolve({ ...stopped(), data: { ...stopped().data, transcript: "second clip" } });
+    await stopSecond; await h.settle();
+    expect(pasted).toEqual(["first clip", "second clip"]);
+    expect(overlayStates.at(-1).phase).toBe("done");
+    jest.advanceTimersByTime(1600); await h.settle();
+    expect(calls.filter(c => c === "hide_overlay")).toHaveLength(1);
+    h.unmount();
+    } finally { jest.useRealTimers(); }
+});
+
+test("a meeting outcome never pastes or saves to dictation history", async () => {
+    const h = fixture();
+    await h.handle.current.handleStartRecording(false, "in_person"); await h.settle();
+    responses.set("stop_recording", () => ({ ...stopped(), data: { ...stopped().data, kind: "meeting", meeting_id: 9, history: { status: "skipped" } } }));
+    await h.handle.current.handleStopRecording(); await h.settle();
+    expect(calls).not.toContain("type_text");
+    expect(calls).not.toContain("save_transcript_history");
+    expect(calls).not.toContain("update_transcript_history");
+    expect(h.headers.at(-1)).toContain("Meetings");
+    h.unmount();
+});
+
+test("the dictation hotkey ignores a stored meeting audio mode", async () => {
+    responses.set("get_audio_source_mode", () => "dual_channel");
+    const h = fixture();
+    await h.handle.current.handleStartRecording(true); await h.settle();
+    expect(argumentsByCommand.get("start_recording").audioSource).toBe("mic");
+    expect(calls).not.toContain("check_meeting_permissions");
+    h.unmount();
+});
+
+test("a quiet hotkey recording reports nothing heard without cleanup, history or paste", async()=>{
+ const h=fixture({grammar:true});await h.handle.current.handleStartRecording();
+ responses.set("stop_recording",()=>({...stopped(),data:{...stopped().data,transcript:"",duration_ms:12000,history:{status:"skipped"}}}));
+ await h.handle.current.handleStopRecording();await h.settle();
+ expect(calls).not.toContain("type_text");expect(calls).not.toContain("correct_text");
+ expect(calls).not.toContain("save_transcript_history");expect(calls).not.toContain("update_transcript_history");
+ expect(h.notices.at(-1)?.code).toBe("nothing_heard");
+});
+test("an actually spoken thank you is still pasted normally",async()=>{
+ const h=fixture();await h.handle.current.handleStartRecording();
+ responses.set("stop_recording",()=>({...stopped(),data:{...stopped().data,transcript:"Thank you."}}));
+ await h.handle.current.handleStopRecording();await h.settle();
+ expect(argumentsByCommand.get("type_text")?.text).toBe("Thank you.");
+});
+
+test("new meetings can capture and stop while earlier meeting results are still pending", async () => {
+    const h = fixture();
+    await h.handle.current.handleStartRecording(false, "dual_channel");
+    const first = deferred<any>(); responses.set("stop_recording", () => first.promise);
+    const firstStop = h.handle.current.handleStopRecording(); await h.settle();
+    await h.handle.current.handleStartRecording(false, "in_person"); await h.settle();
+    expect(h.handle.current.isRecording).toBe(true);
+    expect(h.handle.current.isInPersonRecording).toBe(true);
+    const second = deferred<any>(); responses.set("stop_recording", () => second.promise);
+    const secondStop = h.handle.current.handleStopRecording(); await h.settle();
+    await h.handle.current.handleStartRecording(false, "dual_channel"); await h.settle();
+    expect(calls.filter(c => c === "start_recording")).toHaveLength(3);
+    const meeting = (id: number) => ({ ok: true, data: { ...stopped().data, kind: "meeting", meeting_id: id, transcript: `meeting ${id}` } });
+    first.resolve(meeting(1)); await firstStop; second.resolve(meeting(2)); await secondStop; await h.settle();
+    expect(h.handle.current.isRecording).toBe(true);
+    expect(h.handle.current.isDualChannelRecording).toBe(true);
+    expect(h.handle.current.isProcessingTranscript).toBe(false);
+    expect(calls).not.toContain("type_text");
+    expect(h.transcripts).not.toContain("meeting 1");
+    expect(h.transcripts).not.toContain("meeting 2");
+    responses.set("stop_recording", () => meeting(3));
+    await h.handle.current.handleStopRecording(); await h.settle();
+    expect(h.handle.current.isRecording).toBe(false);
 });

@@ -11,9 +11,11 @@ let saved: Record<string, unknown>;
 let storeFails: boolean;
 let backendFails: boolean;
 let granite = [{ id: "granite-speech-5-nc" }, { id: "granite-speech-5-q4" }];
+let qwen: { id: string }[] = [];
 let engineState: any;
 let holdLoad: Promise<void> | null;
 let loadError: string | null;
+let resetJustRan = false;
 
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({
@@ -21,11 +23,13 @@ mock.module("@tauri-apps/api/core", () => ({
     invoke: async (cmd: string, args?: any) => {
         calls.push({ cmd, args });
         switch (cmd) {
+            case "take_factory_reset_completed": { const ran = resetJustRan; resetJustRan = false; return ran; }
             case "get_backend_info": if (backendFails) throw "backend unavailable"; return "Metal";
             case "get_download_status": return [];
             case "list_models": return [{ id: "base.en" }, { id: "small.en" }];
             case "list_granite_models": return granite;
-            case "list_qwen3_models": return [];
+            case "list_qwen3_models": return qwen;
+            case "init_qwen3": case "switch_model": return { ok: true, data: "loaded" };
             case "get_engine_selection_state": return engineState;
             case "init_granite":
                 if (holdLoad) await holdLoad;
@@ -42,6 +46,7 @@ mock.module("@tauri-apps/plugin-store", () => ({
             if (storeFails) throw new Error("settings.json: expected value at line 1 column 1");
             return {
                 get: async (key: string) => saved[key],
+                entries: async () => Object.entries(saved),
                 set: async (key: string, value: unknown) => { saved[key] = value; },
                 delete: async (key: string) => { delete saved[key]; },
                 save: async () => {},
@@ -84,8 +89,46 @@ beforeEach(() => {
     backendFails = false;
     holdLoad = null;
     loadError = null;
+    resetJustRan = false;
     granite = [{ id: "granite-speech-5-nc" }, { id: "granite-speech-5-q4" }];
+    qwen = [];
     engineState = { active_engine: "whisper", selected_model_id: null, loaded_engine: null, loaded_model_id: null };
+});
+
+for (const active of ["granite", "qwen3"] as const) {
+    test(`immediate-unload mode restores ${active} without loading weights at startup`, async () => {
+        qwen = [{ id: "qwen-small" }];
+        saved = { setup_complete: true, active_engine: active, granite_model: "granite-speech-5-q4",
+            qwen3_model: "qwen-small", auto_unload_timeout_secs: 1 };
+        const view = await launch();
+        expect(state.activeEngine).toBe(active);
+        expect(state.currentGranite).toBe("granite-speech-5-q4");
+        expect(state.currentQwen3).toBe("qwen-small");
+        expect(invoked("init_granite")).toHaveLength(0);
+        expect(invoked("init_qwen3")).toHaveLength(0);
+        expect(invoked("select_idle_asr_engine")[0].args).toEqual({ engine: active });
+        expect(state.initialLoading).toBe(false);
+        view.unmount();
+    });
+}
+
+test("with loading at launch switched off, the saved model waits for the first recording", async () => {
+    saved = { setup_complete: true, active_engine: "granite", granite_model: "granite-speech-5-q4",
+        auto_unload_timeout_secs: 1800, load_model_on_launch: false };
+    const view = await launch();
+    expect(state.activeEngine).toBe("granite");
+    expect(state.currentGranite).toBe("granite-speech-5-q4");
+    expect(invoked("init_granite")).toHaveLength(0);
+    expect(invoked("select_idle_asr_engine")[0].args).toEqual({ engine: "granite" });
+    expect(state.initialLoading).toBe(false);
+    view.unmount();
+});
+
+test("loading at launch switched on still preloads the saved model", async () => {
+    saved = { setup_complete: true, active_engine: "granite", granite_model: "granite-speech-5-q4", load_model_on_launch: true };
+    await launch();
+    expect(invoked("init_granite")[0].args).toMatchObject({ modelId: "granite-speech-5-q4" });
+    expect(state.loadedEngine).toBe("granite");
 });
 
 test("a first launch opens the setup wizard and shows the window", async () => {
@@ -183,4 +226,52 @@ test("closing during startup stops the sequence: no late state, no window", asyn
     for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
     expect(state).toEqual(before);
     expect(invoked("show_main_window")).toHaveLength(0);
+});
+
+for (const active of ["whisper", "granite", "qwen3"] as const) {
+    test(`startup restores every installed model choice when ${active} is active`, async () => {
+        qwen = [{ id: "qwen-small" }, { id: "qwen-large" }];
+        saved = { setup_complete: true, active_engine: active, whisper_model: "small.en", granite_model: "granite-speech-5-q4", qwen3_model: "qwen-large" };
+        const view = await launch();
+        expect(state.currentModel).toBe("small.en");
+        expect(state.currentGranite).toBe("granite-speech-5-q4");
+        expect(state.currentQwen3).toBe("qwen-large");
+        expect(saved.whisper_model).toBe("small.en");
+        expect(invoked("switch_model")).toHaveLength(0);
+        expect(invoked("init_granite")).toHaveLength(active === "granite" ? 1 : 0);
+        expect(invoked("init_qwen3")).toHaveLength(active === "qwen3" ? 1 : 0);
+        view.unmount();
+    });
+}
+
+test("missing inactive model choices fall back to installed models without changing saved preferences", async () => {
+    qwen = [{ id: "qwen-small" }];
+    saved = { setup_complete: true, active_engine: "whisper", whisper_model: "small.en", granite_model: "deleted-granite", qwen3_model: "deleted-qwen" };
+    const view = await launch();
+    expect(state.currentModel).toBe("small.en");
+    expect(state.currentGranite).toBe("granite-speech-5-nc");
+    expect(state.currentQwen3).toBe("qwen-small");
+    expect(saved.granite_model).toBe("deleted-granite");
+    expect(invoked("init_granite")).toHaveLength(0);
+    view.unmount();
+});
+
+test("the first launch after a factory reset empties the webview's storage before reading it", async () => {
+    const kept = new Map([["taurscribe.actionDrafts.1", "[\"old draft\"]"], ["meeting_transcription_model", "whisper-tiny"]]);
+    (globalThis as any).localStorage = { clear: () => kept.clear(), getItem: (k: string) => kept.get(k) ?? null, setItem: () => {}, removeItem: (k: string) => kept.delete(k) };
+    try {
+        resetJustRan = true;
+        const view = await launch();
+        expect(kept.size).toBe(0);
+        expect(calls[0].cmd).toBe("take_factory_reset_completed");
+        expect(invoked("set_meeting_transcription_model")).toHaveLength(0);
+        view.unmount();
+
+        kept.set("taurscribe.actionDrafts.2", "[]");
+        const again = await launch();
+        expect(kept.size).toBe(1);
+        again.unmount();
+    } finally {
+        delete (globalThis as any).localStorage;
+    }
 });

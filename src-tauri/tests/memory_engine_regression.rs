@@ -16,6 +16,11 @@
 //! Optional env vars:
 //! - `TAURSCRIBE_MEMORY_REPORT=path.json` write a JSON report
 //! - `TAURSCRIBE_MEMORY_FORCE_CPU=1` force CPU loads where supported
+//! - `TAURSCRIBE_MEMORY_INSPECT=1` pause 45 seconds after Whisper unloads for profiling
+
+#[cfg(target_os = "macos")]
+#[path = "support/macos_test_bundle.rs"]
+mod macos_test_bundle;
 
 use std::fs;
 #[path = "support/asr_reference.rs"]
@@ -26,12 +31,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::Serialize;
-use taurscribe_lib::memory::{process_memory_stats, ProcessMemoryStats};
 use taurscribe_lib::gguf_asr::GraniteManager;
+use taurscribe_lib::memory::{process_memory_stats, ProcessMemoryStats};
 use taurscribe_lib::whisper::WhisperManager;
 
 #[derive(Clone, Copy, PartialEq)]
-enum GraniteLoadPath { Cpu, FallbackGpu, StrictGpu }
+enum GraniteLoadPath {
+    Cpu,
+    FallbackGpu,
+    StrictGpu,
+}
 
 impl std::fmt::Display for GraniteLoadPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -100,10 +109,9 @@ fn bytes_to_mb(v: u64) -> f64 {
 
 fn maybe_write_report(report: &MemoryRegressionReport) {
     if let Ok(path) = std::env::var("TAURSCRIBE_MEMORY_REPORT") {
-        let json = serde_json::to_string_pretty(report)
-            .unwrap_or_else(|e| panic!("failed to serialize memory report: {e}"));
-        fs::write(&path, json)
-            .unwrap_or_else(|e| panic!("failed to write memory report to {path}: {e}"));
+        let json =
+            serde_json::to_string_pretty(report).unwrap_or_else(|e| panic!("failed to serialize memory report: {e}"));
+        fs::write(&path, json).unwrap_or_else(|e| panic!("failed to write memory report to {path}: {e}"));
         eprintln!("[memory-test] wrote report to {path}");
     }
 }
@@ -116,7 +124,11 @@ fn resolve_jfk_wav() -> Option<PathBuf> {
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for rel in ["../taurscribe-runtime/samples/jfk.wav", "tests/fixtures/jfk.wav", "../jfk.wav"] {
+    for rel in [
+        "../taurscribe-runtime/samples/jfk.wav",
+        "tests/fixtures/jfk.wav",
+        "../jfk.wav",
+    ] {
         let p = manifest.join(rel);
         if p.is_file() {
             return Some(p);
@@ -173,8 +185,7 @@ fn load_wav_mono_f32(path: &Path) -> Result<(Vec<f32>, u32), String> {
 }
 
 fn jfk_pcm16_preprocessed_for_asr() -> Result<(PathBuf, Vec<f32>), String> {
-    let path = resolve_jfk_wav()
-        .ok_or("jfk.wav not found (tests/fixtures/jfk.wav, ../jfk.wav, or JFK_WAV)")?;
+    let path = resolve_jfk_wav().ok_or("jfk.wav not found (tests/fixtures/jfk.wav, ../jfk.wav, or JFK_WAV)")?;
     let (mono, rate) = load_wav_mono_f32(&path)?;
     if mono.is_empty() {
         return Err("jfk.wav has no samples".into());
@@ -294,11 +305,7 @@ fn summarize_report(report: &MemoryRegressionReport) {
 
         // Second pass: print table with spike marker only on the single spike row
         for (i, row) in rows.iter().enumerate() {
-            let spike_marker = if Some(i) == spike_idx {
-                " ← SPIKE"
-            } else {
-                ""
-            };
+            let spike_marker = if Some(i) == spike_idx { " ← SPIKE" } else { "" };
             eprintln!(
                 "  {:<48} {:>9.1}  {:>10}  {:>10}  {:>12}{}",
                 row.label,
@@ -316,10 +323,10 @@ fn summarize_report(report: &MemoryRegressionReport) {
         if biggest_jump > 100 * 1024 * 1024 {
             eprintln!(
                 "  SPIKE     +{:.0} MiB at \"{}\"",
-                bytes_to_mb(biggest_jump as u64), biggest_jump_label,
+                bytes_to_mb(biggest_jump as u64),
+                biggest_jump_label,
             );
             eprintln!("            cold runtime caches and model allocations can both contribute; this snapshot alone does not identify their ownership");
-
         }
 
         // Leak check
@@ -336,11 +343,7 @@ fn summarize_report(report: &MemoryRegressionReport) {
                 bytes_to_mb(baseline_ws as u64),
                 bytes_to_mb(unload_ws as u64),
                 signed_mb(retained),
-                if pass {
-                    "✓ within bound"
-                } else {
-                    "✗ above bound"
-                },
+                if pass { "✓ within bound" } else { "✗ above bound" },
             );
             // The private/internal counter has platform-specific meaning.
             if let (Some(unload_priv), Some(base_priv)) = (after_unload_private, baseline_private) {
@@ -356,11 +359,7 @@ fn summarize_report(report: &MemoryRegressionReport) {
                     bytes_to_mb(base_priv as u64),
                     bytes_to_mb(unload_priv as u64),
                     signed_mb(priv_retained),
-                    if priv_pass {
-                        "✓ within bound"
-                    } else {
-                        "✗ EXCESSIVE"
-                    },
+                    if priv_pass { "✓ within bound" } else { "✗ EXCESSIVE" },
                 );
             }
         }
@@ -394,11 +393,7 @@ fn skipped_scenario(name: &str, reason: impl Into<String>) -> ScenarioReport {
     }
 }
 
-fn run_whisper_cycle(
-    pcm: &[f32],
-    whisper_model_id: &str,
-    force_cpu: bool,
-) -> Result<ScenarioReport, String> {
+fn run_whisper_cycle(pcm: &[f32], whisper_model_id: &str, force_cpu: bool) -> Result<ScenarioReport, String> {
     let started = Instant::now();
     let mut snapshots = vec![snapshot("baseline")];
     let mut notes = Vec::new();
@@ -408,19 +403,22 @@ fn run_whisper_cycle(
     snapshots.push(snapshot("whisper after initialize"));
 
     let text1 = w.transcribe_audio_data(pcm, None)?;
-    notes.push(format!("first transcript WER={:.3}", check_transcript("Whisper", &text1)?));
+    notes.push(format!(
+        "first transcript WER={:.3}",
+        check_transcript("Whisper", &text1)?
+    ));
     snapshots.push(snapshot("whisper after first transcription"));
 
     let text2 = w.transcribe_audio_data(pcm, None)?;
-    notes.push(format!("second transcript WER={:.3}", check_transcript("Whisper", &text2)?));
+    notes.push(format!(
+        "second transcript WER={:.3}",
+        check_transcript("Whisper", &text2)?
+    ));
     snapshots.push(snapshot("whisper after second transcription"));
 
     w.unload();
     snapshots.push(snapshot("whisper after unload"));
-    assert!(
-        w.get_current_model().is_none(),
-        "whisper should be unloaded"
-    );
+    assert!(w.get_current_model().is_none(), "whisper should be unloaded");
 
     // A single unload can miss a smaller leak that accumulates across calls.
     for cycle in 1..=3 {
@@ -432,7 +430,10 @@ fn run_whisper_cycle(
         assert!(w.get_current_model().is_none());
     }
     if std::env::var_os("TAURSCRIBE_MEMORY_INSPECT").is_some() {
-        eprintln!("[memory-test] inspect unloaded process {} for 45 seconds", std::process::id());
+        eprintln!(
+            "[memory-test] inspect unloaded process {} for 45 seconds",
+            std::process::id()
+        );
         std::thread::sleep(std::time::Duration::from_secs(45));
     }
 
@@ -444,11 +445,7 @@ fn run_whisper_cycle(
     })
 }
 
-fn run_granite_cycle(
-    pcm: &[f32],
-    granite_model_id: &str,
-    force_cpu: bool,
-) -> Result<ScenarioReport, String> {
+fn run_granite_cycle(pcm: &[f32], granite_model_id: &str, force_cpu: bool) -> Result<ScenarioReport, String> {
     run_granite_load_path_cycle(
         "granite_cycle",
         pcm,
@@ -481,15 +478,11 @@ fn run_granite_load_path_cycle(
 
     let text1 = p.transcribe_chunk(pcm, 16000, None)?;
     notes.push(format!("first transcript WER={:.3}", check_transcript(name, &text1)?));
-    snapshots.push(snapshot(format!(
-        "granite after first transcription ({load_path})"
-    )));
+    snapshots.push(snapshot(format!("granite after first transcription ({load_path})")));
 
     let text2 = p.transcribe_chunk(pcm, 16000, None)?;
     notes.push(format!("second transcript WER={:.3}", check_transcript(name, &text2)?));
-    snapshots.push(snapshot(format!(
-        "granite after second transcription ({load_path})"
-    )));
+    snapshots.push(snapshot(format!("granite after second transcription ({load_path})")));
 
     p.unload();
     snapshots.push(snapshot(format!("granite after unload ({load_path})")));
@@ -526,7 +519,10 @@ fn run_switch_sequence(
                 w.initialize(Some(whisper_model_id), force_cpu)?;
                 snapshots.push(snapshot("after whisper init"));
                 let text = w.transcribe_audio_data(pcm, None)?;
-                notes.push(format!("whisper transcript WER={:.3}", check_transcript("Whisper switch", &text)?));
+                notes.push(format!(
+                    "whisper transcript WER={:.3}",
+                    check_transcript("Whisper switch", &text)?
+                ));
                 snapshots.push(snapshot("after whisper transcription"));
             }
             "granite" => {
@@ -535,7 +531,10 @@ fn run_switch_sequence(
                 p.initialize(Some(granite_model_id), force_cpu)?;
                 snapshots.push(snapshot("after granite init"));
                 let text = p.transcribe_chunk(pcm, 16000, None)?;
-                notes.push(format!("granite transcript WER={:.3}", check_transcript("Granite switch", &text)?));
+                notes.push(format!(
+                    "granite transcript WER={:.3}",
+                    check_transcript("Granite switch", &text)?
+                ));
                 snapshots.push(snapshot("after granite transcription"));
             }
             other => return Err(format!("unknown switch step: {other}")),
@@ -545,10 +544,7 @@ fn run_switch_sequence(
     w.unload();
     p.unload();
     snapshots.push(snapshot("after final unloads"));
-    assert!(
-        w.get_current_model().is_none(),
-        "whisper should be unloaded at end"
-    );
+    assert!(w.get_current_model().is_none(), "whisper should be unloaded at end");
     assert!(!p.get_status().loaded, "granite should be unloaded at end");
 
     Ok(ScenarioReport {
@@ -562,24 +558,29 @@ fn run_switch_sequence(
 #[test]
 #[ignore = "Needs JFK fixture + installed Whisper and Granite models. Run with --ignored --nocapture."]
 fn memory_engine_regression() {
+    #[cfg(target_os = "macos")]
+    if macos_test_bundle::run_in_app_bundle_for(Some("memory_engine_regression")) {
+        return;
+    }
+
     let force_cpu = std::env::var("TAURSCRIBE_MEMORY_FORCE_CPU").as_deref() == Ok("1");
-    let (fixture_path, pcm) =
-        jfk_pcm16_preprocessed_for_asr().unwrap_or_else(|e| panic!("fixture error: {e}"));
+    let (fixture_path, pcm) = jfk_pcm16_preprocessed_for_asr().unwrap_or_else(|e| panic!("fixture error: {e}"));
     assert!(
         pcm.len() > 8000,
         "preprocessed fixture too short: {} samples",
         pcm.len()
     );
 
-    let whisper_models = WhisperManager::list_available_models()
-        .unwrap_or_else(|e| panic!("Whisper list models failed: {e}"));
+    let whisper_models =
+        WhisperManager::list_available_models().unwrap_or_else(|e| panic!("Whisper list models failed: {e}"));
     assert!(
         !whisper_models.is_empty(),
         "Whisper model required for memory regression test"
     );
     let whisper_model_id = whisper_models[0].id.clone();
 
-    let granite_models = GraniteManager::granite().list_available_models()
+    let granite_models = GraniteManager::granite()
+        .list_available_models()
         .unwrap_or_else(|e| panic!("Granite list models failed: {e}"));
     assert!(
         !granite_models.is_empty(),
@@ -588,18 +589,14 @@ fn memory_engine_regression() {
     let granite_model_id = granite_models[0].id.clone();
 
     let mut scenarios = Vec::new();
-    scenarios.push(
-        match run_whisper_cycle(&pcm, &whisper_model_id, force_cpu) {
-            Ok(report) => report,
-            Err(e) => panic!("whisper cycle failed: {e}"),
-        },
-    );
-    scenarios.push(
-        match run_granite_cycle(&pcm, &granite_model_id, force_cpu) {
-            Ok(report) => report,
-            Err(e) => panic!("granite cycle failed: {e}"),
-        },
-    );
+    scenarios.push(match run_whisper_cycle(&pcm, &whisper_model_id, force_cpu) {
+        Ok(report) => report,
+        Err(e) => panic!("whisper cycle failed: {e}"),
+    });
+    scenarios.push(match run_granite_cycle(&pcm, &granite_model_id, force_cpu) {
+        Ok(report) => report,
+        Err(e) => panic!("granite cycle failed: {e}"),
+    });
     if !force_cpu {
         scenarios.push(
             match run_granite_load_path_cycle(
@@ -609,10 +606,7 @@ fn memory_engine_regression() {
                 GraniteLoadPath::StrictGpu,
             ) {
                 Ok(report) => report,
-                Err(e) => skipped_scenario(
-                    "granite_strict_gpu_cycle",
-                    format!("strict GPU unavailable: {e}"),
-                ),
+                Err(e) => skipped_scenario("granite_strict_gpu_cycle", format!("strict GPU unavailable: {e}")),
             },
         );
         scenarios.push(
@@ -623,20 +617,12 @@ fn memory_engine_regression() {
                 GraniteLoadPath::FallbackGpu,
             ) {
                 Ok(report) => report,
-                Err(e) => skipped_scenario(
-                    "granite_fallback_gpu_cycle",
-                    format!("fallback GPU unavailable: {e}"),
-                ),
+                Err(e) => skipped_scenario("granite_fallback_gpu_cycle", format!("fallback GPU unavailable: {e}")),
             },
         );
     }
     scenarios.push(
-        match run_granite_load_path_cycle(
-            "granite_cpu_cycle",
-            &pcm,
-            &granite_model_id,
-            GraniteLoadPath::Cpu,
-        ) {
+        match run_granite_load_path_cycle("granite_cpu_cycle", &pcm, &granite_model_id, GraniteLoadPath::Cpu) {
             Ok(report) => report,
             Err(e) => skipped_scenario("granite_cpu_cycle", format!("cpu-only run failed: {e}")),
         },
@@ -672,11 +658,7 @@ fn memory_engine_regression() {
         if scenario.duration_ms == 0 {
             continue; // skipped
         }
-        let baseline_ws = scenario
-            .snapshots
-            .first()
-            .map(|s| s.working_set_bytes)
-            .unwrap_or(0);
+        let baseline_ws = scenario.snapshots.first().map(|s| s.working_set_bytes).unwrap_or(0);
         for unload_snap in scenario
             .snapshots
             .iter()
@@ -697,4 +679,51 @@ fn memory_engine_regression() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "Uses installed Whisper/Granite models and the real Metal backend"]
+fn sustained_meeting_chunks_release_temporary_gpu_objects() {
+    #[cfg(target_os = "macos")]
+    if macos_test_bundle::run_in_app_bundle_for(Some("sustained_meeting_chunks_release_temporary_gpu_objects")) {
+        return;
+    }
+    let (_, pcm) = jfk_pcm16_preprocessed_for_asr().unwrap();
+    let models = WhisperManager::list_available_models().unwrap();
+    let id = models
+        .iter()
+        .find(|m| m.id == "base.en-q5_1")
+        .unwrap_or(&models[0])
+        .id
+        .clone();
+    let mut engine = WhisperManager::new();
+    engine.initialize(Some(&id), false).unwrap();
+    for _ in 0..12 {
+        check_transcript("warmup", &engine.transcribe_chunk(&pcm, 16000).unwrap()).unwrap();
+    }
+    let warm = snapshot("after twelve warm chunks");
+    for _ in 0..60 {
+        check_transcript("sustained", &engine.transcribe_chunk(&pcm, 16000).unwrap()).unwrap();
+    }
+    let middle = snapshot("after 60 additional chunks");
+    for _ in 0..60 {
+        check_transcript("sustained", &engine.transcribe_chunk(&pcm, 16000).unwrap()).unwrap();
+    }
+    let end = snapshot("after 120 additional chunks");
+    assert!(
+        end.working_set_bytes <= middle.working_set_bytes + 16 * 1024 * 1024,
+        "memory did not plateau across the last 60 chunks"
+    );
+    eprintln!(
+        "Sustained chunks: warm={:.1} MiB, end={:.1} MiB",
+        bytes_to_mb(warm.working_set_bytes),
+        bytes_to_mb(end.working_set_bytes)
+    );
+    assert!(
+        end.working_set_bytes <= warm.working_set_bytes + 64 * 1024 * 1024,
+        "chunk memory kept growing after warmup"
+    );
+    engine.unload();
+    let idle = snapshot("after unload");
+    eprintln!("Unloaded footprint={:.1} MiB", bytes_to_mb(idle.working_set_bytes));
 }

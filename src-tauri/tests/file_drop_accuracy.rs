@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use taurscribe_lib::audio_decode;
 use taurscribe_lib::audio_preprocess;
-use taurscribe_lib::librispeech_wer;
 use taurscribe_lib::gguf_asr::GgufAsrManager;
+use taurscribe_lib::librispeech_wer;
 use taurscribe_lib::utils::clean_transcript;
 use taurscribe_lib::vad::assemble_speech_audio;
 use taurscribe_lib::whisper::WhisperManager;
@@ -39,8 +39,7 @@ struct ManifestRow {
 }
 
 fn load_manifest(path: &str) -> Vec<ManifestRow> {
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("Cannot read manifest {path}: {e}"));
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("Cannot read manifest {path}: {e}"));
     text.lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("Bad manifest line: {e}\n{l}")))
@@ -133,15 +132,17 @@ fn file_drop_accuracy() {
         return;
     }
 
-    let manifest_path = std::env::var("TAURSCRIBE_EVAL_MANIFEST")
-        .expect("Set TAURSCRIBE_EVAL_MANIFEST to a .jsonl manifest path");
+    let manifest_path =
+        std::env::var("TAURSCRIBE_EVAL_MANIFEST").expect("Set TAURSCRIBE_EVAL_MANIFEST to a .jsonl manifest path");
     let rows = load_manifest(&manifest_path);
     assert!(!rows.is_empty(), "manifest is empty");
-    assert!(rows.iter().all(|row| !row.ref_text.trim().is_empty()), "reference text is empty");
+    assert!(
+        rows.iter().all(|row| !row.ref_text.trim().is_empty()),
+        "reference text is empty"
+    );
 
-    let audio_root: Option<std::path::PathBuf> = std::env::var("TAURSCRIBE_LIBRISPEECH_AUDIO_ROOT")
-        .ok()
-        .map(Into::into);
+    let audio_root: Option<std::path::PathBuf> =
+        std::env::var("TAURSCRIBE_LIBRISPEECH_AUDIO_ROOT").ok().map(Into::into);
 
     let mut results: HashMap<&str, Vec<f64>> = HashMap::new();
 
@@ -170,12 +171,16 @@ fn file_drop_accuracy() {
                                 panic!("[whisper] {} transcribe error: {e}", row.utt_id);
                             }
                         };
-                        assert!(!hyp.trim().is_empty(), "[whisper] {} produced no transcript", row.utt_id);
+                        assert!(
+                            !hyp.trim().is_empty(),
+                            "[whisper] {} produced no transcript",
+                            row.utt_id
+                        );
                         let w_val = wer(&row.ref_text, &hyp);
                         let snippet: String = hyp.chars().take(80).collect();
                         eprintln!(
                             "[whisper] {} | wer={:.3} | ref: {} | hyp: {}",
-                            row.utt_id, w_val, &row.ref_text, snippet
+                            row.utt_id, w_val, row.ref_text, snippet
                         );
                         wers.push(w_val);
                     }
@@ -213,12 +218,16 @@ fn file_drop_accuracy() {
                                 panic!("[granite] {} transcribe error: {e}", row.utt_id);
                             }
                         };
-                        assert!(!hyp.trim().is_empty(), "[granite] {} produced no transcript", row.utt_id);
+                        assert!(
+                            !hyp.trim().is_empty(),
+                            "[granite] {} produced no transcript",
+                            row.utt_id
+                        );
                         let w_val = wer(&row.ref_text, &hyp);
                         let snippet: String = hyp.chars().take(80).collect();
                         eprintln!(
                             "[granite] {} | wer={:.3} | ref: {} | hyp: {}",
-                            row.utt_id, w_val, &row.ref_text, snippet
+                            row.utt_id, w_val, row.ref_text, snippet
                         );
                         wers.push(w_val);
                     }

@@ -167,7 +167,7 @@ class TestAppiumAccessibility(unittest.TestCase):
                     snippet = match.group(0).strip().replace("\n", " ")[:90]
                     missing.append(f"{rel_path}:{line_no} role='switch' missing aria-checked: {snippet}")
 
-        self.assertEqual(len(missing), 0, f"Found switches without aria-checked:\n" + "\n".join(missing))
+        self.assertEqual(len(missing), 0, "Found switches without aria-checked:\n" + "\n".join(missing))
 
     def test_radio_elements_have_aria_checked(self):
         missing = []
@@ -186,7 +186,7 @@ class TestAppiumAccessibility(unittest.TestCase):
                     snippet = match.group(0).strip().replace("\n", " ")[:90]
                     missing.append(f"{rel_path}:{line_no} role='radio' missing aria-checked: {snippet}")
 
-        self.assertEqual(len(missing), 0, f"Found radios without aria-checked:\n" + "\n".join(missing))
+        self.assertEqual(len(missing), 0, "Found radios without aria-checked:\n" + "\n".join(missing))
 
     def test_slider_elements_have_aria_values(self):
         missing = []
@@ -207,7 +207,7 @@ class TestAppiumAccessibility(unittest.TestCase):
                     snippet = match.group(0).strip().replace("\n", " ")[:90]
                     missing.append(f"{rel_path}:{line_no} role='slider' missing aria range: {snippet}")
 
-        self.assertEqual(len(missing), 0, f"Found sliders without full aria range:\n" + "\n".join(missing))
+        self.assertEqual(len(missing), 0, "Found sliders without full aria range:\n" + "\n".join(missing))
 
     def test_tab_elements_have_aria_selected(self):
         missing = []
@@ -226,7 +226,7 @@ class TestAppiumAccessibility(unittest.TestCase):
                     snippet = match.group(0).strip().replace("\n", " ")[:90]
                     missing.append(f"{rel_path}:{line_no} role='tab' missing aria-selected: {snippet}")
 
-        self.assertEqual(len(missing), 0, f"Found tabs without aria-selected:\n" + "\n".join(missing))
+        self.assertEqual(len(missing), 0, "Found tabs without aria-selected:\n" + "\n".join(missing))
 
 
     def test_dialog_modals_have_aria_modal_and_label(self):
@@ -247,7 +247,7 @@ class TestAppiumAccessibility(unittest.TestCase):
                     snippet = match.group(0).strip().replace("\n", " ")[:90]
                     missing.append(f"{rel_path}:{line_no} role='{role_val}' missing aria-label or aria-modal='true': {snippet}")
 
-        self.assertEqual(len(missing), 0, f"Found dialogs without aria-modal or accessible label:\n" + "\n".join(missing))
+        self.assertEqual(len(missing), 0, "Found dialogs without aria-modal or accessible label:\n" + "\n".join(missing))
 
     def test_buttons_have_explicit_type(self):
         missing = []
@@ -266,7 +266,7 @@ class TestAppiumAccessibility(unittest.TestCase):
                     snippet = match.group(0).strip().replace("\n", " ")[:90]
                     missing.append(f"{rel_path}:{line_no} <button> missing explicit type='button': {snippet}")
 
-        self.assertEqual(len(missing), 0, f"Found <button> elements missing explicit type:\n" + "\n".join(missing))
+        self.assertEqual(len(missing), 0, "Found <button> elements missing explicit type:\n" + "\n".join(missing))
 
     def test_form_inputs_have_accessible_labels(self):
         missing = []
@@ -294,7 +294,7 @@ class TestAppiumAccessibility(unittest.TestCase):
                     snippet = match.group(0).strip().replace("\n", " ")[:90]
                     missing.append(f"{rel_path}:{line_no} <{tag}> missing accessible label or placeholder: {snippet}")
 
-        self.assertEqual(len(missing), 0, f"Found form inputs without accessible labels:\n" + "\n".join(missing))
+        self.assertEqual(len(missing), 0, "Found form inputs without accessible labels:\n" + "\n".join(missing))
 
     def test_no_duplicate_static_ids_within_file(self):
         duplicates = []
@@ -313,7 +313,7 @@ class TestAppiumAccessibility(unittest.TestCase):
                     else:
                         seen_ids.add(id_val)
 
-        self.assertEqual(len(duplicates), 0, f"Found duplicate static element IDs within the same file:\n" + "\n".join(duplicates))
+        self.assertEqual(len(duplicates), 0, "Found duplicate static element IDs within the same file:\n" + "\n".join(duplicates))
 
     def test_critical_appium_navigation_anchors_exist(self):
         required_anchors = [

@@ -26,11 +26,11 @@ SUBSYSTEMS = {
 }
 
 def inspect_pe(file_path):
-    print(f"\n===============================================================================")
+    print("\n===============================================================================")
     print(f"Inspecting PE Binary: {os.path.basename(file_path)}")
     print(f"Path: {file_path}")
     print(f"File Size: {os.path.getsize(file_path):,} bytes")
-    print(f"===============================================================================")
+    print("===============================================================================")
 
     with open(file_path, "rb") as f:
         data = f.read()
@@ -128,7 +128,7 @@ def inspect_pe(file_path):
                 for dll in imported_dlls:
                     print(f"  [DLL] {dll}")
 
-    print(f"\n✓ PE32+ validation completed successfully.")
+    print("\n✓ PE32+ validation completed successfully.")
     return True
 
 if __name__ == "__main__":
