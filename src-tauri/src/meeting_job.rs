@@ -4,6 +4,7 @@ use std::sync::{
     Arc, Mutex,
 };
 pub const STOPPED: &str = "Meeting processing stopped";
+static PROCESSING_BUSY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: Mutex<Option<(String, Arc<AtomicBool>)>> = Mutex::new(None);
 pub struct MeetingJob {
     pub id: String,
@@ -12,27 +13,81 @@ pub struct MeetingJob {
 impl MeetingJob {
     pub fn begin(id: Option<String>) -> Result<Self, String> {
         let mut active = ACTIVE.lock().map_err(|e| e.to_string())?;
-        if active.is_some() {
+        if active.is_some() || PROCESSING_BUSY.load(Ordering::Acquire) {
             return Err("Another meeting is still processing".into());
         }
         let job = Self {
             id: id.unwrap_or_else(|| format!("meeting-{:032x}", rand::random::<u128>())),
             cancel: Arc::new(AtomicBool::new(false)),
         };
+        PROCESSING_BUSY.store(true, Ordering::Release);
         *active = Some((job.id.clone(), job.cancel.clone()));
         Ok(job)
+    }
+}
+// Recorded audio waits its turn instead of refusing a second Stop. Capture
+// has already closed before waiting; only inference is serialized here.
+static RECORDED_QUEUE: Mutex<std::collections::VecDeque<(String, Arc<AtomicBool>)>> =
+    Mutex::new(std::collections::VecDeque::new());
+pub struct QueuedMeetingJob {
+    pub id: String,
+    cancel: Arc<AtomicBool>,
+}
+impl QueuedMeetingJob {
+    pub fn enqueue() -> Self {
+        let job = Self {
+            id: format!("meeting-{:032x}", rand::random::<u128>()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        RECORDED_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((job.id.clone(), job.cancel.clone()));
+        job
+    }
+    pub fn wait(self) -> Result<MeetingJob, String> {
+        loop {
+            check(&self.cancel)?;
+            let first = RECORDED_QUEUE
+                .lock()
+                .map_err(|e| e.to_string())?
+                .front()
+                .is_some_and(|(id, _)| id == &self.id);
+            if first {
+                let mut active = ACTIVE.lock().map_err(|e| e.to_string())?;
+                if active.is_none() && !PROCESSING_BUSY.load(Ordering::Acquire) {
+                    let job = MeetingJob {
+                        id: self.id.clone(),
+                        cancel: self.cancel.clone(),
+                    };
+                    PROCESSING_BUSY.store(true, Ordering::Release);
+                    *active = Some((job.id.clone(), job.cancel.clone()));
+                    return Ok(job);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+impl Drop for QueuedMeetingJob {
+    fn drop(&mut self) {
+        RECORDED_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| id != &self.id);
     }
 }
 impl Drop for MeetingJob {
     fn drop(&mut self) {
         if let Ok(mut active) = ACTIVE.lock() {
-            if active
-                .as_ref()
-                .is_some_and(|(_, flag)| Arc::ptr_eq(flag, &self.cancel))
-            {
+            if active.as_ref().is_some_and(|(_, flag)| Arc::ptr_eq(flag, &self.cancel)) {
                 *active = None;
             }
         }
+        crate::memory::with_platform_pool(crate::speaker_embedding::release_speaker_session_if_idle);
+        crate::memory::trim_process_memory();
+        crate::memory::request_idle_reclaim();
+        PROCESSING_BUSY.store(false, Ordering::Release);
     }
 }
 fn cancel_owner(active: &Option<(String, Arc<AtomicBool>)>, id: Option<&str>) -> bool {
@@ -46,16 +101,22 @@ fn cancel_owner(active: &Option<(String, Arc<AtomicBool>)>, id: Option<&str>) ->
 }
 pub fn cancel(id: Option<&str>) -> Result<bool, String> {
     let active = ACTIVE.lock().map_err(|e| e.to_string())?;
-    Ok(cancel_owner(&active, id))
+    if cancel_owner(&active, id) {
+        return Ok(true);
+    }
+    drop(active);
+    let queued = RECORDED_QUEUE.lock().map_err(|e| e.to_string())?;
+    if let Some((_, flag)) = queued.iter().find(|(owner, _)| id == Some(owner.as_str())) {
+        flag.store(true, Ordering::Relaxed);
+        return Ok(true);
+    }
+    Ok(false)
 }
 /// Atomically close the cancellation window before committing saved results.
 pub fn finish(flag: &Arc<AtomicBool>) -> Result<(), String> {
     let mut active = ACTIVE.lock().map_err(|e| e.to_string())?;
     check(flag)?;
-    if active
-        .as_ref()
-        .is_some_and(|(_, current)| Arc::ptr_eq(current, flag))
-    {
+    if active.as_ref().is_some_and(|(_, current)| Arc::ptr_eq(current, flag)) {
         *active = None;
     }
     Ok(())
@@ -75,22 +136,6 @@ pub fn check(flag: &AtomicBool) -> Result<(), String> {
 }
 pub fn check_current() -> Result<(), String> {
     current_cancel().map_or(Ok(()), |flag| check(&flag))
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn stale_disconnect_cannot_cancel_next_job() {
-        let old = Arc::new(AtomicBool::new(false));
-        let active = Some(("old".into(), old.clone()));
-        assert!(cancel_owner(&active, Some("old")));
-        assert!(check(&old).is_err());
-        let next = Arc::new(AtomicBool::new(false));
-        let active = Some(("next".into(), next.clone()));
-        assert!(!cancel_owner(&active, Some("old")));
-        assert!(check(&next).is_ok());
-        assert!(cancel_owner(&active, None));
-    }
 }
 
 /// Bridge the app flag to the native runtime, with a watcher that always joins.
@@ -130,5 +175,51 @@ impl Drop for NativeCancelWatch {
             worker.thread().unpark();
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recorded_jobs_wait_in_stop_order_and_do_not_overlap_the_commit_window() {
+        let first = MeetingJob::begin(Some("queue-test-first".into())).unwrap();
+        let second = QueuedMeetingJob::enqueue();
+        let third = QueuedMeetingJob::enqueue();
+        let third_id = third.id.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let second_worker = std::thread::spawn(move || {
+            let second = second.wait().unwrap();
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(second);
+        });
+        let third_worker = std::thread::spawn(move || third.wait().map(|_| ()));
+        assert!(started_rx.recv_timeout(std::time::Duration::from_millis(40)).is_err());
+        finish(&first.cancel).unwrap();
+        // Saving and completion events still belong to the first worker.
+        assert!(started_rx.recv_timeout(std::time::Duration::from_millis(40)).is_err());
+        drop(first);
+        started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert!(cancel(Some(&third_id)).unwrap());
+        assert!(third_worker.join().unwrap().is_err());
+        assert!(check_current().is_ok());
+        release_tx.send(()).unwrap();
+        second_worker.join().unwrap();
+        assert!(!PROCESSING_BUSY.load(Ordering::Acquire));
+        assert!(RECORDED_QUEUE.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn stale_disconnect_cannot_cancel_next_job() {
+        let old = Arc::new(AtomicBool::new(false));
+        let active = Some(("old".into(), old.clone()));
+        assert!(cancel_owner(&active, Some("old")));
+        assert!(check(&old).is_err());
+        let next = Arc::new(AtomicBool::new(false));
+        let active = Some(("next".into(), next.clone()));
+        assert!(!cancel_owner(&active, Some("old")));
+        assert!(check(&next).is_ok());
+        assert!(cancel_owner(&active, None));
     }
 }

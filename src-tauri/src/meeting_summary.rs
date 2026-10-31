@@ -6,8 +6,8 @@
 //! - Bulleted executive summary
 //! - Action items with identified assignees and status
 //!
-//! Uses local LLM (Qwen 2.5 / FlowScribe GGUF) when loaded, with an instant,
-//! high-accuracy heuristic NLP parser fallback when offline or model is not downloaded.
+//! Saved summaries currently use heuristics. NuExtract3 action-item drafts are
+//! generated separately by action_extraction and reviewed before acceptance.
 
 use crate::diarization::DiarizedTurn;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,22 @@ pub struct ActionItem {
     pub task: String,
     pub assignee: String,
     pub status: String, // "todo" | "done"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ActionEvidence>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActionEvidence {
+    pub model: String,
+    pub turn_id: i64,
+    pub start_ms: u64,
+    pub quote: String,
+    pub deadline: Option<String>,
+    pub kind: String,
+    pub needs_review: bool,
+    /// Who said the quoted words. Older saved items have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -26,6 +42,143 @@ pub struct MeetingSummaryOutput {
     pub category: String,
     pub summary: Vec<String>,
     pub action_items: Vec<ActionItem>,
+}
+
+/// The name to save a detected call under. Window and tab titles carry the
+/// browser's suffixes ("… - Microphone recording - Google Chrome"), and a call
+/// without a calendar event has only a room code ("Meet – zgk-mqcg-eba") or the
+/// app's own name ("Zoom Meeting"). Those get a name from the people who spoke,
+/// or else from the platform and the time the call started.
+pub fn saved_meeting_title(
+    detected: &str,
+    platform: &str,
+    app_name: &str,
+    turns: &[DiarizedTurn],
+    started: chrono::DateTime<chrono::Local>,
+) -> String {
+    let title = strip_window_noise(detected);
+    if !is_placeholder_title(&title, app_name) {
+        return title;
+    }
+    let label = match platform {
+        "meet" => "Google Meet",
+        "zoom" => "Zoom",
+        "teams" => "Teams",
+        "slack" => "Slack",
+        "webex" => "Webex",
+        "discord" => "Discord",
+        "facetime" => "FaceTime",
+        _ if !app_name.trim().is_empty() && app_name != "Taurscribe" => app_name.trim(),
+        _ => "Meeting",
+    };
+    let mut people: Vec<&str> = Vec::new();
+    for t in turns {
+        let name = t.speaker_name.trim();
+        let unnamed = name.is_empty()
+            || name == "You"
+            || name == "Remote Participant"
+            || name
+                .strip_prefix("Speaker ")
+                .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()));
+        if !unnamed && !people.contains(&name) {
+            people.push(name);
+        }
+    }
+    let label = if label == "Meeting" {
+        label.to_string()
+    } else {
+        format!("{label} call")
+    };
+    match people.len() {
+        0 => format!("{label} on {}", started.format("%b %-d, %-I:%M %p")),
+        1 | 2 => format!("{label} with {}", people.join(" & ")),
+        n => format!("{label} with {}, {} & {} more", people[0], people[1], n - 2),
+    }
+}
+
+/// Drops browser and recording-indicator segments from the end of a window
+/// title, and the "Meet – " prefix Google Meet puts on its tabs.
+fn strip_window_noise(title: &str) -> String {
+    const NOISE: &[&str] = &[
+        "google chrome",
+        "chrome",
+        "chromium",
+        "microsoft edge",
+        "brave",
+        "arc",
+        "safari",
+        "firefox",
+        "mozilla firefox",
+        "opera",
+        "vivaldi",
+        "zen",
+        "microphone recording",
+        "camera recording",
+        "camera and microphone recording",
+        "audio playing",
+        "playing audio",
+        "google meet",
+        "meet",
+    ];
+    let mut t = title.trim().to_string();
+    loop {
+        let cut = [" - ", " – ", " — "]
+            .iter()
+            .filter_map(|sep| t.rfind(sep).map(|i| (i, sep.len())))
+            .max();
+        match cut {
+            Some((i, len)) if NOISE.contains(&t[i + len..].trim().to_lowercase().as_str()) => t.truncate(i),
+            _ => break,
+        }
+        t = t.trim().to_string();
+    }
+    for prefix in ["Meet - ", "Meet – ", "Meet — "] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            t = rest.trim().to_string();
+        }
+    }
+    t
+}
+
+/// A title that names the app or the room rather than the meeting.
+fn is_placeholder_title(title: &str, app_name: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    // Google Meet room codes: abc-defg-hij
+    let parts: Vec<&str> = lower.split('-').collect();
+    let room_code = parts.len() == 3
+        && [3, 4, 3]
+            .iter()
+            .zip(&parts)
+            .all(|(n, p)| p.len() == *n && p.chars().all(|c| c.is_ascii_lowercase()));
+    room_code
+        || lower.is_empty()
+        || lower == app_name.trim().to_lowercase()
+        || matches!(
+            lower.as_str(),
+            "meet"
+                | "google meet"
+                | "meeting"
+                | "call"
+                | "zoom"
+                | "zoom meeting"
+                | "zoom workplace"
+                | "microsoft teams"
+                | "teams"
+                | "slack"
+                | "huddle"
+                | "webex"
+                | "discord"
+                | "facetime"
+                | "untitled"
+                | "new tab"
+        )
+}
+
+/// Metadata remains immediate; action items are generated with NuExtract3 and reviewed.
+pub fn extract_summary_metadata(turns: &[DiarizedTurn], title: &str) -> MeetingSummaryOutput {
+    let mut output = extract_summary_heuristics(turns, title);
+    output.action_items.clear();
+    output
 }
 
 /// Fallback heuristic extractor that parses diarized turns when local LLM is offline
@@ -56,13 +209,30 @@ pub fn extract_summary_heuristics(turns: &[DiarizedTurn], default_title: &str) -
 
     // 1. Categorization, by whole words and their plural/verb forms: "trust"
     // is not "rust", "rapid capital" is not "api", "democracy" is not "demo".
-    let words: std::collections::HashSet<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let words: std::collections::HashSet<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
     let mentions = |keywords: &[&str]| {
         words.iter().any(|w| {
-            keywords.iter().any(|k| w.strip_prefix(k).is_some_and(|rest| ["", "s", "es", "ed", "ing", "ment", "ments"].contains(&rest)))
+            keywords.iter().any(|k| {
+                w.strip_prefix(k)
+                    .is_some_and(|rest| ["", "s", "es", "ed", "ing", "ment", "ments"].contains(&rest))
+            })
         })
     };
-    let category = if mentions(&["bug", "debug", "debugging", "architecture", "database", "backend", "frontend", "deploy", "rust", "api"]) {
+    let category = if mentions(&[
+        "bug",
+        "debug",
+        "debugging",
+        "architecture",
+        "database",
+        "backend",
+        "frontend",
+        "deploy",
+        "rust",
+        "api",
+    ]) {
         "Engineering".to_string()
     } else if mentions(&["standup", "yesterday", "blocker"]) {
         "Standup".to_string()
@@ -126,7 +296,10 @@ pub fn extract_summary_heuristics(turns: &[DiarizedTurn], default_title: &str) -
                 // At a word start only: "i will" is not in "Hawaii will", nor
                 // "please" in "displease".
                 let at_word_start = sent_lower.match_indices(trigger).map(|(pos, _)| pos).find(|&pos| {
-                    !sent_lower[..pos].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '\'')
+                    !sent_lower[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '\'')
                 });
                 if let Some(pos) = at_word_start {
                     let task_text = sent_trim[pos..].trim();
@@ -148,6 +321,7 @@ pub fn extract_summary_heuristics(turns: &[DiarizedTurn], default_title: &str) -
                         task: clean_action_task(task_text),
                         assignee,
                         status: "todo".to_string(),
+                        evidence: None,
                     });
                     action_idx += 1;
                     break;
@@ -272,7 +446,13 @@ mod tests {
 
     #[test]
     fn action_triggers_only_match_at_the_start_of_a_word() {
-        let out = extract_summary_heuristics(&[turn("Alice", "We flew to Hawaii will be fun, nothing to displease anyone.")], "Call");
+        let out = extract_summary_heuristics(
+            &[turn(
+                "Alice",
+                "We flew to Hawaii will be fun, nothing to displease anyone.",
+            )],
+            "Call",
+        );
         assert!(out.action_items.is_empty(), "{:?}", out.action_items);
         let out = extract_summary_heuristics(&[turn("Alice", "Ok, I will send the deck tomorrow.")], "Call");
         assert_eq!(out.action_items[0].task, "I will send the deck tomorrow");
@@ -280,20 +460,108 @@ mod tests {
 
     #[test]
     fn the_discussion_title_lists_people_in_the_order_they_spoke() {
-        let turns = [turn("Zoe", "Hello everyone, thanks for joining."), turn("Adam", "Glad to be here today, really.")];
+        let turns = [
+            turn("Zoe", "Hello everyone, thanks for joining."),
+            turn("Adam", "Glad to be here today, really."),
+        ];
         for _ in 0..5 {
-            assert_eq!(extract_summary_heuristics(&turns, "Call").title, "Discussion with Zoe & Adam");
+            assert_eq!(
+                extract_summary_heuristics(&turns, "Call").title,
+                "Discussion with Zoe & Adam"
+            );
         }
     }
 
     #[test]
     fn categories_match_whole_words_not_parts_of_words() {
-        let client = extract_summary_heuristics(&[turn("Alice", "We trust the client with the contract renewal.")], "Call");
+        let client = extract_summary_heuristics(
+            &[turn("Alice", "We trust the client with the contract renewal.")],
+            "Call",
+        );
         assert_eq!(client.category, "Client Sync");
-        let planning = extract_summary_heuristics(&[turn("Alice", "Rapid capital planning for the next milestone.")], "Call");
+        let planning = extract_summary_heuristics(
+            &[turn("Alice", "Rapid capital planning for the next milestone.")],
+            "Call",
+        );
         assert_eq!(planning.category, "Planning");
-        let engineering = extract_summary_heuristics(&[turn("Alice", "The API returns a bug, so we debug the backend.")], "Call");
+        let engineering = extract_summary_heuristics(
+            &[turn("Alice", "The API returns a bug, so we debug the backend.")],
+            "Call",
+        );
         assert_eq!(engineering.category, "Engineering");
+    }
+
+    #[test]
+    fn calls_without_a_real_name_are_named_from_who_spoke_or_when() {
+        use chrono::TimeZone;
+        let at = chrono::Local.with_ymd_and_hms(2026, 10, 1, 15, 51, 0).unwrap();
+        let title = |t: &str, platform: &str, app: &str, turns: &[DiarizedTurn]| {
+            super::saved_meeting_title(t, platform, app, turns, at)
+        };
+        assert_eq!(
+            title("Meet – zgk-mqcg-eba", "meet", "Google Chrome", &[]),
+            "Google Meet call on Oct 1, 3:51 PM"
+        );
+        assert_eq!(
+            title(
+                "Meet – afb-mvgz-ata - Microphone recording - Google Chrome",
+                "meet",
+                "Google Chrome",
+                &[]
+            ),
+            "Google Meet call on Oct 1, 3:51 PM"
+        );
+        assert_eq!(
+            title("Zoom Meeting", "zoom", "zoom.us", &[]),
+            "Zoom call on Oct 1, 3:51 PM"
+        );
+        let turns = [
+            turn("You", "Hi there everyone."),
+            turn("Speaker 2", "Hello."),
+            turn("Priya", "Morning."),
+            turn("Marcus", "Hey."),
+        ];
+        assert_eq!(
+            title("Meet - kjd-mkci-ndg", "meet", "Google Chrome", &turns),
+            "Google Meet call with Priya & Marcus"
+        );
+    }
+
+    #[test]
+    fn real_meeting_names_are_kept_without_the_browser_noise() {
+        let at = chrono::Local::now();
+        assert_eq!(
+            super::saved_meeting_title(
+                "Weekly product sync - Google Meet - Google Chrome",
+                "meet",
+                "Google Chrome",
+                &[],
+                at
+            ),
+            "Weekly product sync"
+        );
+        assert_eq!(
+            super::saved_meeting_title(
+                "Meet – Design review - Camera and microphone recording - Arc",
+                "meet",
+                "Arc",
+                &[],
+                at
+            ),
+            "Design review"
+        );
+        assert_eq!(
+            super::saved_meeting_title("Q4 planning", "teams", "Microsoft Teams", &[], at),
+            "Q4 planning"
+        );
+    }
+
+    #[test]
+    fn saved_meeting_metadata_does_not_create_phrase_matched_action_items() {
+        let output = extract_summary_metadata(&[turn("Sam", "I will send the proposal tomorrow.")], "Project call");
+        assert!(output.action_items.is_empty());
+        assert_eq!(output.title, "Project call");
+        assert!(!output.summary.is_empty());
     }
 
     #[test]

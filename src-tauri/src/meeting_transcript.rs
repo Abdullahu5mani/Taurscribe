@@ -41,14 +41,7 @@ impl TimedTranscript {
         };
         !self.units.is_empty()
             && normalized(&self.text)
-                == normalized(
-                    &self
-                        .units
-                        .iter()
-                        .map(|u| u.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                )
+                == normalized(&self.units.iter().map(|u| u.text.as_str()).collect::<Vec<_>>().join(" "))
             && self.units.iter().all(|u| u.end_ms > u.start_ms)
             && self.units.windows(2).all(|w| w[0].end_ms <= w[1].start_ms)
     }
@@ -63,11 +56,7 @@ impl TimedTranscript {
     pub(crate) fn for_turn_validated(&self, index: usize, turns: &[(u64, u64)]) -> Option<String> {
         let (start, end) = *turns.get(index)?;
         let overlaps = |u: &TimedText, a: u64, b: u64| u.start_ms < b && u.end_ms > a;
-        let selected: Vec<_> = self
-            .units
-            .iter()
-            .filter(|u| overlaps(u, start, end))
-            .collect();
+        let selected: Vec<_> = self.units.iter().filter(|u| overlaps(u, start, end)).collect();
         if selected.is_empty() {
             return None;
         }
@@ -90,13 +79,7 @@ impl TimedTranscript {
         }) {
             return None;
         }
-        Some(
-            selected
-                .iter()
-                .map(|u| u.text.trim())
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
+        Some(selected.iter().map(|u| u.text.trim()).collect::<Vec<_>>().join(" "))
     }
 }
 
@@ -120,10 +103,7 @@ pub fn can_overlap_diarization() -> bool {
                 )
             })
             .collect();
-        !candidates.is_empty()
-            && candidates
-                .iter()
-                .all(|d| d.memory_free >= 2 * 1024 * 1024 * 1024)
+        !candidates.is_empty() && candidates.iter().all(|d| d.memory_free >= 2 * 1024 * 1024 * 1024)
     }
 }
 
@@ -143,14 +123,8 @@ mod tests {
             text: "Hello Bob!".into(),
             units: vec![unit(100, 300, "Hello"), unit(1100, 1300, "Bob!")],
         };
-        assert_eq!(
-            t.for_turn(0, &[(0, 900), (1000, 1800)]),
-            Some("Hello".into())
-        );
-        assert_eq!(
-            t.for_turn(1, &[(0, 900), (1000, 1800)]),
-            Some("Bob!".into())
-        );
+        assert_eq!(t.for_turn(0, &[(0, 900), (1000, 1800)]), Some("Hello".into()));
+        assert_eq!(t.for_turn(1, &[(0, 900), (1000, 1800)]), Some("Bob!".into()));
         assert_eq!(t.for_turn(0, &[(0, 1200), (1000, 1800)]), None);
     }
     #[test]

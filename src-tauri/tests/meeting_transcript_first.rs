@@ -10,10 +10,8 @@ mod asr_reference;
 #[test]
 #[ignore = "Requires installed Whisper and Granite models"]
 fn installed_models_preserve_public_reference_with_import_chunks() {
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../taurscribe-runtime/samples/jfk.wav");
-    let (audio, rate, channels) =
-        taurscribe_lib::audio_decode::decode_audio_interleaved_strict(&fixture).unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav");
+    let (audio, rate, channels) = taurscribe_lib::audio_decode::decode_audio_interleaved_strict(&fixture).unwrap();
     let mono: Vec<_> = audio
         .chunks_exact(channels as usize)
         .map(|f| f.iter().sum::<f32>() / channels as f32)
@@ -28,9 +26,7 @@ fn installed_models_preserve_public_reference_with_import_chunks() {
     let mut whisper = WhisperManager::new();
     whisper.initialize(Some("base.en-q5_1"), false).unwrap();
     let mut granite = GgufAsrManager::granite();
-    granite
-        .initialize(Some("granite-speech-5-nc"), false)
-        .unwrap();
+    granite.initialize(Some("granite-speech-5-nc"), false).unwrap();
     for name in ["Whisper", "Granite"] {
         let baseline = if name == "Whisper" {
             whisper.transcribe_audio_data(&repeated, None).unwrap()
@@ -54,7 +50,11 @@ fn installed_models_preserve_public_reference_with_import_chunks() {
         }
         let before = asr_reference::word_error_rate(&reference, &baseline);
         let after = asr_reference::word_error_rate(&reference, &result.text);
-        println!("{name}: baseline WER {before:.4}, draft WER {after:.4}, timestamp coverage {}, total {:.2}s",result.covers_text(),begin.elapsed().as_secs_f64());
+        println!(
+            "{name}: baseline WER {before:.4}, draft WER {after:.4}, timestamp coverage {}, total {:.2}s",
+            result.covers_text(),
+            begin.elapsed().as_secs_f64()
+        );
         assert!(
             after <= before + 0.03,
             "{name} chunking regression: {after} vs {before}: {}",
@@ -78,41 +78,32 @@ fn two_public_speakers_preserve_words_and_attribution() {
         text: String,
     }
     let truth: Vec<Truth> = serde_json::from_slice(&std::fs::read(truth_path).unwrap()).unwrap();
-    let reference = truth
-        .iter()
-        .map(|t| t.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let (samples, rate) =
-        taurscribe_lib::diarization::read_room_audio(std::path::Path::new(&path)).unwrap();
+    let reference = truth.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+    let (samples, rate) = taurscribe_lib::diarization::read_room_audio(std::path::Path::new(&path)).unwrap();
     let pcm = taurscribe_lib::audio_preprocess::resample_mono_to_16k(&samples, rate).unwrap();
     let mut model = GgufAsrManager::granite();
-    model
-        .initialize(Some("granite-speech-5-nc"), false)
-        .unwrap();
+    model.initialize(Some("granite-speech-5-nc"), false).unwrap();
     let mut cached = TimedTranscript::default();
     for (start, end) in chunk_ranges(&pcm) {
-        cached.append(
-            model.transcribe_timed(&pcm[start..end]).unwrap(),
-            start as u64 / 16,
-        );
+        cached.append(model.transcribe_timed(&pcm[start..end]).unwrap(), start as u64 / 16);
     }
     let neural = taurscribe_lib::neural_diarizer::diarize_16k(&pcm).unwrap();
-    let snippets =
-        std::env::temp_dir().join(format!("meeting-import-quality-{}", std::process::id()));
+    let snippets = std::env::temp_dir().join(format!("meeting-import-quality-{}", std::process::id()));
     let mut calls = 0;
     let mut transcribe = |audio: &[f32], rate| {
         calls += 1;
         model.transcribe_chunk(audio, rate, None)
     };
     let baseline = taurscribe_lib::diarization::finish_room_import(
-        &samples,
-        rate,
-        &snippets,
-        1,
+        &taurscribe_lib::diarization::RoomRecording {
+            samples: &samples,
+            sample_rate: rate,
+            snippets_dir: &snippets,
+            stamp: 1,
+            cached: &TimedTranscript::default(),
+        },
         &mut transcribe,
         Some(2),
-        &TimedTranscript::default(),
         Some(Ok(neural.clone())),
     )
     .unwrap();
@@ -123,22 +114,20 @@ fn two_public_speakers_preserve_words_and_attribution() {
         model.transcribe_chunk(audio, rate, None)
     };
     let result = taurscribe_lib::diarization::finish_room_import(
-        &samples,
-        rate,
-        &snippets,
-        2,
+        &taurscribe_lib::diarization::RoomRecording {
+            samples: &samples,
+            sample_rate: rate,
+            snippets_dir: &snippets,
+            stamp: 2,
+            cached: &cached,
+        },
         &mut transcribe,
         Some(2),
-        &cached,
         Some(Ok(neural)),
     )
     .unwrap();
     let joined = |turns: &[taurscribe_lib::diarization::DiarizedTurn]| {
-        turns
-            .iter()
-            .map(|t| t.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ")
+        turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ")
     };
     let before = asr_reference::word_error_rate(&reference, &joined(&baseline));
     let after = asr_reference::word_error_rate(&reference, &joined(&result));
@@ -154,11 +143,7 @@ fn two_public_speakers_preserve_words_and_attribution() {
             .map(|t| {
                 let label = turns
                     .iter()
-                    .max_by_key(|turn| {
-                        turn.end_ms
-                            .min(t.end_ms)
-                            .saturating_sub(turn.start_ms.max(t.start_ms))
-                    })
+                    .max_by_key(|turn| turn.end_ms.min(t.end_ms).saturating_sub(turn.start_ms.max(t.start_ms)))
                     .unwrap();
                 (t.speaker.clone(), label.speaker_id.clone())
             })
@@ -166,10 +151,7 @@ fn two_public_speakers_preserve_words_and_attribution() {
     };
     assert_eq!(labels(&baseline), labels(&result));
     assert!(calls <= old_calls, "cache increased per-speaker ASR calls");
-    assert!(
-        !cached.covers_text(),
-        "Granite Speech 5 must not claim real timestamps"
-    );
+    assert!(!cached.covers_text(), "Granite Speech 5 must not claim real timestamps");
     let _ = std::fs::remove_dir_all(snippets);
 }
 
@@ -177,13 +159,10 @@ fn two_public_speakers_preserve_words_and_attribution() {
 #[ignore = "Requires Windows GPU with enough free VRAM and public-room fixture"]
 fn gpu_overlap_preserves_transcription_and_diarization() {
     let path = std::env::var("MEETING_ROOM_FIXTURE").expect("MEETING_ROOM_FIXTURE");
-    let (samples, rate) =
-        taurscribe_lib::diarization::read_room_audio(std::path::Path::new(&path)).unwrap();
+    let (samples, rate) = taurscribe_lib::diarization::read_room_audio(std::path::Path::new(&path)).unwrap();
     let pcm = taurscribe_lib::audio_preprocess::resample_mono_to_16k(&samples, rate).unwrap();
     let mut model = GgufAsrManager::granite();
-    model
-        .initialize(Some("granite-speech-5-nc"), false)
-        .unwrap();
+    model.initialize(Some("granite-speech-5-nc"), false).unwrap();
     assert!(
         taurscribe_lib::meeting_transcript::can_overlap_diarization(),
         "GPU headroom insufficient or unreported; parallel path cannot be validated"
@@ -203,8 +182,7 @@ fn gpu_overlap_preserves_transcription_and_diarization() {
             result.append(model.transcribe_timed(&pcm[a..b]).unwrap(), a as u64 / 16);
             if index == 0 {
                 let audio = &pcm;
-                worker =
-                    Some(scope.spawn(move || taurscribe_lib::neural_diarizer::diarize_16k(audio)));
+                worker = Some(scope.spawn(move || taurscribe_lib::neural_diarizer::diarize_16k(audio)));
             }
         }
         (result, worker.unwrap().join().unwrap().unwrap())
@@ -231,10 +209,8 @@ fn native_cancellation_aborts_and_the_same_models_can_retry() {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../taurscribe-runtime/samples/jfk.wav");
-    let (audio, rate, channels) =
-        taurscribe_lib::audio_decode::decode_audio_interleaved_strict(&fixture).unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav");
+    let (audio, rate, channels) = taurscribe_lib::audio_decode::decode_audio_interleaved_strict(&fixture).unwrap();
     let mono: Vec<_> = audio
         .chunks_exact(channels as usize)
         .map(|f| f.iter().sum::<f32>() / channels as f32)
@@ -244,9 +220,7 @@ fn native_cancellation_aborts_and_the_same_models_can_retry() {
     let mut whisper = WhisperManager::new();
     whisper.initialize(Some("base.en-q5_1"), true).unwrap();
     let mut granite = GgufAsrManager::granite();
-    granite
-        .initialize(Some("granite-speech-5-nc"), false)
-        .unwrap();
+    granite.initialize(Some("granite-speech-5-nc"), false).unwrap();
     for name in ["Whisper", "Granite"] {
         let cancel = Arc::new(AtomicBool::new(false));
         let signal = cancel.clone();
@@ -262,10 +236,7 @@ fn native_cancellation_aborts_and_the_same_models_can_retry() {
         };
         setter.join().unwrap();
         assert!(result.is_err(), "{name} ignored cancellation");
-        assert!(
-            begin.elapsed().as_secs_f64() < 10.0,
-            "{name} took too long to stop"
-        );
+        assert!(begin.elapsed().as_secs_f64() < 10.0, "{name} took too long to stop");
         println!("{name} cancelled in {:.3}s", begin.elapsed().as_secs_f64());
         let fresh = Arc::new(AtomicBool::new(false));
         let result = if name == "Whisper" {
@@ -274,9 +245,6 @@ fn native_cancellation_aborts_and_the_same_models_can_retry() {
             granite.transcribe_timed_cancellable(&pcm, &fresh)
         }
         .unwrap();
-        assert!(
-            !result.text.trim().is_empty(),
-            "{name} cannot retry after cancellation"
-        );
+        assert!(!result.text.trim().is_empty(), "{name} cannot retry after cancellation");
     }
 }

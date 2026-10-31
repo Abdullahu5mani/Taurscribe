@@ -1,0 +1,77 @@
+import "./dom";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { backend, installBackend } from "./backend";
+
+await installBackend();
+const { render, fireEvent, screen, waitFor, cleanup } = await import("@testing-library/react");
+const { MeetingsTab } = await import("../../src/components/settings/MeetingsTab");
+
+let detecting = true;
+beforeEach(() => {
+    backend.reset();
+    detecting = true;
+    backend.handlers.set("get_audio_source_mode", () => "mic");
+    backend.handlers.set("get_auto_record_meetings", () => false);
+    backend.handlers.set("get_speaker_match_threshold", () => 0.6);
+    backend.handlers.set("get_meeting_continue_minutes", () => 10);
+    backend.handlers.set("get_meeting_detection_status", () => ({ is_watching: detecting, active_meetings_count: 0 }));
+});
+afterEach(() => cleanup());
+
+const view = () => render(<MeetingsTab speakerModelDownloaded diarizationModelDownloaded onOpenModels={() => {}} speechModels={[{ id: "granite-speech-5-nc", label: "Granite" }]} activeModelId="granite-speech-5-nc" />);
+const ready = () => waitFor(() => expect(backend.called("get_meeting_detection_status").length).toBe(1));
+
+test("turning on auto-record tells the backend and saves the setting", async () => {
+    view(); await ready();
+    const toggle = screen.getByTestId("auto-record-meetings-toggle");
+    await waitFor(() => expect((toggle as HTMLInputElement).disabled).toBe(false));
+    fireEvent.click(toggle);
+    await waitFor(() => expect(backend.settings.auto_record_meetings).toBe(true));
+    expect(backend.called("set_auto_record_meetings").at(-1)?.args).toEqual({ enabled: true });
+});
+
+test("turning off detection stops the detector, saves it, and disables auto-record and the banner", async () => {
+    view(); await ready();
+    fireEvent.click(screen.getByTestId("meeting-detection-toggle"));
+    await waitFor(() => expect(backend.settings.meeting_detection_enabled).toBe(false));
+    expect(backend.called("stop_meeting_detection").length).toBe(1);
+    expect((screen.getByTestId("auto-record-meetings-toggle") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByTestId("meeting-banner-toggle") as HTMLInputElement).disabled).toBe(true);
+});
+
+test("the call audio source switches between microphone only and both channels", async () => {
+    view(); await ready();
+    fireEvent.click(screen.getByTestId("audio-source-dual-btn"));
+    await waitFor(() => expect(backend.called("set_audio_source_mode").length).toBe(1));
+    const mode = backend.called("set_audio_source_mode")[0].args.mode;
+    expect(mode).not.toBe("mic");
+    await waitFor(() => expect(backend.settings.audio_source_mode).toBe(mode));
+    fireEvent.click(screen.getByTestId("audio-source-mic-btn"));
+    await waitFor(() => expect(backend.settings.audio_source_mode).toBe("mic"));
+});
+
+test("the continue window and auto-record delay save their chosen values", async () => {
+    view(); await ready();
+    const continueButtons = screen.getByTestId("continue-window-group").querySelectorAll("button");
+    const last = continueButtons[continueButtons.length - 1];
+    fireEvent.click(last);
+    await waitFor(() => expect(backend.called("set_meeting_continue_minutes").length).toBe(1));
+    const minutes = backend.called("set_meeting_continue_minutes")[0].args.minutes;
+    await waitFor(() => expect(backend.settings.meeting_continue_minutes).toBe(minutes));
+    // The undo window only applies to auto-recording, so it is disabled until that is on.
+    expect((screen.getByTestId("auto-record-delay-10") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("auto-record-meetings-toggle"));
+    await waitFor(() => expect((screen.getByTestId("auto-record-delay-10") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByTestId("auto-record-delay-10"));
+    await waitFor(() => expect(backend.settings.meeting_autorecord_delay).toBe(10));
+});
+
+test("a chosen meeting model is applied and saved; Automatic clears it", async () => {
+    view(); await ready();
+    fireEvent.click(screen.getByTestId("meeting-model-custom-toggle"));
+    await waitFor(() => expect(backend.called("set_meeting_transcription_model").length).toBe(1));
+    expect(backend.called("set_meeting_transcription_model")[0].args).toEqual({ modelId: "granite-speech-5-nc" });
+    await waitFor(() => expect(backend.settings.meeting_transcription_model).toBe("granite-speech-5-nc"));
+    fireEvent.click(screen.getByTestId("meeting-model-custom-toggle"));
+    await waitFor(() => expect(backend.settings.meeting_transcription_model).toBeNull());
+});
