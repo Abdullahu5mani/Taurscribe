@@ -15,11 +15,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sqlite3
-import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 HARNESS_DIR = Path(__file__).resolve().parent
@@ -28,7 +25,7 @@ VENV_PYTHON = HARNESS_DIR / ".venv" / "bin" / "python3"
 
 # Ensure websocket-client from harness venv is available
 try:
-    import websocket
+    import websocket  # noqa: F401  (checks it is installed; re-execs into the venv if not)
 except ImportError:
     if VENV_PYTHON.exists() and sys.executable != str(VENV_PYTHON):
         os.execv(str(VENV_PYTHON), [str(VENV_PYTHON)] + sys.argv)
@@ -156,12 +153,12 @@ def main():
         clip2 = AUDIO_DIR / "04_remote1_clean2.wav"
 
         if clip1.exists():
-            print(f"[SPEECH] Guest 1 speaking: '02_remote1_clean1.wav'...")
+            print("[SPEECH] Guest 1 speaking: '02_remote1_clean1.wav'...")
             dur1 = session.play_audio(clip1)
             time.sleep(dur1 + 1.2)
 
         if clip2.exists():
-            print(f"[SPEECH] Guest 1 speaking: '04_remote1_clean2.wav'...")
+            print("[SPEECH] Guest 1 speaking: '04_remote1_clean2.wav'...")
             dur2 = session.play_audio(clip2)
             time.sleep(dur2 + 1.2)
 
@@ -251,7 +248,7 @@ def main():
             m2_turns = feed2_res.get("data", {}).get("turns", [])
             m2_speakers = [t.get("speaker_name") for t in m2_turns if t.get("channel") == 1]
             assert_true("Dr. Alex Rivera" in m2_speakers, f"Cross-meeting voiceprint recognized 'Dr. Alex Rivera'! (Found: {m2_speakers})")
-            print(f"[PASS] Meeting 2 automatically recognized 'Dr. Alex Rivera' via 192-d voiceprint matching (cosine similarity >= 0.82)!")
+            print("[PASS] Meeting 2 automatically recognized 'Dr. Alex Rivera' via 192-d voiceprint matching (cosine similarity >= 0.82)!")
 
         # 12. End Meeting & Teardown
         print("\n[STEP 12] Ending call & cleaning up...")

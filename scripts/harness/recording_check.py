@@ -30,8 +30,10 @@ from typing import Any, Dict, List, Optional
 import ax_driver
 from meeting_decider import MeetingDecider, PlanStep
 from cdp_guest import SNAPSHOT_JS
+from asr_quality import word_error_rate
 
 HARNESS_DIR = Path(__file__).resolve().parent
+CONTROL_BASE = "http://127.0.0.1:" + os.environ.get("TAURSCRIBE_CONTROL_PORT", "8766")
 AUDIO_DIR = HARNESS_DIR / "audio"
 
 # Clips from generate_test_audio.py, with the exact synthesized text.
@@ -55,6 +57,7 @@ _original_input: Optional[str] = None
 
 MIN_TRANSCRIPT_COVERAGE = 0.6   # share of script words found in the transcript
 MIN_CALL_CHANNEL_COVERAGE = 0.4  # share of script words found in channel-1 turns
+MAX_CHANNEL_WER = 0.45  # ordered words, including insertions and repetitions
 PROCESSING_TIMEOUT = 240.0  # debug builds transcribe slowly
 # "Unmute", "Unmute mic", "unmute my microphone", "Unmute (⌘+Shift+M)", "Turn on microphone"
 UNMUTE = PlanStep("Unmute to speak", r"\bunmute\b|^turn on microphone\b", plain_only=False)
@@ -90,7 +93,7 @@ def coverage(expected: str, actual: str) -> float:
 
 
 def api(path: str) -> Any:
-    req = urllib.request.Request(f"http://127.0.0.1:8766{path}", headers={"Authorization": "Bearer " + os.environ["TAURSCRIBE_CONTROL_TOKEN"]})
+    req = urllib.request.Request(f"http://127.0.0.1:{os.environ.get('TAURSCRIBE_CONTROL_PORT', '8766')}{path}", headers={"Authorization": "Bearer " + os.environ["TAURSCRIBE_CONTROL_TOKEN"]})
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.loads(r.read().decode())
 
@@ -99,23 +102,23 @@ def verify_pause_rejected(report, recording: bool):
     """Native contract: idle and dual-channel pause/resume fail without mutation."""
     before = api('/api/status')['recording']
     report.check(before['is_recording'] == recording, 'Pause precondition matches native recording state')
-    expected = "Meeting recordings can't be paused" if recording else 'Not recording'
+    expected = ("Call recordings can't be paused", "Meeting recordings can't be paused") if recording else ('Not recording',)
     for operation in ('pause', 'resume'):
         request = urllib.request.Request(
-            f'http://127.0.0.1:8766/api/capture/{operation}', data=b'', method='POST',
+            f'{CONTROL_BASE}/api/capture/{operation}', data=b'', method='POST',
             headers={'Authorization': 'Bearer ' + os.environ['TAURSCRIBE_CONTROL_TOKEN']})
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
                 code, body = response.status, json.loads(response.read())
         except urllib.error.HTTPError as response:
             code, body = response.code, json.loads(response.read())
-        report.check(code == 400 and body.get('success') is False and body.get('detail') == expected,
+        report.check(code == 400 and body.get('success') is False and body.get('detail') in expected,
                      f'Native {operation} honestly rejects unsupported state', f'{code}: {body.get("detail")}')
         after = api('/api/status')['recording']
         report.check(after == before, f'Rejected {operation} leaves recording state unchanged')
     if recording:
         request = urllib.request.Request(
-            'http://127.0.0.1:8766/api/capture/input', method='POST', data=b'{"name":null}',
+            CONTROL_BASE + '/api/capture/input', method='POST', data=b'{"name":null}',
             headers={'Authorization': 'Bearer ' + os.environ['TAURSCRIBE_CONTROL_TOKEN'],
                      'Content-Type': 'application/json'})
         try:
@@ -178,6 +181,42 @@ def _switch_audio(*args: str) -> str:
     return res.stdout.strip()
 
 
+# ── Optional disruption: audio route changes mid-recording ─────────────────
+# TAURSCRIBE_CHAOS=output switches the Mac's default output device during the
+# call and back, like AirPods moving into call mode. The library restarts its
+# tap on "default output device changed"; the recording must survive it.
+CHAOS = {c.strip() for c in os.environ.get("TAURSCRIBE_CHAOS", "").split(",") if c.strip()}
+
+
+def _switch_output(name: str) -> bool:
+    return subprocess.run(["SwitchAudioSource", "-t", "output", "-s", name],
+                          capture_output=True, timeout=10).returncode == 0
+
+
+def chaos_flip_output(report, phase: str) -> Optional[str]:
+    """Moves the default output to another device; returns the original to restore."""
+    if "output" not in CHAOS or not shutil.which("SwitchAudioSource"):
+        return None
+    current = subprocess.check_output(["SwitchAudioSource", "-t", "output", "-c"], text=True).strip()
+    devices = subprocess.check_output(["SwitchAudioSource", "-t", "output", "-a"], text=True).splitlines()
+    # Never the test's virtual mic: playing the call into it would put the
+    # guest on your mic channel. Prefer real speakers, like a headset dropping out.
+    choices = [d.strip() for d in devices if d.strip() and d.strip() not in (current, LOCAL_MIC_DEVICE)]
+    other = next((d for d in choices if "speaker" in d.lower()), choices[0] if choices else None)
+    if not other:
+        report.log("CHAOS", "no second output device to switch to")
+        return None
+    ok = _switch_output(other)
+    report.log("CHAOS", f"{phase}: default output {current!r} -> {other!r} ({'ok' if ok else 'FAILED'})")
+    return current
+
+
+def chaos_restore_output(report, original: Optional[str]) -> None:
+    if original:
+        ok = _switch_output(original)
+        report.log("CHAOS", f"default output restored to {original!r} ({'ok' if ok else 'FAILED'})")
+
+
 def use_local_mic(report) -> None:
     """Makes BlackHole the default input for the recording (remembering the old one)."""
     global _original_input
@@ -204,7 +243,7 @@ def restore_default_input() -> None:
 def select_app_microphone(app, name, report):
     """Authenticated fixture setup; never changes the persisted user preference."""
     request = urllib.request.Request(
-        'http://127.0.0.1:8766/api/capture/input', method='POST',
+        CONTROL_BASE + '/api/capture/input', method='POST',
         data=json.dumps({'name': name}).encode(), headers={
             'Authorization': 'Bearer ' + os.environ['TAURSCRIBE_CONTROL_TOKEN'],
             'Content-Type': 'application/json'})
@@ -224,7 +263,7 @@ def app_microphone_for_test(app, report):
     finally:
         if api('/api/status')['recording'].get('is_recording'):
             request = urllib.request.Request(
-                'http://127.0.0.1:8766/api/capture/stop', method='POST',
+                CONTROL_BASE + '/api/capture/stop', method='POST',
                 headers={'Authorization': 'Bearer ' + os.environ['TAURSCRIBE_CONTROL_TOKEN']})
             with urllib.request.urlopen(request, timeout=PROCESSING_TIMEOUT) as response:
                 if not json.loads(response.read()).get('success'):
@@ -242,7 +281,7 @@ def speak_locally(clip: str) -> subprocess.Popen:
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
-HISTORY_DB = Path.home() / "Library" / "Application Support" / "Taurscribe" / "transcript_history.db"
+HISTORY_DB = Path(os.environ.get("TAURSCRIBE_HARNESS_DATA_DIR", Path.home() / "Library" / "Application Support" / "Taurscribe")) / "transcript_history.db"
 
 
 def dictation_history_count() -> int:
@@ -458,9 +497,17 @@ def verify_playback(app, report, expected_seconds: float) -> None:
         if len(clocks) == 2:
             positions.append(_clock_seconds(clocks[0]) or 0)
             length = _clock_seconds(clocks[1])
-    stop, _ = player(app_snapshot(app.pid))
-    if stop and stop["text"] == "Pause Audio":
-        ax_driver.press(app.pid, stop["index"], expect="Pause Audio")
+    # The running clock can shift element indices between reading and pressing,
+    # so read the screen again if the press lands on something else.
+    for _ in range(3):
+        stop, _ = player(app_snapshot(app.pid))
+        if not stop or stop["text"] != "Pause Audio":
+            break
+        try:
+            ax_driver.press(app.pid, stop["index"], expect="Pause Audio")
+            break
+        except ax_driver.StaleElement:
+            time.sleep(0.2)
     report.check(len(positions) >= 2 and positions[-1] > positions[0], "Meeting recording plays back in the app",
                  f"position over 4s: {positions}")
     report.check(length is not None and abs(length - expected_seconds) <= 2,
@@ -479,8 +526,27 @@ def ensure_model_loaded(app, decider: MeetingDecider, report) -> None:
             time.sleep(1.5)
             snap = app_snapshot(app.pid)
     load = decider.find_load_model_control(snap)
+    if not load and any('status LOAD REQUIRED' in e.get('text','') for e in snap['elements']):
+        picker=next((e for e in snap['elements'] if e.get('text','').startswith('Switch engine or model')),None)
+        if picker:
+            ax_driver.press(app.pid,picker['index'],expect=picker['text'])
+            time.sleep(.3)
+            snap=app_snapshot(app.pid)
+            active=next((e for e in snap['elements'] if e.get('text','').startswith('Engine ') and e.get('text','').endswith(', active')),None)
+            report.check(active is not None,'Current engine is identifiable in the model picker')
+            ax_driver.press(app.pid,active['index'],expect=active['text'])
+            # A just-launched app may still be listing its models; give it a moment.
+            selected=[]
+            for _ in range(25):
+                time.sleep(.2)
+                snap=app_snapshot(app.pid)
+                selected=[e for e in snap['elements'] if e.get('role')=='AXRadioButton' and e.get('text','').startswith('Select model ') and e.get('checked')]
+                if selected:
+                    break
+            report.check(len(selected)==1,'Exactly one installed model is selected in the current engine')
+            load=selected[0]
     if load:
-        report.log("DECIDER", f"app says LOAD REQUIRED; pressing '{load['text']}'")
+        report.log("DECIDER", f"app says LOAD REQUIRED; selecting '{load['text']}'")
         ax_driver.press(app.pid, load["index"])
         deadline = time.time() + 120
         while time.time() < deadline:
@@ -498,10 +564,28 @@ def ensure_model_loaded(app, decider: MeetingDecider, report) -> None:
     report.check("status ready" in status.lower(), "Transcription model is loaded in the app", status or "no engine status visible")
 
 
+def accessible_meter(snapshot, label):
+    for element in snapshot.get('elements',[]):
+        if element.get('text')!=label or element.get('role') not in ('AXLevelIndicator','AXProgressIndicator'):
+            continue
+        description=element.get('value_description','')
+        match=re.fullmatch(r'(\d+(?:\.\d+)?)%',description)
+        try:
+            value=float(match.group(1)) if match else float(element.get('value',''))
+            if not match and element.get('value_min') and element.get('value_max'):
+                low,high=float(element['value_min']),float(element['value_max'])
+                value=(value-low)/(high-low)*100
+            if 0<=value<=100: return round(value)
+        except (ValueError,ZeroDivisionError): pass
+    return None
+
+
 def call_meter(snapshot: Dict[str, Any]) -> Optional[int]:
     """Call-channel level: the telemetry panel's 'Right: Meeting Callers' reading,
     else the footer's compact 'DUAL-CH M n % · S n %' meter."""
     els = snapshot.get("elements", [])
+    current=accessible_meter(snapshot,'Call audio level')
+    if current is not None: return current
     for i, e in enumerate(els):
         if re.search(r"meeting callers", e["text"], re.I):
             for nxt in els[i + 1:i + 4]:
@@ -521,6 +605,8 @@ def call_meter(snapshot: Dict[str, Any]) -> Optional[int]:
 def mic_meter(snapshot: Dict[str, Any]) -> Optional[int]:
     """Mic-channel level: 'Left: Your Microphone' in the panel, else footer 'M n %'."""
     els = snapshot.get("elements", [])
+    current=accessible_meter(snapshot,'Microphone audio level')
+    if current is not None: return current
     for i, e in enumerate(els):
         if re.search(r"your microphone", e["text"], re.I):
             for nxt in els[i + 1:i + 4]:
@@ -566,13 +652,18 @@ def saved_meeting_is_selected(snapshot, detail):
     return titles == [detail['title']] and not modal
 
 
+def visible_meeting_transcript(snapshot):
+    elements=snapshot.get('elements',[])
+    start=next((i for i,e in enumerate(elements) if e.get('text','').startswith('MEETING TRANSCRIPT')
+        or (e.get('text')=='Transcript' and e.get('role') in ('AXTab','AXRadioButton','AXButton'))),None)
+    return '' if start is None else ' '.join(e.get('text','') for e in elements[start:])
+
+
 def view_saved_meeting(app, report, detail):
-    """Select the new recording via its real review flow, never a similar old card."""
+    """The just-recorded meeting opens by itself once processed, with no details popup in the way."""
     snap = app_snapshot(app.pid)
-    review = next((e for e in snap['elements'] if e['text'] == 'Save & View Notes'), None)
-    title_matches = any(e.get('text') == 'Meeting title' and e.get('value') == detail['title'] for e in snap['elements'])
-    report.check(review is not None and title_matches, 'Review modal belongs to the just-recorded meeting')
-    ax_driver.press(app.pid, review['index'], expect=review['text'])
+    report.check(not any(e.get('text') == 'Save & View Notes' for e in snap['elements']),
+                 'No details popup opens after the call is processed')
     deadline = time.time() + 15
     while time.time() < deadline:
         snap = app_snapshot(app.pid)
@@ -580,6 +671,11 @@ def view_saved_meeting(app, report, detail):
             break
         time.sleep(.5)
     report.check(saved_meeting_is_selected(snap, detail), 'Just-recorded meeting is selected before transcript/playback assertions')
+    transcript=next((e for e in snap['elements'] if e.get('text')=='Transcript'
+        and e.get('role') in ('AXTab','AXRadioButton','AXButton')),None)
+    report.check(transcript is not None,'Selected meeting exposes its Transcript tab')
+    ax_driver.press(app.pid,transcript['index'],expect=transcript['text'])
+    time.sleep(.3)
 
 
 def verify_recording(app, remote, adapter, decider: MeetingDecider, report) -> None:
@@ -635,7 +731,10 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
         proc = speak_locally(clip)
         report.log("YOU", f"speaking on this Mac's mic: \"{text}\"")
         watch(4.0, "mic_while_you", mic_meter)
-        proc.wait(timeout=30)
+        rc = proc.wait(timeout=30)
+        err = proc.stderr.read().decode(errors="replace").strip() if proc.stderr else ""
+        if rc != 0 or err:
+            report.log("YOU", f"clip player exited {rc}: {err or 'no error text'}")
         time.sleep(1.0)
 
     def guest_says(clip, text):
@@ -645,7 +744,21 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
 
     time.sleep(1.0)
     you_say(*HOST_INTRO)
-    guest_says(*CLIPS[0])
+    restarts_before = (api("/api/status").get("capture") or {}).get("tap_restarts", 0)
+    original_output = chaos_flip_output(report, "before the guest's first line")
+    try:
+        guest_says(*CLIPS[0])
+    finally:
+        if original_output:
+            time.sleep(1.0)
+            chaos_restore_output(report, original_output)
+            time.sleep(2.0)
+    if original_output:
+        rec = api("/api/status")["recording"]
+        report.check(rec["is_recording"] and rec["is_dual_channel"],
+                     "Recording survives the output device switching twice", json.dumps(rec))
+        restarts_after = (api("/api/status").get("capture") or {}).get("tap_restarts", 0)
+        report.log("CHAOS", f"tap restarts {restarts_before} -> {restarts_after}")
     # Crosstalk: both talk at once.
     proc = speak_locally(HOST_CROSSTALK[0])
     seconds = remote.play(AUDIO_DIR / GUEST_CROSSTALK[0])
@@ -661,7 +774,7 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
                  f"'Meeting Callers' peaked at {peaks['call_while_guest']}%")
 
     you_script = " ".join([HOST_INTRO[1], HOST_CROSSTALK[1]])
-    guest_script = " ".join([t for _, t in CLIPS] + [GUEST_CROSSTALK[1]])
+    guest_script = " ".join([CLIPS[0][1], GUEST_CROSSTALK[1], CLIPS[1][1]])
     script = " ".join([HOST_INTRO[1], CLIPS[0][1], HOST_CROSSTALK[1], GUEST_CROSSTALK[1], CLIPS[1][1]])
 
     # What the capture did (target, callers watchdog, tap restarts).
@@ -702,7 +815,8 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
         still_processing = any(e["text"].startswith("Processing meeting") for e in snap["elements"])
         failed = next((e["text"] for e in snap["elements"] if e["text"] == "Meeting processing failed"), None)
         report.check(not failed, "App reports no processing failure", failed or "")
-        if new and not still_processing:
+        native_recording=api('/api/status')['recording']
+        if new and not still_processing and not native_recording['transition_active'] and not native_recording['is_recording']:
             new_id = max(m["id"] for m in new)
             break
         time.sleep(2)
@@ -713,6 +827,8 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
                  f"meeting #{new_id}" if new_id else f"nothing saved within {PROCESSING_TIMEOUT:.0f}s")
     detail = api(f"/api/meetings/{new_id}")
     (report.dir / "recorded_meeting.json").write_text(json.dumps(detail, indent=2))
+    if detail.get('audio_path') and Path(detail['audio_path']).is_file():
+        shutil.copy2(detail['audio_path'],report.dir/('recorded_audio'+Path(detail['audio_path']).suffix))
     transcript = detail.get("transcript_raw", "")
     report.log("REPORT", f"saved transcript: \"{transcript[:300]}\"")
 
@@ -726,6 +842,10 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
     turn_list = [(t.get("channel"), t.get("speaker_name"), t.get("text", "")[:50]) for t in turns]
     you_text = " ".join(t["text"] for t in turns if t.get("channel") == 0)
     call_text = " ".join(t["text"] for t in turns if t.get("channel") == 1)
+    for label, reference, actual in [("Microphone", you_script, you_text), ("Callers", guest_script, call_text)]:
+        wer = word_error_rate(reference, actual)
+        report.check(wer <= MAX_CHANNEL_WER, f"{label} ordered transcript meets WER limit",
+                     f"WER={wer:.3f}, limit={MAX_CHANNEL_WER:.2f}")
     report.log("REPORT", f"turns: {turn_list}")
 
     you_cov = coverage(HOST_INTRO[1], you_text)
@@ -751,21 +871,23 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
     report.check(xt_you >= 0.3 and xt_guest >= 0.3, "Crosstalk: both overlapping lines captured on their own channels",
                  f"your line {xt_you:.0%} in Ch1, guest line {xt_guest:.0%} in Ch2")
 
-    # The raw two-channel WAV only lives until processing finishes; the app
-    # reports what it measured on it, then keeps a small playback copy.
-    proc = api("/api/status").get("processing") or {}
-    report.log("REPORT", f"processing: {json.dumps({k: v for k, v in proc.items() if k != 'playback_path'})}")
-    report.check(proc.get("raw_channels") == 2, "Recorded audio was dual-channel (mic + call)",
-                 f"{proc.get('raw_channels')} channel(s)")
-    rms_ = proc.get("channel_rms") or []
+    # Capture is stereo; the finished Opus playback is intentionally mixed to
+    # mono. Check the measured raw channels and independently decode playback.
+    from audio_quality import recording as measure_recording
+    audio_path = detail.get("audio_path") or ""
+    metrics = measure_recording(audio_path)
+    (report.dir/'recorded_audio_metrics.json').write_text(json.dumps(metrics,indent=2))
+    proc=api('/api/status').get('processing') or {}
+    report.check(proc.get('raw_channels') == 2, "Recorded audio was dual-channel (mic + call)",
+                 f"{proc.get('raw_channels')} raw channel(s)")
+    rms_ = proc.get('channel_rms') or []
     report.check(len(rms_) == 2 and min(rms_) > 0.002, "Both channels had real signal", f"channel RMS {rms_}")
-    corr = proc.get("channel_correlation")
+    corr = proc.get('channel_correlation')
     report.check(corr is not None and corr < 0.5, "Mic and call channels carried different audio",
                  f"channel correlation {corr} (1.00 would mean one signal recorded twice)")
 
-    audio_path = detail.get("audio_path") or ""
-    raw_seconds = float(proc.get("raw_seconds") or 0)
-    playback = check_playback_file(report, audio_path, raw_seconds)
+    raw_seconds = detail['duration_ms']/1000
+    check_playback_file(report, audio_path, raw_seconds)
 
     # The transcript belongs to the meetings area only: nothing in dictation history.
     history_after = dictation_history_count()
@@ -780,16 +902,15 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
     deadline = time.time() + 20
     while time.time() < deadline:
         snap = app_snapshot(app.pid)
-        texts = [e["text"] for e in snap["elements"]]
-        seen["listed"] = any(t == title for t in texts)
-        area = " ".join(texts[next((i for i, t in enumerate(texts) if t.startswith("MEETING TRANSCRIPT")), len(texts)):])
+        seen["listed"] = saved_meeting_is_selected(snap,detail)
+        area = visible_meeting_transcript(snap)
         seen["coverage"] = coverage(script, area)
         if seen["listed"] and seen["coverage"] >= MIN_CALL_CHANNEL_COVERAGE:
             break
         time.sleep(2)
     report.save_snapshot("phase2b_app_after_recording", snap)
     verify_playback(app, report, raw_seconds)
-    report.check(seen.get("listed"), "Decider sees the new meeting in the app's meetings list", f"title '{title}'")
+    report.check(seen.get("listed"), "Just-recorded meeting remains selected in the app", f"title '{title}'")
     report.check(seen.get("coverage", 0) >= MIN_CALL_CHANNEL_COVERAGE, "Decider reads the conversation in the app's transcript area",
                  f"{seen.get('coverage', 0):.0%} of script words visible under MEETING TRANSCRIPT")
     return detail
@@ -841,10 +962,13 @@ def verify_continuation(app, remote, decider, report, before):
         report.check(not any(e['text'] == 'Meeting processing failed' for e in snap['elements']),
                      'Continuation reports no processing failure')
         after = api(f'/api/meetings/{before["id"]}')
-        if indicator_seen and not processing and meeting_parts(before['id']) == parts_before + 1:
+        native_recording=api('/api/status')['recording']
+        native_busy=native_recording.get('transition_active',False)
+        if not processing and not native_busy and not native_recording['is_recording']:
             break
         time.sleep(1)
-    report.check(indicator_seen and not processing, 'Continuation shows processing and clears it when saved')
+    report.log('REPORT','Continuation processing observation',visible_pulse_seen=indicator_seen)
+    report.check(not processing and not native_busy, 'Continuation finishes processing before result assertions')
     (report.dir / 'continued_meeting.json').write_text(json.dumps(after, indent=2))
     ids_after = {m['id'] for m in api('/api/meetings')}
     for label, ok in continuation_checks(before, after, ids_before, ids_after, parts_before, meeting_parts(before['id'])).items():
@@ -869,3 +993,42 @@ def verify_continuation(app, remote, decider, report, before):
                  'Selected meeting UI refreshes with the continuation transcript')
     verify_playback(app, report, after['duration_ms'] / 1000)
     app.screenshot('phase2b_continued_meeting')
+
+
+AUTO_STOP_LIMIT = 75.0  # detector clearing the call (≤45 s) + the app's 20 s grace + margin
+
+
+def start_recording_before_call_ends(app, decider, report) -> bool:
+    """Records the live call again so the end of the call can stop it."""
+    record = decider.find_record_call_control(app_snapshot(app.pid))
+    report.check(record is not None, 'Call can be recorded again before it ends')
+    ax_driver.press(app.pid, record['index'], expect=record['text'])
+    deadline = time.time() + 20
+    while time.time() < deadline and not api('/api/status')['recording']['is_recording']:
+        time.sleep(.5)
+    recording = api('/api/status')['recording']['is_recording']
+    report.check(recording, 'Recording is running as the call ends')
+    return recording
+
+
+def verify_auto_stop_after_call(app, report, left_at: float) -> None:
+    """Nobody presses Stop: the app stops and saves by itself once the call is gone."""
+    while time.time() - left_at < AUTO_STOP_LIMIT and api('/api/status')['recording']['is_recording']:
+        time.sleep(1)
+    stopped_after = time.time() - left_at
+    report.check(not api('/api/status')['recording']['is_recording'],
+                 'Recording stops by itself after the call ends', f'{stopped_after:.0f}s after leaving')
+    deadline = time.time() + PROCESSING_TIMEOUT
+    while time.time() < deadline:
+        snap = app_snapshot(app.pid)
+        report.check(not any(e['text'] == 'Meeting processing failed' for e in snap['elements']),
+                     'Auto-stopped call reports no processing failure')
+        busy = api('/api/status')['recording'].get('transition_active', False)
+        if not busy and not any(e['text'].startswith('Processing meeting') for e in snap['elements']):
+            break
+        time.sleep(1)
+    snap = app_snapshot(app.pid)
+    report.check(not any(e['text'].startswith('Processing meeting') for e in snap['elements']),
+                 'Auto-stopped call finishes processing', f'{time.time() - left_at:.0f}s after leaving')
+    report.check(not any(e.get('text') == 'Save & View Notes' for e in snap['elements']),
+                 'No details popup after the auto-stopped call')

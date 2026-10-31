@@ -29,8 +29,8 @@ from typing import Any, Callable, Dict, List, Optional
 import ax_driver
 
 HARNESS_DIR = Path(__file__).resolve().parent
-BASE = "http://127.0.0.1:8766"
-APP_SUPPORT = Path.home() / "Library" / "Application Support" / "Taurscribe"
+BASE = "http://127.0.0.1:" + os.environ.get("TAURSCRIBE_CONTROL_PORT", "8766")
+APP_SUPPORT = Path(os.environ.get("TAURSCRIBE_HARNESS_DATA_DIR", Path.home() / "Library" / "Application Support" / "Taurscribe"))
 SETTINGS_JSON = APP_SUPPORT / "settings.json"
 SETTINGS_TABS = ["Models", "Recording", "Grammar", "Text", "App", "About"]
 
@@ -97,6 +97,8 @@ class App:
 
     @staticmethod
     def _find_pid() -> int:
+        if os.environ.get("TAURSCRIBE_HARNESS_PID"):
+            return int(os.environ["TAURSCRIBE_HARNESS_PID"])
         out = subprocess.run(["pgrep", "-f", "target/debug/taurscribe$"], capture_output=True, text=True).stdout.split()
         if not out:
             raise SystemExit("Taurscribe is not running")
@@ -733,8 +735,10 @@ def panel_pid() -> Optional[int]:
     return int(out[-1]) if out else None
 
 
-FILE_FIXTURES = Path("/Volumes/ExternalSSD/TaurscribeData/file-fixtures")
-FIXTURE_TRAIL = ("ExternalSSD", "TaurscribeData", "file-fixtures")  # sidebar item, then folders
+# Set TAURSCRIBE_FILE_FIXTURES to a folder on a mounted volume; the file
+# dialog walks there from the volume's sidebar item.
+FILE_FIXTURES = Path(os.environ.get("TAURSCRIBE_FILE_FIXTURES", "/Volumes/ExternalSSD/TaurscribeData/file-fixtures"))
+FIXTURE_TRAIL = FILE_FIXTURES.parts[2:] if FILE_FIXTURES.parts[1:2] == ("Volumes",) else FILE_FIXTURES.parts[1:]  # sidebar item, then folders
 
 
 def open_via_dialog(app: App, report: UIReport, path: Path, browse_label: str) -> bool:
@@ -863,9 +867,13 @@ def stereo_call(you: Path, caller: Path, out: Path) -> Path:
 
 
 def review_modal_checks(app: App, report: UIReport, meeting_id: int) -> None:
-    """The review modal that opens after a call is processed."""
-    shown = app.wait(lambda: app.has("WHO WAS ON THIS CALL?"), 15)
-    report.check(bool(shown), "Review modal opens after a call is processed")
+    """The details form, opened from the meeting's menu (it no longer pops up by itself)."""
+    report.check(app.wait(lambda: not app.has("WHO WAS ON THIS CALL?"), 15) is not None,
+                 "No details popup opens by itself after a call is processed")
+    app.press("More meeting actions", "AXButton", settle=0.6)
+    app.press("Edit details…", settle=1.0)
+    shown = app.wait(lambda: app.has("WHO WAS ON THIS CALL?"), 10)
+    report.check(bool(shown), "Edit details… opens the meeting details form")
     if not shown:
         return
     report.check(not app.has("Review call recording and finalize discussion points"),

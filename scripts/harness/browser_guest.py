@@ -7,7 +7,6 @@ Injects WebAudio playback to stream synthesized speaker WAV files into the meeti
 
 from __future__ import annotations
 import argparse
-import base64
 import json
 import os
 import subprocess

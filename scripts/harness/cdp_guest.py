@@ -10,12 +10,10 @@ import argparse
 import base64
 import json
 import os
-import signal
 import subprocess
 import sys
 import time
 import urllib.request
-import wave
 from pathlib import Path
 
 try:
@@ -275,7 +273,7 @@ class ChromeGuestSession:
                 except Exception:
                     pass
             if self.is_in_call():
-                print(f"[DECIDER_GUEST] In-call detected!")
+                print("[DECIDER_GUEST] In-call detected!")
                 return True
 
             # 1. Evaluate Jev Ultrafast DOM snapshot
@@ -363,7 +361,7 @@ class ChromeGuestSession:
             except Exception:
                 self.proc.kill()
             self.proc = None
-            print(f"[CDP_GUEST] Chrome guest stopped")
+            print("[CDP_GUEST] Chrome guest stopped")
 
 
 if __name__ == "__main__":

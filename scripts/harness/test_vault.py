@@ -27,7 +27,6 @@ import sqlite3
 import struct
 import subprocess
 import sys
-import time
 import urllib.request
 import wave
 from pathlib import Path

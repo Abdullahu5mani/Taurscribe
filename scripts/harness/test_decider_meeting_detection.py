@@ -18,8 +18,7 @@ Pass criteria:
   Phase 3  meeting stopped        → app detection clears
 
 The API (/api/status) is only a secondary cross-check, read after Decider has
-judged the UI, because /api/status forces a detector rescan and must not be what
-makes the UI show a meeting.
+judged the UI, and uses only the passive watcher cache. Explicit scans are separate controls.
 
 Usage:
   scripts/harness/.venv/bin/python scripts/harness/test_decider_meeting_detection.py [--platform meet|teams|all]
@@ -51,7 +50,7 @@ import ax_driver  # noqa: E402
 from cdp_guest import ChromeGuestSession, RemoteChromeGuestSession  # noqa: E402  (re-execs into .venv if needed)
 from meeting_decider import DeciderAction, MeetingDecider  # noqa: E402
 from platforms import PLATFORMS, NotSignedIn, PlatformAdapter  # noqa: E402
-from recording_check import GuestSpeaker, HostSpeaker, app_snapshot, ensure_model_loaded, restore_default_input, verify_recording  # noqa: E402
+from recording_check import GuestSpeaker, HostSpeaker, app_snapshot, ensure_model_loaded, restore_default_input, start_recording_before_call_ends, verify_auto_stop_after_call, verify_recording  # noqa: E402
 from voiceprint_check import verify_voiceprints  # noqa: E402
 
 CONTROL_PORT = int(os.environ.get("TAURSCRIBE_CONTROL_PORT", "8766"))
@@ -61,8 +60,8 @@ DETECT_TIMEOUT = 45.0     # meeting live → app shows it
 CLEAR_TIMEOUT = 45.0      # meeting stopped → app clears it
 STABLE_WINDOW = 6.0       # a verdict must hold this long to count
 JOIN_TIMEOUT = 90.0       # guest knock + host admit + guest in call
-GUEST_CDP_PORT = 9455
-HOST_CDP_PORT = 9333
+GUEST_CDP_PORT = int(os.environ.get('TAURSCRIBE_GUEST_CDP_PORT','9455'))
+HOST_CDP_PORT = int(os.environ.get('TAURSCRIBE_HOST_CDP_PORT','9333'))
 # Persistent, signed-in profile for platforms whose host UI cannot be driven from
 # the user's own Chrome (Zoom hides its toolbar until the pointer hovers).
 HOST_PROFILE = Path.home() / ".taurscribe-harness" / "host-chrome"
@@ -74,7 +73,7 @@ VM_HOST_LOCAL_PORT = 9456  # Mac end of the SSH tunnel to a VM-hosted meeting ho
 class Report:
     def __init__(self, platform: str):
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        self.dir = HARNESS_DIR / "reports" / f"{platform}-{stamp}"
+        self.dir = Path(os.environ.get('TAURSCRIBE_PROVIDER_REPORT_ROOT',HARNESS_DIR/'reports')) / f"{platform}-{stamp}"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.steps: List[Dict[str, Any]] = []
         self.checks: List[Dict[str, Any]] = []
@@ -699,7 +698,7 @@ def run(platform_key: str, check_recording: bool = True, guest_where: str = "vm"
                      f"close these first: {stale}" if stale else "")
 
         # ── Phase 1: no meeting ───────────────────────────────────────────────
-        print(f"\n>>> PHASE 1: meeting wasn't there → no detection")
+        print("\n>>> PHASE 1: meeting wasn't there → no detection")
         v = app.wait_for(False, adapter.display_name, timeout=CLEAR_TIMEOUT)
         report.save_snapshot("phase1_app", v["_snapshot"])
         app.screenshot("phase1_no_meeting")
@@ -709,9 +708,11 @@ def run(platform_key: str, check_recording: bool = True, guest_where: str = "vm"
         report.check(len(active) == 0, "API cross-check: no active meetings", f"{len(active)} active")
 
         # ── Phase 2: meeting live ─────────────────────────────────────────────
-        print(f"\n>>> PHASE 2: meeting was there → detection")
+        print("\n>>> PHASE 2: meeting was there → detection")
         if adapter.host_kind == "vm":
-            host = ChromeHostCDP(decider, report, remote=True)
+            # Local testing uses the Mac's persistent test host profile. A VM
+            # and copying authentication cookies are not implicit prerequisites.
+            host = ChromeHostCDP(decider, report, remote=guest_where != 'local')
         elif adapter.host_kind == "cdp":
             host = ChromeHostCDP(decider, report)
         else:
@@ -777,18 +778,21 @@ def run(platform_key: str, check_recording: bool = True, guest_where: str = "vm"
                 guest._thread.join(timeout=10)  # the join thread owns the guest's CDP socket
             remote = HostSpeaker(host) if adapter.local_role == "guest" else GuestSpeaker(guest)
         if check_recording:
-            print(f"\n>>> PHASE 2b: guest speaks into the meeting → Taurscribe records it")
+            print("\n>>> PHASE 2b: guest speaks into the meeting → Taurscribe records it")
             verify_recording(app, remote, adapter, decider, report)
 
         # ── Phase 2c: callers recognised by voice (real voices, LibriSpeech) ──
         if check_voiceprints:
-            print(f"\n>>> PHASE 2c: real voices over the call → speaker recognised / not confused")
+            print("\n>>> PHASE 2c: real voices over the call → speaker recognised / not confused")
             verify_voiceprints(app, remote, adapter, decider, report)
 
         # ── Phase 3: meeting stopped ──────────────────────────────────────────
-        print(f"\n>>> PHASE 3: meeting stopped → detection stopped")
+        print("\n>>> PHASE 3: meeting stopped → detection stopped")
+        recording_at_end = check_recording and start_recording_before_call_ends(app, decider, report)
         guest.leave(decider)
         adapter.leave_host(host)
+        if recording_at_end:
+            verify_auto_stop_after_call(app, report, time.time())
         v = app.wait_for(False, adapter.display_name, timeout=CLEAR_TIMEOUT)
         report.save_snapshot("phase3_app", v["_snapshot"])
         app.screenshot("phase3_meeting_stopped")
@@ -893,7 +897,7 @@ def main():
         for key, res in results.items():
             print(f"  {PLATFORMS[key].display_name:<18} {res.upper()}")
         print("=" * 78)
-    sys.exit(1 if "failed" in results.values() else 0)
+    sys.exit(1 if "failed" in results.values() else 2 if "skipped" in results.values() else 0)
 
 
 if __name__ == "__main__":

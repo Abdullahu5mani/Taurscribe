@@ -10,7 +10,6 @@ from __future__ import annotations
 import http.server
 import socketserver
 import threading
-from pathlib import Path
 
 PORT = 8999
 

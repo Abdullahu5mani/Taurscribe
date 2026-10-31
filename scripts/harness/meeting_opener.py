@@ -8,7 +8,6 @@ and automatically monitors host admissions to admit guests as they arrive.
 from __future__ import annotations
 import argparse
 import http.server
-import json
 import os
 import re
 import socketserver
@@ -20,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 try:
-    import websocket
+    import websocket  # noqa: F401  (checks it is installed; re-execs into the venv if not)
 except ImportError:
     venv_py = Path(__file__).resolve().parent / ".venv" / "bin" / "python3"
     if venv_py.exists() and sys.executable != str(venv_py):
@@ -301,7 +300,7 @@ class MeetingOpener:
         if self.httpd:
             self.httpd.shutdown()
             self.httpd = None
-        print(f"[OPENER] Meeting Opener stopped")
+        print("[OPENER] Meeting Opener stopped")
 
 
 if __name__ == "__main__":

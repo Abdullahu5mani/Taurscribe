@@ -20,7 +20,6 @@ Stages:
 from __future__ import annotations
 import json
 import os
-import re
 import sqlite3
 import sys
 import time
@@ -40,9 +39,9 @@ BASE_URL = f"http://127.0.0.1:{CONTROL_PORT}"
 
 # Import Decider
 try:
-    from meeting_decider import MeetingDecider, DeciderAction
+    from meeting_decider import MeetingDecider
 except ImportError:
-    from scripts.harness.meeting_decider import MeetingDecider, DeciderAction
+    from scripts.harness.meeting_decider import MeetingDecider
 
 
 class TaurscribeClient:
@@ -146,7 +145,7 @@ def main():
         "elements": [
             {"index": 3, "tag": "button", "role": "button", "text": "Turn off microphone", "disabled": False, "checked": False},
             {"index": 4, "tag": "button", "role": "button", "text": "Turn off camera", "disabled": False, "checked": False},
-            {"index": 5, "tag": "input", "role": "textbox", "tag": "input", "type": "text", "text": "Your name", "value": "Dr. Sarah Chen", "disabled": False, "checked": False},
+            {"index": 5, "tag": "input", "role": "textbox", "type": "text", "text": "Your name", "value": "Dr. Sarah Chen", "disabled": False, "checked": False},
         ]
     }
     act_mute = decider.decide(snap_mute, guest_name="Dr. Sarah Chen")

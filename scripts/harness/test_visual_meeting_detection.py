@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -25,7 +24,8 @@ from PIL import Image, ImageChops
 
 HARNESS_DIR = Path(__file__).resolve().parent
 ROOT_DIR = HARNESS_DIR.parent.parent
-ARTIFACTS_DIR = Path("/Users/abdullahusmani/.gemini/antigravity/brain/842a84bb-eafe-4f04-94bd-93f838fba900")
+# Screenshots go to TAURSCRIBE_ARTIFACTS_DIR, or artifacts/visual next to the harness.
+ARTIFACTS_DIR = Path(os.environ.get("TAURSCRIBE_ARTIFACTS_DIR") or HARNESS_DIR / "artifacts" / "visual")
 ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
 CONTROL_URL = "http://127.0.0.1:8766"
@@ -34,7 +34,7 @@ PROOF_TOKEN = os.environ["TAURSCRIBE_CONTROL_TOKEN"]
 
 def get_taurscribe_window_id() -> int:
     """Finds the CoreGraphics window ID for the running Taurscribe desktop window."""
-    swift_cmd = """
+    swift_cmd = r"""
     import Cocoa
     import CoreGraphics
 
@@ -197,7 +197,7 @@ def run_visual_verification():
     print("\n" + "=" * 75)
     print(" ALL VISUAL VERIFICATION TESTS PASSED CLEANLY!")
     print("=" * 75)
-    print(f"Artifacts exported to:")
+    print("Artifacts exported to:")
     print(f"  1. Baseline Idle:       {img_idle_path}")
     print(f"  2. Meeting Detected:    {img_active_path}")
     print(f"  3. Reverted Post-Leave: {img_cleared_path}")

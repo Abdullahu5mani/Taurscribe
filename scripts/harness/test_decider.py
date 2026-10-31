@@ -3,7 +3,7 @@
 
 import unittest
 from unittest.mock import patch
-from meeting_decider import MeetingDecider, DeciderAction, PlanStep
+from meeting_decider import MeetingDecider, PlanStep
 
 
 class TestMeetingDecider(unittest.TestCase):
@@ -36,7 +36,7 @@ class TestMeetingDecider(unittest.TestCase):
             "elements": [
                 {"index": 1, "tag": "button", "role": "button", "text": "Turn off microphone", "disabled": False, "checked": False},
                 {"index": 2, "tag": "button", "role": "button", "text": "Turn off camera", "disabled": False, "checked": False},
-                {"index": 3, "tag": "input", "role": "textbox", "tag": "input", "type": "text", "text": "Your name", "value": "Dr. Sarah Chen", "disabled": False, "checked": False},
+                {"index": 3, "tag": "input", "role": "textbox", "type": "text", "text": "Your name", "value": "Dr. Sarah Chen", "disabled": False, "checked": False},
                 {"index": 4, "tag": "button", "role": "button", "text": "Ask to join", "disabled": False, "checked": False},
             ]
         }

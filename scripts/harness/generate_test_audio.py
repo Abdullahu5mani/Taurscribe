@@ -8,7 +8,6 @@ and speaker vault verification.
 
 from __future__ import annotations
 import json
-import os
 import struct
 import subprocess
 import wave
@@ -129,7 +128,6 @@ def main():
     s_host2 = read_mono_samples(p_host2)
 
     silence_gap = [0] * int(SAMPLE_RATE * 1.5)
-    silence_one_sec = [0] * SAMPLE_RATE
 
     # 2. Build Meeting 1 Timeline
     # Ch0: [host1] [silence] [cross_h] [silence] [host2]
