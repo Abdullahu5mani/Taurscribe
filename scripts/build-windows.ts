@@ -36,7 +36,7 @@ import {
 import { join, resolve } from "path";
 import { createHash } from "crypto";
 import { spawnSync } from "child_process";
-import { ggmlStackEnv } from "./ggml-stack";
+import { ggmlStackEnv, hasWhisperGgml } from "./ggml-stack";
 
 const root = join(import.meta.dir, "..");
 const srcTauri = join(root, "src-tauri");
@@ -121,7 +121,7 @@ const dllPatterns = [
 
 /** The NVIDIA flavor links CUDA's runtime DLLs at startup; ship them next to the exe. */
 function stageGpuRuntimeDlls() {
-  const nvidia = !!features && /\b(gpu-nvidia|windows-nvidia)\b/.test(features);
+  const nvidia = !!features && /\bgpu-nvidia\b/.test(features);
   if (!nvidia) return;
   const cudaPath = process.env.CUDA_PATH;
   if (!cudaPath) failAndExit("❌ gpu-nvidia build: CUDA_PATH is not set, so the CUDA runtime DLLs can't be bundled");
@@ -206,7 +206,7 @@ if (onlineCuda) {
   if (bundlesIdx !== -1 && args[bundlesIdx + 1] !== "nsis") {
     failAndExit("--online-cuda supports only --bundles nsis");
   }
-  if (!features || !/\b(gpu-nvidia|windows-nvidia)\b/.test(features)) {
+  if (!features || !/\bgpu-nvidia\b/.test(features)) {
     failAndExit("--online-cuda requires the NVIDIA flavor");
   }
   if (!existsSync(redistPath)) failAndExit(`CUDA redistributable manifest not found: ${redistPath}`);
@@ -241,12 +241,14 @@ writeFileSync(windowsConfPath, JSON.stringify(bootstrapWindowsConf, null, 2) + "
 // Delay-load it so the app still starts (and runs on the CPU) on a PC without the
 // driver. Set on process.env so `tauri build` sees the same env and doesn't
 // rebuild llama.cpp without it. build.rs does the same for the exe itself.
-if (features && /\b(gpu-nvidia|windows-nvidia)\b/.test(features)) {
+if (features && /\bgpu-nvidia\b/.test(features)) {
   process.env.CMAKE_SHARED_LINKER_FLAGS = "/DELAYLOAD:nvcuda.dll delayimp.lib";
 }
 
 // One ggml for whisper.cpp and transcribe.cpp (scripts/ggml-stack.ts): two
 // static copies of different versions otherwise end up mixed in the exe.
+// Every spawnSync below passes `env: process.env`: Bun on Windows starts child
+// processes with the environment it was launched with, ignoring later changes.
 // x64 only: the ARM64 builds are cross-compiled with their own toolchain setup.
 if (!bundleOnly && (!targetTriple || targetTriple.startsWith("x86_64"))) {
   Object.assign(process.env, ggmlStackEnv(features, targetTriple));
@@ -272,9 +274,15 @@ if (bundleOnly) {
     stdio: "inherit",
     cwd: srcTauri,
     shell: true,
+    env: process.env,
   });
   if (cargoBuild.status !== 0) {
     failAndExit("❌ Cargo build failed");
+  }
+  // Two ggml versions in one exe abort Qwen3-ASR loads (scripts/ggml-stack.ts).
+  const exe = join(releaseDir, "taurscribe.exe");
+  if (process.env.WHISPER_USE_SYSTEM_GGML === "ON" && existsSync(exe) && hasWhisperGgml(exe)) {
+    failAndExit(`❌ ${exe} contains whisper.cpp's own ggml as well as the shared one. Run \`cargo clean -p whisper-rs-sys --release\` and build again.`);
   }
 }
 
@@ -352,7 +360,7 @@ let tauriCommand = bundleOnly ? "bundle" : "build";
 if (onlineCuda) {
   if (!bundleOnly) {
     const compile = spawnSync("bunx", ["tauri", "build", "--no-bundle", ...extraArgs], {
-      stdio: "inherit", cwd: root, shell: false,
+      stdio: "inherit", cwd: root, shell: false, env: process.env,
     });
     if (compile.status !== 0) failAndExit("Tauri app compilation failed");
   }
@@ -386,7 +394,7 @@ if (onlineCuda) {
     requiredFiles.map((file) => `    { L${JSON.stringify(file.name)}, ${file.bytes}ULL },`).join("\n") + "\n};\n");
   const launcherCompile = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
     "-File", join(srcTauri, "windows", "build-launcher.ps1"), "-BuildDirectory", launcherBuildDir,
-    "-Architecture", targetTriple?.startsWith("aarch64") ? "arm64" : "x64"], { stdio: "inherit", shell: false });
+    "-Architecture", targetTriple?.startsWith("aarch64") ? "arm64" : "x64"], { stdio: "inherit", shell: false, env: process.env });
   if (launcherCompile.status !== 0) failAndExit("Repair launcher compilation failed");
   windowsConf.bundle.resources.push("taurscribe-core.exe");
   writeFileSync(windowsConfPath, JSON.stringify(windowsConf, null, 2) + "\n");
@@ -403,6 +411,7 @@ const tauriBuild = spawnSync("bunx", ["tauri", tauriCommand, ...extraArgs], {
   stdio: "inherit",
   cwd: root,
   shell: false,
+  env: process.env,
 });
 
 // ── Step 6: Clean up ─────────────────────────────────────────

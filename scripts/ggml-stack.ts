@@ -32,8 +32,8 @@
  * because whisper-rs links it unconditionally on macOS.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { basename, dirname, join } from "path";
 import { spawnSync } from "child_process";
 import { createHash } from "crypto";
 
@@ -90,7 +90,7 @@ function cmakeDefines(features: string[], target: string): string[] {
     "-DTRANSCRIBE_BUILD_SHARED=OFF",
     "-DTRANSCRIBE_USE_OPENMP=OFF",
   ];
-  if (features.includes("gpu-nvidia") || features.includes("windows-nvidia")) d.push("-DTRANSCRIBE_CUDA=ON");
+  if (features.includes("gpu-nvidia")) d.push("-DTRANSCRIBE_CUDA=ON");
   if (features.includes("gpu-vulkan")) d.push("-DTRANSCRIBE_VULKAN=ON");
   if (features.includes("gpu-amd")) d.push("-DTRANSCRIBE_HIP=ON");
   if (target.endsWith("apple-darwin")) {
@@ -126,6 +126,48 @@ export function nativeSearchFlags(
     flags.push("-L", libFlag);
   }
   return flags.join("\x1f");
+}
+
+/** A whisper-rs-sys build-script output that compiled whisper.cpp's own ggml. */
+const OWN_GGML = /^cargo:rustc-link-search=.*[\\/]out[\\/]build[\\/]ggml\s*$/m;
+
+/**
+ * whisper-rs-sys reads WHISPER_USE_SYSTEM_GGML and CMAKE_PREFIX_PATH but never
+ * asks Cargo to watch them, so a build of it made before the shared prefix
+ * existed is reused as it is: with whisper.cpp's own older ggml, which then wins
+ * symbols at link time. On Windows that aborted every Qwen3-ASR load in the old
+ * ggml's flash-attention mask assert. Removing such a build and its fingerprint
+ * makes Cargo run whisper-rs-sys's build script again, against the prefix.
+ * Returns the build directories removed.
+ */
+export function dropStaleWhisperBuilds(targetDir: string): string[] {
+  const removed: string[] = [];
+  const dirs = (path: string) => {
+    try { return readdirSync(path, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => join(path, e.name)); }
+    catch { return []; }
+  };
+  // <target>/<profile>/build and <target>/<triple>/<profile>/build
+  const profiles = dirs(targetDir).flatMap((d) => [d, ...dirs(d)]).filter((d) => existsSync(join(d, "build")));
+  for (const profile of profiles) {
+    for (const build of dirs(join(profile, "build"))) {
+      const name = basename(build);
+      if (!name.startsWith("whisper-rs-sys-")) continue;
+      let output = "";
+      try { output = readFileSync(join(build, "output"), "utf8"); } catch { continue; }
+      if (!OWN_GGML.test(output)) continue;
+      rmSync(join(profile, ".fingerprint", name), { recursive: true, force: true });
+      rmSync(build, { recursive: true, force: true });
+      removed.push(build);
+    }
+  }
+  return removed;
+}
+
+/** True when a built binary contains whisper.cpp's own ggml (its assert paths
+ * name whisper.cpp/ggml/src), i.e. the shared prefix was not used for it. */
+export function hasWhisperGgml(binary: string): boolean {
+  const data = readFileSync(binary);
+  return ["whisper.cpp/ggml/src/", "whisper.cpp\\ggml\\src\\"].some((p) => data.includes(p));
 }
 
 /** The triple cargo builds for: --target, else the host's. */
@@ -169,6 +211,9 @@ export function ggmlStackEnv(featureList: string | null, target: string | null):
     writeFileSync(stamp, JSON.stringify({ rev, features, defines, target }, null, 2));
   } else {
     console.error(`[ggml-stack] reusing ${prefix}`);
+  }
+  for (const stale of dropStaleWhisperBuilds(targetDir)) {
+    console.error(`[ggml-stack] removed ${stale}: it built whisper.cpp's own ggml; Cargo rebuilds it against ${prefix}`);
   }
 
   // CMake takes ';'-separated lists on every platform; keep what is already
