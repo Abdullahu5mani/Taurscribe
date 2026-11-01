@@ -4,6 +4,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type { VoiceSampleSuggestion, Voiceprint } from "../types/meetings";
 import { open } from "@tauri-apps/plugin-dialog";
 import { IconCheck, IconPlay, IconStop, IconTrash, IconX } from "./Icons";
+import { log } from "../utils/log";
 
 /** How many suggestions "Find more samples" shows per step. */
 export const SUGGESTION_PAGE = 10;
@@ -90,13 +91,14 @@ export function VoiceBankPanel({ personId, personName, mode, onChanged, onClose 
     const discardPreview = (path?: string) => {
         const paths = path ? [path] : [...generatedCandidates.current];
         for (const file of paths) if (generatedCandidates.current.delete(file)) {
-            void invoke("discard_generated_voice_sample", { path: file }).catch(console.warn);
+            void invoke("discard_generated_voice_sample", { path: file }).catch(log.warn);
         }
     };
     useEffect(() => {
         setCandidates([]); sampleGeneration.current++; void load();
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- a counter bumped on cleanup so late async results are ignored
         return () => { sampleGeneration.current++; discardPreview(); };
-    }, [personId, mode]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [personId, mode]); // eslint-disable-line react-hooks/exhaustive-deps -- reloads only when the person or mode changes
 
     const keyOf = (s: VoiceSampleSuggestion) => `${s.meeting_id}:${s.speaker_id}`;
 
@@ -145,7 +147,7 @@ export function VoiceBankPanel({ personId, personName, mode, onChanged, onClose 
             const path = generate ? await invoke<string>("generate_vault_voice_sample", { personId, excludedPaths: candidates })
                 : await open({ multiple: false, filters: [{ name: "Voice recording (5–60 seconds)", extensions: ["wav", "mp3", "m4a", "flac", "ogg"] }] });
             if (generation !== sampleGeneration.current) {
-                if (generate && typeof path === "string") void invoke("discard_generated_voice_sample", { path }).catch(console.warn);
+                if (generate && typeof path === "string") void invoke("discard_generated_voice_sample", { path }).catch(log.warn);
                 return;
             }
             if (typeof path === "string") { if (generate) generatedCandidates.current.add(path); setCandidates(previous => previous.includes(path) ? previous : [...previous, path]); }

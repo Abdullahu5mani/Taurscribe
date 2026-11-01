@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Store } from '@tauri-apps/plugin-store';
+import { settingsStore } from "../../settings";
+import { log } from "../../utils/log";
 
 /** settings.json key the MCP server (`taurscribe mcp`) checks before answering. */
 const MCP_ENABLED_KEY = 'mcp_enabled';
@@ -44,7 +45,7 @@ export function LlmAccessSection() {
     useEffect(() => {
         (async () => {
             try {
-                const store = await Store.load('settings.json');
+                const store = await settingsStore();
                 setEnabled((await store.get<boolean>(MCP_ENABLED_KEY)) === true);
             } catch { /* defaults to off */ }
             setSetup(await invoke<McpSetup>('get_mcp_setup').catch(() => null));
@@ -54,11 +55,11 @@ export function LlmAccessSection() {
     const toggle = async (on: boolean) => {
         setEnabled(on);
         try {
-            const store = await Store.load('settings.json');
+            const store = await settingsStore();
             await store.set(MCP_ENABLED_KEY, on);
             await store.save();
         } catch (e) {
-            console.error('Failed to save LLM access setting:', e);
+            log.error('Failed to save LLM access setting:', e);
         }
     };
 

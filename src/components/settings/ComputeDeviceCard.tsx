@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
+    KEEP_GPU_READY_KEY,
     deviceChoices,
     deviceLabel,
     fastest,
@@ -12,6 +13,9 @@ import {
     type DeviceSpeed,
     type SpeedReport,
 } from '../../utils/computeDevices';
+import { settingsStore } from "../../settings";
+import { EVENTS } from "../../events";
+import { log } from "../../utils/log";
 
 interface Props {
     asrBackend: 'gpu' | 'cpu';
@@ -43,23 +47,27 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
     const [error, setError] = useState<string | null>(null);
     const [includeFlowScribe, setIncludeFlowScribe] = useState(enableGrammarLM);
     const [flowAvailable, setFlowAvailable] = useState(false);
+    const [keepGpuReady, setKeepGpuReady] = useState(false);
 
     useEffect(() => {
         let alive = true;
         loadDeviceReport().then((r) => alive && setReport(r));
+        settingsStore()
+            .then(async (store) => { const saved = await store.get<boolean>(KEEP_GPU_READY_KEY); if (alive) setKeepGpuReady(saved === true); })
+            .catch(() => { });
         const refresh = () => { void invoke<boolean>('check_grammar_llm_available').then((available) => alive && setFlowAvailable(available)).catch(() => {}); };
         refresh();
-        const off = listen('models-changed', refresh);
+        const off = listen(EVENTS.modelsChanged, refresh);
         return () => { alive = false; off.then(f => f()).catch(() => {}); };
     }, []);
 
     useEffect(() => {
         if (measuring === null) return;
-        const off = listen<{ index: number; total: number; device: string; round?: number; rounds?: number }>('compute-benchmark-progress', (e) => {
+        const off = listen<{ index: number; total: number; device: string; round?: number; rounds?: number }>(EVENTS.computeBenchmarkProgress, (e) => {
             setMeasuring(`Testing ${e.payload.device} (${e.payload.index + 1} of ${e.payload.total})${e.payload.round ? ` · run ${e.payload.round}/${e.payload.rounds}` : ''}…`);
         });
         return () => { off.then((f) => f()); };
-    }, [measuring !== null]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [measuring !== null]); // eslint-disable-line react-hooks/exhaustive-deps -- subscribes when a measurement starts or stops, not as its text changes
 
     if (!report || report.build_flavor === 'apple') return null;
     const { gpus, npus } = deviceChoices(report);
@@ -75,6 +83,17 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
     const choose = (d: ComputeDevice) => {
         if (blocked || d.id === selected) return;
         void onSelect(d.kind === 'cpu' ? 'cpu' : 'gpu', d.kind === 'cpu' ? undefined : d.id, deviceLabel(d));
+    };
+
+    const handleKeepGpuReady = async (enabled: boolean) => {
+        setKeepGpuReady(enabled);
+        try {
+            const store = await settingsStore();
+            await store.set(KEEP_GPU_READY_KEY, enabled);
+            await store.save();
+        } catch (e) {
+            log.error('Failed to save the keep-GPU-ready setting:', e);
+        }
     };
 
     const measure = async () => {
@@ -131,6 +150,9 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
                                         <span className="storage-bar-value">{formatRealtime(speed.realtime)}</span>
                                         <span className="device-timing">Unloaded {speed.unloaded_total_s.toFixed(2)} s · Loaded {speed.loaded_total_s.toFixed(2)} s</span>
                                         <span className="device-timing">Speech load {speed.load_s.toFixed(2)} s · Transcribe {speed.transcribe_s.toFixed(2)} s</span>
+                                        {(speed.after_idle_s ?? 0) > 0 && (speed.kept_ready_s ?? 0) > 0 && (
+                                            <span className="device-timing" data-testid={`device-idle-vs-ready-${d.kind === 'cpu' ? 'cpu' : d.id}`}>After idle {speed.after_idle_s!.toFixed(2)} s · Kept ready {speed.kept_ready_s!.toFixed(2)} s</span>
+                                        )}
                                         {speeds?.include_flowscribe && <span className="device-timing">Cleanup load {speed.flowscribe_load_s.toFixed(2)} s · Clean up {speed.flowscribe_s.toFixed(2)} s</span>}
                                         {isBest && <span className="device-best">Fastest</span>}
                                     </span>
@@ -147,6 +169,27 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
                         </span>
                     </div>
                 ))}
+            </div>
+            <div className="model-memory-launch">
+                <div className="model-memory-launch-text">
+                    <span className="setting-card-label">Keep GPU ready while recording</span>
+                    <p className="setting-card-desc">
+                        After a couple of seconds idle, a graphics card drops to power saving, which adds a few hundred milliseconds when you stop. This keeps it busy while you talk so text arrives faster. <strong>Uses more power while recording</strong> (on a laptop GPU, about 4 W more with Granite and up to 20 W with larger models) and drains a laptop battery faster. Measure speed shows the difference on this PC.
+                    </p>
+                </div>
+                <label className="switch" htmlFor="keep-gpu-ready-toggle">
+                    <input
+                        id="keep-gpu-ready-toggle"
+                        data-testid="keep-gpu-ready-toggle"
+                        role="switch"
+                        aria-checked={keepGpuReady}
+                        aria-label="Keep GPU ready while recording (uses more power)"
+                        type="checkbox"
+                        checked={keepGpuReady}
+                        onChange={e => handleKeepGpuReady(e.target.checked)}
+                    />
+                    <span className="slider round" />
+                </label>
             </div>
             {onSelectLlmDevice && (
                 <label className="device-cleanup-select">
@@ -171,6 +214,7 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
                 {speeds && measuring === null && (
                     <span className="storage-hint">
                         {speeds.model} · {speeds.clip_seconds} s of speech · median of {speeds.rounds} runs · FlowScribe {speeds.include_flowscribe ? 'included' : 'off'}. Loaded totals include {speeds.include_flowscribe ? 'speech and cleanup' : 'speech recognition'}. Unloaded totals also include model loading. Disk caches are not cleared.
+                        {speeds.results.some((r) => (r.kept_ready_s ?? 0) > 0) && ` After idle: transcription once the GPU sat idle 4 s, as while you talk. Kept ready: the same wait with Keep GPU ready on. Both are averages of ${speeds.rounds} runs.`}
                     </span>
                 )}
                 {error && <span className="storage-hint device-error">{error}</span>}

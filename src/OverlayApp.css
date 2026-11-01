@@ -192,6 +192,7 @@ html, body, #root {
   to { opacity: 1; transform: none; }
 }
 .ov--busy .ov-label { color: var(--ov-ink-2); }
+.ov-words { font-weight: 600; }
 
 /* ── Trailing timer / latency ────────────────────────────────────────── */
 .ov-meta {
@@ -206,7 +207,31 @@ html, body, #root {
 .ov--recording .ov-meta { color: var(--ov-ink); }
 .ov-meta--empty { min-width: 0; }
 
+/* Earlier dictations still transcribing while this one records. */
+.ov-queue {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: "IBM Plex Mono", ui-monospace, "Cascadia Mono", monospace;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ov-ink-2, rgba(255, 255, 255, 0.62));
+}
+.ov-queue-spin {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  animation: ov-queue-spin 0.9s linear infinite;
+}
+@keyframes ov-queue-spin { to { transform: rotate(360deg); } }
+/* Earlier clips already transcribed, pasting once this recording stops. */
+.ov-queue-ready { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+
 @media (prefers-reduced-motion: reduce) {
+  .ov-queue-spin,
   .ov,
   .ov-dot::after,
   .ov-glyph svg,

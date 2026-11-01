@@ -2,12 +2,17 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { DictEntry, SnippetEntry } from "../../hooks/usePersonalization";
 import { IconBook, IconFileLightning, IconTrash, IconBolt, IconX } from "../Icons";
+import { log } from "../../utils/log";
 
 interface TextTabProps {
     dictionary: DictEntry[];
+    loadError?: string | null;
+    onRetryLoad?: () => void;
     addDictEntry: (entry: Omit<DictEntry, "id">) => void;
     updateDictEntry: (id: string, updates: Partial<Omit<DictEntry, "id">>) => void;
     removeDictEntry: (id: string) => void;
+    /** Removes a learned correction and the vocabulary term it added. */
+    forgetLearned?: (id: string) => void;
     snippets: SnippetEntry[];
     addSnippet: (entry: Omit<SnippetEntry, "id">) => void;
     updateSnippet: (id: string, updates: Partial<Omit<SnippetEntry, "id">>) => void;
@@ -23,7 +28,7 @@ interface TextTabProps {
 }
 
 export function TextTab({
-    dictionary, addDictEntry, updateDictEntry, removeDictEntry,
+    dictionary, loadError, onRetryLoad, addDictEntry, updateDictEntry, removeDictEntry, forgetLearned,
     snippets, addSnippet, updateSnippet, removeSnippet,
     customVocabulary = [], contextBiasEnabled = true,
     addVocabWord, removeVocabWord, addVocabPreset, clearVocab, setContextBiasEnabled,
@@ -35,6 +40,10 @@ export function TextTab({
     const [newVocabTerm, setNewVocabTerm] = useState("");
     const [previewData, setPreviewData] = useState<{ active_window: string | null; assembled_prompt: string | null } | null>(null);
     const [loadingPreview, setLoadingPreview] = useState(false);
+
+    const learned = dictionary
+        .filter(entry => entry.learned)
+        .sort((a, b) => (b.learned!.at).localeCompare(a.learned!.at));
 
     const handleAddVocab = () => {
         const term = newVocabTerm.trim();
@@ -56,7 +65,7 @@ export function TextTab({
             });
             setPreviewData(res);
         } catch (err) {
-            console.error("Failed to load context preview:", err);
+            log.error("Failed to load context preview:", err);
         } finally {
             setLoadingPreview(false);
         }
@@ -80,9 +89,58 @@ export function TextTab({
 
     return (
         <div className="text-tab">
+            {loadError && (
+                <div id="dictionary-load-error" className="setting-card" role="alert" data-testid="dictionary-load-error">
+                    <p>{loadError}</p>
+                    {onRetryLoad && <button id="text-tab-button-2" data-testid="text-tab-button-2" type="button" className="ghost-btn" onClick={onRetryLoad}>Retry loading dictionary</button>}
+                </div>
+            )}
+
+            {/* ── Learned from edited dictations ──────────────────── */}
+            <div className="vocab-header-row">
+                <h3 className="settings-section-title" style={{ margin: 0 }}>Learned from your edits</h3>
+                <span className="vocab-count-badge" data-testid="learned-count">
+                    {learned.length} {learned.length === 1 ? "correction" : "corrections"}
+                </span>
+            </div>
+            <div className="setting-card" id="learned-corrections" data-testid="learned-corrections">
+                <p className="setting-card-desc">
+                    When you fix a dictation and choose Remember, the fix is used in every later dictation, and a name
+                    or uncommon word is added to your vocabulary. Everyday words like “there” or “its” are never learned.
+                    Removing one here undoes both.
+                </p>
+                {learned.length === 0 ? (
+                    <div className="dict-empty" data-testid="learned-empty">
+                        <span className="dict-empty-icon"><IconBook size={28} /></span>
+                        <span>Nothing learned yet. Open a dictation, fix a word, and choose Remember.</span>
+                    </div>
+                ) : (
+                    <div className="dict-list">
+                        {learned.map(entry => (
+                            <div key={entry.id} className="dict-entry" data-testid={`learned-entry-${entry.id}`}>
+                                <span className="dict-input dict-input--inline" title="Heard as">{entry.soundsLike}</span>
+                                <span className="dict-arrow-sm">→</span>
+                                <span className="dict-input dict-input--inline" title="Written as">{entry.correct}</span>
+                                <span className="vocab-count-badge" title={new Date(entry.learned!.at).toLocaleString()}>
+                                    {entry.learned!.vocabulary ? "Replacement + vocabulary" : "Replacement"}
+                                </span>
+                                <button
+                                    type="button"
+                                    data-testid={`learned-forget-${entry.id}`}
+                                    className="dict-delete"
+                                    onClick={() => (forgetLearned ?? removeDictEntry)(entry.id)}
+                                    aria-label={`Forget ${entry.soundsLike} → ${entry.correct}`}
+                                >
+                                    <IconTrash size={14} />
+                                </button>
+                            </div>
+                        ))}
+                    </div>
+                )}
+            </div>
 
             {/* ── Custom Vocabulary & Context Jargon Injection ─────────── */}
-            <div className="vocab-header-row">
+            <div className="vocab-header-row" style={{ marginTop: "36px" }}>
                 <h3 className="settings-section-title" style={{ margin: 0 }}>
                     Custom vocabulary
                 </h3>

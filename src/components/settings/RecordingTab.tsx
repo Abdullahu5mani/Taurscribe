@@ -1,10 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Store } from '@tauri-apps/plugin-store';
 import {
     DEFAULT_BINDING, HOTKEY_CHANGED_EVENT, KEY_LABELS, isLinux, isMac,
     type HotkeyBinding, type RecordingMode,
 } from '../../utils/hotkey';
+import { settingsStore } from "../../settings";
+import { log } from "../../utils/log";
 
 const ALLOWED_KEYS = new Set(Object.keys(KEY_LABELS));
 
@@ -37,7 +38,7 @@ export function RecordingTab({
     useEffect(() => {
         const load = async () => {
             try {
-                const store = await Store.load('settings.json');
+                const store = await settingsStore();
                 const saved = await store.get<Partial<HotkeyBinding>>('hotkey_binding');
                 if (saved?.keys?.length) {
                     const binding: HotkeyBinding = { keys: saved.keys!, mode: saved.mode ?? 'hold' };
@@ -100,7 +101,7 @@ export function RecordingTab({
         const binding: HotkeyBinding = { keys, mode: pendingMode };
         try {
             await invoke('set_hotkey', { binding });
-            const store = await Store.load('settings.json');
+            const store = await settingsStore();
             await store.set('hotkey_binding', binding);
             await store.save();
             setCurrentBinding(binding);
@@ -108,7 +109,7 @@ export function RecordingTab({
             setHotkeySaved(true); setRecording(false);
             setPendingKeys([]); heldRef.current = []; pendingRef.current = [];
             setTimeout(() => setHotkeySaved(false), 2000);
-        } catch (err) { console.error('Failed to save hotkey:', err); }
+        } catch (err) { log.error('Failed to save hotkey:', err); }
     };
 
     const handleModeChange = async (mode: RecordingMode) => {
@@ -116,14 +117,14 @@ export function RecordingTab({
         const binding: HotkeyBinding = { ...currentBinding, mode };
         try {
             await invoke('set_hotkey', { binding });
-            const store = await Store.load('settings.json');
+            const store = await settingsStore();
             await store.set('hotkey_binding', binding);
             await store.save();
             setCurrentBinding(binding);
             window.dispatchEvent(new Event(HOTKEY_CHANGED_EVENT));
             setHotkeySaved(true);
             setTimeout(() => setHotkeySaved(false), 2000);
-        } catch (err) { console.error('Failed to save mode:', err); }
+        } catch (err) { log.error('Failed to save mode:', err); }
     };
 
     const chips = (keys: string[]) =>
@@ -147,13 +148,13 @@ export function RecordingTab({
             try {
                 const list = await invoke<string[]>('list_input_devices');
                 setDevices(list);
-                const store = await Store.load('settings.json');
+                const store = await settingsStore();
                 const savedDevice = await store.get<string>('input_device');
                 if (savedDevice) {
                     setSelected(savedDevice);
                     invoke('set_input_device', { name: savedDevice }).catch(() => {});
                 } else { setSelected(''); }
-            } catch (e) { console.error('Failed to load audio devices:', e); }
+            } catch (e) { log.error('Failed to load audio devices:', e); }
             finally { setLoadingDevices(false); }
         };
         init();
@@ -163,14 +164,14 @@ export function RecordingTab({
         setSelected(value); setAudioSaved(false); setAudioError(null);
         try {
             await invoke('set_input_device', { name: value || null });
-            const store = await Store.load('settings.json');
+            const store = await settingsStore();
             if (value) { await store.set('input_device', value); }
             else { await store.delete('input_device'); }
             await store.save();
             setAudioSaved(true);
             setTimeout(() => setAudioSaved(false), 2000);
         } catch (e) {
-            console.error('Failed to set input device:', e);
+            log.error('Failed to set input device:', e);
             setAudioError('Failed to set device. Try again or restart the app.');
             setTimeout(() => setAudioError(null), 5000);
         }

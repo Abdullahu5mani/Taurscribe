@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import "./SpeakerVaultModal.css";
+import { log } from "../utils/log";
 
 /** These are previews of labelled audio, not separated sources or enrolled voiceprints. */
 export function SpeakerPreviewModal({ meetingId, speakerId, speakerName, initialPath, onClose }: {
@@ -19,11 +20,13 @@ export function SpeakerPreviewModal({ meetingId, speakerId, speakerName, initial
     const players = useRef(new Set<HTMLAudioElement>());
     useEffect(() => {
         alive.current = true;
-        void invoke<boolean>("voice_separation_available").then(ready => { if (alive.current) setSeparationReady(ready); }).catch(console.warn);
+        void invoke<boolean>("voice_separation_available").then(ready => { if (alive.current) setSeparationReady(ready); }).catch(log.warn);
         return () => {
             alive.current = false;
+            // eslint-disable-next-line react-hooks/exhaustive-deps -- cleanup must release what the ref holds at unmount, not at mount
             for (const player of players.current) { player.pause(); player.removeAttribute("src"); player.load(); }
-            for (const path of owned.current) void invoke("discard_generated_voice_sample", { path }).catch(console.warn);
+            // eslint-disable-next-line react-hooks/exhaustive-deps -- cleanup must release what the ref holds at unmount, not at mount
+            for (const path of owned.current) void invoke("discard_generated_voice_sample", { path }).catch(log.warn);
             owned.current.clear();
         };
     }, []);
@@ -32,7 +35,7 @@ export function SpeakerPreviewModal({ meetingId, speakerId, speakerName, initial
         generating.current = true; setBusy(true); setError("");
         try {
             const path = await invoke<string>("generate_meeting_speaker_preview", { meetingId, speakerId, excludedPaths: paths });
-            if (!alive.current) { void invoke("discard_generated_voice_sample", { path }).catch(console.warn); return; }
+            if (!alive.current) { void invoke("discard_generated_voice_sample", { path }).catch(log.warn); return; }
             owned.current.add(path);
             setPaths(previous => previous.includes(path) ? previous : [...previous, path]);
         } catch (err) { if (alive.current) setError(String(err)); }
@@ -44,7 +47,7 @@ export function SpeakerPreviewModal({ meetingId, speakerId, speakerName, initial
         for (const player of players.current) player.pause();
         try {
             const results = await invoke<string[]>("separate_meeting_sample", { path });
-            if (!alive.current) { for (const path of results) void invoke("discard_generated_voice_sample", { path }).catch(console.warn); return; }
+            if (!alive.current) { for (const path of results) void invoke("discard_generated_voice_sample", { path }).catch(log.warn); return; }
             for (const path of results) owned.current.add(path);
             setSeparated(results);
         } catch (err) { if (alive.current) setError(String(err)); }

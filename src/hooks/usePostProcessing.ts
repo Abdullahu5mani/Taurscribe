@@ -4,6 +4,9 @@ import { listen } from "@tauri-apps/api/event";
 import type { Store } from "@tauri-apps/plugin-store";
 import { useSyncedRef } from "../utils/useSyncedRef";
 import { serialTasks } from "../utils/serialTasks";
+import { settingsStore } from "../settings";
+import { EVENTS } from "../events";
+import { log } from "../utils/log";
 
 /**
  * Manages LLM grammar correction toggle state.
@@ -78,7 +81,7 @@ export function usePostProcessing(
                 void persistQueueRef.current(async () => {
                     await store.set(key, value);
                     await store.save();
-                }).catch(console.error);
+                }).catch(log.error);
             }
             pendingSettingsRef.current.clear();
             const grammarLM = await store.get<boolean>("enable_grammar_lm");
@@ -120,17 +123,16 @@ export function usePostProcessing(
                     }
                 }
                 // Fallback: load independently (no storeRef provided or timed out)
-                const { Store } = await import("@tauri-apps/plugin-store");
-                const store = await Store.load("settings.json");
+                const store = await settingsStore();
                 await load(store);
             } catch (err) {
-                console.error("Failed to load post-processing settings:", err);
+                log.error("Failed to load post-processing settings:", err);
                 setSettingsLoaded(true); // still allow auto-load to proceed
             }
         };
 
         init();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- loads saved settings once on mount
     }, []);
 
     // ── Persist helper ────────────────────────────────────────────────────
@@ -144,7 +146,7 @@ export function usePostProcessing(
         void persistQueueRef.current(async () => {
             await store.set(key, value);
             await store.save();
-        }).catch(console.error);
+        }).catch(log.error);
     }, [storeRef]);
 
     // ── Public setters — update state AND persist ─────────────────────────
@@ -275,7 +277,7 @@ export function usePostProcessing(
     useEffect(() => {
         let disposed = false;
         let unlisten: (() => void) | undefined;
-        listen("grammar-llm-unloaded", () => {
+        listen(EVENTS.grammarLlmUnloaded, () => {
             if (disposed) return;
             llmRevisionRef.current += 1;
             appliedLlmBackendRef.current = null;
@@ -289,12 +291,12 @@ export function usePostProcessing(
         if (llmStatus !== "Not Downloaded") return;
         let unlisten: (() => void) | undefined;
         let active = true;
-        listen("models-changed", () => {
+        listen(EVENTS.modelsChanged, () => {
             if (!active) return;
             invoke("check_grammar_llm_available").then((available) => {
                 if (active && available) setLlmStatus("Not Loaded");
             });
-        }).then((fn) => { if (active) unlisten = fn; else fn(); }).catch(console.error);
+        }).then((fn) => { if (active) unlisten = fn; else fn(); }).catch(log.error);
         return () => { active = false; unlisten?.(); };
     }, [llmStatus]);
 

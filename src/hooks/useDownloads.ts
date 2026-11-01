@@ -3,6 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import { invoke } from "@tauri-apps/api/core";
 import { DownloadProgress } from "../components/settings/types";
+import { EVENTS } from "../events";
+import { log } from "../utils/log";
 
 interface DownloadProgressPayload {
     model_id: string;
@@ -85,7 +87,7 @@ export function useDownloads(
         delete lastActivityRef.current[modelId];
         toast.error(message);
         void Promise.resolve().then(() => onDownloadFailedRef.current?.(modelId)).catch((err) => {
-            console.warn("onDownloadFailed failed:", err);
+            log.warn("onDownloadFailed failed:", err);
         });
         clearProgress(modelId);
     }, [clearProgress]);
@@ -98,7 +100,7 @@ export function useDownloads(
         stalledRef.current.delete(modelId);
         setDownloadProgress(prev => ({ ...prev, [modelId]: { ...prev[modelId], bytes: 100, total: 100, status: "finalizing" } }));
         const completion = Promise.resolve().then(() => onModelDownloadedRef.current(modelId))
-            .catch(err => console.warn("onModelDownloaded failed:", err))
+            .catch(err => log.warn("onModelDownloaded failed:", err))
             .finally(() => {
                 if (attemptsRef.current.get(modelId) !== attempt) return;
                 activeDownloadsRef.current.delete(modelId);
@@ -126,7 +128,7 @@ export function useDownloads(
                     if (stalledRef.current.has(modelId)) continue;
                     stalledRef.current.add(modelId);
                     const attempt = attemptsRef.current.get(modelId);
-                    console.warn(`[STALL] No progress for ${modelId} in ${STALL_THRESHOLD_MS}ms — cancelling`);
+                    log.warn(`[STALL] No progress for ${modelId} in ${STALL_THRESHOLD_MS}ms — cancelling`);
                     invoke<boolean>("cancel_download", { modelId, requestId: attempt })
                         .then((accepted) => { if (!accepted && attemptsRef.current.get(modelId) === attempt) stalledRef.current.delete(modelId); })
                         .catch(() => {
@@ -147,7 +149,7 @@ export function useDownloads(
         let disposed = false;
 
         const setupListener = async () => {
-            const unsubscribe = await listen("download-progress", (event) => {
+            const unsubscribe = await listen(EVENTS.downloadProgress, (event) => {
                 if (disposed) return;
                 const payload = event.payload as DownloadProgressPayload;
                 // Native events and command replies can arrive in either order.
@@ -207,7 +209,7 @@ export function useDownloads(
             else unlisten = unsubscribe;
         };
 
-        void setupListener().catch(err => console.warn("Download progress listener failed:", err));
+        void setupListener().catch(err => log.warn("Download progress listener failed:", err));
 
         return () => {
             disposed = true;
@@ -256,7 +258,7 @@ export function useDownloads(
             delete lastActivityRef.current[id];
             toast.error(downloadErrorMessage(raw));
             void Promise.resolve().then(() => onDownloadFailedRef.current?.(id)).catch((err) => {
-                console.warn("onDownloadFailed failed:", err);
+                log.warn("onDownloadFailed failed:", err);
             });
             clearProgress(id);
         }
@@ -272,7 +274,7 @@ export function useDownloads(
                     : prev);
             }
         } catch (e) {
-            console.warn("cancel_download failed:", e);
+            log.warn("cancel_download failed:", e);
         }
     };
 

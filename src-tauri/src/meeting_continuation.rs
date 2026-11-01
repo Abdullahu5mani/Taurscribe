@@ -20,6 +20,34 @@ use crate::meeting_detector::MeetingInfo;
 static WINDOW_MINUTES: AtomicU64 = AtomicU64::new(10);
 static CLAIMED_MEETING: std::sync::Mutex<Option<i64>> = std::sync::Mutex::new(None);
 
+// A stopped recording keeps its continuation pin while it processes. A later
+// recording owns its own pin and cannot have it cleared by an older job.
+static PROCESSING_CLAIMS: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+pub struct ProcessingClaim(Option<i64>);
+pub fn detach_recording_claim() -> ProcessingClaim {
+    let mut active = CLAIMED_MEETING.lock().unwrap_or_else(|e| e.into_inner());
+    let claim = active.take();
+    if let Some(id) = claim {
+        PROCESSING_CLAIMS.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+    }
+    ProcessingClaim(claim)
+}
+impl Drop for ProcessingClaim {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            let mut claims = PROCESSING_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(index) = claims.iter().position(|value| *value == id) {
+                claims.remove(index);
+            }
+        }
+        cleanup_expired();
+    }
+}
+fn is_claimed(id: i64) -> bool {
+    CLAIMED_MEETING.lock().ok().is_some_and(|claim| *claim == Some(id))
+        || PROCESSING_CLAIMS.lock().ok().is_some_and(|claims| claims.contains(&id))
+}
+
 /// Silence between the joined recordings (helps speaker separation see the seam).
 const GAP_SECONDS: f32 = 1.0;
 
@@ -60,7 +88,12 @@ pub fn call_key(info: Option<&MeetingInfo>) -> Option<String> {
         // only the scheme and authority; different rooms must never be appended.
         let place = if let Some((scheme, rest)) = url.split_once("://") {
             let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            format!("{}://{}{}", scheme.to_lowercase(), rest[..split].to_lowercase(), &rest[split..])
+            format!(
+                "{}://{}{}",
+                scheme.to_lowercase(),
+                rest[..split].to_lowercase(),
+                &rest[split..]
+            )
         } else {
             url.to_string()
         };
@@ -72,7 +105,12 @@ pub fn call_key(info: Option<&MeetingInfo>) -> Option<String> {
     }
     let title = m.title.trim();
     // Generic window titles cannot distinguish consecutive calls in one process.
-    if title.is_empty() || matches!(title.to_lowercase().as_str(), "meeting" | "call" | "zoom" | "zoom meeting" | "microsoft teams" | "teams" | "google meet" | "meet") {
+    if title.is_empty()
+        || matches!(
+            title.to_lowercase().as_str(),
+            "meeting" | "call" | "zoom" | "zoom meeting" | "microsoft teams" | "teams" | "google meet" | "meet"
+        )
+    {
         return None;
     }
     Some(format!("{platform}|{app}|{}|{title}", m.pid))
@@ -89,7 +127,10 @@ fn state_file() -> Option<PathBuf> {
 }
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn load() -> Option<Pending> {
@@ -97,7 +138,8 @@ fn load() -> Option<Pending> {
 }
 
 fn load_in(directory: &Path) -> Option<Pending> {
-    let mut pending: Pending = serde_json::from_str(&std::fs::read_to_string(directory.join("pending.json")).ok()?).ok()?;
+    let mut pending: Pending =
+        serde_json::from_str(&std::fs::read_to_string(directory.join("pending.json")).ok()?).ok()?;
     // The metadata is copied with this directory during a storage move. Resolve
     // its owned WAV against the current location, not an obsolete absolute root.
     if pending.wav.parent()?.file_name()? == "continuation" {
@@ -126,7 +168,7 @@ pub fn forget_meeting(meeting_id: i64) {
 /// Deletes the kept recording once its window has closed (or it is unusable).
 pub fn cleanup_expired() {
     if let Some(p) = load() {
-        let claimed = CLAIMED_MEETING.lock().ok().is_some_and(|claim| *claim == Some(p.meeting_id));
+        let claimed = is_claimed(p.meeting_id);
         if should_discard(&p, claimed, now(), window_minutes()) {
             discard();
         }
@@ -144,10 +186,7 @@ pub fn claim_for_recording(call_key: &str) {
         return;
     }
     if let Some(p) = load() {
-        if p.call_key == call_key
-            && now().saturating_sub(p.ended_at) <= window_minutes() * 60
-            && p.wav.exists()
-        {
+        if p.call_key == call_key && now().saturating_sub(p.ended_at) <= window_minutes() * 60 && p.wav.exists() {
             if let Ok(mut claim) = CLAIMED_MEETING.lock() {
                 *claim = Some(p.meeting_id);
             }
@@ -172,7 +211,7 @@ pub fn take_match(call_key: &str, recording_ms: u64) -> Option<Pending> {
     let p = load()?;
     let started_at = now().saturating_sub(recording_ms / 1000);
     let gap = started_at.saturating_sub(p.ended_at);
-    let claimed = CLAIMED_MEETING.lock().ok().is_some_and(|claim| *claim == Some(p.meeting_id));
+    let claimed = is_claimed(p.meeting_id);
     (p.call_key == call_key && (claimed || gap <= minutes * 60) && p.wav.exists()).then_some(p)
 }
 
@@ -196,7 +235,13 @@ pub fn remember(meeting_id: i64, call_key: &str, wav: &Path, duration_ms: u64) {
     if let Some(o) = old.filter(|o| o.wav != dest) {
         let _ = std::fs::remove_file(o.wav);
     }
-    let p = Pending { meeting_id, call_key: call_key.to_string(), wav: dest, ended_at: now(), duration_ms };
+    let p = Pending {
+        meeting_id,
+        call_key: call_key.to_string(),
+        wav: dest,
+        ended_at: now(),
+        duration_ms,
+    };
     if let (Some(f), Ok(json)) = (state_file(), serde_json::to_string(&p)) {
         let _ = std::fs::write(f, json);
     }
@@ -208,45 +253,89 @@ pub fn remember(meeting_id: i64, call_key: &str, wav: &Path, duration_ms: u64) {
     });
 }
 
-/// Writes `first` + `GAP_SECONDS` of silence + `second` to `out`. Both must have
-/// the same channels, rate and sample format (recordings from this app do).
+/// Writes `first` + `GAP_SECONDS` of silence + `second` to `out`, in
+/// `second`'s format. Both must have the same channels and rate; a first part
+/// recorded before recordings became 16-bit is converted.
 pub fn join_wavs(first: &Path, second: &Path, out: &Path) -> Result<(), String> {
     let a = hound::WavReader::open(first).map_err(|e| format!("{}: {e}", first.display()))?;
     let b = hound::WavReader::open(second).map_err(|e| format!("{}: {e}", second.display()))?;
-    let spec = a.spec();
-    if b.spec() != spec {
-        return Err(format!("recordings differ ({:?} vs {:?})", spec, b.spec()));
+    let spec = b.spec();
+    // The one difference allowed: a float first part (recorded before
+    // recordings became 16-bit) joined to an integer second part.
+    let a_spec = a.spec();
+    let converts = a_spec.sample_format == hound::SampleFormat::Float
+        && spec.sample_format == hound::SampleFormat::Int
+        && a_spec.channels == spec.channels
+        && a_spec.sample_rate == spec.sample_rate;
+    if a_spec != spec && !converts {
+        return Err(format!("recordings differ ({:?} vs {:?})", a_spec, spec));
     }
     let gap = (spec.sample_rate as f32 * GAP_SECONDS) as usize * spec.channels as usize;
     // Both parts must fit one WAV; otherwise the caller saves a separate meeting
     // rather than writing a joined file whose length wraps.
-    crate::audio::ensure_wav_fits(&spec, a.len() as u64 + gap as u64 + b.len() as u64, "The continued meeting")?;
+    crate::audio::ensure_wav_fits(
+        &spec,
+        a.len() as u64 + gap as u64 + b.len() as u64,
+        "The continued meeting",
+    )?;
     let mut w = hound::WavWriter::create(out, spec).map_err(|e| e.to_string())?;
-    match spec.sample_format {
-        hound::SampleFormat::Float => {
-            for s in a.into_samples::<f32>() {
-                w.write_sample(s.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-            }
-            for _ in 0..gap {
-                w.write_sample(0.0f32).map_err(|e| e.to_string())?;
-            }
-            for s in b.into_samples::<f32>() {
-                w.write_sample(s.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-            }
-        }
-        hound::SampleFormat::Int => {
-            for s in a.into_samples::<i32>() {
-                w.write_sample(s.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-            }
-            for _ in 0..gap {
-                w.write_sample(0i32).map_err(|e| e.to_string())?;
-            }
-            for s in b.into_samples::<i32>() {
-                w.write_sample(s.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let put = |w: &mut hound::WavWriter<_>, value: Sample| -> Result<(), String> {
+        match (spec.sample_format, value) {
+            (hound::SampleFormat::Float, Sample::Float(v)) => w.write_sample(v),
+            (hound::SampleFormat::Int, Sample::Int(v)) => w.write_sample(v),
+            // Never reached: an integer first part has the output's own format.
+            (hound::SampleFormat::Float, Sample::Int(v)) => w.write_sample(v as f32 / full_scale(&a_spec)),
+            (hound::SampleFormat::Int, Sample::Float(v)) => {
+                let max = full_scale(&spec);
+                w.write_sample((v.clamp(-1.0, 1.0) * (max - 1.0)).round() as i32)
             }
         }
+        .map_err(|e| e.to_string())
+    };
+    for value in samples(a)? {
+        put(&mut w, value?)?;
+    }
+    let silence = if spec.sample_format == hound::SampleFormat::Float {
+        Sample::Float(0.0)
+    } else {
+        Sample::Int(0)
+    };
+    for _ in 0..gap {
+        put(&mut w, silence)?;
+    }
+    for value in samples(b)? {
+        // `b` is always in the output format.
+        put(&mut w, value?)?;
     }
     w.finalize().map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Copy)]
+enum Sample {
+    Float(f32),
+    Int(i32),
+}
+
+/// The value of a full-scale sample in an integer format (32768 for 16-bit).
+fn full_scale(spec: &hound::WavSpec) -> f32 {
+    (1i64 << (spec.bits_per_sample.max(1) - 1)) as f32
+}
+
+fn samples(
+    reader: hound::WavReader<std::io::BufReader<std::fs::File>>,
+) -> Result<Box<dyn Iterator<Item = Result<Sample, String>>>, String> {
+    Ok(match reader.spec().sample_format {
+        hound::SampleFormat::Float => Box::new(
+            reader
+                .into_samples::<f32>()
+                .map(|s| s.map(Sample::Float).map_err(|e| e.to_string())),
+        ),
+        hound::SampleFormat::Int => Box::new(
+            reader
+                .into_samples::<i32>()
+                .map(|s| s.map(Sample::Int).map_err(|e| e.to_string())),
+        ),
+    })
 }
 
 /// Carries names from the first recording onto the re-separated whole: a caller
@@ -288,12 +377,20 @@ pub fn carry_names(
         if !new_id.starts_with("speaker_remote_") {
             continue;
         }
-        let name = old.iter().find(|o| o.0 == old_id).map(|o| o.1.clone()).unwrap_or_default();
+        let name = old
+            .iter()
+            .find(|o| o.0 == old_id)
+            .map(|o| o.1.clone())
+            .unwrap_or_default();
         used_new.insert(new_id.clone());
         used_old.insert(old_id.clone());
         // Vault people keep their id; a per-meeting label ("speaker_remote_N") is
         // not reused, since the new run may give it to someone else.
-        let id = if old_id.starts_with("speaker_remote_") { new_id.clone() } else { old_id };
+        let id = if old_id.starts_with("speaker_remote_") {
+            new_id.clone()
+        } else {
+            old_id
+        };
         rename.insert(new_id, (id, name));
     }
     for t in turns.iter_mut() {
@@ -341,7 +438,10 @@ mod tests {
         let a = call_key(Some(&info("https://meet.google.com/abc-defg-hij", "Standup"))).unwrap();
         let b = call_key(Some(&info("https://meet.google.com/abc-defg-hij", "Standup (2)"))).unwrap();
         assert_eq!(a, b, "the link identifies the call; the title can change");
-        assert_ne!(a, call_key(Some(&info("https://meet.google.com/xyz", "Standup"))).unwrap());
+        assert_ne!(
+            a,
+            call_key(Some(&info("https://meet.google.com/xyz", "Standup"))).unwrap()
+        );
         assert!(call_key(Some(&info("", ""))).is_none());
         assert!(call_key(None).is_none());
     }
@@ -353,7 +453,9 @@ mod tests {
         let mut second = first.clone();
         second.url = first.url.replace("AbCd", "aBcD");
         assert_ne!(call_key(Some(&first)), call_key(Some(&second)));
-        second.url = first.url.replace("https://teams.microsoft.com", "HTTPS://TEAMS.MICROSOFT.COM");
+        second.url = first
+            .url
+            .replace("https://teams.microsoft.com", "HTTPS://TEAMS.MICROSOFT.COM");
         assert_eq!(call_key(Some(&first)), call_key(Some(&second)));
     }
 
@@ -376,7 +478,12 @@ mod tests {
     fn joins_with_a_gap() {
         let d = std::env::temp_dir().join(format!("ts_join_{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let spec = hound::WavSpec { channels: 2, sample_rate: 1000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 1000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
         for (name, v, n) in [("a.wav", 0.5f32, 300), ("b.wav", -0.5, 200)] {
             let mut w = hound::WavWriter::create(d.join(name), spec).unwrap();
             for _ in 0..n * 2 {
@@ -399,7 +506,12 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ts_join_pcm_{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         for bits in [16, 24, 32] {
-            let spec = hound::WavSpec { channels: 2, sample_rate: 8000, bits_per_sample: bits, sample_format: hound::SampleFormat::Int };
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 8000,
+                bits_per_sample: bits,
+                sample_format: hound::SampleFormat::Int,
+            };
             let a = d.join(format!("a-{bits}.wav"));
             let b = d.join(format!("b-{bits}.wav"));
             let out = d.join(format!("out-{bits}.wav"));
@@ -407,7 +519,9 @@ mod tests {
             let second = [-900i32, 1000, -1500, 2000];
             for (path, values) in [(&a, first.as_slice()), (&b, second.as_slice())] {
                 let mut w = hound::WavWriter::create(path, spec).unwrap();
-                for &sample in values { w.write_sample(sample).unwrap(); }
+                for &sample in values {
+                    w.write_sample(sample).unwrap();
+                }
                 w.finalize().unwrap();
             }
             let original_a = std::fs::read(&a).unwrap();
@@ -430,20 +544,74 @@ mod tests {
     fn mismatched_continuations_preserve_existing_output_and_both_inputs() {
         let d = std::env::temp_dir().join(format!("ts_join_mismatch_{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let a = d.join("a.wav"); let b = d.join("b.wav"); let out = d.join("out.wav");
-        let spec = hound::WavSpec { channels: 2, sample_rate: 8000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-        for mismatch in [hound::WavSpec { channels: 1, ..spec }, hound::WavSpec { sample_rate: 16000, ..spec }, hound::WavSpec { bits_per_sample: 24, ..spec }] {
+        let a = d.join("a.wav");
+        let b = d.join("b.wav");
+        let out = d.join("out.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 8000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        for mismatch in [
+            hound::WavSpec { channels: 1, ..spec },
+            hound::WavSpec {
+                sample_rate: 16000,
+                ..spec
+            },
+            hound::WavSpec {
+                bits_per_sample: 24,
+                ..spec
+            },
+        ] {
             for (path, format) in [(&a, spec), (&b, mismatch)] {
                 let mut w = hound::WavWriter::create(path, format).unwrap();
-                for _ in 0..format.channels { w.write_sample(100i32).unwrap(); }
+                for _ in 0..format.channels {
+                    w.write_sample(100i32).unwrap();
+                }
                 w.finalize().unwrap();
             }
             std::fs::write(&out, b"existing playback").unwrap();
-            let original_a = std::fs::read(&a).unwrap(); let original_b = std::fs::read(&b).unwrap();
+            let original_a = std::fs::read(&a).unwrap();
+            let original_b = std::fs::read(&b).unwrap();
             assert!(join_wavs(&a, &b, &out).unwrap_err().contains("recordings differ"));
             assert_eq!(std::fs::read(&out).unwrap(), b"existing playback");
-            assert_eq!(std::fs::read(&a).unwrap(), original_a); assert_eq!(std::fs::read(&b).unwrap(), original_b);
+            assert_eq!(std::fs::read(&a).unwrap(), original_a);
+            assert_eq!(std::fs::read(&b).unwrap(), original_b);
         }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_float_first_part_joins_a_16_bit_second_part_converted() {
+        let d = std::env::temp_dir().join(format!("ts_join_mixed_{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&d).unwrap();
+        let float = hound::WavSpec {
+            channels: 2,
+            sample_rate: 8000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let pcm = crate::commands::recording::recording_spec(2, 8000);
+        let (a, b, out) = (d.join("a.wav"), d.join("b.wav"), d.join("out.wav"));
+        let mut w = hound::WavWriter::create(&a, float).unwrap();
+        for v in [0.5f32, -0.5, 1.5, -1.0] {
+            w.write_sample(v).unwrap();
+        }
+        w.finalize().unwrap();
+        let mut w = hound::WavWriter::create(&b, pcm).unwrap();
+        for v in [100i16, -100] {
+            w.write_sample(v).unwrap();
+        }
+        w.finalize().unwrap();
+        join_wavs(&a, &b, &out).unwrap();
+        let mut reader = hound::WavReader::open(&out).unwrap();
+        assert_eq!(reader.spec(), pcm);
+        let samples = reader.samples::<i16>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(&samples[..4], &[16384, -16384, 32767, -32767]);
+        assert_eq!(&samples[samples.len() - 2..], &[100, -100]);
+        // The other way round is not a recording this app makes.
+        assert!(join_wavs(&b, &a, &out).unwrap_err().contains("recordings differ"));
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -464,7 +632,11 @@ mod tests {
             ("person_bob".into(), "Bob".into(), 0, 5000, 1, None, None),
             ("speaker_remote_2".into(), "Speaker 2".into(), 5000, 9000, 1, None, None),
         ];
-        let mut turns = vec![t("speaker_remote_1", "Speaker 1", 0, 5000), t("speaker_remote_2", "Speaker 2", 5000, 9000), t("speaker_remote_1", "Speaker 1", 12000, 15000)];
+        let mut turns = vec![
+            t("speaker_remote_1", "Speaker 1", 0, 5000),
+            t("speaker_remote_2", "Speaker 2", 5000, 9000),
+            t("speaker_remote_1", "Speaker 1", 12000, 15000),
+        ];
         carry_names(&mut turns, &old, 10_000);
         assert_eq!(turns[0].speaker_name, "Bob");
         assert_eq!(turns[2].speaker_id, "person_bob", "Bob's later turns follow");
@@ -505,14 +677,21 @@ mod relocated_continuation_tests {
     use super::*;
     #[test]
     fn relocated_metadata_resolves_the_kept_wav_in_its_current_directory() {
-        let root=std::env::temp_dir().join(format!("taurscribe-relocated-{:016x}",rand::random::<u64>()));
-        let directory=root.join("new/continuation");std::fs::create_dir_all(&directory).unwrap();
-        let pending=Pending{meeting_id:42,call_key:"call".into(),wav:root.join("old/continuation/meeting_42.wav"),ended_at:now(),duration_ms:1000};
-        std::fs::write(directory.join("pending.json"),serde_json::to_vec(&pending).unwrap()).unwrap();
-        std::fs::write(directory.join("meeting_42.wav"),b"retained stereo recording").unwrap();
-        let relocated=load_in(&directory).unwrap();
-        assert_eq!(relocated.wav,directory.join("meeting_42.wav"));
-        assert!(!should_discard(&relocated,false,now(),10));
+        let root = std::env::temp_dir().join(format!("taurscribe-relocated-{:016x}", rand::random::<u64>()));
+        let directory = root.join("new/continuation");
+        std::fs::create_dir_all(&directory).unwrap();
+        let pending = Pending {
+            meeting_id: 42,
+            call_key: "call".into(),
+            wav: root.join("old/continuation/meeting_42.wav"),
+            ended_at: now(),
+            duration_ms: 1000,
+        };
+        std::fs::write(directory.join("pending.json"), serde_json::to_vec(&pending).unwrap()).unwrap();
+        std::fs::write(directory.join("meeting_42.wav"), b"retained stereo recording").unwrap();
+        let relocated = load_in(&directory).unwrap();
+        assert_eq!(relocated.wav, directory.join("meeting_42.wav"));
+        assert!(!should_discard(&relocated, false, now(), 10));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

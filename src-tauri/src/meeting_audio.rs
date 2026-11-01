@@ -1,10 +1,15 @@
 //! Playback copy of a meeting recording: one small Opus-in-WebM file.
 //!
-//! The raw capture is a two-channel 48 kHz float WAV (~1.4 GB per hour). It is
+//! The raw capture is a two-channel 48 kHz 16-bit WAV (~0.7 GB per hour). It is
 //! only needed while the meeting is processed (diarization, transcription,
 //! voice samples); afterwards the user just listens to it. This mixes the two
 //! channels to mono, levelling each so a quiet caller is as audible as the local
 //! mic, and encodes 16 kbps Opus (~7 MB per hour).
+//!
+//! The mono mix is stored as two identical channels. A mono track played on a
+//! surround output (Jump Desktop's 8-channel virtual device, for one) is routed
+//! to the centre speaker only, and remote-desktop streams that carry just the
+//! front pair play nothing. Opus codes identical channels almost for free.
 //!
 //! WebM rather than Ogg: every webview Taurscribe runs in plays WebM/Opus
 //! (WebKit since macOS 13 / Safari 16, WebView2, WebKitGTK); Ogg only reached
@@ -14,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 pub const PLAYBACK_BITRATE: i32 = 16_000;
 const OPUS_RATE: u32 = 48_000;
+/// The mono mix is written twice; see the module docs.
+const PLAYBACK_CHANNELS: u8 = 2;
 const FRAME_MS: u64 = 20;
 const CLUSTER_MS: u64 = 5_000;
 
@@ -64,9 +71,7 @@ pub(crate) fn compress_for_playback_to(wav: &Path, out: &Path) -> Result<PathBuf
 
     let bytes = encode_wav_stream(wav, &gains, frames, spec.sample_rate)?;
     let temp = out.with_extension("webm.tmp");
-    if let Err(error) = std::fs::write(&temp, &bytes)
-        .and_then(|()| std::fs::rename(&temp, &out))
-    {
+    if let Err(error) = std::fs::write(&temp, &bytes).and_then(|()| std::fs::rename(&temp, out)) {
         let _ = std::fs::remove_file(&temp);
         return Err(format!("write {}: {}", out.display(), error));
     }
@@ -88,7 +93,7 @@ pub fn keep_playback_copy(wav: &Path) -> PathBuf {
             webm
         }
         Err(e) => {
-            eprintln!("[WARN] Keeping the raw meeting WAV, playback copy failed: {}", e);
+            log::warn!("[WARN] Keeping the raw meeting WAV, playback copy failed: {}", e);
             wav.to_path_buf()
         }
     }
@@ -116,7 +121,7 @@ fn for_each_wav_frame(
                 }
                 frame[samples as usize % channels] = value;
                 samples += 1;
-                if samples as usize % channels == 0 {
+                if (samples as usize).is_multiple_of(channels) {
                     visit(&frame)?;
                 }
             }
@@ -127,19 +132,23 @@ fn for_each_wav_frame(
                 let value = sample.map_err(|e| format!("Read {} sample {}: {e}", path.display(), samples))?;
                 frame[samples as usize % channels] = value as f32 / max;
                 samples += 1;
-                if samples as usize % channels == 0 {
+                if (samples as usize).is_multiple_of(channels) {
                     visit(&frame)?;
                 }
             }
         }
     }
-    if samples != expected_samples || samples as usize % channels != 0 {
+    if samples != expected_samples || !(samples as usize).is_multiple_of(channels) {
         return Err(format!("Incomplete WAV data in {}", path.display()));
     }
     Ok((spec, samples / channels as u64))
 }
 
-fn measure_wav(path: &Path) -> Result<(hound::WavSpec, Vec<f32>, Vec<f32>, Option<f32>, u64), String> {
+/// A WAV's format, both channels' samples, the measured echo delay (if any)
+/// and its frame count.
+type WavMeasure = (hound::WavSpec, Vec<f32>, Vec<f32>, Option<f32>, u64);
+
+fn measure_wav(path: &Path) -> Result<WavMeasure, String> {
     let spec = hound::WavReader::open(path).map_err(|e| e.to_string())?.spec();
     let channels = spec.channels as usize;
     if channels == 0 || spec.sample_rate == 0 {
@@ -177,21 +186,38 @@ fn measure_wav(path: &Path) -> Result<(hound::WavSpec, Vec<f32>, Vec<f32>, Optio
             levels[i].push((window_sq[i] / window_count as f64).sqrt() as f32);
         }
     }
-    let channel_rms = sum_sq.iter().map(|v| (v / frames.max(1) as f64).sqrt() as f32).collect();
+    let channel_rms = sum_sq
+        .iter()
+        .map(|v| (v / frames.max(1) as f64).sqrt() as f32)
+        .collect();
     let correlation = if channels >= 2 && frames > 0 {
         let n = frames as f64;
         let covariance = cross - sum[0] * sum[1] / n;
         let a = sum_sq[0] - sum[0] * sum[0] / n;
         let b = sum_sq[1] - sum[1] * sum[1] / n;
-        Some(if a > 0.0 && b > 0.0 { (covariance / (a * b).sqrt()) as f32 } else { 0.0 })
+        Some(if a > 0.0 && b > 0.0 {
+            (covariance / (a * b).sqrt()) as f32
+        } else {
+            0.0
+        })
     } else {
         None
     };
-    let gains = levels.iter_mut().map(|channel| {
-        channel.sort_by(|a, b| a.total_cmp(b));
-        let level = channel.get((channel.len().saturating_sub(1)) * 95 / 100).copied().unwrap_or(0.0);
-        if level < 1e-4 { 1.0 } else { (0.08 / level).clamp(0.25, 12.0) }
-    }).collect();
+    let gains = levels
+        .iter_mut()
+        .map(|channel| {
+            channel.sort_by(|a, b| a.total_cmp(b));
+            let level = channel
+                .get((channel.len().saturating_sub(1)) * 95 / 100)
+                .copied()
+                .unwrap_or(0.0);
+            if level < 1e-4 {
+                1.0
+            } else {
+                (0.08 / level).clamp(0.25, 12.0)
+            }
+        })
+        .collect();
     Ok((spec, gains, channel_rms, correlation, frames))
 }
 
@@ -207,25 +233,68 @@ fn soft_limit(x: f32) -> f32 {
 
 // ── Opus + WebM ──────────────────────────────────────────────────────────────
 
-fn encode_wav_stream(path: &Path, gains: &[f32], expected_frames: u64, rate: u32) -> Result<Vec<u8>, String> {
-    let mut enc = opus::Encoder::new(OPUS_RATE, opus::Channels::Mono, opus::Application::Voip)
-        .map_err(|e| format!("opus encoder: {}", e))?;
-    enc.set_bitrate(opus::Bitrate::Bits(PLAYBACK_BITRATE)).map_err(|e| format!("opus bitrate: {}", e))?;
-    let pre_skip = enc.get_lookahead().unwrap_or(312).max(0) as u16;
+/// Encodes a mono signal as 48 kHz Opus with the same samples in both channels.
+struct PlaybackEncoder {
+    enc: opus::Encoder,
+    pre_skip: u16,
+    frame: usize,
+    pcm: Vec<f32>,
+    buf: Vec<u8>,
+    packets: Vec<Vec<u8>>,
+}
 
-    let frame = (OPUS_RATE as u64 * FRAME_MS / 1000) as usize;
-    let mut packets: Vec<Vec<u8>> = Vec::new();
-    let mut buf = vec![0u8; 4000];
-    let mut pcm = Vec::with_capacity(frame);
-    let mut emit = |sample: f32| -> Result<(), String> {
-        pcm.push(sample);
-        if pcm.len() == frame {
-            let n = enc.encode_float(&pcm, &mut buf).map_err(|e| format!("opus encode: {e}"))?;
-            packets.push(buf[..n].to_vec());
-            pcm.clear();
+impl PlaybackEncoder {
+    fn new() -> Result<Self, String> {
+        let mut enc = opus::Encoder::new(OPUS_RATE, opus::Channels::Stereo, opus::Application::Voip)
+            .map_err(|e| format!("opus encoder: {}", e))?;
+        enc.set_bitrate(opus::Bitrate::Bits(PLAYBACK_BITRATE))
+            .map_err(|e| format!("opus bitrate: {}", e))?;
+        let pre_skip = enc.get_lookahead().unwrap_or(312).max(0) as u16;
+        let frame = (OPUS_RATE as u64 * FRAME_MS / 1000) as usize;
+        Ok(Self {
+            enc,
+            pre_skip,
+            frame,
+            pcm: Vec::with_capacity(frame * 2),
+            buf: vec![0u8; 4000],
+            packets: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, sample: f32) -> Result<(), String> {
+        self.pcm.push(sample);
+        self.pcm.push(sample);
+        if self.pcm.len() == self.frame * 2 {
+            let n = self
+                .enc
+                .encode_float(&self.pcm, &mut self.buf)
+                .map_err(|e| format!("opus encode: {e}"))?;
+            self.packets.push(self.buf[..n].to_vec());
+            self.pcm.clear();
         }
         Ok(())
-    };
+    }
+
+    /// Pads the tail the decoder drops as `pre_skip`, flushes, and wraps in WebM.
+    fn finish(mut self, duration_ms: f64) -> Result<Vec<u8>, String> {
+        for _ in 0..self.pre_skip {
+            self.push(0.0)?;
+        }
+        if !self.pcm.is_empty() {
+            self.pcm.resize(self.frame * 2, 0.0);
+            let n = self
+                .enc
+                .encode_float(&self.pcm, &mut self.buf)
+                .map_err(|e| format!("opus encode: {e}"))?;
+            self.packets.push(self.buf[..n].to_vec());
+        }
+        Ok(webm(&self.packets, self.pre_skip, duration_ms, PLAYBACK_CHANNELS))
+    }
+}
+
+fn encode_wav_stream(path: &Path, gains: &[f32], expected_frames: u64, rate: u32) -> Result<Vec<u8>, String> {
+    let mut encoder = PlaybackEncoder::new()?;
+    let mut emit = |sample: f32| encoder.push(sample);
     let mut source_index = 0u64;
     let mut output_index = 0u64;
     let mut previous = 0.0f32;
@@ -261,18 +330,167 @@ fn encode_wav_stream(path: &Path, gains: &[f32], expected_frames: u64, rate: u32
         emit(previous)?;
         output_index += 1;
     }
-    // The decoder drops `pre_skip` samples; pad so the tail is not cut off.
-    for _ in 0..pre_skip {
-        emit(0.0)?;
+    encoder.finish(target_len as f64 * 1000.0 / OPUS_RATE as f64)
+}
+
+// ── Mono → stereo upgrade of existing playback copies ───────────────────────
+
+/// Playback copies carry one mix in both channels. Code that re-reads them
+/// must not take the pair for a microphone and a caller track, so a stereo
+/// signal whose channels match within lossy-coding noise comes back as mono.
+/// A real two-track capture (different mic and caller audio) is returned as is.
+pub fn collapse_duplicated_stereo(samples: Vec<f32>, channels: u32) -> (Vec<f32>, u32) {
+    if channels != 2 || samples.is_empty() {
+        return (samples, channels);
     }
-    drop(emit);
-    if !pcm.is_empty() {
-        pcm.resize(frame, 0.0);
-        let n = enc.encode_float(&pcm, &mut buf).map_err(|e| format!("opus encode: {e}"))?;
-        packets.push(buf[..n].to_vec());
+    let (mut energy, mut diff) = (0f64, 0f64);
+    for f in samples.chunks_exact(2) {
+        energy += (f[0] as f64).powi(2) + (f[1] as f64).powi(2);
+        diff += ((f[0] - f[1]) as f64).powi(2);
     }
-    let duration_ms = target_len as f64 * 1000.0 / OPUS_RATE as f64;
-    Ok(webm(&packets, pre_skip, duration_ms))
+    // Identical-channel Opus decodes within ~0.1% here; distinct tracks are far apart.
+    if diff > energy * 1e-4 {
+        return (samples, channels);
+    }
+    (samples.chunks_exact(2).map(|f| (f[0] + f[1]) * 0.5).collect(), 1)
+}
+
+/// What `read_webm_opus` found in a single-track Opus WebM.
+struct OpusWebm<'a> {
+    channels: u8,
+    pre_skip: u16,
+    duration_ms: Option<f64>,
+    packets: Vec<&'a [u8]>,
+}
+
+fn read_vint(b: &[u8], keep_marker: bool) -> Option<(u64, usize)> {
+    let first = *b.first()?;
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || b.len() < len {
+        return None;
+    }
+    let mut v = if keep_marker {
+        first as u64
+    } else {
+        (first as u64) & (0xFF >> len)
+    };
+    for &x in &b[1..len] {
+        v = (v << 8) | x as u64;
+    }
+    Some((v, len))
+}
+
+/// Walks the EBML elements Taurscribe writes. Returns None for anything it
+/// does not fully understand (several tracks, laced blocks, another codec), so
+/// such files are left untouched.
+fn read_webm_opus(bytes: &[u8]) -> Option<OpusWebm<'_>> {
+    const MASTERS: [u64; 6] = [0x18538067, 0x1549A966, 0x1654AE6B, 0xAE, 0x1F43B675, 0xA0];
+    let mut found = OpusWebm {
+        channels: 0,
+        pre_skip: 0,
+        duration_ms: None,
+        packets: Vec::new(),
+    };
+    let (mut tracks, mut codec_ok, mut scale) = (0, false, 1_000_000u64);
+    let mut duration = None;
+    let mut stack: Vec<usize> = vec![bytes.len()];
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while stack.last().is_some_and(|&end| pos >= end) {
+            stack.pop();
+        }
+        let end_parent = *stack.last().unwrap_or(&bytes.len());
+        let (id, id_len) = read_vint(&bytes[pos..], true)?;
+        let (size, size_len) = read_vint(&bytes[pos + id_len..], false)?;
+        let body = pos + id_len + size_len;
+        let unknown = size == (1u64 << (7 * size_len)) - 1;
+        let end = if unknown {
+            end_parent
+        } else {
+            body.checked_add(size as usize)?.min(end_parent)
+        };
+        if end > bytes.len() || body > end {
+            return None;
+        }
+        let data = &bytes[body..end];
+        if MASTERS.contains(&id) {
+            if id == 0xAE {
+                tracks += 1;
+            }
+            stack.push(end);
+            pos = body;
+            continue;
+        }
+        match id {
+            0x86 => codec_ok = data == b"A_OPUS",
+            0x2AD7B1 => scale = data.iter().fold(0u64, |v, &x| (v << 8) | x as u64),
+            0x4489 => {
+                duration = match data.len() {
+                    4 => Some(f32::from_be_bytes(data.try_into().ok()?) as f64),
+                    8 => Some(f64::from_be_bytes(data.try_into().ok()?)),
+                    _ => None,
+                }
+            }
+            0x63A2 => {
+                if data.len() < 19 || &data[..8] != b"OpusHead" || data[18] != 0 {
+                    return None;
+                }
+                found.channels = data[9];
+                found.pre_skip = u16::from_le_bytes([data[10], data[11]]);
+            }
+            0xA3 | 0xA1 => {
+                let (_, track_len) = read_vint(data, false)?;
+                let flags = *data.get(track_len + 2)?;
+                if flags & 0x06 != 0 {
+                    return None; // laced
+                }
+                found.packets.push(&data[track_len + 3..]);
+            }
+            _ => {}
+        }
+        pos = end;
+    }
+    found.duration_ms = duration.map(|d| d * scale as f64 / 1_000_000.0);
+    (tracks == 1 && codec_ok && found.channels > 0).then_some(found)
+}
+
+/// Re-encodes a mono playback copy as two identical channels, replacing the
+/// file at the same path. Returns false when the file is already stereo or not
+/// a WebM this code wrote.
+pub fn upgrade_mono_playback(path: &Path) -> Result<bool, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
+    let Some(src) = read_webm_opus(&bytes) else {
+        return Ok(false);
+    };
+    if src.channels != 1 || src.packets.is_empty() {
+        return Ok(false);
+    }
+    let mut dec = opus::Decoder::new(OPUS_RATE, opus::Channels::Mono).map_err(|e| format!("opus decoder: {e}"))?;
+    let mut out = vec![0f32; 5760];
+    let mut encoder = PlaybackEncoder::new()?;
+    let mut skip = src.pre_skip as usize;
+    let mut decoded = 0u64;
+    for packet in &src.packets {
+        let n = dec
+            .decode_float(packet, &mut out, false)
+            .map_err(|e| format!("opus decode: {e}"))?;
+        for &sample in &out[..n] {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            encoder.push(sample)?;
+            decoded += 1;
+        }
+    }
+    let duration_ms = src.duration_ms.unwrap_or(decoded as f64 * 1000.0 / OPUS_RATE as f64);
+    let webm = encoder.finish(duration_ms)?;
+    let temp = path.with_extension(format!("{:032x}.stereo.tmp", rand::random::<u128>()));
+    if let Err(error) = std::fs::write(&temp, &webm).and_then(|()| std::fs::rename(&temp, path)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("replace {}: {}", path.display(), error));
+    }
+    Ok(true)
 }
 
 /// EBML variable-length size.
@@ -323,10 +541,10 @@ fn string(id: u32, s: &str) -> Vec<u8> {
     el(id, s.as_bytes())
 }
 
-fn opus_head(pre_skip: u16) -> Vec<u8> {
+fn opus_head(pre_skip: u16, channels: u8) -> Vec<u8> {
     let mut h = b"OpusHead".to_vec();
     h.push(1); // version
-    h.push(1); // channels
+    h.push(channels);
     h.extend(pre_skip.to_le_bytes());
     h.extend(OPUS_RATE.to_le_bytes());
     h.extend(0i16.to_le_bytes()); // output gain
@@ -334,7 +552,7 @@ fn opus_head(pre_skip: u16) -> Vec<u8> {
     h
 }
 
-fn webm(packets: &[Vec<u8>], pre_skip: u16, duration_ms: f64) -> Vec<u8> {
+fn webm(packets: &[Vec<u8>], pre_skip: u16, duration_ms: f64, channels: u8) -> Vec<u8> {
     let ebml_header = el(
         0x1A45DFA3,
         &[
@@ -369,10 +587,13 @@ fn webm(packets: &[Vec<u8>], pre_skip: u16, duration_ms: f64) -> Vec<u8> {
                 uint(0x73C5, 1),
                 uint(0x83, 2), // audio
                 string(0x86, "A_OPUS"),
-                el(0x63A2, &opus_head(pre_skip)),
+                el(0x63A2, &opus_head(pre_skip, channels)),
                 uint(0x56AA, pre_skip as u64 * 1_000_000_000 / OPUS_RATE as u64), // CodecDelay (ns)
-                uint(0x56BB, 80_000_000),                                          // SeekPreRoll (ns)
-                el(0xE1, &[float(0xB5, OPUS_RATE as f64), uint(0x9F, 1)].concat()),
+                uint(0x56BB, 80_000_000),                                         // SeekPreRoll (ns)
+                el(
+                    0xE1,
+                    &[float(0xB5, OPUS_RATE as f64), uint(0x9F, channels as u64)].concat(),
+                ),
             ]
             .concat(),
         ),
@@ -401,9 +622,20 @@ fn webm(packets: &[Vec<u8>], pre_skip: u16, duration_ms: f64) -> Vec<u8> {
     // Cues sit before the clusters so a player can seek without scanning; their
     // positions use fixed-width numbers, so the cues' size is known up front.
     let cue_point = |t: u64, pos: u64| {
-        el(0xBB, &[uint8(0xB3, t), el(0xB7, &[uint(0xF7, 1), uint8(0xF1, pos)].concat())].concat())
+        el(
+            0xBB,
+            &[uint8(0xB3, t), el(0xB7, &[uint(0xF7, 1), uint8(0xF1, pos)].concat())].concat(),
+        )
     };
-    let cues_len = el(0x1C53BB6B, &clusters.iter().map(|(t, _)| cue_point(*t, 0)).collect::<Vec<_>>().concat()).len();
+    let cues_len = el(
+        0x1C53BB6B,
+        &clusters
+            .iter()
+            .map(|(t, _)| cue_point(*t, 0))
+            .collect::<Vec<_>>()
+            .concat(),
+    )
+    .len();
     let mut pos = (info.len() + tracks.len() + cues_len) as u64;
     let mut points = Vec::new();
     for (t, c) in &clusters {
@@ -440,8 +672,19 @@ mod tests {
         let dir = scratch("nonfinite");
         for (i, invalid) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY].into_iter().enumerate() {
             let wav = dir.join(format!("invalid-{i}.wav"));
-            let mut w = hound::WavWriter::create(&wav, hound::WavSpec { channels: 2, sample_rate: 48000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float }).unwrap();
-            w.write_sample(0.1f32).unwrap(); w.write_sample(invalid).unwrap(); w.finalize().unwrap();
+            let mut w = hound::WavWriter::create(
+                &wav,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 48000,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                },
+            )
+            .unwrap();
+            w.write_sample(0.1f32).unwrap();
+            w.write_sample(invalid).unwrap();
+            w.finalize().unwrap();
             let original = std::fs::read(&wav).unwrap();
             std::fs::write(wav.with_extension("webm"), b"previous playback").unwrap();
             assert!(compress_for_playback(&wav).unwrap_err().contains("Non-finite"));
@@ -457,8 +700,20 @@ mod tests {
     fn failed_playback_commit_removes_temp_and_keeps_raw_pcm() {
         let dir = scratch("commit_failure");
         let wav = dir.join("recording.wav");
-        let mut w = hound::WavWriter::create(&wav, hound::WavSpec { channels: 1, sample_rate: 48000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int }).unwrap();
-        for _ in 0..960 { w.write_sample(100i16).unwrap(); } w.finalize().unwrap();
+        let mut w = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..960 {
+            w.write_sample(100i16).unwrap();
+        }
+        w.finalize().unwrap();
         let original = std::fs::read(&wav).unwrap();
         // A directory at the output path forces rename to fail on every platform.
         std::fs::create_dir(wav.with_extension("webm")).unwrap();
@@ -473,13 +728,26 @@ mod tests {
         let dir = scratch("integer_frames");
         for bits in [8, 16, 24, 32] {
             let wav = dir.join(format!("{bits}.wav"));
-            let spec = hound::WavSpec { channels: 2, sample_rate: 16000, bits_per_sample: bits, sample_format: hound::SampleFormat::Int };
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 16000,
+                bits_per_sample: bits,
+                sample_format: hound::SampleFormat::Int,
+            };
             let quarter = (1i64 << (bits - 3)) as i32;
             let mut w = hound::WavWriter::create(&wav, spec).unwrap();
-            for sample in [quarter, -quarter, 0, quarter * 2] { w.write_sample(sample).unwrap(); } w.finalize().unwrap();
+            for sample in [quarter, -quarter, 0, quarter * 2] {
+                w.write_sample(sample).unwrap();
+            }
+            w.finalize().unwrap();
             let mut actual = Vec::new();
-            let (found, frames) = for_each_wav_frame(&wav, |f| { actual.push(f.to_vec()); Ok(()) }).unwrap();
-            assert_eq!(found, spec); assert_eq!(frames, 2);
+            let (found, frames) = for_each_wav_frame(&wav, |f| {
+                actual.push(f.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(found, spec);
+            assert_eq!(frames, 2);
             assert_eq!(actual, vec![vec![0.25, -0.25], vec![0.0, 0.5]]);
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -498,12 +766,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("taurscribe_playback_levels_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let wav = dir.join("levels.wav");
-        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
         let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
         for i in 0..48_000 * 10 {
             let tone = (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin();
-            writer.write_sample(if i < 48_000 * 5 { 0.3 * tone } else { 0.0 }).unwrap();
-            writer.write_sample(if i >= 48_000 * 5 { 0.01 * tone } else { 0.0 }).unwrap();
+            writer
+                .write_sample(if i < 48_000 * 5 { 0.3 * tone } else { 0.0 })
+                .unwrap();
+            writer
+                .write_sample(if i >= 48_000 * 5 { 0.01 * tone } else { 0.0 })
+                .unwrap();
         }
         writer.finalize().unwrap();
         let webm = compress_for_playback(&wav).unwrap();
@@ -513,14 +790,23 @@ mod tests {
             .args(["-f", "f32le", "-ac", "1", "-ar", "48000", "pipe:1"])
             .output()
         {
-            assert!(decoded.status.success(), "ffmpeg: {}", String::from_utf8_lossy(&decoded.stderr));
-            let samples: Vec<f32> = decoded.stdout.chunks_exact(4)
+            assert!(
+                decoded.status.success(),
+                "ffmpeg: {}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            let samples: Vec<f32> = decoded
+                .stdout
+                .chunks_exact(4)
                 .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
                 .collect();
             let rms = |region: &[f32]| (region.iter().map(|v| v * v).sum::<f32>() / region.len() as f32).sqrt();
             let mic = rms(&samples[48_000..48_000 * 4]);
             let caller = rms(&samples[48_000 * 6..48_000 * 9]);
-            assert!((caller / mic) > 0.7 && (caller / mic) < 1.4, "caller {caller} vs mic {mic}");
+            assert!(
+                (caller / mic) > 0.7 && (caller / mic) < 1.4,
+                "caller {caller} vs mic {mic}"
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -531,12 +817,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("taurscribe_meeting_audio_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let wav = dir.join("meeting_test.wav");
-        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
         let mut w = hound::WavWriter::create(&wav, spec).unwrap();
         for i in 0..48_000 * 10 {
             let t = i as f32 / 48_000.0;
-            w.write_sample(0.2 * (t * 220.0 * 6.283).sin()).unwrap();
-            w.write_sample(0.02 * (t * 330.0 * 6.283).sin()).unwrap();
+            w.write_sample(0.2 * (t * 220.0 * std::f32::consts::TAU).sin()).unwrap();
+            w.write_sample(0.02 * (t * 330.0 * std::f32::consts::TAU).sin())
+                .unwrap();
         }
         w.finalize().unwrap();
 
@@ -545,18 +837,41 @@ mod tests {
         assert_eq!(&bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3]);
         assert!(bytes.windows(6).any(|w| w == b"A_OPUS"));
         if let Ok(probe) = std::process::Command::new("ffprobe")
-            .args(["-v", "error", "-show_entries", "stream=codec_name", "-show_entries", "format=duration", "-of", "json"])
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
+            ])
             .arg(&out)
             .output()
         {
-            assert!(probe.status.success(), "ffprobe: {}", String::from_utf8_lossy(&probe.stderr));
+            assert!(
+                probe.status.success(),
+                "ffprobe: {}",
+                String::from_utf8_lossy(&probe.stderr)
+            );
             let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
             assert_eq!(metadata["streams"][0]["codec_name"], "opus");
             let duration: f64 = metadata["format"]["duration"].as_str().unwrap().parse().unwrap();
             assert!((duration - 10.0).abs() < 0.05, "duration {duration}");
         }
+        let parsed = read_webm_opus(&bytes).expect("own WebM parses");
+        assert_eq!(
+            parsed.channels, 2,
+            "playback copies must be stereo for surround outputs"
+        );
         let raw = std::fs::metadata(&wav).unwrap().len();
-        assert!(bytes.len() < 40_000 && (raw as usize) > bytes.len() * 50, "{} bytes from {}", bytes.len(), raw);
+        assert!(
+            bytes.len() < 40_000 && (raw as usize) > bytes.len() * 50,
+            "{} bytes from {}",
+            bytes.len(),
+            raw
+        );
         let d = last_processing_diagnostics().unwrap();
         assert_eq!(d.raw_channels, 2);
         assert!((d.raw_seconds - 10.0).abs() < 0.01);
@@ -568,7 +883,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("taurscribe_truncated_wav_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let wav = dir.join("truncated.wav");
-        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
         let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
         for _ in 0..960 {
             writer.write_sample(0.2f32).unwrap();
@@ -576,10 +896,124 @@ mod tests {
         }
         writer.finalize().unwrap();
         let size = std::fs::metadata(&wav).unwrap().len();
-        std::fs::OpenOptions::new().write(true).open(&wav).unwrap().set_len(size - 16).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&wav)
+            .unwrap()
+            .set_len(size - 16)
+            .unwrap();
         assert!(compress_for_playback(&wav).is_err());
         assert!(wav.exists());
         assert!(!wav.with_extension("webm").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A playback copy as builds before stereo wrote it: one Opus channel.
+    fn legacy_mono_webm(samples: &[f32]) -> Vec<u8> {
+        let mut enc = opus::Encoder::new(OPUS_RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        enc.set_bitrate(opus::Bitrate::Bits(PLAYBACK_BITRATE)).unwrap();
+        let pre_skip = enc.get_lookahead().unwrap() as u16;
+        let frame = (OPUS_RATE as u64 * FRAME_MS / 1000) as usize;
+        let mut padded = samples.to_vec();
+        padded.extend(std::iter::repeat_n(0.0, pre_skip as usize));
+        padded.resize(padded.len().div_ceil(frame) * frame, 0.0);
+        let mut buf = vec![0u8; 4000];
+        let packets: Vec<Vec<u8>> = padded
+            .chunks(frame)
+            .map(|c| {
+                let n = enc.encode_float(c, &mut buf).unwrap();
+                buf[..n].to_vec()
+            })
+            .collect();
+        webm(&packets, pre_skip, samples.len() as f64 * 1000.0 / OPUS_RATE as f64, 1)
+    }
+
+    /// Decodes a playback WebM to (left, right), dropping `pre_skip`.
+    fn decode_both(bytes: &[u8]) -> (u8, Vec<f32>, Vec<f32>, f64) {
+        let w = read_webm_opus(bytes).expect("parses");
+        let mut dec = opus::Decoder::new(OPUS_RATE, opus::Channels::Stereo).unwrap();
+        let mut out = vec![0f32; 5760 * 2];
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        for p in &w.packets {
+            let n = dec.decode_float(p, &mut out, false).unwrap();
+            for f in out[..n * 2].chunks(2) {
+                l.push(f[0]);
+                r.push(f[1]);
+            }
+        }
+        let skip = w.pre_skip as usize;
+        (
+            w.channels,
+            l[skip..].to_vec(),
+            r[skip..].to_vec(),
+            w.duration_ms.unwrap(),
+        )
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn mono_playback_copy_is_upgraded_to_identical_stereo_in_place() {
+        let dir = scratch("upgrade_mono");
+        let path = dir.join("meeting.webm");
+        let tone: Vec<f32> = (0..OPUS_RATE * 3)
+            .map(|i| 0.3 * (i as f32 / OPUS_RATE as f32 * 300.0 * std::f32::consts::TAU).sin())
+            .collect();
+        std::fs::write(&path, legacy_mono_webm(&tone)).unwrap();
+        let (ch, before, _, dur_before) = decode_both(&std::fs::read(&path).unwrap());
+        assert_eq!(ch, 1);
+
+        assert!(upgrade_mono_playback(&path).unwrap());
+        let (ch, left, right, dur_after) = decode_both(&std::fs::read(&path).unwrap());
+        assert_eq!(ch, 2);
+        assert!((dur_after - dur_before).abs() < 1.0, "{dur_before} -> {dur_after}");
+        assert!(
+            (rms(&left) - rms(&before)).abs() < 0.03,
+            "level {} vs {}",
+            rms(&left),
+            rms(&before)
+        );
+        let diff: Vec<f32> = left.iter().zip(&right).map(|(a, b)| a - b).collect();
+        assert!(rms(&diff) < 0.02 * rms(&left), "channels differ: {}", rms(&diff));
+        assert!(
+            left.len() >= tone.len() && left.len() < tone.len() + 2 * 960,
+            "{} samples for {}",
+            left.len(),
+            tone.len()
+        );
+
+        // Already stereo: left alone, no stray temp files.
+        let upgraded = std::fs::read(&path).unwrap();
+        assert!(!upgrade_mono_playback(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), upgraded);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_leaves_files_it_does_not_understand() {
+        let dir = scratch("upgrade_foreign");
+        let path = dir.join("other.webm");
+        std::fs::write(&path, b"not a webm at all").unwrap();
+        assert!(!upgrade_mono_playback(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a webm at all");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicated_stereo_collapses_but_two_tracks_do_not() {
+        let mono: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        let dup: Vec<f32> = mono.iter().flat_map(|&v| [v, v + v * 1e-3]).collect();
+        let (out, ch) = collapse_duplicated_stereo(dup, 2);
+        assert_eq!((ch, out.len()), (1, mono.len()));
+        let call: Vec<f32> = mono
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &v)| [v, (i as f32 * 0.13).cos() * 0.2])
+            .collect();
+        let (out, ch) = collapse_duplicated_stereo(call.clone(), 2);
+        assert_eq!((ch, out), (2, call));
     }
 }

@@ -3,6 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { MODELS } from "../components/settings/types";
 import type { DownloadableModel, DownloadProgress } from "../components/settings/types";
+import { EVENTS } from "../events";
+import { log } from "../utils/log";
 
 interface UseModelsWatcherParams {
     isSettingsOpen: boolean;
@@ -82,7 +84,7 @@ export function useModelsWatcher({
                     })
                 );
             } catch (e) {
-                console.error("Failed to refresh models after models-changed:", e);
+                log.error("Failed to refresh models after models-changed:", e);
             } finally {
                 refreshInFlight = false;
                 if (refreshQueued && active) {
@@ -103,7 +105,7 @@ export function useModelsWatcher({
         };
 
         const setup = async () => {
-            const unsub = await listen("models-changed", handleModelsChanged);
+            const unsub = await listen(EVENTS.modelsChanged, handleModelsChanged);
             if (active) unlisten = unsub;
             else unsub();
         };

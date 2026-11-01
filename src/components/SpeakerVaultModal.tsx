@@ -4,10 +4,19 @@ import React, { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { SpeakerVaultRecord } from "../types/meetings";
-import { IconX, IconPlay, IconStop, IconTrash, IconEdit, IconCheck, IconUsers, IconRefresh, IconSearch } from "./Icons";
+import { IconX, IconPlay, IconStop, IconTrash, IconCheck, IconUsers, IconRefresh, IconSearch } from "./Icons";
 import { useSpeakerModelInstalled } from "../hooks/useSpeakerModelInstalled";
 import { VoiceBankPanel } from "./VoiceBankPanel";
+import { Menu } from "./Menu";
+
+/** A steady colour per person (0–5), matching Meetings' speaker colours. */
+function speakerTone(id: string): number {
+    let hash = 0;
+    for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+    return hash % 6;
+}
 import "./SpeakerVaultModal.css";
+import { log } from "../utils/log";
 
 interface SpeakerVaultModalProps {
     isOpen: boolean;
@@ -32,6 +41,9 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
     const [playingSnippetId, setPlayingSnippetId] = useState<string | null>(null);
     /** The person whose Delete was clicked once and now awaits confirmation. */
     const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+    // The person whose ⋯ menu is open; its anchor is set by the button pressed.
+    const [menuFor, setMenuFor] = useState<string | null>(null);
+    const menuAnchorRef = useRef<HTMLElement | null>(null);
     const [actionError, setActionError] = useState("");
     /** The person whose voice-bank panel is open: find more samples, or their samples. */
     const [voiceBank, setVoiceBank] = useState<{ personId: string; mode: "find" | "samples" } | null>(null);
@@ -44,7 +56,7 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
             const list = await invoke<SpeakerVaultRecord[]>("list_speaker_vault");
             setSpeakers(list);
         } catch (err) {
-            console.error("Failed to load speaker vault:", err);
+            log.error("Failed to load speaker vault:", err);
         } finally {
             setLoading(false);
         }
@@ -95,11 +107,11 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
             claimAudioPlayback(audio, () => { if (audioRef.current === audio) { audioRef.current = null; setPlayingSnippetId(null); } });
             audio.play().catch((e) => {
                 if (audioRef.current !== audio) return;
-                console.error("Failed to play audio snippet:", e);
+                log.error("Failed to play audio snippet:", e);
                 setPlayingSnippetId(null);
             });
         } catch (e) {
-            console.error("Failed to load snippet:", e);
+            log.error("Failed to load snippet:", e);
         }
     };
 
@@ -121,10 +133,10 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
             });
             setEditingSpeakerId(null);
             setActionError("");
-            loadVault();
+            setSpeakers(previous => previous.map(person => person.id === speaker.id ? { ...person, name: newName.trim() } : person));
             onSpeakerUpdated?.();
         } catch (err) {
-            console.error("Failed to rename speaker:", err);
+            log.error("Failed to rename speaker:", err);
             setActionError(`Couldn't rename ${speaker.name}: ${err}`);
         }
     };
@@ -143,7 +155,7 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
             loadVault();
             onSpeakerUpdated?.();
         } catch (err) {
-            console.error("Failed to delete speaker from vault:", err);
+            log.error("Failed to delete speaker from vault:", err);
             setActionError(`Couldn't delete ${speaker.name}: ${err}`);
         }
     };
@@ -171,10 +183,25 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
             setActionError("");
             onSpeakerUpdated?.();
         } catch (err) {
-            console.error("Failed to cycle vault speaker snippet:", err);
+            log.error("Failed to cycle vault speaker snippet:", err);
             setActionError(String(err));
         }
     };
+
+    // Escape backs out one step: a delete question or rename first, then the vault.
+    useEffect(() => {
+        if (!isOpen) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== "Escape" || event.defaultPrevented) return;
+            event.preventDefault();
+            if (confirmDeleteId) setConfirmDeleteId(null);
+            else if (editingSpeakerId) setEditingSpeakerId(null);
+            else onClose();
+        };
+        if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, [isOpen, confirmDeleteId, editingSpeakerId, onClose]);
 
     if (!isOpen) return null;
 
@@ -183,7 +210,7 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
             <div className="speaker-vault-modal" onClick={(e) => e.stopPropagation()}>
                 <div className="vault-header">
                     <div className="vault-title-wrap">
-                        <IconUsers size={20} style={{ color: "#3b82f6" }} />
+                        <IconUsers size={20} style={{ color: "var(--brand)" }} />
                         <div>
                             <h2>Speaker Voiceprint Vault</h2>
                             <p className="vault-subtitle">
@@ -240,7 +267,7 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
                                 <React.Fragment key={s.id}>
                                 <div className="vault-item">
                                     <div className="vault-item-left">
-                                        <div className="vault-avatar">{initials}</div>
+                                        <div className="vault-avatar" data-tone={speakerTone(s.id)}>{initials}</div>
                                         <div className="vault-speaker-info">
                                             <div className="vault-speaker-name-row">
                                                 {isEditing ? (
@@ -340,21 +367,7 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
                                                 <IconCheck size={14} />
                                                 <span>Save</span>
                                             </button>
-                                        ) : (
-                                            <button
-                                                type="button"
-                                                id={`speaker-vault-rename-${s.id}`}
-                                                data-testid={`speaker-vault-rename-${s.id}`}
-                                                className="vault-action-btn"
-                                                onClick={() => handleStartRename(s)}
-                                                title="Rename speaker"
-                                            >
-                                                <IconEdit size={13} />
-                                                <span>Rename</span>
-                                            </button>
-                                        )}
-
-                                        {confirmDeleteId === s.id ? (
+                                        ) : confirmDeleteId === s.id ? (
                                             <>
                                                 <button
                                                     type="button"
@@ -380,15 +393,25 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
                                         ) : (
                                             <button
                                                 type="button"
-                                                id={`speaker-vault-delete-${s.id}`}
-                                                data-testid={`speaker-vault-delete-${s.id}`}
-                                                className="vault-action-btn danger"
-                                                onClick={() => handleDeleteSpeaker(s)}
-                                                title="Delete from vault"
+                                                id={`speaker-vault-more-${s.id}`}
+                                                data-testid={`speaker-vault-more-${s.id}`}
+                                                className="vault-action-btn vault-more-btn"
+                                                aria-haspopup="menu"
+                                                aria-expanded={menuFor === s.id}
+                                                aria-label={`More actions for ${s.name}`}
+                                                onClick={event => { menuAnchorRef.current = event.currentTarget; setMenuFor(open => open === s.id ? null : s.id); }}
                                             >
-                                                <IconTrash size={13} />
+                                                ⋯
                                             </button>
                                         )}
+                                        <Menu anchorRef={menuAnchorRef} open={menuFor === s.id} onClose={() => setMenuFor(null)} label={`Actions for ${s.name}`}>
+                                            <button type="button" role="menuitem" id={`speaker-vault-rename-${s.id}`} data-testid={`speaker-vault-rename-${s.id}`}
+                                                onClick={() => { setMenuFor(null); handleStartRename(s); }}>Rename</button>
+                                            <button id={`speaker-vault-modal-button-1-${s.id}`} data-testid={`speaker-vault-modal-button-1-${s.id}`} type="button" role="menuitem" onClick={() => { setMenuFor(null); setVoiceBank({ personId: s.id, mode: "samples" }); }}>Manage voice samples</button>
+                                            <div id={`speaker-vault-modal-div-2-${s.id}`} data-testid={`speaker-vault-modal-div-2-${s.id}`} className="app-menu-separator" role="separator" />
+                                            <button type="button" role="menuitem" className="app-menu-danger" id={`speaker-vault-delete-${s.id}`} data-testid={`speaker-vault-delete-${s.id}`}
+                                                onClick={() => { setMenuFor(null); void handleDeleteSpeaker(s); }}>Forget {s.name}…</button>
+                                        </Menu>
                                     </div>
                                 </div>
                                 {panel && (

@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { Store } from "@tauri-apps/plugin-store";
+import { checkLearnable } from "../utils/learnedWords";
+import { settingsStore } from "../settings";
+import { log } from "../utils/log";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -7,6 +10,18 @@ export interface DictEntry {
     id: string;
     soundsLike: string;
     correct: string;
+    /** Set when the entry was learned from an edited dictation. */
+    learned?: {
+        at: string;
+        /** The vocabulary term this correction added, removed with it. */
+        vocabulary?: string;
+    };
+}
+
+/** What remembering a correction did. */
+export interface RememberResult {
+    /** The term added to the vocabulary, or null when none was. */
+    vocabulary: string | null;
 }
 
 export interface SnippetEntry {
@@ -128,10 +143,15 @@ export function usePersonalization() {
     const [customVocabulary, setCustomVocabularyState] = useState<string[]>([]);
     const [contextBiasEnabled, setContextBiasEnabledState] = useState<boolean>(true);
     const [loaded, setLoaded] = useState(false);
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const [reload, setReload] = useState(0);
+    const loadFailedRef = useRef(false);
+    const retryLoad = useCallback(() => setReload(value => value + 1), []);
 
     // Refs for use in the recording pipeline (avoids stale closure issues)
     const dictionaryRef = useRef<DictEntry[]>(dictionary);
     const snippetsRef = useRef<SnippetEntry[]>(snippets);
+    const vocabularyRef = useRef<string[]>([]);
 
     useEffect(() => { dictionaryRef.current = dictionary; }, [dictionary]);
     useEffect(() => { snippetsRef.current = snippets; }, [snippets]);
@@ -154,6 +174,7 @@ export function usePersonalization() {
         valuesRef.current = values;
         dictionaryRef.current = values.custom_dictionary;
         snippetsRef.current = values.snippets;
+        vocabularyRef.current = values.custom_vocabulary;
         setDictionaryState(values.custom_dictionary);
         setSnippetsState(values.snippets);
         setCustomVocabularyState(values.custom_vocabulary);
@@ -163,22 +184,33 @@ export function usePersonalization() {
         const store = storeRef.current;
         if (!store) return;
         // Serialize writes so a slower earlier save cannot replace a later edit.
-        writesRef.current = writesRef.current.then(async () => {
+        const write = writesRef.current.then(async () => {
             await store.set(key, value);
             await store.save();
-        }).catch(console.error);
+        });
+        writesRef.current = write.catch(log.error);
+        return write;
     }, []);
     const mutate = useCallback(<K extends Key,>(key: K, update: (value: Values[K]) => Values[K]) => {
         const edit: Edit = values => ({ ...values, [key]: update(values[key]) });
         const next = edit(valuesRef.current);
         display(next);
-        if (!readyRef.current) pendingRef.current.push({ key, edit });
+        if (!readyRef.current) {
+            pendingRef.current.push({ key, edit });
+            if (loadFailedRef.current) {
+                loadFailedRef.current = false;
+                retryLoad();
+            }
+        }
         else persist(key, next[key]);
-    }, [display, persist]);
+    }, [display, persist, retryLoad]);
 
     useEffect(() => {
         let disposed = false;
-        Store.load("settings.json").then(async store => {
+        loadFailedRef.current = false;
+        readyRef.current = false;
+        setLoaded(false);
+        settingsStore().then(async store => {
             const [savedDict, savedSnippets, savedVocab, savedBias] = await Promise.all([
                 store.get<DictEntry[]>("custom_dictionary"), store.get<SnippetEntry[]>("snippets"),
                 store.get<string[]>("custom_vocabulary"), store.get<boolean>("context_bias_enabled"),
@@ -200,14 +232,16 @@ export function usePersonalization() {
             display(values);
             for (const key of new Set(pending.map(edit => edit.key))) persist(key, values[key]);
             setLoaded(true);
+            setLoadError(null);
         }).catch(err => {
             if (!disposed) {
-                console.error("Failed to load personalization settings:", err);
-                setLoaded(true);
+                log.error("Failed to load personalization settings:", err);
+                loadFailedRef.current = true;
+                setLoadError(`Could not load saved dictionary settings: ${String(err)}. Changes are not saved yet; retry before closing the app.`);
             }
         });
         return () => { disposed = true; };
-    }, [display, persist]);
+    }, [display, persist, reload]);
 
     const addDictEntry = useCallback((entry: Omit<DictEntry, "id">) => {
         const item = { ...entry, id: genId() };
@@ -245,10 +279,54 @@ export function usePersonalization() {
     const clearVocab = useCallback(() => mutate("custom_vocabulary", () => []), [mutate]);
     const setContextBiasEnabled = useCallback((enabled: boolean) => mutate("context_bias_enabled", () => enabled), [mutate]);
 
+    /**
+     * Learns a correction from an edited dictation: a replacement for later
+     * dictations and, when the spelling holds a name or other uncommon word,
+     * a vocabulary term. Everyday words are refused (see checkLearnable).
+     */
+    const rememberCorrection = useCallback(async (entry: Omit<DictEntry, "id" | "learned">): Promise<RememberResult> => {
+        if (!readyRef.current) throw new Error("Dictionary is still loading. Try again in a moment.");
+        const soundsLike = entry.soundsLike.trim(), correct = entry.correct.trim();
+        if (!soundsLike || !correct || soundsLike.length > 120 || correct.length > 120)
+            throw new Error("Use a spelling or phrase of 1–120 characters in each field.");
+        if (soundsLike === correct)
+            throw new Error("The corrected spelling must be different.");
+        const check = checkLearnable(soundsLike, correct);
+        if (!check.ok) throw new Error(check.reason);
+        const current = valuesRef.current;
+        const vocabulary = check.vocabulary;
+        const vocabAdded = !!vocabulary && !current.custom_vocabulary.some(w => w.toLocaleLowerCase() === vocabulary.toLocaleLowerCase());
+        const learned = { at: new Date().toISOString(), ...(vocabAdded ? { vocabulary: vocabulary! } : {}) };
+        const existing = current.custom_dictionary.find(e => e.soundsLike.toLocaleLowerCase() === soundsLike.toLocaleLowerCase());
+        const dictionary = existing
+            ? current.custom_dictionary.map(e => e.id === existing.id
+                // Keep the term an earlier learning added, so forgetting removes it.
+                ? { ...e, correct, learned: { ...learned, vocabulary: learned.vocabulary ?? e.learned?.vocabulary } }
+                : e)
+            : [...current.custom_dictionary, { id: genId(), soundsLike, correct, learned }];
+        const custom_vocabulary = vocabAdded ? [...current.custom_vocabulary, vocabulary!] : current.custom_vocabulary;
+        display({ ...current, custom_dictionary: dictionary, custom_vocabulary });
+        await persist("custom_dictionary", dictionary);
+        if (vocabAdded) await persist("custom_vocabulary", custom_vocabulary);
+        return { vocabulary: vocabulary ?? null };
+    }, [display, persist]);
+
+    /** Removes a learned correction and the vocabulary term it added. */
+    const forgetLearned = useCallback((id: string) => {
+        const entry = valuesRef.current.custom_dictionary.find(e => e.id === id);
+        if (!entry) return;
+        removeDictEntry(id);
+        const term = entry.learned?.vocabulary;
+        const stillUsed = valuesRef.current.custom_dictionary.some(e => e.learned?.vocabulary === term);
+        if (term && !stillUsed) mutate("custom_vocabulary", prev => prev.filter(w => w !== term));
+    }, [mutate, removeDictEntry]);
+
     return {
         // Dictionary
         dictionary,
         dictionaryRef,
+        rememberCorrection,
+        forgetLearned,
         addDictEntry,
         updateDictEntry,
         removeDictEntry,
@@ -262,6 +340,7 @@ export function usePersonalization() {
 
         // Custom Vocabulary & Context Jargon Injection
         customVocabulary,
+        vocabularyRef,
         contextBiasEnabled,
         addVocabWord,
         removeVocabWord,
@@ -270,6 +349,8 @@ export function usePersonalization() {
         setContextBiasEnabled,
 
         loaded,
+        loadError,
+        retryLoad,
     };
 }
 
