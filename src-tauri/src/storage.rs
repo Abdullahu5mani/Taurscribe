@@ -6,6 +6,7 @@
 //! `<data_local>/Taurscribe/storage.json`; the history database, settings and
 //! temporary dictation audio always stay in the app data folder.
 
+use crate::lock::{Recover as _, RecoverRw as _};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -54,9 +55,7 @@ impl StorageConfig {
 
 /// `<data_local>/Taurscribe` — the app data folder.
 pub fn app_data_root() -> Result<PathBuf, String> {
-    Ok(dirs::data_local_dir()
-        .ok_or("Could not find AppData directory")?
-        .join("Taurscribe"))
+    crate::test_profile::data_dir()
 }
 
 fn config_path() -> Result<PathBuf, String> {
@@ -69,7 +68,7 @@ fn config() -> &'static RwLock<Option<StorageConfig>> {
 }
 
 fn load_config() -> StorageConfig {
-    if let Some(cfg) = config().read().unwrap().as_ref() {
+    if let Some(cfg) = config().read_or_recover().as_ref() {
         return cfg.clone();
     }
     let cfg = config_path()
@@ -77,19 +76,18 @@ fn load_config() -> StorageConfig {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<StorageConfig>(&s).ok())
         .unwrap_or_default();
-    *config().write().unwrap() = Some(cfg.clone());
+    *config().write_or_recover() = Some(cfg.clone());
     cfg
 }
 
 fn save_config(cfg: &StorageConfig) -> Result<(), String> {
     let path = config_path()?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     write_atomic(&path, json.as_bytes()).map_err(|e| format!("Could not save storage settings: {e}"))?;
-    *config().write().unwrap() = Some(cfg.clone());
+    *config().write_or_recover() = Some(cfg.clone());
     Ok(())
 }
 
@@ -137,7 +135,7 @@ fn publish_recordings_move(
             Ok(()) => {
                 let _ = std::fs::remove_file(journal);
             }
-            Err(undo) => eprintln!("[STORAGE] Could not put recording paths back ({undo}); retrying at next start"),
+            Err(undo) => log::warn!("[STORAGE] Could not put recording paths back ({undo}); retrying at next start"),
         }
         return Err(e);
     }
@@ -152,12 +150,18 @@ fn recover_recordings_move(
     in_use: &Path,
     rewrite: &mut dyn FnMut(&Path, &Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    let Ok(text) = std::fs::read_to_string(journal) else { return Ok(()) };
-    let entry: MoveJournal = serde_json::from_str(&text).map_err(|e| format!("Unreadable {}: {e}", journal.display()))?;
+    let Ok(text) = std::fs::read_to_string(journal) else {
+        return Ok(());
+    };
+    let entry: MoveJournal =
+        serde_json::from_str(&text).map_err(|e| format!("Unreadable {}: {e}", journal.display()))?;
     // Saved already: the move had finished. Otherwise undo the path rewrite.
     if !same_place(in_use, &entry.new) {
         rewrite(&entry.new, &entry.old)?;
-        println!("[STORAGE] Undid an interrupted move of recordings to {}", entry.new.display());
+        log::info!(
+            "[STORAGE] Undid an interrupted move of recordings to {}",
+            entry.new.display()
+        );
     }
     std::fs::remove_file(journal).map_err(|e| e.to_string())
 }
@@ -169,7 +173,7 @@ pub fn recover_interrupted_move() {
         recover_recordings_move(&journal, &in_use, &mut |from, to| rewrite_recording_paths(from, to))
     });
     if let Err(e) = result {
-        eprintln!("[STORAGE] Could not finish an interrupted recordings move: {e}");
+        log::warn!("[STORAGE] Could not finish an interrupted recordings move: {e}");
     }
 }
 
@@ -200,8 +204,7 @@ pub fn resolve_dir(area: Area) -> Result<PathBuf, String> {
             dir.display()
         ));
     }
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
     Ok(dir)
 }
 
@@ -226,9 +229,7 @@ fn drive_present(path: &Path) -> bool {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        nearest_existing(path)
-            .map(|p| p != Path::new("/"))
-            .unwrap_or(false)
+        nearest_existing(path).map(|p| p != Path::new("/")).unwrap_or(false)
     }
 }
 
@@ -259,7 +260,9 @@ fn same_device(a: &Path, b: &Path) -> bool {
     {
         let root = |p: &Path| {
             let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-            p.components().next().map(|c| c.as_os_str().to_string_lossy().to_ascii_uppercase())
+            p.components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().to_ascii_uppercase())
         };
         matches!((root(&a), root(&b)), (Some(x), Some(y)) if x == y)
     }
@@ -376,26 +379,18 @@ fn area_info(area: Area) -> Result<StorageAreaInfo, String> {
 
 #[tauri::command]
 pub async fn get_storage_locations() -> Result<Vec<StorageAreaInfo>, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        Ok(vec![area_info(Area::Models)?, area_info(Area::Recordings)?])
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(|| Ok(vec![area_info(Area::Models)?, area_info(Area::Recordings)?]))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
-/// Meeting audio is played through the asset protocol, whose static scope only
-/// covers the default folder; allow a custom recordings folder too.
+/// Allow the effective recordings folder, including disposable test profiles.
+/// The static scope only covers the normal application's default folder.
 pub fn allow_recordings_in_asset_scope(app: &AppHandle) {
     use tauri::Manager;
-    if load_config().get(Area::Recordings).is_none() {
-        return;
-    }
-    if let Ok(dir) = current_dir(Area::Recordings) {
+    if let Ok(dir) = resolve_dir(Area::Recordings) {
         if let Err(e) = app.asset_protocol_scope().allow_directory(&dir, true) {
-            eprintln!(
-                "[STORAGE] Could not allow {} for playback: {e}",
-                dir.display()
-            );
+            log::warn!("[STORAGE] Could not allow {} for playback: {e}", dir.display());
         }
     }
 }
@@ -431,8 +426,7 @@ impl Mover<'_> {
 
     fn copy_file(&mut self, src: &Path, dst: &Path) -> Result<(), String> {
         let tmp = dst.with_extension(format!("taurscribe-moving-{:016x}", rand::random::<u64>()));
-        let mut input = std::fs::File::open(src)
-            .map_err(|e| format!("Could not read {}: {e}", src.display()))?;
+        let mut input = std::fs::File::open(src).map_err(|e| format!("Could not read {}: {e}", src.display()))?;
         let mut output = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -468,8 +462,7 @@ impl Mover<'_> {
                     dst.display()
                 ));
             }
-            std::fs::rename(&tmp, dst)
-                .map_err(|e| format!("Could not finish {}: {e}", dst.display()))?;
+            std::fs::rename(&tmp, dst).map_err(|e| format!("Could not finish {}: {e}", dst.display()))?;
             Ok(())
         })();
         if result.is_err() {
@@ -480,9 +473,7 @@ impl Mover<'_> {
 
     /// Check all destination names before writing anything.
     fn check_conflicts(src: &Path, dst: &Path) -> Result<(), String> {
-        for entry in
-            std::fs::read_dir(src).map_err(|e| format!("Could not read {}: {e}", src.display()))?
-        {
+        for entry in std::fs::read_dir(src).map_err(|e| format!("Could not read {}: {e}", src.display()))? {
             let entry = entry.map_err(|e| e.to_string())?;
             let from = entry.path();
             let to = dst.join(entry.file_name());
@@ -508,13 +499,10 @@ impl Mover<'_> {
     /// Copy and verify every file. Source files stay put until configuration and
     /// database paths are committed, so a failed migration leaves them usable.
     fn copy_contents(&mut self, src: &Path, dst: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(dst)
-            .map_err(|e| format!("Could not create {}: {e}", dst.display()))?;
-        let entries =
-            std::fs::read_dir(src).map_err(|e| format!("Could not read {}: {e}", src.display()))?;
+        std::fs::create_dir_all(dst).map_err(|e| format!("Could not create {}: {e}", dst.display()))?;
+        let entries = std::fs::read_dir(src).map_err(|e| format!("Could not read {}: {e}", src.display()))?;
         for entry in entries {
-            let entry =
-                entry.map_err(|e| format!("Could not read an entry in {}: {e}", src.display()))?;
+            let entry = entry.map_err(|e| format!("Could not read an entry in {}: {e}", src.display()))?;
             let from = entry.path();
             let to = dst.join(entry.file_name());
             let ft = entry.file_type().map_err(|e| e.to_string())?;
@@ -555,9 +543,7 @@ fn remove_verified_sources(
     dst: &Path,
     verified: &std::collections::HashSet<PathBuf>,
 ) -> Result<(), String> {
-    for entry in
-        std::fs::read_dir(src).map_err(|e| format!("Could not read {}: {e}", src.display()))?
-    {
+    for entry in std::fs::read_dir(src).map_err(|e| format!("Could not read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
@@ -566,18 +552,15 @@ fn remove_verified_sources(
             remove_verified_sources(&from, &to, verified)?;
             let _ = std::fs::remove_dir(&from);
         } else if kind.is_file() && verified.contains(&to) {
-            std::fs::remove_file(&from)
-                .map_err(|e| format!("Could not remove {}: {e}", from.display()))?;
+            std::fs::remove_file(&from).map_err(|e| format!("Could not remove {}: {e}", from.display()))?;
         }
     }
     Ok(())
 }
 
 fn files_equal(a: &Path, b: &Path) -> Result<bool, String> {
-    let mut left =
-        std::fs::File::open(a).map_err(|e| format!("Could not read {}: {e}", a.display()))?;
-    let mut right =
-        std::fs::File::open(b).map_err(|e| format!("Could not read {}: {e}", b.display()))?;
+    let mut left = std::fs::File::open(a).map_err(|e| format!("Could not read {}: {e}", a.display()))?;
+    let mut right = std::fs::File::open(b).map_err(|e| format!("Could not read {}: {e}", b.display()))?;
     let len = left.metadata().map_err(|e| e.to_string())?.len();
     if len != right.metadata().map_err(|e| e.to_string())?.len() {
         return Ok(false);
@@ -591,9 +574,7 @@ fn files_equal(a: &Path, b: &Path) -> Result<bool, String> {
         if n == 0 {
             return Ok(true);
         }
-        right
-            .read_exact(&mut b_buf[..n])
-            .map_err(|e| e.to_string())?;
+        right.read_exact(&mut b_buf[..n]).map_err(|e| e.to_string())?;
         if a_buf[..n] != b_buf[..n] {
             return Ok(false);
         }
@@ -608,54 +589,70 @@ fn same_place(a: &Path, b: &Path) -> bool {
 }
 
 fn relocated_path(value: &str, old: &Path, new: &Path) -> Option<String> {
-    Path::new(value)
-        .strip_prefix(old)
-        .ok()
-        .map(|relative| {
-            if relative.as_os_str().is_empty() {
-                new.to_string_lossy().into_owned()
-            } else {
-                new.join(relative).to_string_lossy().into_owned()
-            }
-        })
+    Path::new(value).strip_prefix(old).ok().map(|relative| {
+        if relative.as_os_str().is_empty() {
+            new.to_string_lossy().into_owned()
+        } else {
+            new.join(relative).to_string_lossy().into_owned()
+        }
+    })
 }
 
 /// Recordings keep absolute paths in the history database; point only paths
 /// inside the old directory at the new one. Update every column in one transaction.
 fn relocated_path_list(value: &str, old: &Path, new: &Path) -> Result<Option<String>, String> {
-    if value.trim().is_empty() { return Ok(None); }
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
     let mut paths: Vec<String> = serde_json::from_str(value).map_err(|e| format!("Invalid sample paths: {e}"))?;
     let mut changed = false;
     for path in &mut paths {
-        if let Some(next) = relocated_path(path, old, new) { *path = next; changed = true; }
+        if let Some(next) = relocated_path(path, old, new) {
+            *path = next;
+            changed = true;
+        }
     }
-    if changed { Ok(Some(serde_json::to_string(&paths).map_err(|e| e.to_string())?)) } else { Ok(None) }
+    if changed {
+        Ok(Some(serde_json::to_string(&paths).map_err(|e| e.to_string())?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn relocated_merge_paths(value: &str, old: &Path, new: &Path) -> Result<Option<String>, String> {
-    let mut turns: Vec<serde_json::Value> = serde_json::from_str(value).map_err(|e| format!("Invalid merge snapshot: {e}"))?;
+    let mut turns: Vec<serde_json::Value> =
+        serde_json::from_str(value).map_err(|e| format!("Invalid merge snapshot: {e}"))?;
     let mut changed = false;
     for turn in &mut turns {
-        if let Some(path) = turn.get("snippet_path").and_then(|v| v.as_str()).and_then(|p| relocated_path(p, old, new)) {
-            turn["snippet_path"] = path.into(); changed = true;
+        if let Some(path) = turn
+            .get("snippet_path")
+            .and_then(|v| v.as_str())
+            .and_then(|p| relocated_path(p, old, new))
+        {
+            turn["snippet_path"] = path.into();
+            changed = true;
         }
         // The undo record stores candidate_snippets as an encoded JSON string.
         if let Some(paths) = turn.get("candidate_snippets").and_then(|v| v.as_str()) {
-            if let Some(next) = relocated_path_list(paths, old, new)? { turn["candidate_snippets"] = next.into(); changed = true; }
+            if let Some(next) = relocated_path_list(paths, old, new)? {
+                turn["candidate_snippets"] = next.into();
+                changed = true;
+            }
         }
     }
-    if changed { Ok(Some(serde_json::to_string(&turns).map_err(|e| e.to_string())?)) } else { Ok(None) }
+    if changed {
+        Ok(Some(serde_json::to_string(&turns).map_err(|e| e.to_string())?))
+    } else {
+        Ok(None)
+    }
 }
 
-fn rewrite_recording_paths_in_db(
-    conn: &mut rusqlite::Connection,
-    old: &Path,
-    new: &Path,
-) -> Result<(), String> {
+fn rewrite_recording_paths_in_db(conn: &mut rusqlite::Connection, old: &Path, new: &Path) -> Result<(), String> {
     use rusqlite::OptionalExtension;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let columns = [
         ("meetings", "audio_path", "path"),
+        ("transcriptions", "review_audio_path", "path"),
         ("meeting_turns", "snippet_path", "path"),
         ("meeting_turns", "candidate_snippets", "paths"),
         ("speaker_vault", "snippet_path", "path"),
@@ -718,8 +715,7 @@ fn rewrite_recording_paths_in_db(
             }
         }
     }
-    tx.commit()
-        .map_err(|e| format!("Could not save recording paths: {e}"))
+    tx.commit().map_err(|e| format!("Could not save recording paths: {e}"))
 }
 
 fn rewrite_recording_paths(old: &Path, new: &Path) -> Result<(), String> {
@@ -728,6 +724,7 @@ fn rewrite_recording_paths(old: &Path, new: &Path) -> Result<(), String> {
         return Ok(());
     }
     let mut conn = rusqlite::Connection::open(&db).map_err(|e| e.to_string())?;
+    crate::db::configure(&conn)?;
     rewrite_recording_paths_in_db(&mut conn, old, new)
 }
 
@@ -761,13 +758,13 @@ pub async fn set_storage_location(
     let _recording_transition = state.begin_recording_transition()?;
     MOVE_IN_PROGRESS.store(true, std::sync::atomic::Ordering::SeqCst);
     let _move_in_progress = MoveInProgress;
-    if state.recording_handle.lock().unwrap().is_some() {
+    if state.recording_handle.lock_or_recover().is_some() {
         return Err("Stop the current recording before changing where files are stored.".into());
     }
     // Held until the move is done: a download started meanwhile would write into
     // the old folder and be left behind there.
     let _models_move = if area == Area::Models {
-        Some(crate::commands::begin_models_move()?)
+        Some(crate::commands::downloader::begin_models_move()?)
     } else {
         None
     };
@@ -796,7 +793,7 @@ pub async fn set_storage_location(
             let unloaded = models_state.unload_all_loaded_asr_exclusive(gate)?;
             if !unloaded.is_empty() {
                 crate::tray::reconcile_model_loaded_tray(&app, &models_state);
-                let _ = app.emit("model-unloaded", ());
+                let _ = app.emit(crate::events::MODEL_UNLOADED, ());
             }
         }
         let llm_unloaded = if area == Area::Models && move_files {
@@ -816,12 +813,10 @@ pub async fn set_storage_location(
             if new.as_os_str().is_empty() || !new.is_absolute() {
                 return Err("Pick a full folder path.".into());
             }
-            std::fs::create_dir_all(&new)
-                .map_err(|e| format!("Can't use {}: {e}", new.display()))?;
+            std::fs::create_dir_all(&new).map_err(|e| format!("Can't use {}: {e}", new.display()))?;
             // Writable?
             let probe = new.join(".taurscribe-write-test");
-            std::fs::write(&probe, b"ok")
-                .map_err(|e| format!("Taurscribe can't write to {}: {e}", new.display()))?;
+            std::fs::write(&probe, b"ok").map_err(|e| format!("Taurscribe can't write to {}: {e}", new.display()))?;
             let _ = std::fs::remove_file(&probe);
 
             let copying = move_files && old.exists() && !same_place(&old, &new);
@@ -848,7 +843,7 @@ pub async fn set_storage_location(
                 }
                 let emit = |done_bytes, total_bytes| {
                     let _ = app.emit(
-                        "storage-move-progress",
+                        crate::events::STORAGE_MOVE_PROGRESS,
                         MoveProgress {
                             area,
                             done_bytes,
@@ -887,9 +882,7 @@ pub async fn set_storage_location(
             }
             if copying {
                 if let Err(e) = remove_verified_sources(&old, &new, &verified) {
-                    eprintln!(
-                    "[STORAGE] Files were switched but old copies could not all be removed: {e}"
-                );
+                    log::warn!("[STORAGE] Files were switched but old copies could not all be removed: {e}");
                 }
             }
             if area == Area::Recordings {
@@ -897,9 +890,9 @@ pub async fn set_storage_location(
             }
             if area == Area::Models {
                 if let Err(e) = crate::watcher::start_models_watcher(app.clone()) {
-                    eprintln!("[STORAGE] Could not watch the new models folder: {e}");
+                    log::warn!("[STORAGE] Could not watch the new models folder: {e}");
                 }
-                let _ = app.emit("models-changed", ());
+                let _ = app.emit(crate::events::MODELS_CHANGED, ());
             }
             area_info(area)
         })();
@@ -910,7 +903,7 @@ pub async fn set_storage_location(
         drop(_recording_transition);
         drop(_move_in_progress);
         if llm_unloaded {
-            let _ = app.emit("grammar-llm-unloaded", ());
+            let _ = app.emit(crate::events::GRAMMAR_LLM_UNLOADED, ());
         }
         result
     })
@@ -979,11 +972,9 @@ fn measure(dir: &Path) -> Result<SpeedResult, String> {
         }
         let start = Instant::now();
         {
-            let mut f = std::fs::File::create(&file)
-                .map_err(|e| format!("Can't write to {}: {e}", dir.display()))?;
+            let mut f = std::fs::File::create(&file).map_err(|e| format!("Can't write to {}: {e}", dir.display()))?;
             for _ in 0..TEST_BYTES / CHUNK {
-                f.write_all(&buf[off..off + CHUNK])
-                    .map_err(|e| e.to_string())?;
+                f.write_all(&buf[off..off + CHUNK]).map_err(|e| e.to_string())?;
             }
             f.sync_all().map_err(|e| e.to_string())?;
         }
@@ -993,9 +984,7 @@ fn measure(dir: &Path) -> Result<SpeedResult, String> {
         let mut f = open_uncached(&file).map_err(|e| e.to_string())?;
         let mut read = 0usize;
         loop {
-            let n = f
-                .read(&mut buf[off..off + CHUNK])
-                .map_err(|e| e.to_string())?;
+            let n = f.read(&mut buf[off..off + CHUNK]).map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
             }
@@ -1016,10 +1005,7 @@ fn measure(dir: &Path) -> Result<SpeedResult, String> {
 /// Measures how fast Taurscribe can write and read a folder (256 MB test file,
 /// bypassing the OS cache). Pass no path to test the folder `area` uses now.
 #[tauri::command]
-pub async fn measure_storage_speed(
-    area: Area,
-    path: Option<String>,
-) -> Result<SpeedResult, String> {
+pub async fn measure_storage_speed(area: Area, path: Option<String>) -> Result<SpeedResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let dir = match path {
             Some(p) => PathBuf::from(p),
@@ -1055,8 +1041,7 @@ mod tests {
     }
 
     fn db_with_paths(audio: &[&str], snippets: &str) -> rusqlite::Connection {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::commands::meetings::ensure_meetings_schema(&conn).unwrap();
+        let conn = crate::test_support::meetings_db();
         for (i, a) in audio.iter().enumerate() {
             conn.execute(
                 "INSERT INTO meetings (session_id, title, platform, app_name, url, created_at, duration_ms, audio_path, transcript_raw, category)
@@ -1090,7 +1075,10 @@ mod tests {
     fn a_failed_settings_save_puts_the_recording_paths_back() {
         let mut conn = db_with_paths(&[&native("/data/meetings", "a.webm")], "[]");
         let journal = journal_in("save-fails");
-        let entry = MoveJournal { old: "/data/meetings".into(), new: "/ext/rec".into() };
+        let entry = MoveJournal {
+            old: "/data/meetings".into(),
+            new: "/ext/rec".into(),
+        };
         let err = publish_recordings_move(
             &journal,
             &entry,
@@ -1104,12 +1092,70 @@ mod tests {
     }
 
     #[test]
+    fn recovering_the_move_before_compression_keeps_playback_reachable() {
+        let _serial = crate::meeting_audio::COMPRESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("move-before-compress-{}", rand::random::<u64>()));
+        let old = root.join("old");
+        let new = root.join("new");
+        for dir in [&old, &new] {
+            std::fs::create_dir_all(dir.join("audio")).unwrap();
+        }
+        let wav = old.join("audio/meeting_1.wav");
+        let mut writer = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..16000 {
+            writer.write_sample(((i as f32 * 0.05).sin() * 3000.0) as i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        std::fs::copy(&wav, new.join("audio/meeting_1.wav")).unwrap();
+        let mut conn = db_with_paths(&[wav.to_str().unwrap()], "[]");
+        let journal = root.join("storage-move.json");
+        write_atomic(
+            &journal,
+            &serde_json::to_vec(&MoveJournal {
+                old: old.clone(),
+                new: new.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        rewrite_recording_paths_in_db(&mut conn, &old, &new).unwrap();
+        recover_recordings_move(&journal, &old, &mut |from, to| {
+            rewrite_recording_paths_in_db(&mut conn, from, to)
+        })
+        .unwrap();
+        assert_eq!(crate::commands::meetings::compress_legacy_meeting_audio(&conn), 1);
+        let paths = audio_paths(&conn);
+        assert!(Path::new(&paths[0]).is_file(), "unreachable playback: {paths:?}");
+        assert!(Path::new(&paths[0]).starts_with(&old));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_published_move_leaves_no_journal() {
         let mut conn = db_with_paths(&[&native("/data/meetings", "a.webm")], "[]");
         let journal = journal_in("saved");
-        let entry = MoveJournal { old: "/data/meetings".into(), new: "/ext/rec".into() };
-        publish_recordings_move(&journal, &entry, &mut |from, to| rewrite_recording_paths_in_db(&mut conn, from, to), || Ok(()))
-            .unwrap();
+        let entry = MoveJournal {
+            old: "/data/meetings".into(),
+            new: "/ext/rec".into(),
+        };
+        publish_recordings_move(
+            &journal,
+            &entry,
+            &mut |from, to| rewrite_recording_paths_in_db(&mut conn, from, to),
+            || Ok(()),
+        )
+        .unwrap();
         assert_eq!(audio_paths(&conn), [native("/ext/rec", "a.webm")]);
         assert!(!journal.exists());
     }
@@ -1120,10 +1166,20 @@ mod tests {
         // (still naming the old folder) was saved.
         let mut conn = db_with_paths(&[&native("/ext/rec", "a.webm")], "[]");
         let journal = journal_in("interrupted");
-        std::fs::write(&journal, serde_json::to_vec(&MoveJournal { old: "/data/meetings".into(), new: "/ext/rec".into() }).unwrap()).unwrap();
+        std::fs::write(
+            &journal,
+            serde_json::to_vec(&MoveJournal {
+                old: "/data/meetings".into(),
+                new: "/ext/rec".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
 
-        recover_recordings_move(&journal, Path::new("/data/meetings"), &mut |from, to| rewrite_recording_paths_in_db(&mut conn, from, to))
-            .unwrap();
+        recover_recordings_move(&journal, Path::new("/data/meetings"), &mut |from, to| {
+            rewrite_recording_paths_in_db(&mut conn, from, to)
+        })
+        .unwrap();
         assert_eq!(audio_paths(&conn), [native("/data/meetings", "a.webm")]);
         assert!(!journal.exists());
     }
@@ -1132,13 +1188,26 @@ mod tests {
     fn a_move_that_finished_is_left_alone_at_start() {
         let mut conn = db_with_paths(&[&native("/ext/rec", "a.webm")], "[]");
         let journal = journal_in("finished");
-        std::fs::write(&journal, serde_json::to_vec(&MoveJournal { old: "/data/meetings".into(), new: "/ext/rec".into() }).unwrap()).unwrap();
-        recover_recordings_move(&journal, Path::new("/ext/rec"), &mut |from, to| rewrite_recording_paths_in_db(&mut conn, from, to))
-            .unwrap();
+        std::fs::write(
+            &journal,
+            serde_json::to_vec(&MoveJournal {
+                old: "/data/meetings".into(),
+                new: "/ext/rec".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        recover_recordings_move(&journal, Path::new("/ext/rec"), &mut |from, to| {
+            rewrite_recording_paths_in_db(&mut conn, from, to)
+        })
+        .unwrap();
         assert_eq!(audio_paths(&conn), [native("/ext/rec", "a.webm")]);
         assert!(!journal.exists());
         // No journal: nothing to do.
-        recover_recordings_move(&journal, Path::new("/ext/rec"), &mut |_, _| panic!("rewrote without a journal")).unwrap();
+        recover_recordings_move(&journal, Path::new("/ext/rec"), &mut |_, _| {
+            panic!("rewrote without a journal")
+        })
+        .unwrap();
     }
 
     fn audio_paths(conn: &rusqlite::Connection) -> Vec<String> {
@@ -1158,8 +1227,13 @@ mod tests {
             r#"["/data/meetings/s1.wav","/data/meetings-old/s2.wav"]"#,
         );
         rewrite_recording_paths_in_db(&mut conn, Path::new("/data/meetings"), Path::new("/ext/rec")).unwrap();
-        assert_eq!(audio_paths(&conn), ["/ext/rec/a.webm", "/data/meetings-old/b.webm", "/ext/rec"]);
-        let cands: String = conn.query_row("SELECT candidate_snippets FROM meeting_turns", [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            audio_paths(&conn),
+            ["/ext/rec/a.webm", "/data/meetings-old/b.webm", "/ext/rec"]
+        );
+        let cands: String = conn
+            .query_row("SELECT candidate_snippets FROM meeting_turns", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(cands, r#"["/ext/rec/s1.wav","/data/meetings-old/s2.wav"]"#);
     }
 
@@ -1167,9 +1241,12 @@ mod tests {
     #[test]
     fn rewrite_paths_does_not_repeat_when_new_path_extends_old() {
         let mut conn = db_with_paths(&["/data/meetings/a.webm"], r#"["/data/meetings/s1.wav"]"#);
-        rewrite_recording_paths_in_db(&mut conn, Path::new("/data/meetings/"), Path::new("/data/meetings-ext")).unwrap();
+        rewrite_recording_paths_in_db(&mut conn, Path::new("/data/meetings/"), Path::new("/data/meetings-ext"))
+            .unwrap();
         assert_eq!(audio_paths(&conn), ["/data/meetings-ext/a.webm"]);
-        let cands: String = conn.query_row("SELECT candidate_snippets FROM meeting_turns", [], |r| r.get(0)).unwrap();
+        let cands: String = conn
+            .query_row("SELECT candidate_snippets FROM meeting_turns", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(cands, r#"["/data/meetings-ext/s1.wav"]"#);
     }
 
@@ -1182,7 +1259,10 @@ mod tests {
     #[test]
     fn nearest_existing_walks_up_to_a_real_folder() {
         let tmp = std::env::temp_dir();
-        assert_eq!(nearest_existing(&tmp.join("no-such-dir-ts").join("deeper")), Some(tmp.clone()));
+        assert_eq!(
+            nearest_existing(&tmp.join("no-such-dir-ts").join("deeper")),
+            Some(tmp.clone())
+        );
         assert_eq!(nearest_existing(&tmp), Some(tmp));
     }
 
@@ -1216,10 +1296,7 @@ mod tests {
             verified: Default::default(),
         };
         m.copy_contents(&src, &dst).unwrap();
-        assert_eq!(
-            std::fs::read(dst.join("sub").join("two.bin")).unwrap(),
-            b"world!"
-        );
+        assert_eq!(std::fs::read(dst.join("sub").join("two.bin")).unwrap(), b"world!");
         assert!(src.join("one.bin").exists());
         remove_verified_sources(&src, &dst, &m.verified).unwrap();
         assert!(!src.join("one.bin").exists() && !src.join("sub").exists());
@@ -1259,12 +1336,7 @@ mod tests {
              INSERT INTO meetings VALUES ('/tmp/meetings-old/audio/two.wav');
              INSERT INTO meeting_turns VALUES ('/tmp/meetings/snippets/a.wav', '[\"/tmp/meetings/snippets/a.wav\",\"/tmp/meetings-old/snippets/b.wav\"]');"
         ).unwrap();
-        rewrite_recording_paths_in_db(
-            &mut conn,
-            Path::new("/tmp/meetings"),
-            Path::new("/tmp/meetings2"),
-        )
-        .unwrap();
+        rewrite_recording_paths_in_db(&mut conn, Path::new("/tmp/meetings"), Path::new("/tmp/meetings2")).unwrap();
         let paths: Vec<String> = conn
             .prepare("SELECT audio_path FROM meetings ORDER BY rowid")
             .unwrap()
@@ -1308,12 +1380,9 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
         )
         .unwrap();
-        assert!(rewrite_recording_paths_in_db(
-            &mut conn,
-            Path::new("/tmp/meetings"),
-            Path::new("/tmp/meetings2")
-        )
-        .is_err());
+        assert!(
+            rewrite_recording_paths_in_db(&mut conn, Path::new("/tmp/meetings"), Path::new("/tmp/meetings2")).is_err()
+        );
         let meeting_path: String = conn
             .query_row("SELECT audio_path FROM meetings", [], |row| row.get(0))
             .unwrap();
@@ -1332,14 +1401,8 @@ mod tests {
 
         assert!(Mover::check_conflicts(&src, &dst).is_err());
         assert!(!dst.join("first.wav").exists());
-        assert_eq!(
-            std::fs::read(src.join("nested").join("last.wav")).unwrap(),
-            b"original"
-        );
-        assert_eq!(
-            std::fs::read(dst.join("nested").join("last.wav")).unwrap(),
-            b"conflict"
-        );
+        assert_eq!(std::fs::read(src.join("nested").join("last.wav")).unwrap(), b"original");
+        assert_eq!(std::fs::read(dst.join("nested").join("last.wav")).unwrap(), b"conflict");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1376,20 +1439,15 @@ mod tests {
         let outside = root.join("recordings-old").join("outside.wav");
         let db = root.join("history.db");
         let mut conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch("CREATE TABLE meetings (audio_path TEXT); CREATE TABLE meeting_turns (candidate_snippets TEXT);").unwrap();
-        conn.execute(
-            "INSERT INTO meetings VALUES (?1)",
-            [old_audio.to_str().unwrap()],
+        conn.execute_batch(
+            "CREATE TABLE meetings (audio_path TEXT); CREATE TABLE meeting_turns (candidate_snippets TEXT);",
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO meetings VALUES (?1)",
-            [outside.to_str().unwrap()],
-        )
-        .unwrap();
-        let candidates =
-            serde_json::to_string(&[old_audio.to_str().unwrap(), outside.to_str().unwrap()])
-                .unwrap();
+        conn.execute("INSERT INTO meetings VALUES (?1)", [old_audio.to_str().unwrap()])
+            .unwrap();
+        conn.execute("INSERT INTO meetings VALUES (?1)", [outside.to_str().unwrap()])
+            .unwrap();
+        let candidates = serde_json::to_string(&[old_audio.to_str().unwrap(), outside.to_str().unwrap()]).unwrap();
         conn.execute("INSERT INTO meeting_turns VALUES (?1)", [candidates])
             .unwrap();
 
@@ -1403,20 +1461,12 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        assert_eq!(
-            paths,
-            [new_audio.to_string_lossy(), outside.to_string_lossy()]
-        );
+        assert_eq!(paths, [new_audio.to_string_lossy(), outside.to_string_lossy()]);
         let json: String = conn
-            .query_row("SELECT candidate_snippets FROM meeting_turns", [], |row| {
-                row.get(0)
-            })
+            .query_row("SELECT candidate_snippets FROM meeting_turns", [], |row| row.get(0))
             .unwrap();
         let actual: Vec<String> = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            actual,
-            [new_audio.to_string_lossy(), outside.to_string_lossy()]
-        );
+        assert_eq!(actual, [new_audio.to_string_lossy(), outside.to_string_lossy()]);
         drop(conn);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1427,27 +1477,87 @@ mod retained_path_tests {
     use super::*;
     #[test]
     fn move_and_rollback_include_voiceprints_caches_and_nested_undo_paths() {
-        let mut conn=rusqlite::Connection::open_in_memory().unwrap();
-        crate::commands::meetings::ensure_meetings_schema(&conn).unwrap();
-        let old=Path::new("/old");let new=Path::new("/new");
-        let clip=old.join("voicebank/clip.wav").to_string_lossy().into_owned();
-        let voice=old.join("voicebank/clip_voice.wav").to_string_lossy().into_owned();
-        let expected=new.join("voicebank/clip.wav").to_string_lossy().into_owned();
+        let mut conn = crate::test_support::meetings_db();
+        let old = Path::new("/old");
+        let new = Path::new("/new");
+        let clip = old.join("voicebank/clip.wav").to_string_lossy().into_owned();
+        let voice = old.join("voicebank/clip_voice.wav").to_string_lossy().into_owned();
+        let expected = new.join("voicebank/clip.wav").to_string_lossy().into_owned();
         conn.execute("INSERT INTO speaker_voiceprints(person_id,embedding_json,clip_path,created_at) VALUES('alice','[1]',?1,'')",[&clip]).unwrap();
-        conn.execute("INSERT INTO voice_file_prints(path,embedding_json) VALUES(?1,'[1]')",[&voice]).unwrap();
-        let turns=serde_json::json!([{"turn_id":1,"speaker_id":"guest","speaker_name":"Guest","channel":1,"snippet_path":clip,"candidate_snippets":serde_json::to_string(&vec![&clip,"/external/keep.wav"]).unwrap(),"current_snippet_idx":0}]);
+        conn.execute(
+            "INSERT INTO voice_file_prints(path,embedding_json) VALUES(?1,'[1]')",
+            [&voice],
+        )
+        .unwrap();
+        let turns = serde_json::json!([{"turn_id":1,"speaker_id":"guest","speaker_name":"Guest","channel":1,"snippet_path":clip,"candidate_snippets":serde_json::to_string(&vec![&clip,"/external/keep.wav"]).unwrap(),"current_snippet_idx":0}]);
         // The merge row references a meeting (foreign key), so create meeting 1.
         conn.execute("INSERT INTO meetings(id,session_id,title,platform,app_name,url,created_at,duration_ms,transcript_raw,category) VALUES(1,'s','t','p','a','','',0,'','general')",[]).unwrap();
         conn.execute("INSERT INTO meeting_speaker_merges(meeting_id,from_speaker_id,from_speaker_name,into_speaker_id,into_speaker_name,turns_json,created_at) VALUES(1,'guest','Guest','alice','Alice',?1,'')",[turns.to_string()]).unwrap();
-        rewrite_recording_paths_in_db(&mut conn,old,new).unwrap();
-        assert_eq!(conn.query_row("SELECT clip_path FROM speaker_voiceprints",[],|r|r.get::<_,String>(0)).unwrap(),expected);
-        assert_eq!(conn.query_row("SELECT path FROM voice_file_prints",[],|r|r.get::<_,String>(0)).unwrap(),new.join("voicebank/clip_voice.wav").to_string_lossy());
-        let moved:serde_json::Value=serde_json::from_str(&conn.query_row("SELECT turns_json FROM meeting_speaker_merges",[],|r|r.get::<_,String>(0)).unwrap()).unwrap();
-        assert_eq!(moved[0]["snippet_path"],expected);
-        assert_eq!(serde_json::from_str::<Vec<String>>(moved[0]["candidate_snippets"].as_str().unwrap()).unwrap(),vec![expected,"/external/keep.wav".into()]);
-        rewrite_recording_paths_in_db(&mut conn,new,old).unwrap();
-        let restored:serde_json::Value=serde_json::from_str(&conn.query_row("SELECT turns_json FROM meeting_speaker_merges",[],|r|r.get::<_,String>(0)).unwrap()).unwrap();
-        assert_eq!(restored,turns);
-        assert_eq!(conn.query_row("SELECT clip_path FROM speaker_voiceprints",[],|r|r.get::<_,String>(0)).unwrap(),clip);
+        rewrite_recording_paths_in_db(&mut conn, old, new).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT clip_path FROM speaker_voiceprints", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            conn.query_row("SELECT path FROM voice_file_prints", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            new.join("voicebank/clip_voice.wav").to_string_lossy()
+        );
+        let moved: serde_json::Value = serde_json::from_str(
+            &conn
+                .query_row("SELECT turns_json FROM meeting_speaker_merges", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(moved[0]["snippet_path"], expected);
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(moved[0]["candidate_snippets"].as_str().unwrap()).unwrap(),
+            vec![expected, "/external/keep.wav".into()]
+        );
+        rewrite_recording_paths_in_db(&mut conn, new, old).unwrap();
+        let restored: serde_json::Value = serde_json::from_str(
+            &conn
+                .query_row("SELECT turns_json FROM meeting_speaker_merges", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored, turns);
+        assert_eq!(
+            conn.query_row("SELECT clip_path FROM speaker_voiceprints", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            clip
+        );
+    }
+    #[test]
+    fn review_audio_paths_move_and_roll_back_without_changing_import_sources() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE transcriptions(id INTEGER PRIMARY KEY,review_audio_path TEXT,source_path TEXT);INSERT INTO transcriptions VALUES(1,'/old/audio/dictation_test.wav','/external/source.wav');").unwrap();
+        rewrite_recording_paths_in_db(&mut conn, Path::new("/old"), Path::new("/new")).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT review_audio_path FROM transcriptions", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            // Joined with the platform's separator (`/new\audio/…` on Windows).
+            Path::new("/new").join("audio/dictation_test.wav").to_string_lossy()
+        );
+        rewrite_recording_paths_in_db(&mut conn, Path::new("/new"), Path::new("/old")).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT review_audio_path FROM transcriptions", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            Path::new("/old").join("audio/dictation_test.wav").to_string_lossy()
+        );
+        assert_eq!(
+            conn.query_row("SELECT source_path FROM transcriptions", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "/external/source.wav"
+        );
     }
 }

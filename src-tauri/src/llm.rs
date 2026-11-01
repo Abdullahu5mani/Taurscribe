@@ -4,6 +4,7 @@
 //! speech engine, clean-up level, target app and the user's dictionary.
 //! GPU offload follows the ASR backend setting (all layers, or 0 for CPU).
 
+use crate::lock::Recover as _;
 use anyhow::{Error, Result};
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
@@ -90,17 +91,74 @@ pub fn output_looks_broken(output: &str, input: &str) -> bool {
 
 fn number_word(w: &str) -> Option<(u64, bool)> {
     // (value, is_tens)
-    const UNITS: [&str; 20] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
-    const ORD_UNITS: [&str; 20] = ["zeroth", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
-        "ninth", "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth", "seventeenth",
-        "eighteenth", "nineteenth"];
-    const TENS: [&str; 8] = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
-    const ORD_TENS: [&str; 8] = ["twentieth", "thirtieth", "fortieth", "fiftieth", "sixtieth", "seventieth", "eightieth", "ninetieth"];
-    if let Some(i) = UNITS.iter().position(|u| *u == w).or_else(|| ORD_UNITS.iter().position(|u| *u == w)) {
+    const UNITS: [&str; 20] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const ORD_UNITS: [&str; 20] = [
+        "zeroth",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "sixth",
+        "seventh",
+        "eighth",
+        "ninth",
+        "tenth",
+        "eleventh",
+        "twelfth",
+        "thirteenth",
+        "fourteenth",
+        "fifteenth",
+        "sixteenth",
+        "seventeenth",
+        "eighteenth",
+        "nineteenth",
+    ];
+    const TENS: [&str; 8] = [
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    const ORD_TENS: [&str; 8] = [
+        "twentieth",
+        "thirtieth",
+        "fortieth",
+        "fiftieth",
+        "sixtieth",
+        "seventieth",
+        "eightieth",
+        "ninetieth",
+    ];
+    if let Some(i) = UNITS
+        .iter()
+        .position(|u| *u == w)
+        .or_else(|| ORD_UNITS.iter().position(|u| *u == w))
+    {
         return Some((i as u64, false));
     }
-    TENS.iter().position(|t| *t == w).or_else(|| ORD_TENS.iter().position(|t| *t == w)).map(|i| (20 + 10 * i as u64, true))
+    TENS.iter()
+        .position(|t| *t == w)
+        .or_else(|| ORD_TENS.iter().position(|t| *t == w))
+        .map(|i| (20 + 10 * i as u64, true))
 }
 
 fn scale_word(w: &str) -> Option<u64> {
@@ -232,7 +290,9 @@ pub fn numbers_supported(output: &str, input: &str) -> bool {
     let mut rest = output;
     while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
         let tail = &rest[start..];
-        let end = tail.find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.')).unwrap_or(tail.len());
+        let end = tail
+            .find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
+            .unwrap_or(tail.len());
         let token = tail[..end].trim_end_matches([',', '.']).replace(',', "");
         rest = &tail[end.max(1)..];
         // Every dot-separated group must come from the input. Leading zeros are
@@ -250,25 +310,42 @@ pub fn numbers_supported(output: &str, input: &str) -> bool {
 /// Builds the v3 prompt exactly as the training data renders it (Qwen3.5 chat
 /// template with an empty think block).
 pub fn build_v3_prompt(text: &str, req: &FlowRequest) -> String {
+    v3_prompt_parts(text, req).1
+}
+
+/// The v3 prompt and its leading part that stays the same from one dictation
+/// to the next in the same app: the system turn, the tags and the vocabulary.
+/// Only what follows (the previous sentence and the text) changes.
+fn v3_prompt_parts(text: &str, req: &FlowRequest) -> (String, String) {
     let clean = |s: &str| s.replace(['<', '>'], "").replace('\n', " ");
     let mut tags = format!("<engine={}> <level={}> <app={}>", req.engine, req.level, req.app);
-    let vocab: Vec<String> = req.vocab.iter().map(|v| clean(v)).filter(|v| !v.trim().is_empty()).take(40).collect();
+    let vocab: Vec<String> = req
+        .vocab
+        .iter()
+        .map(|v| clean(v))
+        .filter(|v| !v.trim().is_empty())
+        .take(40)
+        .collect();
     if !vocab.is_empty() {
         tags.push_str(&format!(" <vocab={}>", vocab.join("; ")));
     }
-    let mut user = tags;
+    let prefix = format!("<|im_start|>system\n{V3_SYSTEM}<|im_end|>\n<|im_start|>user\n{tags}");
+    let mut rest = String::new();
     if let Some(prev) = req.prev.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        user.push_str(&format!("\n<prev>{}</prev>", clean(prev)));
+        rest.push_str(&format!("\n<prev>{}</prev>", clean(prev)));
     }
-    user.push_str(&format!("\n<text>{}</text>", text.trim()));
-    format!(
-        "<|im_start|>system\n{V3_SYSTEM}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    )
+    rest.push_str(&format!("\n<text>{}</text>", text.trim()));
+    let full = format!("{prefix}{rest}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    (prefix, full)
 }
 const GRAMMAR_CONTEXT_TOKENS: u32 = 2048;
 
 /// Global backend instance (initialized once)
 static BACKEND: OnceLock<Arc<LlamaBackend>> = OnceLock::new();
+
+pub(crate) fn shared_backend() -> Arc<LlamaBackend> {
+    Arc::clone(BACKEND.get_or_init(|| Arc::new(LlamaBackend::init().expect("Failed to initialize llama backend"))))
+}
 
 // Internal structure that holds model and context together. The context
 // borrows the model, so field order matters: fields drop top to bottom, and
@@ -277,6 +354,17 @@ static BACKEND: OnceLock<Arc<LlamaBackend>> = OnceLock::new();
 struct ModelContext {
     context: llama_cpp_2::context::LlamaContext<'static>,
     model: Box<LlamaModel>,
+    /// The model's state after the last prompt's reusable start.
+    prefix: Option<CachedPrefix>,
+}
+
+/// A prompt start already run through the model, and the state it left.
+/// Restoring it skips that part of the prefill when the next prompt begins
+/// the same way. A snapshot rather than trimming the cache, because Qwen3.5's
+/// recurrent layers cannot be rolled back to a position.
+struct CachedPrefix {
+    tokens: Vec<LlamaToken>,
+    state: llama_cpp_2::SeqState,
 }
 
 unsafe impl Send for ModelContext {}
@@ -304,17 +392,13 @@ impl LLMEngine {
 
     /// FlowScribe can use a different GPU from the speech recognizer.
     pub fn new_on(use_gpu: bool, device_id: Option<&str>) -> Result<Self> {
-        let model_path = v3_model_path().ok_or_else(|| {
-            Error::msg("FlowScribe model not found. Download FlowScribe V3 from the Models tab.")
-        })?;
+        let model_path = v3_model_path()
+            .ok_or_else(|| Error::msg("FlowScribe model not found. Download FlowScribe V3 from the Models tab."))?;
 
-        println!("[LLM] Loading FlowScribe v3 from: {:?}", model_path);
+        log::info!("[LLM] Loading FlowScribe v3 from: {:?}", model_path);
 
         // Initialize backend (once, shared across instances)
-        let backend = BACKEND.get_or_init(|| {
-            Arc::new(LlamaBackend::init().expect("Failed to initialize llama backend"))
-        });
-        let backend = Arc::clone(backend);
+        let backend = shared_backend();
 
         // Load model: n_gpu_layers=99 for GPU, 0 for CPU.
         // Everything goes to the GPU the flavor was built for (Metal on Apple
@@ -322,53 +406,49 @@ impl LLMEngine {
         // integrated graphics stay on the CPU, which is faster there.
         let target = crate::gpu::Target::resolve_for(!use_gpu, device_id);
         let requested_layers = if target != crate::gpu::Target::Cpu { 99 } else { 0 };
-        println!(
+        log::info!(
             "[LLM] Wrapper backend config: use_gpu={}, layers={}",
-            use_gpu, requested_layers
+            use_gpu,
+            requested_layers
         );
 
         let mut model_params = LlamaModelParams::default().with_n_gpu_layers(requested_layers);
         // The GPU chosen in Settings, when llama.cpp's build has it too.
         if requested_layers > 0 {
             if let Some(index) = target.llama_device() {
-                println!("[LLM] Using llama.cpp device #{index}");
-                model_params = model_params.with_devices(&[index]).map_err(|e| Error::msg(e.to_string()))?;
+                log::info!("[LLM] Using llama.cpp device #{index}");
+                model_params = model_params
+                    .with_devices(&[index])
+                    .map_err(|e| Error::msg(e.to_string()))?;
             } else {
                 // No exact match (a CPU-only build has no GPU at all, or llama.cpp
                 // lacks the chosen backend): let llama.cpp use its default device.
                 // A failed GPU load still falls back to the CPU below.
-                println!(
+                log::info!(
                     "[LLM] No llama.cpp device matches {:?} (requested {:?}); using llama.cpp's default",
-                    target, device_id
+                    target,
+                    device_id
                 );
             }
         }
 
-        let (model, loaded_layers) =
-            match LlamaModel::load_from_file(&backend, &model_path, &model_params) {
-                Ok(m) => (m, requested_layers),
-                Err(e) => {
-                    if use_gpu {
-                        eprintln!("[LLM] GPU load failed: {}. Falling back to CPU only.", e);
-                        let cpu_params = LlamaModelParams::default().with_n_gpu_layers(0);
-                        let m = LlamaModel::load_from_file(&backend, &model_path, &cpu_params)
-                            .map_err(|e2| {
-                                Error::msg(format!(
-                                    "Failed to load GGUF model (CPU fallback also failed): {}",
-                                    e2
-                                ))
-                            })?;
-                        (m, 0)
-                    } else {
-                        return Err(Error::msg(format!("Failed to load GGUF model: {}", e)));
-                    }
+        let (model, loaded_layers) = match LlamaModel::load_from_file(&backend, &model_path, &model_params) {
+            Ok(m) => (m, requested_layers),
+            Err(e) => {
+                if use_gpu {
+                    log::warn!("[LLM] GPU load failed: {}. Falling back to CPU only.", e);
+                    let cpu_params = LlamaModelParams::default().with_n_gpu_layers(0);
+                    let m = LlamaModel::load_from_file(&backend, &model_path, &cpu_params).map_err(|e2| {
+                        Error::msg(format!("Failed to load GGUF model (CPU fallback also failed): {}", e2))
+                    })?;
+                    (m, 0)
+                } else {
+                    return Err(Error::msg(format!("Failed to load GGUF model: {}", e)));
                 }
-            };
+            }
+        };
 
-        println!(
-            "[LLM] Model loaded successfully. GPU Layers: {}",
-            loaded_layers
-        );
+        log::info!("[LLM] Model loaded successfully. GPU Layers: {}", loaded_layers);
 
         // Get EOS tokens
         let eos_token_id = model.token_eos();
@@ -390,9 +470,10 @@ impl LLMEngine {
                     .unwrap_or(eos_token_id)
             });
 
-        println!(
+        log::info!(
             "[LLM] EOS tokens: <|endoftext|>={:?}, <|im_end|>={:?}",
-            eos_token_id, eos_im_end_id
+            eos_token_id,
+            eos_im_end_id
         );
 
         // Grammar correction prompts are short; cap KV cache instead of allocating
@@ -406,23 +487,43 @@ impl LLMEngine {
 
         // Transmute lifetime to 'static: the boxed model stays at the same address
         // and is dropped after the context (see ModelContext).
-        let context = unsafe { std::mem::transmute(context) };
-        let model_context = ModelContext { context, model };
+        let context = unsafe {
+            std::mem::transmute::<llama_cpp_2::context::LlamaContext<'_>, llama_cpp_2::context::LlamaContext<'static>>(
+                context,
+            )
+        };
+        let model_context = ModelContext {
+            context,
+            model,
+            prefix: None,
+        };
 
         Ok(Self {
             backend,
             model_context: Mutex::new(model_context),
             eos_token_id,
             eos_im_end_id,
-            device_key: if loaded_layers > 0 { target.effective_key() } else { crate::gpu::CPU_DEVICE.into() },
+            device_key: if loaded_layers > 0 {
+                target.effective_key()
+            } else {
+                crate::gpu::CPU_DEVICE.into()
+            },
         })
     }
 
     /// Run generation. `max_gen_tokens` caps output length; lower = faster for short tasks.
     /// `temperature` 0.0–1.0; lower = more deterministic, often stops sooner (e.g. 0.3 for correction).
-    pub fn run_with_options(
+    pub fn run_with_options(&mut self, prompt: &str, max_gen_tokens: usize, temperature: f64) -> Result<String> {
+        self.run_with_prefix(prompt, None, max_gen_tokens, temperature)
+    }
+
+    /// Like `run_with_options`; `reusable` is the start of `prompt` that the
+    /// next request is likely to share. Its state is kept so that a later
+    /// prompt with the same start only prefills what comes after it.
+    pub fn run_with_prefix(
         &mut self,
         prompt: &str,
+        reusable: Option<&str>,
         max_gen_tokens: usize,
         temperature: f64,
     ) -> Result<String> {
@@ -430,10 +531,10 @@ impl LLMEngine {
 
         let total_start = std::time::Instant::now();
 
-        let mut mc = self.model_context.lock().unwrap();
+        let mut mc = self.model_context.lock_or_recover();
 
-        // CRITICAL: Clear KV cache to ensure fresh context for every request
-        // This prevents "inconsistent sequence positions" errors on subsequent runs.
+        // Every request starts from an empty context (or the saved prefix
+        // state below), never from the previous request's tokens.
         mc.context.clear_kv_cache();
 
         // Encode prompt using model's built-in tokenizer
@@ -443,7 +544,7 @@ impl LLMEngine {
             .map_err(|e| Error::msg(format!("Failed to tokenize prompt: {}", e)))?;
         let prompt_tokens_len = prompt_tokens.len();
 
-        println!("[LLM] Prompt tokens: {}", prompt_tokens_len);
+        log::info!("[LLM] Prompt tokens: {}", prompt_tokens_len);
         let max_context_tokens = GRAMMAR_CONTEXT_TOKENS as usize;
         if prompt_tokens_len + max_gen_tokens + 8 > max_context_tokens {
             return Err(Error::msg(format!(
@@ -465,19 +566,57 @@ impl LLMEngine {
         // UTF-8 decoder for token_to_piece
         let mut decoder = encoding_rs::UTF_8.new_decoder();
 
-        // Prefill: process all prompt tokens at once
+        // Prefill. A saved prefix this prompt starts with is restored instead
+        // of decoded again; otherwise the reusable start is decoded first and
+        // saved for the next request.
         let prefill_start = std::time::Instant::now();
         let mut batch = LlamaBatch::new(prompt_tokens_len.max(512), 1);
+        let mut start = 0;
+        let restored = match mc.prefix.as_ref() {
+            Some(cached) if cached.tokens.len() < prompt_tokens_len && prompt_tokens.starts_with(&cached.tokens) => {
+                let state = cached.state.clone();
+                let len = cached.tokens.len();
+                mc.context.state_seq_set(&state, 0).map(|()| len).ok()
+            }
+            _ => None,
+        };
+        if let Some(len) = restored {
+            start = len;
+        } else {
+            mc.context.clear_kv_cache();
+            mc.prefix = None;
+            if let Some(reusable) = reusable {
+                let tokens = mc
+                    .model
+                    .str_to_token(reusable, AddBos::Never)
+                    .map_err(|e| Error::msg(format!("Failed to tokenize prompt: {}", e)))?;
+                // Only a start that tokenizes the same on its own can be reused.
+                if !tokens.is_empty() && tokens.len() < prompt_tokens_len && prompt_tokens.starts_with(&tokens) {
+                    for (i, &token) in (0_i32..).zip(tokens.iter()) {
+                        batch
+                            .add(token, i, &[0], false)
+                            .map_err(|e| Error::msg(format!("Failed to add token to batch: {:?}", e)))?;
+                    }
+                    mc.context
+                        .decode(&mut batch)
+                        .map_err(|e| Error::msg(format!("Failed to decode prompt: {}", e)))?;
+                    batch.clear();
+                    start = tokens.len();
+                    match mc.context.state_seq_get(0, llama_cpp_2::LlamaStateSeqFlags::empty()) {
+                        Ok(state) => mc.prefix = Some(CachedPrefix { tokens, state }),
+                        Err(e) => log::warn!("[LLM] Could not keep the prompt start for reuse: {e}"),
+                    }
+                }
+            }
+        }
 
-        // Add all prompt tokens to batch (pos is i32)
         let last_index = prompt_tokens_len as i32 - 1;
-        for (i, &token) in (0_i32..).zip(prompt_tokens.iter()) {
+        for (i, &token) in (start as i32..).zip(prompt_tokens[start..].iter()) {
             batch
                 .add(token, i, &[0], i == last_index)
                 .map_err(|e| Error::msg(format!("Failed to add token to batch: {:?}", e)))?;
         }
 
-        // Decode the prompt
         mc.context
             .decode(&mut batch)
             .map_err(|e| Error::msg(format!("Failed to decode prompt: {}", e)))?;
@@ -486,35 +625,42 @@ impl LLMEngine {
         let mut next_token = sampler.sample(&mc.context, batch.n_tokens() - 1);
         sampler.accept(next_token);
 
-        let mut generated_tokens = vec![next_token];
+        let mut generated_tokens = Vec::new();
         let prefill_time = prefill_start.elapsed();
-        let mut n_cur = batch.n_tokens();
+        let mut n_cur = prompt_tokens_len as i32;
 
-        println!(
-            "[LLM] Prefill: {} tokens in {:?}",
-            prompt_tokens_len, prefill_time
+        log::info!(
+            "[LLM] Prefill: {} tokens ({} reused) in {:?}",
+            prompt_tokens_len,
+            if restored.is_some() { start } else { 0 },
+            prefill_time
         );
-        print!("[LLM] Generating: ");
         std::io::stdout().flush().ok();
 
         // Decode loop: generate one token at a time
         let gen_start = std::time::Instant::now();
-        for i in 0..max_gen_tokens {
-            if is_looping(&generated_tokens) {
-                println!(" [stopped: repetition loop at token {}]", i);
-                break;
-            }
-            if next_token == self.eos_token_id
-                || next_token == self.eos_im_end_id
-                || mc.model.is_eog_token(next_token)
+        // One final iteration checks whether the token after the budget is EOS.
+        // Hitting a cap or a repetition loop is not a completed rewrite: the
+        // caller must retain the original dictation instead of pasting a prefix.
+        // `n_cur` is the token's position in the context, not the loop count.
+        #[allow(clippy::explicit_counter_loop)]
+        for i in 0..=max_gen_tokens {
+            if next_token == self.eos_token_id || next_token == self.eos_im_end_id || mc.model.is_eog_token(next_token)
             {
-                println!(" [EOS at token {}]", i);
+                log::info!(" [EOS at token {}]", i);
                 break;
             }
-            if i % 10 == 0 {
-                print!(".");
-                std::io::stdout().flush().ok();
+            if i == max_gen_tokens {
+                return Err(Error::msg(format!(
+                    "Grammar output exceeded its {max_gen_tokens}-token limit before completion"
+                )));
             }
+            if is_looping(&generated_tokens) {
+                return Err(Error::msg(
+                    "Grammar generation stopped because it repeated without completing",
+                ));
+            }
+            generated_tokens.push(next_token);
 
             // Create batch with single token
             batch.clear();
@@ -531,18 +677,17 @@ impl LLMEngine {
             next_token = sampler.sample(&mc.context, batch.n_tokens() - 1);
             sampler.accept(next_token);
 
-            generated_tokens.push(next_token);
             n_cur += 1;
         }
         let gen_time = gen_start.elapsed();
-        println!();
+        log::debug!("[LLM] Generated {} tokens", generated_tokens.len());
 
         // Decode tokens back to string using token_to_piece (non-deprecated API)
         let mut decoded = String::new();
         for &tok in &generated_tokens {
-            match mc.model.token_to_piece(tok, &mut decoder, true, None) {
-                Ok(piece) => decoded.push_str(&piece),
-                Err(_) => {} // skip undecodable tokens
+            // Undecodable tokens are skipped.
+            if let Ok(piece) = mc.model.token_to_piece(tok, &mut decoder, true, None) {
+                decoded.push_str(&piece);
             }
         }
 
@@ -558,7 +703,7 @@ impl LLMEngine {
         } else {
             0.0
         };
-        println!(
+        log::info!(
             "[LLM] Done: {} tokens in {:.0}ms ({:.1} tok/s) | Total: {:.0}ms",
             gen_tokens,
             gen_time.as_millis(),
@@ -575,18 +720,24 @@ impl LLMEngine {
         if text.is_empty() {
             return Ok(String::new());
         }
-        let prompt = build_v3_prompt(text, req);
+        let (reusable, prompt) = v3_prompt_parts(text, req);
         // Output is close to the input's length (~4 chars per token); formatted
         // email adds a few line breaks.
         let max_tokens = text.len() / 3 + 48;
-        let output = self.run_with_options(&prompt, max_tokens, 0.0)?;
+        let output = self.run_with_prefix(&prompt, Some(&reusable), max_tokens, 0.0)?;
         if output_looks_broken(&output, text) {
             // Never paste a runaway generation; the plain transcript is safer.
-            println!("[LLM] v3 output rejected (loop or too long): {:?}; using the transcript as-is", output.chars().take(120).collect::<String>());
+            log::info!(
+                "[LLM] v3 output rejected (loop or too long): {:?}; using the transcript as-is",
+                crate::log_file::spoken(&output.chars().take(120).collect::<String>())
+            );
             return Ok(text.to_string());
         }
         if !numbers_supported(&output, text) {
-            println!("[LLM] v3 output rejected (a number not in the transcript): {output:?}; using the transcript as-is");
+            log::info!(
+                "[LLM] v3 output rejected (a number not in the transcript): {:?}; using the transcript as-is",
+                crate::log_file::spoken(&output)
+            );
             return Ok(text.to_string());
         }
         Ok(output)
@@ -596,6 +747,72 @@ impl LLMEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Requires the installed FlowScribe model; runs native inference."]
+    fn incomplete_generation_is_an_error_instead_of_a_successful_partial_rewrite() {
+        let mut engine = LLMEngine::new(false).expect("FlowScribe must be installed");
+        let req = FlowRequest {
+            engine: "whisper".into(),
+            level: "clean".into(),
+            app: "generic".into(),
+            vocab: vec![],
+            prev: None,
+        };
+        let prompt = build_v3_prompt(
+            "please send the complete meeting notes to the team tomorrow morning",
+            &req,
+        );
+        let result = engine.run_with_options(&prompt, 1, 0.0);
+        assert!(
+            result.is_err(),
+            "a one-token budget returned a partial rewrite: {result:?}"
+        );
+        let complete = engine.run_with_options(&prompt, 128, 0.0).unwrap();
+        assert!(complete.to_lowercase().contains("tomorrow"), "{complete}");
+    }
+
+    #[test]
+    #[ignore = "Requires the installed FlowScribe model; runs native inference."]
+    fn a_reused_prompt_start_gives_the_same_rewrite_as_a_fresh_prefill() {
+        let use_gpu = std::env::var("FLOWSCRIBE_TEST_GPU").is_ok();
+        let mut reusing = LLMEngine::new(use_gpu).expect("FlowScribe must be installed");
+        let mut fresh = LLMEngine::new(use_gpu).expect("FlowScribe must be installed");
+        let req = |prev: Option<&str>| FlowRequest {
+            engine: "granite".into(),
+            level: "clean".into(),
+            app: "slack".into(),
+            vocab: (0..30)
+                .map(|i| format!("Term{i}"))
+                .chain(["Taurscribe".into(), "Priya".into()])
+                .collect(),
+            prev: prev.map(Into::into),
+        };
+        let dictations = [
+            ("um so can you send priya the uh the pricing sheet by friday", None),
+            (
+                "actually make that thursday not friday",
+                Some("Can you send Priya the pricing sheet by Friday?"),
+            ),
+            (
+                "the taurscribe build is green lets ship it",
+                Some("Make that Thursday, not Friday."),
+            ),
+        ];
+        for (text, prev) in dictations {
+            let (reusable, prompt) = v3_prompt_parts(text, &req(prev));
+            let start = std::time::Instant::now();
+            let reused = reusing.run_with_prefix(&prompt, Some(&reusable), 128, 0.0).unwrap();
+            let reused_ms = start.elapsed().as_millis();
+            let start = std::time::Instant::now();
+            let expected = fresh.run_with_options(&prompt, 128, 0.0).unwrap();
+            let fresh_ms = start.elapsed().as_millis();
+            println!("reused {reused_ms} ms, fresh {fresh_ms} ms: {reused:?}");
+            assert_eq!(reused, expected);
+        }
+        let held = reusing.model_context.lock_or_recover();
+        assert!(held.prefix.as_ref().is_some_and(|p| p.tokens.len() > 50));
+    }
 
     /// Rendered by Qwen3.5's own chat template (enable_thinking=False) from the
     /// training code's make_prompt; the app must send exactly this.
@@ -615,8 +832,14 @@ mod tests {
     #[test]
     fn broken_outputs_are_detected() {
         assert!(output_looks_broken("Um, I, I, I, I, I, I", "um i think"));
-        assert!(output_looks_broken("the car is making a car is making a car is making a car is making a", "the car is making a noise"));
-        assert!(!output_looks_broken("Send the invoice to finance.", "um send the the invoice to finance"));
+        assert!(output_looks_broken(
+            "the car is making a car is making a car is making a car is making a",
+            "the car is making a noise"
+        ));
+        assert!(!output_looks_broken(
+            "Send the invoice to finance.",
+            "um send the the invoice to finance"
+        ));
         assert!(!output_looks_broken("I I think so.", "i i think so"));
         let t = |v: &[i32]| v.iter().map(|&x| LlamaToken::new(x)).collect::<Vec<_>>();
         assert!(is_looping(&t(&[5, 9, 9, 9, 9])));
@@ -629,13 +852,25 @@ mod tests {
         let cases = [
             ("25% reduction", "twenty five percent reduction", true),
             ("20% reduction", "twenty five percent reduction", false),
-            ("$2,345.60 by the 28th", "two thousand three hundred and forty five dollars and sixty cents by the twenty eighth", true),
-            ("$2,300 by the 28th", "two thousand three hundred and forty five dollars and sixty cents by the twenty eighth", false),
+            (
+                "$2,345.60 by the 28th",
+                "two thousand three hundred and forty five dollars and sixty cents by the twenty eighth",
+                true,
+            ),
+            (
+                "$2,300 by the 28th",
+                "two thousand three hundred and forty five dollars and sixty cents by the twenty eighth",
+                false,
+            ),
             ("October 2025", "october twenty twenty five", true),
             ("October 2020", "october twenty twenty five", false),
             ("at 3:30", "at three thirty", true),
             ("api-7f92b", "api dash seven f nine two b", true),
-            ("5-minute warm-up, 3 sets of 12", "five minute warm up three sets of twelve", true),
+            (
+                "5-minute warm-up, 3 sets of 12",
+                "five minute warm up three sets of twelve",
+                true,
+            ),
             ("1,500 dollars", "fifteen hundred dollars", true),
             ("a 100 people", "a hundred people", true),
             ("from $5,000 to $7,000", "from $5,000 to $7,000", true),
@@ -724,7 +959,11 @@ mod tests {
         assert!(p.contains("w39>") && !p.contains("w40"));
         assert!(p.contains("<prev>line one btwo/b</prev>"));
         assert!(p.contains("<text>hello</text>"));
-        let bare = FlowRequest { vocab: vec![], prev: Some("   ".into()), ..req };
+        let bare = FlowRequest {
+            vocab: vec![],
+            prev: Some("   ".into()),
+            ..req
+        };
         let p = build_v3_prompt("x", &bare);
         assert!(!p.contains("<vocab=") && !p.contains("<prev>"));
     }

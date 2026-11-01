@@ -15,16 +15,83 @@ pub struct OverlayStatePayload {
     pub text: Option<String>,
     pub ms: Option<u64>,
     pub engine: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Earlier dictations not yet pasted behind this one.
+    #[serde(default)]
+    pub queued: Option<u32>,
+    /// Of `queued`, those already transcribed and only waiting to paste.
+    #[serde(default)]
+    pub waiting: Option<u32>,
+    /// The user's replacements and vocabulary terms a pasted dictation used.
+    #[serde(default)]
+    pub words: Option<Vec<String>>,
+}
+
+// Events can precede WebView readiness; the listener hydrates this snapshot after registering.
+static LAST_STATE: std::sync::Mutex<Option<OverlayStatePayload>> = std::sync::Mutex::new(None);
+pub fn current_state() -> Option<OverlayStatePayload> {
+    LAST_STATE.lock().ok().and_then(|state| state.clone())
+}
+
+/// AppKit-space bounds; prefer the largest part of the focused window even
+/// when the pointer is parked on another screen.
+#[cfg(any(target_os = "macos", test))]
+fn destination_screen(
+    screens: &[(f64, f64, f64, f64)],
+    window: Option<(f64, f64, f64, f64)>,
+    mouse: (f64, f64),
+) -> usize {
+    let mut selected = 0;
+    let mut best = -1.0_f64;
+    for (i, &(x, y, w, h)) in screens.iter().enumerate() {
+        let score = if let Some((wx, wy, ww, wh)) = window {
+            ((wx + ww).min(x + w) - wx.max(x)).max(0.0) * ((wy + wh).min(y + h) - wy.max(y)).max(0.0)
+        } else if mouse.0 >= x && mouse.0 < x + w && mouse.1 >= y && mouse.1 < y + h {
+            1.0
+        } else {
+            0.0
+        };
+        if score > best {
+            selected = i;
+            best = score;
+        }
+    }
+    selected
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    #[test]
+    fn focused_paste_window_wins_over_a_pointer_on_another_monitor() {
+        let screens = [(0.0, 0.0, 2560.0, 1600.0), (-1920.0, 0.0, 1920.0, 1080.0)];
+        assert_eq!(
+            super::destination_screen(&screens, Some((0.0, 0.0, 2560.0, 1600.0)), (-500.0, 500.0)),
+            0
+        );
+        assert_eq!(
+            super::destination_screen(&screens, Some((-1800.0, 100.0, 1600.0, 900.0)), (500.0, 500.0)),
+            1
+        );
+        assert_eq!(super::destination_screen(&screens, None, (-500.0, 500.0)), 1);
+        let vertical = [(0.0, 0.0, 2560.0, 1600.0), (0.0, 1600.0, 1920.0, 1080.0)];
+        assert_eq!(
+            super::destination_screen(&vertical, Some((100.0, 1700.0, 1500.0, 800.0)), (100.0, 100.0)),
+            1
+        );
+    }
 }
 
 // ── Public API (platform-dispatched) ─────────────────────────────────────────
 
 /// Initialise the native overlay. Call once from `setup` on every platform.
-/// No-op on Windows / Linux.
+/// Windows creates its non-activating WebView; Linux has no overlay.
 pub fn init(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     mac::init(app);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    webview::init(app);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = app; // suppress unused-variable warning
 }
 
@@ -40,6 +107,9 @@ pub fn show(app: &AppHandle) {
 
 /// Hide the overlay.
 pub fn hide(app: &AppHandle) {
+    if let Ok(mut current) = LAST_STATE.lock() {
+        *current = None;
+    }
     #[cfg(target_os = "macos")]
     mac::hide(app);
     #[cfg(target_os = "windows")]
@@ -53,6 +123,9 @@ pub fn hide(app: &AppHandle) {
 /// Windows → emits "overlay-state" to the "overlay" WebView window.
 /// Linux   → no-op.
 pub fn set_state(app: &AppHandle, payload: OverlayStatePayload) {
+    if let Ok(mut current) = LAST_STATE.lock() {
+        *current = Some(payload.clone());
+    }
     #[cfg(target_os = "macos")]
     mac::set_state(app, payload);
     #[cfg(target_os = "windows")]
@@ -82,7 +155,19 @@ pub fn debug_demo(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let step = |phase: &str, ms: Option<u64>, secs: u64| {
-            set_state(&app, OverlayStatePayload { phase: phase.into(), text: None, ms, engine: None });
+            set_state(
+                &app,
+                OverlayStatePayload {
+                    phase: phase.into(),
+                    text: None,
+                    ms,
+                    engine: None,
+                    profile: None,
+                    queued: (phase == "recording").then_some(1),
+                    waiting: None,
+                    words: None,
+                },
+            );
             show(&app);
             if phase == "recording" {
                 for i in 0..secs * 20 {
@@ -108,41 +193,157 @@ pub fn debug_demo(app: &AppHandle) {
 
 // ── WebView implementation (Windows) ───────────────────────────────────────────
 
+/// The rounded-rectangle region for a capsule window `width` x `height`
+/// pixels: `CreateRoundRectRgn`'s exclusive right/bottom edges and an ellipse
+/// as tall as the window, so both ends are fully round.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn pill_region(width: u32, height: u32) -> Option<(i32, i32, i32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (w, h) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+    Some((w + 1, h + 1, h.min(w)))
+}
+
+/// WebView2 browser flags for every Taurscribe window on Windows. WebView2 runs
+/// one browser process per app, so all windows must pass the same flags (a
+/// window with different ones fails to create). Must match
+/// `additionalBrowserArgs` in tauri.windows.conf.json.
+/// - The first two are wry's defaults, which setting any flags replaces.
+/// - `--disable-gpu`: the UI is plain CSS, and the GPU process alone held
+///   ~110-230 MB at idle on a laptop. Software drawing can lose the overlay's
+///   transparent corners, so the overlay window is clipped to its shape.
+/// - `--renderer-process-limit=1`: the main window and the overlay share one
+///   renderer process instead of two.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const WEBVIEW2_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-gpu --renderer-process-limit=1";
+
 #[cfg(target_os = "windows")]
 mod webview {
     use super::OverlayStatePayload;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tauri::{AppHandle, Emitter, Manager};
 
+    /// Bumped by every show, so a hide that is still waiting can tell it was overtaken.
+    static SHOW_GEN: AtomicU64 = AtomicU64::new(0);
+
+    pub fn init(app: &AppHandle) {
+        if app.get_webview_window("overlay").is_some() {
+            return;
+        }
+        let result =
+            tauri::WebviewWindowBuilder::new(app, "overlay", tauri::WebviewUrl::App("index.html#overlay".into()))
+                .title("Taurscribe recording")
+                .inner_size(236.0, 44.0)
+                .resizable(false)
+                .decorations(false)
+                .transparent(true)
+                .shadow(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .focused(false)
+                .focusable(false)
+                .visible(false)
+                .additional_browser_args(super::WEBVIEW2_BROWSER_ARGS)
+                .build();
+        if let Err(error) = result {
+            log::warn!("[OVERLAY] Could not create Windows overlay: {error}");
+        }
+    }
+
     pub fn show(app: &AppHandle) {
+        SHOW_GEN.fetch_add(1, Ordering::SeqCst);
         if let Some(overlay) = app.get_webview_window("overlay") {
             let monitor = active_monitor(app).or_else(|| overlay.primary_monitor().ok().flatten());
 
             if let Some(m) = monitor {
                 let msize = m.size();
                 let mpos = m.position();
-                let osize = overlay
-                    .outer_size()
-                    .unwrap_or(tauri::PhysicalSize::new(80, 80));
+                let osize = overlay.outer_size().unwrap_or(tauri::PhysicalSize::new(80, 80));
                 let x = mpos.x + ((msize.width as i32 - osize.width as i32) / 2);
                 let bottom_margin = (120.0 * m.scale_factor()) as i32;
                 let y = mpos.y + msize.height as i32 - osize.height as i32 - bottom_margin;
                 let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
             }
+            clip_to_pill(&overlay);
             let _ = overlay.set_always_on_top(true);
             let _ = overlay.set_ignore_cursor_events(false);
-            let _ = overlay.show();
+            if let Err(error) = overlay.show() {
+                log::warn!("[OVERLAY] Could not show Windows overlay: {error}");
+            }
         }
     }
 
-    pub fn hide(app: &AppHandle) {
-        if let Some(overlay) = app.get_webview_window("overlay") {
-            let _ = overlay.hide();
+    /// Cuts the window itself to the capsule's shape. With GPU drawing off
+    /// (see `WEBVIEW2_BROWSER_ARGS`) WebView2 can't make the corners
+    /// see-through on every machine, so they showed as dark squares; a window
+    /// region hides them however the page is drawn, at no memory cost. Redone
+    /// on every show because moving to a monitor with another scale resizes it.
+    fn clip_to_pill(overlay: &tauri::WebviewWindow) {
+        use std::ffi::c_void;
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> *mut c_void;
+            fn DeleteObject(object: *mut c_void) -> i32;
         }
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetWindowRgn(window: *mut c_void, region: *mut c_void, redraw: i32) -> i32;
+        }
+        let (Ok(size), Ok(hwnd)) = (overlay.outer_size(), overlay.hwnd()) else {
+            return;
+        };
+        let Some((w, h, round)) = super::pill_region(size.width, size.height) else {
+            return;
+        };
+        // SAFETY: plain GDI/user32 calls on our own window. On success the
+        // system owns the region; on failure it is ours to delete.
+        unsafe {
+            let region = CreateRoundRectRgn(0, 0, w, h, round, round);
+            if region.is_null() {
+                return;
+            }
+            if SetWindowRgn(hwnd.0 as *mut c_void, region, 1) == 0 {
+                DeleteObject(region);
+            }
+        }
+    }
+
+    /// Blanks the capsule, then hides it once that has been drawn. WebView2
+    /// shows a hidden window's last frame when it reappears, so hiding it at
+    /// once flashed the previous dictation's "Pasted" check on the next one.
+    pub fn hide(app: &AppHandle) {
+        let Some(overlay) = app.get_webview_window("overlay") else {
+            return;
+        };
+        let blank = OverlayStatePayload {
+            phase: "hidden".into(),
+            text: None,
+            ms: None,
+            engine: None,
+            profile: None,
+            queued: None,
+            waiting: None,
+            words: None,
+        };
+        let _ = overlay.emit(crate::events::OVERLAY_STATE, blank);
+        let shown = SHOW_GEN.load(Ordering::SeqCst);
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            // A dictation that started meanwhile keeps the overlay up.
+            if SHOW_GEN.load(Ordering::SeqCst) != shown {
+                return;
+            }
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                let _ = overlay.hide();
+            }
+        });
     }
 
     pub fn set_state(app: &AppHandle, payload: OverlayStatePayload) {
         if let Some(overlay) = app.get_webview_window("overlay") {
-            let _ = overlay.emit("overlay-state", payload);
+            let _ = overlay.emit(crate::events::OVERLAY_STATE, payload);
         }
     }
 
@@ -242,10 +443,7 @@ mod webview {
         app.available_monitors().ok()?.into_iter().find(|m| {
             let pos = m.position();
             let size = m.size();
-            cx >= pos.x
-                && cx < pos.x + size.width as i32
-                && cy >= pos.y
-                && cy < pos.y + size.height as i32
+            cx >= pos.x && cx < pos.x + size.width as i32 && cy >= pos.y && cy < pos.y + size.height as i32
         })
     }
 }
@@ -260,6 +458,7 @@ mod mac {
     //! layers inside a non-activating NSPanel, so it floats over fullscreen apps
     //! without taking focus.
     use super::OverlayStatePayload;
+    use crate::lock::Recover;
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -279,8 +478,8 @@ mod mac {
     const BODY_X: f64 = 40.0;
     const TIME_W: f64 = 52.0;
     const BOTTOM_OFFSET: f64 = 88.0;
-    const ATTACK: f32 = 0.45;
-    const DECAY: f32 = 0.14;
+    const ATTACK: f32 = 0.9;
+    const DECAY: f32 = 0.75;
 
     // NSStatusWindowLevel floats above normal windows; with FullScreenAuxiliary
     // the panel also shows on fullscreen Spaces.
@@ -297,9 +496,13 @@ mod mac {
         spinner: usize,
         icon: usize,
         label: usize,
+        profile: usize,
         time: usize,
         bar_box: usize,
         bars: [usize; BAR_COUNT],
+        /// "Earlier clips still transcribing": a mini spinner and a count.
+        queue_spinner: usize,
+        queue_label: usize,
     }
 
     static UI: OnceLock<Ui> = OnceLock::new();
@@ -310,6 +513,9 @@ mod mac {
     struct State {
         phase: String,
         done_ms: Option<u64>,
+        profile: Option<String>,
+        queued: u32,
+        waiting: u32,
         started: Instant,
         paused_total: Duration,
         pause_started: Option<Instant>,
@@ -322,6 +528,9 @@ mod mac {
             Mutex::new(State {
                 phase: String::new(),
                 done_ms: None,
+                profile: None,
+                queued: 0,
+                waiting: 0,
                 started: Instant::now(),
                 paused_total: Duration::ZERO,
                 pause_started: None,
@@ -355,7 +564,7 @@ mod mac {
 
     pub fn set_state(app: &AppHandle, payload: OverlayStatePayload) {
         {
-            let mut st = state().lock().unwrap();
+            let mut st = state().lock_or_recover();
             let prev = std::mem::take(&mut st.phase);
             let now = Instant::now();
             match payload.phase.as_str() {
@@ -376,6 +585,9 @@ mod mac {
             }
             st.phase = payload.phase.clone();
             st.done_ms = payload.ms;
+            st.profile = payload.profile;
+            st.queued = payload.queued.unwrap_or(0);
+            st.waiting = payload.waiting.unwrap_or(0);
         }
         let _ = app.run_on_main_thread(apply_phase);
     }
@@ -383,7 +595,7 @@ mod mac {
     /// Feed one microphone level (0..1, about 20 per second) into the waveform.
     pub fn push_level(app: &AppHandle, level: f32) {
         {
-            let mut st = state().lock().unwrap();
+            let mut st = state().lock_or_recover();
             if st.phase != "recording" {
                 return;
             }
@@ -392,15 +604,15 @@ mod mac {
             let mid = BAR_COUNT / 2;
             let mut next = prev;
             for i in 0..BAR_COUNT {
-                let (target, old) = if i == mid {
-                    (level.clamp(0.0, 1.0), prev[mid])
+                next[i] = if i == mid {
+                    let target = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+                    let alpha = if target > prev[mid] { ATTACK } else { DECAY };
+                    prev[mid] + alpha * (target - prev[mid])
                 } else if i < mid {
-                    (prev[i + 1], prev[i])
+                    prev[i + 1]
                 } else {
-                    (prev[i - 1], prev[i])
+                    prev[i - 1]
                 };
-                let alpha = if target > old { ATTACK } else { DECAY };
-                next[i] = old + alpha * (target - old);
             }
             st.levels = next;
         }
@@ -488,7 +700,7 @@ mod mac {
             // Borderless, non-activating panel: never takes focus from the app
             // being dictated into, and stays up when Taurscribe is inactive.
             let panel: *mut AnyObject = msg_send![class("NSPanel"), alloc];
-            let style: u64 = (1 << 7) | 0; // NonactivatingPanel | Borderless
+            let style: u64 = 1 << 7; // NonactivatingPanel | Borderless
             let panel: *mut AnyObject = msg_send![
                 panel,
                 initWithContentRect: rect(-2000.0, -2000.0, W, H),
@@ -579,7 +791,8 @@ mod mac {
             );
             let _: () = msg_send![effect, addSubview: label];
 
-            let time_font: *mut AnyObject = msg_send![class("NSFont"), monospacedDigitSystemFontOfSize: 12.0_f64, weight: 0.23_f64];
+            let time_font: *mut AnyObject =
+                msg_send![class("NSFont"), monospacedDigitSystemFontOfSize: 12.0_f64, weight: 0.23_f64];
             let time = new_label(
                 rect(W - TIME_W - 14.0, (H - 17.0) / 2.0, TIME_W, 17.0),
                 time_font,
@@ -588,32 +801,83 @@ mod mac {
             );
             let _: () = msg_send![effect, addSubview: time];
 
+            let small_font: *mut AnyObject = msg_send![class("NSFont"), systemFontOfSize: 9.0_f64];
+            let profile = new_label(
+                rect(BODY_X, 1.0, W - BODY_X - 14.0, 12.0),
+                small_font,
+                rgba(1.0, 1.0, 1.0, 0.75),
+                0,
+            );
+            let _: () = msg_send![effect, addSubview: profile];
+
+            // Queue badge, between the waveform and the timer.
+            let queue_x = BODY_X + box_w + 6.0;
+            let queue_spinner = new_view("NSProgressIndicator", rect(queue_x, (H - 10.0) / 2.0, 10.0, 10.0));
+            let _: () = msg_send![queue_spinner, setStyle: 1_u64]; // spinning
+            let _: () = msg_send![queue_spinner, setControlSize: 2_u64]; // mini
+            let _: () = msg_send![queue_spinner, setDisplayedWhenStopped: false];
+            let _: () = msg_send![effect, addSubview: queue_spinner];
+            let queue_font: *mut AnyObject =
+                msg_send![class("NSFont"), monospacedDigitSystemFontOfSize: 11.0_f64, weight: 0.23_f64];
+            let queue_label = new_label(
+                rect(queue_x + 12.0, (H - 15.0) / 2.0, 16.0, 15.0),
+                queue_font,
+                rgba(1.0, 1.0, 1.0, 0.62),
+                0,
+            );
+            let _: () = msg_send![queue_label, setHidden: true];
+            let _: () = msg_send![effect, addSubview: queue_label];
             let _ = UI.set(Ui {
                 panel: panel as usize,
                 dot: dot as usize,
                 spinner: spinner as usize,
                 icon: icon as usize,
                 label: label as usize,
+                profile: profile as usize,
                 time: time as usize,
                 bar_box: bar_box as usize,
                 bars,
+                queue_spinner: queue_spinner as usize,
+                queue_label: queue_label as usize,
             });
         }
     }
 
     // ── Show / hide ───────────────────────────────────────────────────────────
 
+    // NSScreen.mainScreen can belong to Taurscribe rather than the paste target.
+    // AX uses Quartz coordinates, while AppKit uses a bottom-left origin.
+    unsafe fn destination_screen_frame() -> NSRect {
+        let screens: *mut AnyObject = msg_send![class("NSScreen"), screens];
+        let count: usize = msg_send![screens, count];
+        if count == 0 {
+            return rect(0.0, 0.0, 1440.0, 900.0);
+        }
+        let primary: *mut AnyObject = msg_send![screens, objectAtIndex: 0_usize];
+        let primary_frame: NSRect = msg_send![primary, frame];
+        let target = crate::context::focused_window_bounds()
+            .map(|(x, y, w, h)| rect(x, primary_frame.origin.y + primary_frame.size.height - y - h, w, h));
+        let mouse: NSPoint = msg_send![class("NSEvent"), mouseLocation];
+        let mut frames = Vec::with_capacity(count);
+        for i in 0..count {
+            let screen: *mut AnyObject = msg_send![screens, objectAtIndex: i];
+            let frame: NSRect = msg_send![screen, frame];
+            frames.push(frame);
+        }
+        let bounds: Vec<_> = frames
+            .iter()
+            .map(|f| (f.origin.x, f.origin.y, f.size.width, f.size.height))
+            .collect();
+        let target = target.map(|f| (f.origin.x, f.origin.y, f.size.width, f.size.height));
+        frames[super::destination_screen(&bounds, target, (mouse.x, mouse.y))]
+    }
+
     fn show_panel() {
         let Some(ui) = UI.get() else { return };
         SHOW_GEN.fetch_add(1, Ordering::SeqCst);
         unsafe {
             let panel = obj(ui.panel);
-            let screen: *mut AnyObject = msg_send![class("NSScreen"), mainScreen];
-            let frame: NSRect = if screen.is_null() {
-                rect(0.0, 0.0, 1440.0, 900.0)
-            } else {
-                msg_send![screen, frame]
-            };
+            let frame = destination_screen_frame();
             let x = frame.origin.x + (frame.size.width - W) / 2.0;
             let y = frame.origin.y + BOTTOM_OFFSET;
             let visible: bool = msg_send![panel, isVisible];
@@ -631,6 +895,7 @@ mod mac {
                 let _: () = msg_send![animator, setAlphaValue: 1.0_f64];
                 let _: () = msg_send![class("NSAnimationContext"), endGrouping];
             } else {
+                let _: () = msg_send![panel, setFrame: rect(x, y, W, H), display: true];
                 let _: () = msg_send![panel, setAlphaValue: 1.0_f64];
                 let _: () = msg_send![panel, orderFrontRegardless];
             }
@@ -648,6 +913,7 @@ mod mac {
             let _: () = msg_send![animator, setAlphaValue: 0.0_f64];
             let _: () = msg_send![class("NSAnimationContext"), endGrouping];
             let _: () = msg_send![obj(ui.spinner), stopAnimation: std::ptr::null::<AnyObject>()];
+            let _: () = msg_send![obj(ui.queue_spinner), stopAnimation: std::ptr::null::<AnyObject>()];
         }
     }
 
@@ -655,6 +921,19 @@ mod mac {
         let Some(ui) = UI.get() else { return };
         unsafe {
             let _: () = msg_send![obj(ui.panel), orderOut: std::ptr::null::<AnyObject>()];
+            // Start blank next time: the panel fades in as soon as a dictation
+            // starts, before its state arrives, and showed the last one's check.
+            for view in [
+                ui.dot,
+                ui.icon,
+                ui.label,
+                ui.profile,
+                ui.time,
+                ui.bar_box,
+                ui.queue_label,
+            ] {
+                set_hidden(view, true);
+            }
         }
     }
 
@@ -678,8 +957,12 @@ mod mac {
         }
     }
 
+    type Rgb = (f64, f64, f64);
+    /// A phase's label and optional glyph (SF Symbol name and colour).
+    type PhaseLook = (&'static str, Option<(&'static str, Rgb)>);
+
     /// Label, leading glyph (SF Symbol name and colour) for non-live phases.
-    fn phase_look(phase: &str) -> Option<(&'static str, Option<(&'static str, (f64, f64, f64))>)> {
+    fn phase_look(phase: &str) -> Option<PhaseLook> {
         const GREEN: (f64, f64, f64) = (0.25, 0.83, 0.55);
         const AMBER: (f64, f64, f64) = (1.0, 0.72, 0.3);
         const GREY: (f64, f64, f64) = (0.62, 0.62, 0.64);
@@ -699,9 +982,9 @@ mod mac {
 
     fn apply_phase() {
         let Some(ui) = UI.get() else { return };
-        let (phase, done_ms) = {
-            let st = state().lock().unwrap();
-            (st.phase.clone(), st.done_ms)
+        let (phase, done_ms, profile, queued, waiting) = {
+            let st = state().lock_or_recover();
+            (st.phase.clone(), st.done_ms, st.profile.clone(), st.queued, st.waiting)
         };
         if phase.is_empty() || phase == "hidden" {
             return;
@@ -732,8 +1015,23 @@ mod mac {
                 let _: () = msg_send![dot, removeAnimationForKey: &*key];
             }
 
+            set_text(ui.profile, profile.as_deref().unwrap_or(""));
+            set_hidden(ui.profile, profile.is_none());
             set_hidden(ui.bar_box, !live);
             set_hidden(ui.time, !(live || phase == "done"));
+
+            // While the next clip records, earlier ones show their count, with
+            // a spinner while any is still transcribing (the rest only wait to
+            // paste); once it stops, the label counts all.
+            let show_queue = live && queued > 0;
+            set_hidden(ui.queue_label, !show_queue);
+            set_text(ui.queue_label, &queued.to_string());
+            let queue_spinner = obj(ui.queue_spinner);
+            if show_queue && waiting < queued {
+                let _: () = msg_send![queue_spinner, startAnimation: std::ptr::null::<AnyObject>()];
+            } else {
+                let _: () = msg_send![queue_spinner, stopAnimation: std::ptr::null::<AnyObject>()];
+            }
 
             let processing = matches!(phase.as_str(), "transcribing" | "correcting" | "model_loading");
             let spinner = obj(ui.spinner);
@@ -751,7 +1049,11 @@ mod mac {
                 set_hidden(ui.icon, true);
                 set_hidden(ui.label, true);
             } else if let Some((text, glyph)) = phase_look(&phase) {
-                set_text(ui.label, text);
+                if phase == "transcribing" && queued > 0 {
+                    set_text(ui.label, &format!("Transcribing {} clips…", queued + 1));
+                } else {
+                    set_text(ui.label, text);
+                }
                 set_hidden(ui.label, false);
                 match glyph {
                     Some((name, (r, g, b))) => {
@@ -776,7 +1078,7 @@ mod mac {
     fn refresh_live() {
         let Some(ui) = UI.get() else { return };
         let (levels, elapsed, phase) = {
-            let st = state().lock().unwrap();
+            let st = state().lock_or_recover();
             (st.levels, elapsed(&st), st.phase.clone())
         };
         let paused = phase == "paused";
@@ -798,5 +1100,34 @@ mod mac {
                 set_text(ui.time, &format_elapsed(elapsed));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// WebView2 refuses to create a window whose flags differ from the ones the
+    /// app's browser process started with, so the config and the code must agree.
+    #[test]
+    fn the_pill_region_covers_the_window_with_round_ends() {
+        assert_eq!(super::pill_region(236, 44), Some((237, 45, 44)));
+        assert_eq!(super::pill_region(354, 66), Some((355, 67, 66))); // 150% scale
+        assert_eq!(super::pill_region(20, 44), Some((21, 45, 20)));
+        assert_eq!(super::pill_region(0, 44), None);
+    }
+
+    #[test]
+    fn every_windows_webview_uses_the_same_browser_flags() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.windows.conf.json")).unwrap();
+        let windows = config["app"]["windows"].as_array().unwrap();
+        assert!(!windows.is_empty());
+        for window in windows {
+            assert_eq!(
+                window["additionalBrowserArgs"].as_str(),
+                Some(super::WEBVIEW2_BROWSER_ARGS),
+                "window {}",
+                window["label"]
+            );
+        }
+        assert!(super::WEBVIEW2_BROWSER_ARGS.contains("--disable-gpu"));
     }
 }
