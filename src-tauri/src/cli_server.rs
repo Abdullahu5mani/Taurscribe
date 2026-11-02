@@ -46,7 +46,7 @@ pub struct Endpoint {
 
 /// Same folder as settings.json (Tauri's app data dir for the `taurscribe` identifier).
 pub fn endpoint_path() -> Option<PathBuf> {
-    Some(dirs::data_dir()?.join("taurscribe").join("cli-endpoint.json"))
+    Some(crate::test_profile::settings_dir().ok()?.join("cli-endpoint.json"))
 }
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
@@ -74,7 +74,7 @@ pub fn cli_ui_busy(busy: bool) {
 /// frontend reporting that it is processing the transcript.
 fn ui_ready(state: &AudioState) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    UI_LISTENING.load(Relaxed) && !UI_BUSY.load(Relaxed) && !state.recording_transition_active()
+    UI_LISTENING.load(Relaxed) && !UI_BUSY.load(Relaxed) && !state.recording_session_transition_active()
 }
 
 #[tauri::command]
@@ -147,25 +147,31 @@ pub fn spawn_cli_server(app: AppHandle) {
         let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("[CLI] Could not open the command-line endpoint: {e}");
+                log::warn!("[CLI] Could not open the command-line endpoint: {e}");
                 return;
             }
         };
         let port = match listener.local_addr() {
             Ok(a) => a.port(),
             Err(e) => {
-                eprintln!("[CLI] Could not read the endpoint address: {e}");
+                log::warn!("[CLI] Could not read the endpoint address: {e}");
                 return;
             }
         };
         let token = new_token();
-        if let Err(e) = write_endpoint(&Endpoint { port, token: token.clone(), pid: std::process::id() }) {
-            eprintln!("[CLI] Could not write the endpoint file: {e}");
+        if let Err(e) = write_endpoint(&Endpoint {
+            port,
+            token: token.clone(),
+            pid: std::process::id(),
+        }) {
+            log::warn!("[CLI] Could not write the endpoint file: {e}");
             return;
         }
-        println!("[CLI] Command-line endpoint on 127.0.0.1:{port}");
+        log::info!("[CLI] Command-line endpoint on 127.0.0.1:{port}");
         loop {
-            let Ok((sock, _)) = listener.accept().await else { continue };
+            let Ok((sock, _)) = listener.accept().await else {
+                continue;
+            };
             let app = app.clone();
             let token = token.clone();
             tauri::async_runtime::spawn(async move {
@@ -198,8 +204,16 @@ pub fn spawn_cli_server(app: AppHandle) {
                     },
                 };
                 let resp = match reply {
-                    Ok(data) => CliResponse { ok: true, data, error: None },
-                    Err(e) => CliResponse { ok: false, data: Value::Null, error: Some(e) },
+                    Ok(data) => CliResponse {
+                        ok: true,
+                        data,
+                        error: None,
+                    },
+                    Err(e) => CliResponse {
+                        ok: false,
+                        data: Value::Null,
+                        error: Some(e),
+                    },
                 };
                 if let Ok(mut s) = serde_json::to_string(&resp) {
                     s.push('\n');
@@ -223,28 +237,32 @@ async fn client_gone(rd: &mut tokio::net::tcp::OwnedReadHalf) {
 /// The CLI went away mid-request: cancel its file job instead of transcribing
 /// for nobody (and holding up the next job and dictation), then finish the
 /// batch it was part of so "unload after each use" still unloads.
-async fn abandon(app: &AppHandle, req: &CliRequest, job_id: &str, work: std::pin::Pin<&mut impl std::future::Future<Output = Result<Value, String>>>) {
+async fn abandon(
+    app: &AppHandle,
+    req: &CliRequest,
+    job_id: &str,
+    work: std::pin::Pin<&mut impl std::future::Future<Output = Result<Value, String>>>,
+) {
     if req.cmd == "import-meeting" {
-        let _ = crate::commands::cancel_meeting_processing(app.clone(),Some(job_id.to_string()));
-        let _ = work.await;return;
+        let _ = crate::commands::meeting_import::cancel_meeting_processing(app.clone(), Some(job_id.to_string()));
+        let _ = work.await;
+        return;
     }
     if req.cmd != "transcribe" {
         let _ = work.await;
         return;
     }
     if let Some(path) = req.args.get("path").and_then(Value::as_str) {
-        let _ = crate::commands::cancel_file_transcription(path.to_string(), Some(job_id.to_string())).await;
+        let _ =
+            crate::commands::file_transcription::cancel_file_transcription(path.to_string(), Some(job_id.to_string()))
+                .await;
     }
     let _ = work.await;
-    crate::commands::maybe_unload_after_file_batch(app, &app.state::<AudioState>());
+    crate::commands::file_transcription::maybe_unload_after_file_batch(app, &app.state::<AudioState>());
 }
 
 fn engine_name(e: &ASREngine) -> &'static str {
-    match e {
-        ASREngine::Whisper => "whisper",
-        ASREngine::Granite => "granite",
-        ASREngine::Qwen3 => "qwen3",
-    }
+    e.id()
 }
 
 fn is_recording(state: &AudioState) -> bool {
@@ -254,7 +272,7 @@ fn is_recording(state: &AudioState) -> bool {
 fn status(app: &AppHandle) -> Value {
     use std::sync::atomic::Ordering;
     let state = app.state::<AudioState>();
-    let engine = state.active_engine.lock().map(|e| e.clone()).unwrap_or(ASREngine::Whisper);
+    let engine = state.active_engine.lock().map(|e| *e).unwrap_or(ASREngine::Whisper);
     let (model, backend) = match engine {
         ASREngine::Whisper => {
             let w = state.whisper_snapshot();
@@ -268,6 +286,7 @@ fn status(app: &AppHandle) -> Value {
     };
     json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "microphone_permission": crate::commands::permissions::check_microphone_permission_blocking(),
         "pid": std::process::id(),
         "recording": is_recording(&state),
         // A meeting recording, call or in person (saved to Meetings, not dictation history).
@@ -285,15 +304,14 @@ fn status(app: &AppHandle) -> Value {
 
 /// One value from the frontend's settings.json.
 fn setting(key: &str) -> Option<Value> {
-    crate::mcp_server::settings_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|mut v| v.get_mut(key).map(Value::take))
+    crate::mcp_server::read_settings().and_then(|mut v| v.get_mut(key).map(Value::take))
 }
 
 /// The Settings → Models "GPU / CPU" choice, as the frontend passes it to file jobs.
 fn use_gpu_setting() -> bool {
-    setting("asr_backend").and_then(|v| v.as_str().map(|s| s != "cpu")).unwrap_or(true)
+    setting("asr_backend")
+        .and_then(|v| v.as_str().map(|s| s != "cpu"))
+        .unwrap_or(true)
 }
 
 /// The model a CLI file job should use: the one loaded now, else the one
@@ -304,33 +322,72 @@ fn cli_model(state: &AudioState, engine: ASREngine) -> Option<String> {
         ASREngine::Whisper => state.whisper_snapshot().model,
         other => state.gguf_snapshot(other).filter(|s| s.loaded).and_then(|s| s.model_id),
     };
-    let key = match engine {
-        ASREngine::Whisper => "whisper_model",
-        ASREngine::Granite => "granite_model",
-        ASREngine::Qwen3 => "qwen3_model",
-    };
-    loaded.or_else(|| setting(key)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+    let key = engine.model_setting();
+    loaded.or_else(|| {
+        setting(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
 }
 
 async fn handle(app: &AppHandle, cmd: &str, args: &Value, job_id: &str) -> Result<Value, String> {
     match cmd {
         "status" => Ok(status(app)),
-        "meeting-processing" => crate::commands::get_meeting_import_status().map(|status|json!(status)),
-        "stop-meeting" => crate::commands::cancel_meeting_processing(app.clone(),None).map(|cancelled|json!({"cancelled":cancelled})),
+        "meeting-processing" => {
+            crate::commands::meeting_import::get_meeting_import_status().map(|status| json!(status))
+        }
+        "stop-meeting" => crate::commands::meeting_import::cancel_meeting_processing(app.clone(), None)
+            .map(|cancelled| json!({"cancelled":cancelled})),
         "import-meeting" => {
-            let paths:Vec<String>=serde_json::from_value(args.get("paths").cloned().ok_or("paths required")?).map_err(|e|e.to_string())?;
-            let title=args.get("title").and_then(Value::as_str).ok_or("title required")?.to_string();
-            let state=app.state::<AudioState>();
-            let engine=*state.active_engine.lock().map_err(|e|e.to_string())?;
-            let model=args.get("model").and_then(Value::as_str).map(str::to_string).or_else(||cli_model(&state,engine));
-            let expected=args.get("speakers").and_then(Value::as_u64).map(|n|n as usize);
-            let begin=std::time::Instant::now();
-            let id=crate::commands::import_meeting_recordings(app.clone(),state,paths,title,expected,model,Some(args.get("use_gpu").and_then(Value::as_bool).unwrap_or_else(use_gpu_setting)),Some(job_id.to_string())).await?;
-            let detail=crate::commands::get_meeting_detail(id).await?;
-            Ok(json!({"meeting_id":id,"title":detail.title,"duration_ms":detail.duration_ms,"processing_ms":begin.elapsed().as_millis(),"speaker_count":detail.speaker_count,"transcription_model":detail.transcription_model,"word_count":detail.transcript_raw.split_whitespace().count(),"transcript":detail.transcript_raw}))
+            let paths: Vec<String> = serde_json::from_value(args.get("paths").cloned().ok_or("paths required")?)
+                .map_err(|e| e.to_string())?;
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .ok_or("title required")?
+                .to_string();
+            let state = app.state::<AudioState>();
+            let engine = *state.active_engine.lock().map_err(|e| e.to_string())?;
+            let model = args
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| cli_model(&state, engine));
+            let expected = args.get("speakers").and_then(Value::as_u64).map(|n| n as usize);
+            let begin = std::time::Instant::now();
+            let id = crate::commands::meeting_import::import_meeting_recordings(
+                app.clone(),
+                state,
+                paths,
+                title,
+                expected,
+                model,
+                Some(
+                    args.get("use_gpu")
+                        .and_then(Value::as_bool)
+                        .unwrap_or_else(use_gpu_setting),
+                ),
+                Some(job_id.to_string()),
+            )
+            .await?;
+            let detail = crate::commands::meetings::get_meeting_detail(id).await?;
+            Ok(
+                json!({"meeting_id":id,"title":detail.title,"duration_ms":detail.duration_ms,"processing_ms":begin.elapsed().as_millis(),"speaker_count":detail.speaker_count,"transcription_model":detail.transcription_model,"word_count":detail.transcript_raw.split_whitespace().count(),"transcript":detail.transcript_raw}),
+            )
         }
         "benchmark" => {
-            let result = crate::commands::benchmark_compute_devices(app.state::<AudioState>(), app.clone(), None, None, None, None, None).await?;
+            let result = crate::commands::benchmark::benchmark_compute_devices(
+                app.state::<AudioState>(),
+                app.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
             match (result.data, result.error) {
                 (Some(report), _) => serde_json::to_value(report).map_err(|e| e.to_string()),
                 (None, Some(e)) => Err(e.message),
@@ -346,16 +403,22 @@ async fn handle(app: &AppHandle, cmd: &str, args: &Value, job_id: &str) -> Resul
             let event = match action {
                 "start" if recording => return Err("already recording".into()),
                 "stop" if !recording => return Err("not recording".into()),
-                "start" => "hotkey-start-recording",
-                "stop" => "hotkey-stop-recording",
-                "toggle" => "hotkey-toggle-recording",
+                "start" => crate::events::HOTKEY_START_RECORDING,
+                "stop" => crate::events::HOTKEY_STOP_RECORDING,
+                "toggle" => crate::events::HOTKEY_TOGGLE_RECORDING,
                 other => return Err(format!("unknown dictate action: {other}")),
             };
-            app.emit(event, ()).map_err(|e| e.to_string())?;
+            // Marked as the CLI's: an explicit `stop` / `toggle` also ends a meeting
+            // recording, which the global hotkey doesn't.
+            app.emit(event, json!({ "source": "cli" })).map_err(|e| e.to_string())?;
             Ok(json!({ "sent": event, "was_recording": recording }))
         }
         "transcribe" => {
-            let path = args.get("path").and_then(Value::as_str).ok_or("`path` is required")?.to_string();
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("`path` is required")?
+                .to_string();
             if !std::path::Path::new(&path).is_file() {
                 return Err(format!("no such file: {path}"));
             }
@@ -364,7 +427,7 @@ async fn handle(app: &AppHandle, cmd: &str, args: &Value, job_id: &str) -> Resul
             let model = cli_model(&state, engine);
             // More files follow in this CLI batch: don't auto-unload in between.
             let defer_unload = args.get("defer_unload").and_then(Value::as_bool).unwrap_or(false);
-            let res = crate::commands::transcribe_file(
+            let res = crate::commands::file_transcription::transcribe_file(
                 app.clone(),
                 state,
                 path,

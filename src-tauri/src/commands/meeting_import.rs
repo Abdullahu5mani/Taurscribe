@@ -8,30 +8,85 @@ use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, State};
 
 // Keep the in-flight draft available when the user visits Mic/Files and returns.
+static QUEUED_RECORDINGS: std::sync::Mutex<Vec<serde_json::Value>> = std::sync::Mutex::new(Vec::new());
 static IMPORT_STATUS: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
 #[tauri::command]
 pub fn get_meeting_import_status() -> Result<Option<serde_json::Value>, String> {
-    IMPORT_STATUS.lock().map(|status| status.clone()).map_err(|e|e.to_string())
+    let mut status = IMPORT_STATUS.lock().map_err(|e| e.to_string())?.clone();
+    let queued = QUEUED_RECORDINGS.lock().map_err(|e| e.to_string())?.clone();
+    if !queued.is_empty() {
+        let status = status.get_or_insert_with(|| serde_json::json!({"running":false}));
+        status["queued_recordings"] = serde_json::json!(queued);
+    }
+    Ok(status)
 }
 fn update_import_status(update: impl FnOnce(&mut serde_json::Value)) {
-    if let Ok(mut status)=IMPORT_STATUS.lock() { if let Some(status)=status.as_mut(){update(status);} }
+    if let Ok(mut status) = IMPORT_STATUS.lock() {
+        if let Some(status) = status.as_mut() {
+            update(status);
+        }
+    }
 }
 
+pub(crate) fn remember_queued_recording(payload: serde_json::Value) {
+    if let Ok(mut queued) = QUEUED_RECORDINGS.lock() {
+        queued.push(payload);
+    }
+}
+fn forget_queued_recording(id: &str) {
+    if let Ok(mut queued) = QUEUED_RECORDINGS.lock() {
+        queued.retain(|p| p["job_id"].as_str() != Some(id));
+    }
+}
+pub(crate) fn finish_recorded_meeting_processing(id: &str, error: Option<&str>) {
+    forget_queued_recording(id);
+    if let Ok(mut status) = IMPORT_STATUS.lock() {
+        if status.as_ref().is_some_and(|s| s["job_id"].as_str() == Some(id)) {
+            if let Some(error) = error {
+                if let Some(status) = status.as_mut() {
+                    status["running"] = false.into();
+                    status["error"] = error.into();
+                }
+            } else {
+                *status = None;
+            }
+        }
+    }
+}
 pub(crate) fn remember_meeting_processing(mut payload: serde_json::Value) {
-    payload["running"]=true.into();payload["startedAt"]=chrono::Utc::now().timestamp_millis().into();payload["error"]=serde_json::Value::Null;
-    if let Ok(mut status)=IMPORT_STATUS.lock(){*status=Some(payload);}
+    if let Some(id) = payload["job_id"].as_str() {
+        forget_queued_recording(id);
+    }
+    payload["running"] = true.into();
+    payload["startedAt"] = chrono::Utc::now().timestamp_millis().into();
+    payload["error"] = serde_json::Value::Null;
+    if let Ok(mut status) = IMPORT_STATUS.lock() {
+        *status = Some(payload);
+    }
 }
 pub(crate) fn finish_meeting_processing(error: Option<&str>) {
-    if let Ok(mut status)=IMPORT_STATUS.lock(){
-        if let Some(error)=error {if let Some(status)=status.as_mut(){status["running"]=false.into();status["error"]=error.into();}}
-        else {*status=None;}
+    if let Ok(mut status) = IMPORT_STATUS.lock() {
+        if let Some(error) = error {
+            if let Some(status) = status.as_mut() {
+                status["running"] = false.into();
+                status["error"] = error.into();
+            }
+        } else {
+            *status = None;
+        }
     }
 }
 
 #[tauri::command]
-pub fn cancel_meeting_processing(app: AppHandle, job_id: Option<String>) -> Result<bool,String> {
-    let stopped=crate::meeting_job::cancel(job_id.as_deref())?;
-    if stopped {update_import_status(|status|status["stage"]="Stopping meeting processing…".into());let _=app.emit("meeting-processing-progress",serde_json::json!({"stage":"Stopping meeting processing…"}));}
+pub fn cancel_meeting_processing(app: AppHandle, job_id: Option<String>) -> Result<bool, String> {
+    let stopped = crate::meeting_job::cancel(job_id.as_deref())?;
+    if stopped {
+        update_import_status(|status| status["stage"] = "Stopping meeting processing…".into());
+        let _ = app.emit(
+            crate::events::MEETING_PROCESSING_PROGRESS,
+            serde_json::json!({"stage":"Stopping meeting processing…"}),
+        );
+    }
     Ok(stopped)
 }
 
@@ -46,27 +101,31 @@ pub async fn inspect_meeting_recordings(paths: Vec<String>) -> Result<RecordingI
     if paths.is_empty() {
         return Err("Choose at least one recording".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
-        inspect_recording_paths(&paths)
-    })
-    .await
-    .map_err(|e| e.to_string())
+    let missing = super::model_registry::missing_meeting_speaker_models();
+    if !missing.is_empty() {
+        return Err(super::model_registry::meeting_models_missing_message(&missing));
+    }
+    tauri::async_runtime::spawn_blocking(move || inspect_recording_paths(&paths))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn inspect_recording_paths(paths: &[String]) -> RecordingInspection {
-        let mut result = RecordingInspection {
-            recordings: vec![],
-            errors: vec![],
-        };
-        for path in paths {
-            match recording_import::inspect(Path::new(&path)) {
-                Ok(source) => result.recordings.push(source),
-                Err(error) => result.errors.push(error),
-            }
+    let mut result = RecordingInspection {
+        recordings: vec![],
+        errors: vec![],
+    };
+    for path in paths {
+        match recording_import::inspect(Path::new(&path)) {
+            Ok(source) => result.recordings.push(source),
+            Err(error) => result.errors.push(error),
         }
-        result
+    }
+    result
 }
 
+// Each argument is a field of the IPC call from the frontend.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn import_meeting_recordings(
     app: AppHandle,
@@ -93,41 +152,59 @@ pub async fn import_meeting_recordings(
     if state.engine_loading.load(Ordering::Acquire) {
         return Err("Wait for the speech model to finish loading".into());
     }
-    let engine = model_id.as_deref().map(|id|if id.starts_with("granite-"){ASREngine::Granite}else if id.starts_with("qwen3-"){ASREngine::Qwen3}else{ASREngine::Whisper}).unwrap_or(*state.active_engine.lock().map_err(|e| e.to_string())?);
+    let engine = engine_for_model(
+        model_id.as_deref(),
+        *state.active_engine.lock().map_err(|e| e.to_string())?,
+    );
     let whisper = state.whisper.clone();
     let gguf = state.gguf_manager(engine);
+    // Fail here, before the job starts, so a missing model is one clear message
+    // rather than a "processing failed" card for every file in a batch.
+    if let Some(problem) = missing_import_model(engine, model_id.as_deref(), gguf.as_ref()) {
+        return Err(problem);
+    }
     let activity = state.last_activity_timestamp.clone();
-    let job=crate::meeting_job::MeetingJob::begin(job_id)?;
-    let cancel=job.cancel.clone();
+    let job = crate::meeting_job::MeetingJob::begin(job_id)?;
+    let cancel = job.cancel.clone();
     let title = title.trim().to_string();
-    if let Ok(mut status)=IMPORT_STATUS.lock() {
-        *status=Some(serde_json::json!({"title":title,"platform":"Imported recording","job_id":job.id,"running":true,"startedAt":chrono::Utc::now().timestamp_millis(),"preview":null,"error":null}));
+    if let Ok(mut status) = IMPORT_STATUS.lock() {
+        *status = Some(
+            serde_json::json!({"title":title,"platform":"Imported recording","job_id":job.id,"running":true,"startedAt":chrono::Utc::now().timestamp_millis(),"preview":null,"error":null}),
+        );
     }
     let _ = app.emit(
-        "meeting-processing-started",
+        crate::events::MEETING_PROCESSING_STARTED,
         serde_json::json!({"title": title, "platform": "Imported recording", "job_id":job.id}),
     );
     let completion_app = app.clone();
+    let final_passes = state.final_passes.clone();
     // The worker owns both gates even if its caller disappears or switches views.
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let _transition = transition;
-        let _models = models;
+    let outcome = crate::memory::spawn_inference_worker(move || {
+        let mut transition = Some(transition);
+        let mut models = Some(models);
+        let mut _shared_models = None;
+        let mut _final_pass = None;
         let _job = job;
-        let progress = |stage: &str| { update_import_status(|status|status["stage"]=stage.into()); let _ = app.emit("meeting-processing-progress", serde_json::json!({"stage": stage})); };
+        let progress = |stage: &str| { update_import_status(|status|status["stage"]=stage.into()); let _ = app.emit(crate::events::MEETING_PROCESSING_PROGRESS, serde_json::json!({"stage": stage})); };
+        let mut working_wav: Option<std::path::PathBuf> = None;
         let result = (|| {
             crate::meeting_job::check(&cancel)?;
             progress("Loading the selected speech model");
             load_import_engine(engine, &whisper, gguf.as_ref(), model_id.as_deref(), !use_gpu.unwrap_or(true))?;
+            _shared_models = models.take().map(crate::state::ModelOperationGuard::into_shared);
+            _final_pass = transition.take().map(|guard| guard.into_final_pass(&final_passes));
             let actual_model = import_model_id(engine, &whisper, gguf.as_ref());
             let dir = super::meetings::get_meetings_dir()?;
             let wav = recording_import::unique_audio_path(&dir.join("audio"));
+            working_wav = Some(wav.clone());
             progress("Converting and joining recordings");
             let sources = recording_import::join_cancellable(&paths, &wav, ||crate::meeting_job::check(&cancel))?;
-            let retained = |error: String| format!("{error}. Combined recording retained at {}. Your original files are unchanged.", wav.display());
+            let retained = |error: String| format!("{error}. Your original files are unchanged.");
             let stamp = chrono::Utc::now().timestamp_millis();
             let mut transcribe = super::recording::meeting_turn_transcriber(engine, &whisper, gguf.as_ref()).ok_or_else(|| retained("Speech engine is unavailable".into()))?;
             let (samples, rate) = crate::diarization::read_room_audio(&wav).map_err(retained)?;
-            let pcm = crate::audio_preprocess::resample_mono_to_16k(&samples, rate).map_err(retained)?;
+            // read_room_audio already returns 16 kHz: borrow it rather than copy it.
+            let pcm = crate::audio_preprocess::mono_16k(&samples, rate).map_err(retained)?;
             let began = std::time::Instant::now();
             let (cached, neural) = std::thread::scope(|scope| -> Result<_, String> {
                 let mut cached = crate::meeting_transcript::TimedTranscript::default();
@@ -137,10 +214,13 @@ pub async fn import_meeting_recordings(
                 for (index, (start, end)) in crate::meeting_transcript::chunk_ranges(&pcm).into_iter().enumerate() {
                     crate::meeting_job::check(&cancel)?;
                     progress(if worker.is_some() { "Transcribing audio while GPU speaker labeling runs" } else { "Transcribing audio — text appears as it is ready" });
+                    // Between chunks a dictation gets the speech model first.
+                    let turn = crate::asr_priority::shared().meeting_chunk(|| crate::meeting_job::check(&cancel))?;
                     let part = match engine {
                         ASREngine::Whisper => whisper.lock().map_err(|e| e.to_string())?.transcribe_audio_data_timed_cancellable(&pcm[start..end], None, Some(cancel.clone()))?,
                         _ => gguf.as_ref().ok_or("Speech engine unavailable")?.lock().map_err(|e| e.to_string())?.transcribe_timed_cancellable(&pcm[start..end], &cancel)?,
                     };
+                    drop(turn);
                     let start_ms = start as u64 / 16;
                     let end_ms = end as u64 / 16;
                     if !part.text.trim().is_empty() {
@@ -149,9 +229,9 @@ pub async fn import_meeting_recordings(
                     cached.append(part, start_ms);
                     let preview = serde_json::json!({"title":title,"model_id":actual_model,"paragraphs":paragraphs,"completed_ms":end_ms,"total_ms":pcm.len() as u64 / 16});
                     update_import_status(|status|status["preview"]=preview.clone());
-                    let _ = app.emit("meeting-processing-preview", preview);
+                    let _ = app.emit(crate::events::MEETING_PROCESSING_PREVIEW, preview);
                     if index == 0 {
-                        eprintln!("[IMPORT] First transcript chunk: {:.2}s", began.elapsed().as_secs_f64());
+                        log::warn!("[IMPORT] First transcript chunk: {:.2}s", began.elapsed().as_secs_f64());
                         if overlap && crate::meeting_transcript::can_overlap_diarization() {
                             let audio = &pcm;
                             worker = Some(scope.spawn(move || crate::neural_diarizer::diarize_16k(audio)));
@@ -162,32 +242,39 @@ pub async fn import_meeting_recordings(
                 let neural = worker.map(|worker| worker.join().unwrap_or_else(|_| Err("GPU diarization worker failed; retrying sequentially".into())));
                 Ok((cached, neural))
             }).map_err(retained)?;
-            let turns = crate::diarization::finish_room_import(&samples, rate, &dir.join("snippets"), stamp, transcribe.as_mut(), expected_speakers, &cached, neural).map_err(retained)?;
-            eprintln!("[IMPORT] Transcription and labeling: {:.2}s", began.elapsed().as_secs_f64());
+            let turns = crate::diarization::finish_room_import(&crate::diarization::RoomRecording { samples: &samples, sample_rate: rate, snippets_dir: &dir.join("snippets"), stamp, cached: &cached }, transcribe.as_mut(), expected_speakers, neural).map_err(retained)?;
+            log::warn!("[IMPORT] Transcription and labeling: {:.2}s", began.elapsed().as_secs_f64());
             crate::meeting_job::check(&cancel)?;
             let transcript = turns.iter().map(|t| t.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
             if transcript.is_empty() { return Err(retained("No speech was transcribed; the meeting was not saved".into())); }
             let duration = hound::WavReader::open(&wav).map_err(|e| retained(e.to_string()))?.duration() as i64 * 1000 / 48_000;
             progress("Saving the meeting and preparing playback");
-            let conn = super::meetings::open_connection().map_err(retained)?;
+            let conn = super::meetings::open_connection().map_err(|e| retained(e.into()))?;
             crate::meeting_job::finish(&cancel)?;
-            let id = super::meetings::insert_meeting_with_sources(&conn, &title, "Imported recording", "Taurscribe", "", duration, Some(&wav.to_string_lossy()), &transcript, &turns, &sources).map_err(retained)?;
-            super::meetings::save_transcription_model(&conn, id, actual_model.as_deref()).map_err(retained)?;
-            if let Err(error) = super::meetings::convert_meeting_audio(&conn, id, &wav) { eprintln!("[IMPORT] Keeping playable WAV: {error}"); }
+            let id = super::meetings::insert_meeting(&conn, &super::meetings::NewMeeting { title: &title, platform: "Imported recording", app_name: "Taurscribe", duration_ms: duration, audio_path: Some(&wav.to_string_lossy()), transcript_raw: &transcript, turns: &turns, sources: &sources, ..Default::default() }).map_err(|e| retained(e.into()))?;
+            super::meetings::save_transcription_model(&conn, id, actual_model.as_deref()).map_err(|e| retained(e.into()))?;
+            if let Err(error) = super::meetings::convert_meeting_audio(&conn, id, &wav) { log::warn!("[IMPORT] Keeping playable WAV: {error}"); }
             Ok(id)
         })().map_err(|error|if cancel.load(Ordering::Relaxed){format!("{}; original recordings are unchanged",crate::meeting_job::STOPPED)}else{error});
+        // A failed or stopped import leaves nothing that needs its working copy.
+        if let (Err(_), Some(wav)) = (&result, working_wav.as_deref()) {
+            match super::meetings::open_connection() {
+                Ok(conn) => { if super::meetings::remove_unused_import_audio(&conn, wav) { log::warn!("[IMPORT] Removed the working copy of an unfinished import"); } }
+                Err(error) => log::warn!("[IMPORT] Could not check the working copy for removal: {error}"),
+            }
+        }
         activity.store(chrono::Utc::now().timestamp() as u64, Ordering::Relaxed);
         let (id, error) = match &result { Ok(id) => (Some(*id), None), Err(error) => (None, Some(error.as_str())) };
         if let Ok(mut status)=IMPORT_STATUS.lock() {
             if error.is_none() { *status=None; } else if let Some(status)=status.as_mut(){status["running"]=false.into();status["error"]=serde_json::json!(error);}
         }
-        let _ = app.emit("meeting-processing-finished", serde_json::json!({"meeting_id": id, "error": error,"cancelled":cancel.load(Ordering::Relaxed)}));
-        if let Ok(id) = result.as_ref() { let _ = app.emit("meeting-processing-complete", serde_json::json!({"meeting_id": id, "imported": true})); }
+        let _ = app.emit(crate::events::MEETING_PROCESSING_FINISHED, serde_json::json!({"meeting_id": id, "error": error,"cancelled":cancel.load(Ordering::Relaxed)}));
+        if let Ok(id) = result.as_ref() { let _ = app.emit(crate::events::MEETING_PROCESSING_COMPLETE, serde_json::json!({"meeting_id": id, "imported": true})); }
         result
     }).await.map_err(|e| {
         let error = format!("Meeting import task failed: {e}");
         update_import_status(|status|{status["running"]=false.into();status["error"]=error.clone().into();});
-        let _ = completion_app.emit("meeting-processing-finished", serde_json::json!({"meeting_id": null, "error": error}));
+        let _ = completion_app.emit(crate::events::MEETING_PROCESSING_FINISHED, serde_json::json!({"meeting_id": null, "error": error}));
         error
     });
     after_import_model_use(&completion_app, &state);
@@ -198,20 +285,76 @@ pub async fn import_meeting_recordings(
 /// "model loaded" flag (which the auto-unload watchdog checks) and the tray in
 /// step, and honour "unload immediately", as file transcription does. Runs
 /// after the job's exclusive model gate is released.
-fn after_import_model_use(app: &AppHandle, state: &AudioState) {
+pub(crate) fn after_import_model_use(app: &AppHandle, state: &AudioState) {
     crate::tray::reconcile_model_loaded_tray(app, state);
     super::file_transcription::maybe_unload_after_file_batch(app, state);
 }
 
 fn validate_speaker_hint(count: Option<usize>) -> Result<(), String> {
-    if count.is_some_and(|n| !(1..=32).contains(&n)) { return Err("Choose about 1–32 people, or leave the hint blank".into()); }
+    if count.is_some_and(|n| !(1..=32).contains(&n)) {
+        return Err("Choose about 1–32 people, or leave the hint blank".into());
+    }
     Ok(())
 }
 
-fn import_model_id(engine: ASREngine, whisper: &std::sync::Arc<std::sync::Mutex<crate::whisper::WhisperManager>>, gguf: Option<&std::sync::Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>) -> Option<String> {
+fn import_model_id(
+    engine: ASREngine,
+    whisper: &std::sync::Arc<std::sync::Mutex<crate::whisper::WhisperManager>>,
+    gguf: Option<&std::sync::Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
+) -> Option<String> {
     match engine {
         ASREngine::Whisper => whisper.lock().ok().and_then(|m| m.get_current_model().cloned()),
         _ => gguf.and_then(|g| g.lock().ok().and_then(|m| m.get_status().model_id)),
+    }
+}
+
+/// Why an import can't start: the speech model it would use isn't downloaded.
+fn missing_import_model(
+    engine: ASREngine,
+    model_id: Option<&str>,
+    gguf: Option<&std::sync::Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
+) -> Option<String> {
+    let (label, installed): (&str, Vec<String>) = match engine {
+        ASREngine::Whisper => (
+            "Whisper",
+            crate::whisper::WhisperManager::list_available_models()
+                .map(|m| m.into_iter().map(|m| m.id).collect())
+                .unwrap_or_default(),
+        ),
+        _ => (
+            if engine == ASREngine::Qwen3 {
+                "Qwen3-ASR"
+            } else {
+                engine.label()
+            },
+            gguf.and_then(|g| g.lock().ok()?.list_available_models().ok())
+                .map(|m| m.into_iter().map(|m| m.id).collect())
+                .unwrap_or_default(),
+        ),
+    };
+    missing_model_message(label, model_id, &installed)
+}
+
+fn missing_model_message(label: &str, model_id: Option<&str>, installed: &[String]) -> Option<String> {
+    if installed.is_empty() {
+        return Some(format!(
+            "No {label} speech model is downloaded. Download one in Settings → Models, then import again."
+        ));
+    }
+    let id = model_id?;
+    (!installed.iter().any(|m| m == id)).then(|| {
+        format!("The {label} model \"{id}\" isn't downloaded. Download it or pick another in Settings → Models.")
+    })
+}
+
+/// The engine that runs a model, from its id; `fallback` when no model is named.
+pub(crate) fn engine_for_model(model_id: Option<&str>, fallback: ASREngine) -> ASREngine {
+    match model_id {
+        Some(id) if id.starts_with("granite-") => ASREngine::Granite,
+        Some(id) if id.starts_with("qwen3-") => ASREngine::Qwen3,
+        Some(id) if id.starts_with("parakeet-") => ASREngine::Parakeet,
+        Some(_) => ASREngine::Whisper,
+        None => fallback,
     }
 }
 
@@ -219,38 +362,75 @@ fn import_model_needs_load(requested: Option<&str>, loaded: Option<&str>) -> boo
     loaded.is_none() || requested.is_some_and(|id| Some(id) != loaded)
 }
 
-fn load_import_engine(engine: ASREngine, whisper: &std::sync::Arc<std::sync::Mutex<crate::whisper::WhisperManager>>, gguf: Option<&std::sync::Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>, model_id: Option<&str>, force_cpu: bool) -> Result<(), String> {
-    let device_key=crate::gpu::Target::resolve(force_cpu).key();
+pub(crate) fn load_import_engine(
+    engine: ASREngine,
+    whisper: &std::sync::Arc<std::sync::Mutex<crate::whisper::WhisperManager>>,
+    gguf: Option<&std::sync::Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
+    model_id: Option<&str>,
+    force_cpu: bool,
+) -> Result<(), String> {
+    let device_key = crate::gpu::Target::resolve(force_cpu).key();
     match engine {
         ASREngine::Whisper => {
             let mut model = whisper.lock().map_err(|e| e.to_string())?;
-            if import_model_needs_load(model_id, model.get_current_model().map(String::as_str)) || model.device_key()!=device_key { model.initialize(model_id, force_cpu)?; }
+            if import_model_needs_load(model_id, model.get_current_model().map(String::as_str))
+                || model.device_key() != device_key
+            {
+                model.initialize(model_id, force_cpu)?;
+            }
         }
         _ => {
-            let mut model = gguf.ok_or("Speech engine unavailable")?.lock().map_err(|e| e.to_string())?;
-            if import_model_needs_load(model_id, model.get_status().model_id.as_deref()) || model.device_key()!=device_key { model.initialize(model_id, force_cpu)?; }
+            let mut model = gguf
+                .ok_or("Speech engine unavailable")?
+                .lock()
+                .map_err(|e| e.to_string())?;
+            if import_model_needs_load(model_id, model.get_status().model_id.as_deref())
+                || model.device_key() != device_key
+            {
+                model.initialize(model_id, force_cpu)?;
+            }
         }
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn reseparate_meeting_speakers(app: AppHandle, state: State<'_, AudioState>, meeting_id: i64, expected_speakers: Option<usize>, model_id: Option<String>, use_gpu: Option<bool>, clean_audio: Option<bool>) -> Result<(), String> {
+pub async fn reseparate_meeting_speakers(
+    app: AppHandle,
+    state: State<'_, AudioState>,
+    meeting_id: i64,
+    expected_speakers: Option<usize>,
+    model_id: Option<String>,
+    use_gpu: Option<bool>,
+    clean_audio: Option<bool>,
+) -> Result<(), String> {
     validate_speaker_hint(expected_speakers)?;
-    if crate::storage::move_in_progress() { return Err("Wait for the storage folder move to finish".into()); }
+    if crate::storage::move_in_progress() {
+        return Err("Wait for the storage folder move to finish".into());
+    }
     let transition = state.begin_recording_transition()?;
     let models = state.begin_exclusive_model_operation()?;
-    let engine = *state.active_engine.lock().map_err(|e| e.to_string())?;
-    let whisper = state.whisper.clone(); let gguf = state.gguf_manager(engine);
+    // Re-transcribing can use a different (bigger) model than dictation does.
+    let engine = engine_for_model(
+        model_id.as_deref(),
+        *state.active_engine.lock().map_err(|e| e.to_string())?,
+    );
+    let whisper = state.whisper.clone();
+    let gguf = state.gguf_manager(engine);
+    if let Some(problem) = missing_import_model(engine, model_id.as_deref(), gguf.as_ref()) {
+        return Err(problem.replace("import again", "re-transcribe"));
+    }
     let activity = state.last_activity_timestamp.clone();
-    let job=crate::meeting_job::MeetingJob::begin(None)?;
-    let cancel=job.cancel.clone();
-    let payload=serde_json::json!({"title":"Re-separating speakers", "platform":"Saved meeting","job_id":job.id});
+    let job = crate::meeting_job::MeetingJob::begin(None)?;
+    let cancel = job.cancel.clone();
+    let payload = serde_json::json!({"title":"Re-separating speakers", "platform":"Saved meeting","job_id":job.id});
     remember_meeting_processing(payload.clone());
-    let _ = app.emit("meeting-processing-started",payload);
+    let _ = app.emit(crate::events::MEETING_PROCESSING_STARTED, payload);
     let completion_app = app.clone();
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let _transition = transition; let _models = models;let _job=job;
+    let final_passes = state.final_passes.clone();
+    let outcome = crate::memory::spawn_inference_worker(move || {
+        let mut transition = Some(transition); let mut models = Some(models);
+        let mut _shared_models = None; let mut _final_pass = None; let _job=job;
         let result = (|| {
             let conn = super::meetings::open_connection()?;
             crate::meeting_job::check(&cancel)?;
@@ -258,20 +438,25 @@ pub async fn reseparate_meeting_speakers(app: AppHandle, state: State<'_, AudioS
             let (audio, platform): (Option<String>, String) = conn.query_row("SELECT audio_path, platform FROM meetings WHERE id=?1", rusqlite::params![meeting_id], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
             let audio = audio.filter(|p| Path::new(p).exists()).ok_or("Meeting recording is missing; existing transcript is unchanged")?;
             load_import_engine(engine, &whisper, gguf.as_ref(), model_id.as_deref(), !use_gpu.unwrap_or(true))?;
+            _shared_models = models.take().map(crate::state::ModelOperationGuard::into_shared);
+            _final_pass = transition.take().map(|guard| guard.into_final_pass(&final_passes));
             let dir = super::meetings::get_meetings_dir()?;
             let wav = recording_import::unique_audio_path(&dir.join("audio"));
             struct TemporaryWav(std::path::PathBuf);
             impl Drop for TemporaryWav { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
             let _wav = TemporaryWav(wav.clone());
             // Preserve call channel identity; never downmix mic and remote audio.
-            let _ = app.emit("meeting-processing-progress", serde_json::json!({"stage":"Decoding the original recording"}));
+            let _ = app.emit(crate::events::MEETING_PROCESSING_PROGRESS, serde_json::json!({"stage":"Decoding the original recording"}));
             let (samples, rate, channels) = crate::audio_decode::decode_audio_interleaved_strict(Path::new(&audio))?;
+            // Playback copies store one mix in both channels; that is not a
+            // microphone + caller pair.
+            let (samples, channels) = crate::meeting_audio::collapse_duplicated_stereo(samples, channels);
             // Older playback copies are mono mixes and no longer contain a
             // distinct microphone/caller reference. Reprocess those as mixed
             // speech; never interpret the whole meeting as the user's mic.
             let room = platform == "In person" || platform == "Imported recording" || channels == 1;
             let (samples, rate, channels) = if clean_audio.unwrap_or(false) {
-                let _ = app.emit("meeting-processing-progress", serde_json::json!({"stage": if room {"Cleaning noise and preparing 16 kHz speech"} else {"Reducing microphone echo using the caller channel"}}));
+                let _ = app.emit(crate::events::MEETING_PROCESSING_PROGRESS, serde_json::json!({"stage": if room {"Cleaning noise and preparing 16 kHz speech"} else {"Reducing microphone echo using the caller channel"}}));
                 clean_pipeline_audio(&samples, rate, channels, room)?
             } else { (samples, rate, channels) };
             if channels == 0 || channels > u16::MAX as u32 { return Err("Invalid meeting audio channel count".into()); }
@@ -282,58 +467,85 @@ pub async fn reseparate_meeting_speakers(app: AppHandle, state: State<'_, AudioS
             writer.finalize().map_err(|e| e.to_string())?;
             let mut transcribe = super::recording::meeting_turn_transcriber(engine, &whisper, gguf.as_ref()).ok_or("Speech engine unavailable")?;
             let stamp = chrono::Utc::now().timestamp_millis();
-            let _ = app.emit("meeting-processing-progress", serde_json::json!({"stage":"Re-identifying speakers and transcribing speech"}));
+            let _ = app.emit(crate::events::MEETING_PROCESSING_PROGRESS, serde_json::json!({"stage":"Re-identifying speakers and transcribing speech"}));
             let turns = crate::diarization::diarize_meeting_recording_with_hint(&wav, "", &dir.join("snippets"), stamp, Some(transcribe.as_mut()), room, expected_speakers)?;
             if turns.is_empty() || turns.iter().all(|t| t.text.trim().is_empty()) { return Err("No speech was recovered; existing transcript is unchanged".into()); }
-            let _ = app.emit("meeting-processing-progress", serde_json::json!({"stage":"Saving the rebuilt transcript"}));
+            let _ = app.emit(crate::events::MEETING_PROCESSING_PROGRESS, serde_json::json!({"stage":"Saving the rebuilt transcript"}));
             crate::meeting_job::finish(&cancel)?;
             super::meetings::replace_separated_turns(&conn, meeting_id, &turns, &revision)?;
-            super::meetings::save_transcription_model(&conn, meeting_id, import_model_id(engine, &whisper, gguf.as_ref()).as_deref())
+            Ok(super::meetings::save_transcription_model(&conn, meeting_id, import_model_id(engine, &whisper, gguf.as_ref()).as_deref())?)
         })();
         activity.store(chrono::Utc::now().timestamp() as u64, Ordering::Relaxed);
         finish_meeting_processing(result.as_ref().err().map(String::as_str));
-        let _ = app.emit("meeting-processing-finished", serde_json::json!({"meeting_id":meeting_id,"error":result.as_ref().err(),"cancelled":cancel.load(Ordering::Relaxed)}));
+        let _ = app.emit(crate::events::MEETING_PROCESSING_FINISHED, serde_json::json!({"meeting_id":meeting_id,"error":result.as_ref().err(),"cancelled":cancel.load(Ordering::Relaxed)}));
         result
     }).await.map_err(|e| e.to_string());
     after_import_model_use(&completion_app, &state);
     outcome?
 }
 
-
 #[tauri::command]
-pub async fn reprocess_meeting(app: AppHandle, state: State<'_, AudioState>, meeting_id: i64, expected_speakers: Option<usize>, model_id: Option<String>, use_gpu: Option<bool>) -> Result<(), String> {
-    reseparate_meeting_speakers(app,state,meeting_id,expected_speakers,model_id,use_gpu,Some(true)).await
+pub async fn reprocess_meeting(
+    app: AppHandle,
+    state: State<'_, AudioState>,
+    meeting_id: i64,
+    expected_speakers: Option<usize>,
+    model_id: Option<String>,
+    use_gpu: Option<bool>,
+) -> Result<(), String> {
+    reseparate_meeting_speakers(app, state, meeting_id, expected_speakers, model_id, use_gpu, Some(true)).await
 }
 
 /// Echo cancellation requires the app's known mic/caller channel layout. A
 /// stereo import is a room mix, so it must never be treated as that reference.
-fn clean_pipeline_audio(samples: &[f32], rate: u32, channels: u32, room: bool) -> Result<(Vec<f32>,u32,u32),String> {
-    if channels==0 || samples.len()%channels as usize!=0 {return Err("Invalid audio channel alignment".into());}
-    if !room && channels!=2 {return Err("Echo cleanup needs the meeting's microphone and caller channels".into());}
-    if room {
-        let mono:Vec<_>=samples.chunks_exact(channels as usize).map(|frame|frame.iter().sum::<f32>()/channels as f32).collect();
-        let mut cleaned=crate::audio_preprocess::resample_mono_to_16k(&mono,rate)?;
-        crate::audio_preprocess::preprocess_assembled_speech_16k(&mut cleaned);
-        return Ok((cleaned,16000,1));
+fn clean_pipeline_audio(samples: &[f32], rate: u32, channels: u32, room: bool) -> Result<(Vec<f32>, u32, u32), String> {
+    if channels == 0 || !samples.len().is_multiple_of(channels as usize) {
+        return Err("Invalid audio channel alignment".into());
     }
-    let mut mic=Vec::with_capacity(samples.len()/2);let mut callers=Vec::with_capacity(samples.len()/2);
-    for frame in samples.chunks_exact(2){mic.push(frame[0]);callers.push(frame[1]);}
-    let mic=crate::audio_preprocess::resample_mono_ratio(&mic,rate,48000)?;
-    let callers=crate::audio_preprocess::resample_mono_ratio(&callers,rate,48000)?;
-    if mic.len()!=callers.len(){return Err("Resampled meeting channels lost alignment".into());}
-    let mut echo=crate::echo_cancel::EchoCanceller::new();
-    let mut cleaned=Vec::with_capacity(mic.len());let mut reference=Vec::with_capacity(callers.len());
-    for (m,r) in mic.chunks(48000).zip(callers.chunks(48000)) {let (m,r)=echo.push(m,r);cleaned.extend(m);reference.extend(r);}
-    let (m,r)=echo.flush();cleaned.extend(m);reference.extend(r);
-    let mut mic=crate::audio_preprocess::resample_mono_to_16k(&cleaned,48000)?;
-    let mut callers=crate::audio_preprocess::resample_mono_to_16k(&reference,48000)?;
+    if !room && channels != 2 {
+        return Err("Echo cleanup needs the meeting's microphone and caller channels".into());
+    }
+    if room {
+        let mono: Vec<_> = samples
+            .chunks_exact(channels as usize)
+            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+            .collect();
+        let mut cleaned = crate::audio_preprocess::resample_mono_to_16k(&mono, rate)?;
+        crate::audio_preprocess::preprocess_assembled_speech_16k(&mut cleaned);
+        return Ok((cleaned, 16000, 1));
+    }
+    let mut mic = Vec::with_capacity(samples.len() / 2);
+    let mut callers = Vec::with_capacity(samples.len() / 2);
+    for frame in samples.chunks_exact(2) {
+        mic.push(frame[0]);
+        callers.push(frame[1]);
+    }
+    let mic = crate::audio_preprocess::resample_mono_ratio(&mic, rate, 48000)?;
+    let callers = crate::audio_preprocess::resample_mono_ratio(&callers, rate, 48000)?;
+    if mic.len() != callers.len() {
+        return Err("Resampled meeting channels lost alignment".into());
+    }
+    let mut echo = crate::echo_cancel::EchoCanceller::new();
+    let mut cleaned = Vec::with_capacity(mic.len());
+    let mut reference = Vec::with_capacity(callers.len());
+    for (m, r) in mic.chunks(48000).zip(callers.chunks(48000)) {
+        let (m, r) = echo.push(m, r);
+        cleaned.extend(m);
+        reference.extend(r);
+    }
+    let (m, r) = echo.flush();
+    cleaned.extend(m);
+    reference.extend(r);
+    let mut mic = crate::audio_preprocess::resample_mono_to_16k(&cleaned, 48000)?;
+    let mut callers = crate::audio_preprocess::resample_mono_to_16k(&reference, 48000)?;
     crate::audio_preprocess::preprocess_assembled_speech_16k(&mut mic);
     crate::audio_preprocess::preprocess_assembled_speech_16k(&mut callers);
-    if mic.len()!=callers.len(){return Err("Cleaned meeting channels lost alignment".into());}
-    let interleaved=mic.into_iter().zip(callers).flat_map(|(m,r)|[m,r]).collect();
-    Ok((interleaved,16000,2))
+    if mic.len() != callers.len() {
+        return Err("Cleaned meeting channels lost alignment".into());
+    }
+    let interleaved = mic.into_iter().zip(callers).flat_map(|(m, r)| [m, r]).collect();
+    Ok((interleaved, 16000, 2))
 }
-
 
 #[cfg(test)]
 mod pipeline_audio_tests {
@@ -341,44 +553,235 @@ mod pipeline_audio_tests {
     #[test]
     #[ignore = "Requires installed Granite and optional diarization models"]
     fn native_clean_pipeline_preserves_public_speech() {
-        let fixture=std::env::var("TAURSCRIBE_CLEAN_PIPELINE_FIXTURE").map(std::path::PathBuf::from).unwrap_or_else(|_|std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav"));
+        let fixture = std::env::var("TAURSCRIBE_CLEAN_PIPELINE_FIXTURE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav")
+            });
         struct Fixture(std::path::PathBuf);
-        impl Drop for Fixture {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
-        let tmp=Fixture(std::env::temp_dir().join(format!("taurscribe-clean-quality-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())));
-        std::fs::create_dir(&tmp.0).unwrap();let wav=tmp.0.join("cleaned.wav");
-        let copy=tmp.0.join("source.wav");std::fs::copy(&fixture,&copy).unwrap();
-        let playback=crate::meeting_audio::compress_for_playback(&copy).unwrap();
-        let (samples,rate,channels)=crate::audio_decode::decode_audio_interleaved_strict(&playback).unwrap();
-        let (cleaned,rate,channels)=clean_pipeline_audio(&samples,rate,channels,true).unwrap();
-        assert_eq!(channels,1);
-        let mut model=crate::gguf_asr::GgufAsrManager::granite();model.initialize(Some("granite-speech-5-nc"),false).unwrap();
-        let direct=model.transcribe_chunk(&cleaned,rate,None).unwrap();
-        assert!(direct.to_lowercase().contains("country"),"cleaned ASR: {direct}");
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp = Fixture(std::env::temp_dir().join(format!(
+                "taurscribe-clean-quality-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )));
+        std::fs::create_dir(&tmp.0).unwrap();
+        let wav = tmp.0.join("cleaned.wav");
+        let copy = tmp.0.join("source.wav");
+        std::fs::copy(&fixture, &copy).unwrap();
+        let playback = crate::meeting_audio::compress_for_playback(&copy).unwrap();
+        let (samples, rate, channels) = crate::audio_decode::decode_audio_interleaved_strict(&playback).unwrap();
+        let (cleaned, rate, channels) = clean_pipeline_audio(&samples, rate, channels, true).unwrap();
+        assert_eq!(channels, 1);
+        let mut model = crate::gguf_asr::GgufAsrManager::granite();
+        model.initialize(Some("granite-speech-5-nc"), false).unwrap();
+        let direct = model.transcribe_chunk(&cleaned, rate, None).unwrap();
+        assert!(direct.to_lowercase().contains("country"), "cleaned ASR: {direct}");
 
-        let mut writer=hound::WavWriter::create(&wav,hound::WavSpec {channels:1,sample_rate:rate,bits_per_sample:32,sample_format:hound::SampleFormat::Float}).unwrap();
-        for sample in cleaned {writer.write_sample(sample).unwrap();}writer.finalize().unwrap();
-        let mut transcribe=|samples:&[f32],rate:u32|model.transcribe_chunk(samples,rate,None);
-        let turns=crate::diarization::diarize_meeting_recording_with_hint(&wav,"",&tmp.0.join("snippets"),0,Some(&mut transcribe),true,Some(1)).unwrap();
-        let text=turns.iter().map(|turn|turn.text.as_str()).collect::<Vec<_>>().join(" ");
-        assert!(text.to_lowercase().contains("country"),"diarized cleaned ASR: {text}");
+        let mut writer = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: rate,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for sample in cleaned {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut transcribe = |samples: &[f32], rate: u32| model.transcribe_chunk(samples, rate, None);
+        let turns = crate::diarization::diarize_meeting_recording_with_hint(
+            &wav,
+            "",
+            &tmp.0.join("snippets"),
+            0,
+            Some(&mut transcribe),
+            true,
+            Some(1),
+        )
+        .unwrap();
+        let text = turns
+            .iter()
+            .map(|turn| turn.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.to_lowercase().contains("country"), "diarized cleaned ASR: {text}");
         println!("NATIVE_CLEAN_PIPELINE text={text}");
     }
 
+    /// Runs the import pipeline (join, read, transcribe in chunks, neural
+    /// speaker labeling, finish) several times on one long recording and prints
+    /// memory after each step, to tell a per-meeting peak from growth across a
+    /// batch. TAURSCRIBE_MEMPROBE_WAV=recording.wav TAURSCRIBE_MEMPROBE_RUNS=3
     #[test]
-    fn room_import_is_mixed_without_treating_stereo_as_an_echo_reference(){
-        let samples:Vec<f32>=(0..48000).flat_map(|i|[(i as f32*0.05).sin()*0.15,(i as f32*0.07).sin()*0.1]).collect();
-        let (cleaned,rate,channels)=clean_pipeline_audio(&samples,48000,2,true).unwrap();
-        assert_eq!(rate,16000);assert_eq!(channels,1);assert_eq!(cleaned.len(),16000);
-        assert!(cleaned.iter().all(|v|v.is_finite()));assert!(cleaned.iter().any(|v|v.abs()>0.001));
-        assert!(clean_pipeline_audio(&[0.1;9],48000,2,false).is_err());
-        assert!(clean_pipeline_audio(&[0.1;10],48000,1,false).is_err());
+    #[ignore = "Requires installed Granite and diarization models and TAURSCRIBE_MEMPROBE_WAV"]
+    fn import_memory_probe() {
+        let source = std::env::var("TAURSCRIBE_MEMPROBE_WAV").expect("Set TAURSCRIBE_MEMPROBE_WAV");
+        let runs: usize = std::env::var("TAURSCRIBE_MEMPROBE_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+        let mb = || crate::memory::process_memory_stats().working_set_bytes / (1024 * 1024);
+        let tmp = std::env::temp_dir().join(format!("taurscribe-memprobe-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("snippets")).unwrap();
+        println!("MEMPROBE start footprint_mb={}", mb());
+        let whisper = std::sync::Arc::new(std::sync::Mutex::new(crate::whisper::WhisperManager::new()));
+        let mut granite = crate::gguf_asr::GgufAsrManager::granite();
+        granite.initialize(Some("granite-speech-5-nc"), false).unwrap();
+        let gguf = Some(std::sync::Arc::new(std::sync::Mutex::new(granite)));
+        println!("MEMPROBE model_loaded footprint_mb={}", mb());
+        // One long turn through the speech model on its own, as the turn
+        // re-transcription does: TAURSCRIBE_MEMPROBE_LONG_SECS=30,90,180
+        if let Ok(lengths) = std::env::var("TAURSCRIBE_MEMPROBE_LONG_SECS") {
+            let (audio, rate) = crate::diarization::read_room_audio(std::path::Path::new(&source)).unwrap();
+            let pcm = crate::audio_preprocess::resample_mono_to_16k(&audio, rate).unwrap();
+            for secs in lengths.split(',').map(|v| v.trim().parse::<usize>().unwrap()) {
+                let slice = &pcm[..(secs * 16_000).min(pcm.len())];
+                let t = std::time::Instant::now();
+                let _ = gguf
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .transcribe_chunk(slice, 16_000, None)
+                    .unwrap();
+                crate::memory::trim_process_memory();
+                println!(
+                    "MEMPROBE long_turn secs={secs} footprint_mb={} took_ms={}",
+                    mb(),
+                    t.elapsed().as_millis()
+                );
+            }
+            return;
+        }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for run in 0..runs {
+            let wav = tmp.join(format!("joined-{run}.wav"));
+            let started = std::time::Instant::now();
+            recording_import::join_cancellable(std::slice::from_ref(&source), &wav, || Ok(())).unwrap();
+            let (samples, rate) = crate::diarization::read_room_audio(&wav).unwrap();
+            let pcm = crate::audio_preprocess::resample_mono_to_16k(&samples, rate).unwrap();
+            println!(
+                "MEMPROBE run={run} read footprint_mb={} samples_mb={} rate={rate}",
+                mb(),
+                samples.len() * 4 / (1024 * 1024)
+            );
+            let mut cached = crate::meeting_transcript::TimedTranscript::default();
+            let neural = std::thread::scope(|scope| {
+                let mut worker = None;
+                for (index, (start, end)) in crate::meeting_transcript::chunk_ranges(&pcm).into_iter().enumerate() {
+                    let part = gguf
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .transcribe_timed_cancellable(&pcm[start..end], &cancel)
+                        .unwrap();
+                    cached.append(part, start as u64 / 16);
+                    if index == 0
+                        && crate::neural_diarizer::model_path().is_some()
+                        && crate::meeting_transcript::can_overlap_diarization()
+                    {
+                        let audio = &pcm;
+                        worker = Some(scope.spawn(move || crate::neural_diarizer::diarize_16k(audio)));
+                    }
+                }
+                worker.map(|w| w.join().unwrap()).or_else(|| {
+                    (std::env::var("TAURSCRIBE_MEMPROBE_NEURAL").as_deref() == Ok("1"))
+                        .then(|| crate::neural_diarizer::diarize_16k(&pcm))
+                })
+            });
+            // As the app on Apple Silicon: diarize and refine in its worker process.
+            // TAURSCRIBE_MEMPROBE_WORKER_EXE=.../Taurscribe.app/Contents/MacOS/taurscribe
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let neural = match std::env::var("TAURSCRIBE_MEMPROBE_WORKER_EXE") {
+                Ok(exe) => Some(crate::neural_diarizer::diarize_and_refine_with_worker(
+                    std::path::Path::new(&exe),
+                    &pcm,
+                    true,
+                    None,
+                )),
+                Err(_) => neural,
+            };
+            let refined_by_worker = std::env::var("TAURSCRIBE_MEMPROBE_WORKER_EXE").is_ok();
+            println!("MEMPROBE run={run} transcribed footprint_mb={}", mb());
+            let mut transcribe =
+                super::super::recording::meeting_turn_transcriber(ASREngine::Granite, &whisper, gguf.as_ref()).unwrap();
+            let turns = if refined_by_worker {
+                crate::diarization::finish_room_import_refined(
+                    &crate::diarization::RoomRecording {
+                        samples: &samples,
+                        sample_rate: rate,
+                        snippets_dir: &tmp.join("snippets"),
+                        stamp: run as i64,
+                        cached: &cached,
+                    },
+                    transcribe.as_mut(),
+                    neural.unwrap().unwrap(),
+                )
+                .unwrap()
+            } else {
+                crate::diarization::finish_room_import(
+                    &crate::diarization::RoomRecording {
+                        samples: &samples,
+                        sample_rate: rate,
+                        snippets_dir: &tmp.join("snippets"),
+                        stamp: run as i64,
+                        cached: &cached,
+                    },
+                    transcribe.as_mut(),
+                    None,
+                    neural,
+                )
+                .unwrap()
+            };
+            println!("MEMPROBE run={run} labeled footprint_mb={} turns={}", mb(), turns.len());
+            drop((samples, pcm, cached, turns, transcribe));
+            let _ = std::fs::remove_file(&wav);
+            crate::memory::trim_process_memory();
+            println!(
+                "MEMPROBE run={run} done footprint_mb={} seconds={:.1}",
+                mb(),
+                started.elapsed().as_secs_f32()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn room_import_is_mixed_without_treating_stereo_as_an_echo_reference() {
+        let samples: Vec<f32> = (0..48000)
+            .flat_map(|i| [(i as f32 * 0.05).sin() * 0.15, (i as f32 * 0.07).sin() * 0.1])
+            .collect();
+        let (cleaned, rate, channels) = clean_pipeline_audio(&samples, 48000, 2, true).unwrap();
+        assert_eq!(rate, 16000);
+        assert_eq!(channels, 1);
+        assert_eq!(cleaned.len(), 16000);
+        assert!(cleaned.iter().all(|v| v.is_finite()));
+        assert!(cleaned.iter().any(|v| v.abs() > 0.001));
+        assert!(clean_pipeline_audio(&[0.1; 9], 48000, 2, false).is_err());
+        assert!(clean_pipeline_audio(&[0.1; 10], 48000, 1, false).is_err());
     }
     #[test]
-    fn call_pipeline_preserves_channel_alignment_and_duration(){
-        let samples:Vec<f32>=(0..48000*3).flat_map(|i|[(i as f32*0.04).sin()*0.1,(i as f32*0.065).sin()*0.1]).collect();
-        let (cleaned,rate,channels)=clean_pipeline_audio(&samples,48000,2,false).unwrap();
-        assert_eq!(rate,16000);assert_eq!(channels,2);assert_eq!(cleaned.len(),16000*3*2);
-        assert!(cleaned.iter().all(|v|v.is_finite()));
+    fn call_pipeline_preserves_channel_alignment_and_duration() {
+        let samples: Vec<f32> = (0..48000 * 3)
+            .flat_map(|i| [(i as f32 * 0.04).sin() * 0.1, (i as f32 * 0.065).sin() * 0.1])
+            .collect();
+        let (cleaned, rate, channels) = clean_pipeline_audio(&samples, 48000, 2, false).unwrap();
+        assert_eq!(rate, 16000);
+        assert_eq!(channels, 2);
+        assert_eq!(cleaned.len(), 16000 * 3 * 2);
+        assert!(cleaned.iter().all(|v| v.is_finite()));
     }
 }
 
@@ -399,12 +802,59 @@ mod explicit_model_selection_tests {
     use super::*;
     #[test]
     fn explicit_import_switches_models_but_default_reuses_the_loaded_one() {
-        assert!(import_model_needs_load(Some("whisper-tiny"),Some("whisper-base")));
-        assert!(import_model_needs_load(Some("whisper-tiny"),None));
-        assert!(import_model_needs_load(None,None));
-        assert!(!import_model_needs_load(None,Some("whisper-base")));
-        assert!(!import_model_needs_load(Some("whisper-base"),Some("whisper-base")));
+        assert!(import_model_needs_load(Some("whisper-tiny"), Some("whisper-base")));
+        assert!(import_model_needs_load(Some("whisper-tiny"), None));
+        assert!(import_model_needs_load(None, None));
+        assert!(!import_model_needs_load(None, Some("whisper-base")));
+        assert!(!import_model_needs_load(Some("whisper-base"), Some("whisper-base")));
         // Keep the queue guard strict: its request is an identity promise.
-        assert!(super::super::file_transcription::file_model_needs_load(Some("whisper-tiny"),Some("whisper-base")).is_err());
+        assert!(
+            super::super::file_transcription::file_model_needs_load(Some("whisper-tiny"), Some("whisper-base"))
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod missing_model_tests {
+    #[test]
+    fn a_named_model_picks_its_engine() {
+        use super::{engine_for_model, ASREngine};
+        assert_eq!(
+            engine_for_model(Some("granite-speech-5-nc"), ASREngine::Whisper),
+            ASREngine::Granite
+        );
+        assert_eq!(
+            engine_for_model(Some("qwen3-asr-1.7b"), ASREngine::Whisper),
+            ASREngine::Qwen3
+        );
+        assert_eq!(
+            engine_for_model(Some("parakeet-tdt-0.6b-v3"), ASREngine::Whisper),
+            ASREngine::Parakeet
+        );
+        assert_eq!(
+            engine_for_model(Some("small.en-q5_1"), ASREngine::Granite),
+            ASREngine::Whisper
+        );
+        assert_eq!(engine_for_model(None, ASREngine::Qwen3), ASREngine::Qwen3);
+    }
+
+    use super::missing_model_message;
+
+    #[test]
+    fn an_import_needs_a_downloaded_model_of_its_engine() {
+        let none: Vec<String> = Vec::new();
+        assert!(missing_model_message("Whisper", None, &none)
+            .unwrap()
+            .starts_with("No Whisper speech model is downloaded"));
+        let installed = vec!["granite-speech-5-nc".to_string()];
+        assert_eq!(missing_model_message("Granite", None, &installed), None);
+        assert_eq!(
+            missing_model_message("Granite", Some("granite-speech-5-nc"), &installed),
+            None
+        );
+        assert!(missing_model_message("Granite", Some("granite-other"), &installed)
+            .unwrap()
+            .contains("\"granite-other\" isn't downloaded"));
     }
 }

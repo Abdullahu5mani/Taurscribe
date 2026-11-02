@@ -97,6 +97,31 @@ pub const DIARIZATION_MODEL_FILE: &str = "model.safetensors";
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub const DIARIZATION_MODEL_FILE: &str = "nemotron-3-diarization-F16.gguf";
 
+/// The meeting speaker models that are not installed, by the name Settings
+/// shows. Meetings need both: separation tells the people apart, recognition
+/// names them across meetings. Without them a call is "You" and "Remote
+/// Participant", and an in-person meeting one speaker.
+pub fn missing_meeting_speaker_models() -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if crate::neural_diarizer::model_path().is_none() {
+        missing.push("speaker separation");
+    }
+    if !crate::speaker_embedding::SpeakerEmbeddingEngine::default_model_path().is_some_and(|p| p.exists()) {
+        missing.push("speaker recognition");
+    }
+    missing
+}
+
+/// The message for a meeting that cannot start because `missing` models are
+/// not installed.
+pub fn meeting_models_missing_message(missing: &[&str]) -> String {
+    format!(
+        "Meetings need the Meeting speakers download (the {} model {} missing). Install it in Settings → Models, then try again.",
+        missing.join(" and "),
+        if missing.len() == 1 { "is" } else { "are" },
+    )
+}
+
 fn diarization_model_config() -> ModelConfig {
     // Pinned commits: both conversions are new and may be re-exported.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -114,9 +139,32 @@ fn diarization_model_config() -> ModelConfig {
     ModelConfig {
         repo,
         branch: commit,
-        files: vec![ModelFile { filename: DIARIZATION_MODEL_FILE, remote_path: DIARIZATION_MODEL_FILE, sha1: sha }],
+        files: vec![ModelFile {
+            filename: DIARIZATION_MODEL_FILE,
+            remote_path: DIARIZATION_MODEL_FILE,
+            sha1: sha,
+        }],
         subdirectory: Some(DIARIZATION_MODEL_DIR),
     }
+}
+
+/// Public page for a model's source repository, for the "Hugging Face" link in
+/// Settings. GitHub release assets link to the project's releases instead.
+pub fn model_page_url(model_id: &str) -> Option<String> {
+    let repo = get_model_config(model_id)?.repo;
+    match repo.strip_prefix("github-release:") {
+        Some(github) => Some(format!("https://github.com/{github}/releases")),
+        None if repo.contains('/') && !repo.contains(':') => Some(format!("https://huggingface.co/{repo}")),
+        None => None,
+    }
+}
+
+/// Page links for the given model ids; ids without a known source are left out.
+#[tauri::command]
+pub fn get_model_page_urls(ids: Vec<String>) -> std::collections::HashMap<String, String> {
+    ids.into_iter()
+        .filter_map(|id| model_page_url(&id).map(|url| (id, url)))
+        .collect()
 }
 
 pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
@@ -124,8 +172,11 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
         "voice-separation" => Some(ModelConfig {
             repo: "dellusional/sepformer-wsj02mix-int8-onnx",
             branch: "183c54cd3d3b791a8acb7fc1defb83106865f26b",
-            files: vec![ModelFile { filename: "sepformer_int8.onnx", remote_path: "sepformer_int8.onnx",
-                sha1: "c28ef4168295b182fbf4b18b3c5743d649d39cbf7e0eee8b0e49a653f35bcb5e" }],
+            files: vec![ModelFile {
+                filename: "sepformer_int8.onnx",
+                remote_path: "sepformer_int8.onnx",
+                sha1: "c28ef4168295b182fbf4b18b3c5743d649d39cbf7e0eee8b0e49a653f35bcb5e",
+            }],
             subdirectory: Some("voice-separation"),
         }),
         // Word timing for decoders without timestamps (Granite, Qwen3-ASR):
@@ -431,6 +482,37 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
             subdirectory: None,
         }),
 
+        // SHA-256 from Hugging Face's LFS metadata (lfs.oid).
+        "granite-speech-5" => Some(ModelConfig {
+            repo: "handy-computer/granite-speech-5.0-470m-turboctc-gguf",
+            branch: "main",
+            files: vec![ModelFile {
+                filename: "granite-speech-5.0-470m-turboctc-F16.gguf",
+                remote_path: "granite-speech-5.0-470m-turboctc-F16.gguf",
+                sha1: "ce9fa4971549def08b6bcb78fd61f7dec326158d5a13576a1f995e0a04b732a7",
+            }],
+            subdirectory: Some("granite-speech-5"),
+        }),
+        "qwen3-asr-1.7b-q8" => Some(ModelConfig {
+            repo: "handy-computer/Qwen3-ASR-1.7B-gguf",
+            branch: "main",
+            files: vec![ModelFile {
+                filename: "Qwen3-ASR-1.7B-Q8_0.gguf",
+                remote_path: "Qwen3-ASR-1.7B-Q8_0.gguf",
+                sha1: "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7",
+            }],
+            subdirectory: Some("qwen3-asr-1.7b-q8"),
+        }),
+        "parakeet-tdt-0.6b-v3" => Some(ModelConfig {
+            repo: "handy-computer/parakeet-tdt-0.6b-v3-gguf",
+            branch: "main",
+            files: vec![ModelFile {
+                filename: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+                remote_path: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+                sha1: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
+            }],
+            subdirectory: Some("parakeet-tdt-0.6b-v3"),
+        }),
         "granite-speech-5-nc" => Some(ModelConfig {
             repo: "handy-computer/granite-speech-5.0-470m-turboctc-nc-gguf",
             branch: "main",
@@ -462,6 +544,17 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
             subdirectory: Some("qwen3-asr-0.6b"),
         }),
 
+        "nuextract3-4b-q4" => Some(ModelConfig {
+            repo: "numind/NuExtract3-GGUF",
+            branch: "28a1aae6288c5d50bdf999ca2e572240966d669b",
+            files: vec![ModelFile {
+                filename: "NuExtract3-Q4_K_M.gguf",
+                remote_path: "NuExtract3-Q4_K_M.gguf",
+                sha1: "7ee3c0ee9e5699a4391624ae758487f583f73b3242aa4e73dc2bb33e508d703e",
+            }],
+            subdirectory: Some("nuextract3"),
+        }),
+
         // ── LLM ───────────────────────────────────────────────────────────────
         // SHA-256 sourced from HuggingFace LFS metadata (lfs.oid).
         // FlowScribe v3: Qwen3.5-0.8B fine-tune, F16 (see scripts/flowscribe_train).
@@ -485,11 +578,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quantized_gguf_models_have_pinned_downloads() {
+        for (id, repo) in [
+            ("qwen3-asr-1.7b-q8", "handy-computer/Qwen3-ASR-1.7B-gguf"),
+            ("parakeet-tdt-0.6b-v3", "handy-computer/parakeet-tdt-0.6b-v3-gguf"),
+        ] {
+            let config = get_model_config(id).expect("GGUF registry entry");
+            assert_eq!(config.repo, repo);
+            assert_eq!(config.subdirectory, Some(id));
+            assert_eq!(config.files.len(), 1);
+            assert!(config.files[0].filename.ends_with("-Q8_0.gguf"));
+            assert_eq!(config.files[0].sha1.len(), 64);
+        }
+    }
+
+    #[test]
     fn unquantized_gguf_models_have_pinned_downloads() {
         for (id, repo) in [
-            ("granite-speech-5-nc", "handy-computer/granite-speech-5.0-470m-turboctc-nc-gguf"),
+            (
+                "granite-speech-5-nc",
+                "handy-computer/granite-speech-5.0-470m-turboctc-nc-gguf",
+            ),
             ("qwen3-asr-1.7b", "handy-computer/Qwen3-ASR-1.7B-gguf"),
             ("qwen3-asr-0.6b", "handy-computer/Qwen3-ASR-0.6B-gguf"),
+            (
+                "granite-speech-5",
+                "handy-computer/granite-speech-5.0-470m-turboctc-gguf",
+            ),
         ] {
             let config = get_model_config(id).expect("GGUF registry entry");
             assert_eq!(config.repo, repo);
@@ -508,41 +623,17 @@ mod ane_tests {
     /// Full-precision Whisper models must bundle the ANE encoder so one
     /// click downloads both the weights and the `.mlmodelc` companion.
     const ANE_BUNDLED: &[(&str, &str, &str)] = &[
-        (
-            "whisper-tiny",
-            "ggml-tiny.bin",
-            "ggml-tiny-encoder.mlmodelc",
-        ),
-        (
-            "whisper-tiny-en",
-            "ggml-tiny.en.bin",
-            "ggml-tiny.en-encoder.mlmodelc",
-        ),
-        (
-            "whisper-base",
-            "ggml-base.bin",
-            "ggml-base-encoder.mlmodelc",
-        ),
-        (
-            "whisper-base-en",
-            "ggml-base.en.bin",
-            "ggml-base.en-encoder.mlmodelc",
-        ),
-        (
-            "whisper-small",
-            "ggml-small.bin",
-            "ggml-small-encoder.mlmodelc",
-        ),
+        ("whisper-tiny", "ggml-tiny.bin", "ggml-tiny-encoder.mlmodelc"),
+        ("whisper-tiny-en", "ggml-tiny.en.bin", "ggml-tiny.en-encoder.mlmodelc"),
+        ("whisper-base", "ggml-base.bin", "ggml-base-encoder.mlmodelc"),
+        ("whisper-base-en", "ggml-base.en.bin", "ggml-base.en-encoder.mlmodelc"),
+        ("whisper-small", "ggml-small.bin", "ggml-small-encoder.mlmodelc"),
         (
             "whisper-small-en",
             "ggml-small.en.bin",
             "ggml-small.en-encoder.mlmodelc",
         ),
-        (
-            "whisper-medium",
-            "ggml-medium.bin",
-            "ggml-medium-encoder.mlmodelc",
-        ),
+        ("whisper-medium", "ggml-medium.bin", "ggml-medium-encoder.mlmodelc"),
         (
             "whisper-medium-en",
             "ggml-medium.en.bin",
@@ -594,11 +685,7 @@ mod ane_tests {
             "whisper-large-v3-turbo-q5_0",
         ] {
             let config = get_model_config(model_id).expect("quantized registry entry");
-            assert_eq!(
-                config.files.len(),
-                1,
-                "{model_id} must not auto-pull ANE bundle"
-            );
+            assert_eq!(config.files.len(), 1, "{model_id} must not auto-pull ANE bundle");
             assert!(!is_coreml_bundle_file(
                 config.files[0].filename,
                 config.files[0].remote_path
@@ -613,5 +700,144 @@ mod ane_tests {
             "ggml-small-encoder.mlmodelc.zip"
         ));
         assert!(!is_coreml_bundle_file("ggml-small.bin", "ggml-small.bin"));
+    }
+}
+
+#[cfg(test)]
+mod model_page_tests {
+    use super::*;
+    #[test]
+    fn model_pages_point_at_the_repository_not_a_file() {
+        assert_eq!(
+            model_page_url("nuextract3-4b-q4").as_deref(),
+            Some("https://huggingface.co/numind/NuExtract3-GGUF")
+        );
+        assert_eq!(
+            model_page_url("whisper-small").as_deref(),
+            Some("https://huggingface.co/ggerganov/whisper.cpp")
+        );
+        assert_eq!(
+            model_page_url(SPEAKER_MODEL_ID).as_deref(),
+            Some("https://github.com/k2-fsa/sherpa-onnx/releases")
+        );
+        assert_eq!(model_page_url("no-such-model"), None);
+        for url in get_model_page_urls(vec!["granite-speech-5-nc".into(), "qwen3-asr-0.6b".into()]).values() {
+            assert!(!url.contains("/resolve/") && !url.ends_with(".gguf"), "{url}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod path_safety_tests {
+    use super::*;
+
+    /// Every registered model, by id: the names the frontend downloads.
+    const IDS: &[&str] = &[
+        "flowscribe-qwen3.5-0.8b-v3",
+        "granite-speech-5-nc",
+        "nuextract3-4b-q4",
+        "qwen3-asr-0.6b",
+        "qwen3-asr-1.7b",
+        "voice-separation",
+        "whisper-base",
+        "whisper-base-coreml",
+        "whisper-base-en",
+        "whisper-base-en-coreml",
+        "whisper-base-en-q5_1",
+        "whisper-base-en-q8_0",
+        "whisper-base-q5_1",
+        "whisper-base-q8_0",
+        "whisper-large-v1",
+        "whisper-large-v2",
+        "whisper-large-v2-q5_0",
+        "whisper-large-v2-q8_0",
+        "whisper-large-v3",
+        "whisper-large-v3-coreml",
+        "whisper-large-v3-q5_0",
+        "whisper-large-v3-turbo",
+        "whisper-large-v3-turbo-coreml",
+        "whisper-large-v3-turbo-q5_0",
+        "whisper-large-v3-turbo-q8_0",
+        "whisper-medium",
+        "whisper-medium-coreml",
+        "whisper-medium-en",
+        "whisper-medium-en-coreml",
+        "whisper-medium-en-q5_0",
+        "whisper-medium-en-q8_0",
+        "whisper-medium-q5_0",
+        "whisper-medium-q8_0",
+        "whisper-small",
+        "whisper-small-coreml",
+        "whisper-small-en",
+        "whisper-small-en-coreml",
+        "whisper-small-en-q5_1",
+        "whisper-small-en-q8_0",
+        "whisper-small-q5_1",
+        "whisper-small-q8_0",
+        "whisper-tiny",
+        "whisper-tiny-coreml",
+        "whisper-tiny-en",
+        "whisper-tiny-en-coreml",
+        "whisper-tiny-en-q5_1",
+        "whisper-tiny-en-q8_0",
+        "whisper-tiny-q5_1",
+        "whisper-tiny-q8_0",
+    ];
+
+    #[test]
+    fn every_model_download_stays_inside_the_models_folder_and_is_hash_checked() {
+        let extra = [crate::word_align::MODEL_ID, SPEAKER_MODEL_ID, DIARIZATION_MODEL_ID];
+        for id in IDS.iter().chain(extra.iter()) {
+            let config = get_model_config(id).unwrap_or_else(|| panic!("{id} is registered"));
+            if let Some(sub) = config.subdirectory {
+                assert!(
+                    !sub.contains("..") && !sub.starts_with('/') && !sub.contains('\\'),
+                    "{id}: folder {sub}"
+                );
+            }
+            for file in &config.files {
+                assert!(!file.filename.contains(".."), "{id}: file {}", file.filename);
+                assert!(!file.filename.starts_with('/'), "{id}: file {}", file.filename);
+                assert!(
+                    matches!(file.sha1.len(), 40 | 64) && file.sha1.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{id}: {} has no usable checksum",
+                    file.filename
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    /// The list Settings shows; see src/components/settings/types.ts.
+    const CATALOG: &str = include_str!("../../../src/data/modelCatalog.json");
+
+    fn catalog_ids() -> Vec<String> {
+        let entries: Vec<serde_json::Value> = serde_json::from_str(CATALOG).unwrap();
+        entries
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn every_model_settings_offers_can_be_downloaded() {
+        let ids = catalog_ids();
+        assert!(ids.len() > 30);
+        let missing: Vec<_> = ids.iter().filter(|id| get_model_config(id).is_none()).collect();
+        assert!(missing.is_empty(), "not in the download registry: {missing:?}");
+    }
+
+    #[test]
+    fn no_model_is_listed_twice_and_the_speaker_models_are_listed() {
+        let ids = catalog_ids();
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len());
+        for id in [SPEAKER_MODEL_ID, DIARIZATION_MODEL_ID] {
+            assert!(ids.iter().any(|listed| listed == id), "{id} is missing from Settings");
+        }
     }
 }

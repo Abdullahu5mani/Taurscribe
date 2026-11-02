@@ -1,4 +1,5 @@
 use crate::gguf_asr::{self, GgufModelInfo, GgufStatus, GRANITE_MODELS, QWEN3_MODELS};
+use crate::lock::Recover as _;
 use crate::state::AudioState;
 use crate::tray;
 use crate::types::{ASREngine, CommandResult};
@@ -37,7 +38,7 @@ pub async fn switch_model(
 
     // 1. Safety check: don't switch models while recording.
     {
-        let handle = state.recording_handle.lock().unwrap();
+        let handle = state.recording_handle.lock_or_recover();
         if handle.is_some() {
             return Ok(CommandResult::err(
                 "already_recording",
@@ -60,57 +61,53 @@ pub async fn switch_model(
         ));
     }
 
-    println!(
+    log::info!(
         "[INFO] Switching to Whisper model: {}{}",
         model_id,
         if force_cpu { " [CPU-only]" } else { "" }
     );
     crate::memory::log_process_memory("switch_model command start");
 
-    let granite_arc = state.granite.clone();
-    let qwen3_arc = state.qwen3.clone();
+    let gguf_arcs: Vec<_> = [ASREngine::Granite, ASREngine::Qwen3, ASREngine::Parakeet]
+        .into_iter()
+        .filter_map(|engine| state.gguf_manager(engine).map(|m| (engine, m)))
+        .collect();
     let whisper_arc = state.whisper.clone();
     let active_engine_arc = state.active_engine.clone();
     let mid = model_id.clone();
 
     let result = tauri::async_runtime::spawn_blocking(move || {
         // 3. Check what is currently loaded.
-        let whisper_current = whisper_arc.lock().unwrap().get_current_model().cloned();
-        let granite_loaded = granite_arc.lock().unwrap().get_status().loaded;
-        let qwen3_loaded = qwen3_arc.lock().unwrap().get_status().loaded;
-        let active = *active_engine_arc.lock().unwrap();
+        let whisper_current = whisper_arc.lock_or_recover().get_current_model().cloned();
+        let gguf_loaded: Vec<_> = gguf_arcs
+            .iter()
+            .filter(|(_, m)| m.lock_or_recover().get_status().loaded)
+            .collect();
+        let active = *active_engine_arc.lock_or_recover();
 
-        let same_device = whisper_arc.lock().unwrap().device_key() == crate::gpu::Target::resolve(force_cpu).key();
+        let same_device = whisper_arc.lock_or_recover().device_key() == crate::gpu::Target::resolve(force_cpu).key();
 
         // 4. Skip only if same model, same engine, and same device (a device change must reload).
         if whisper_current.as_deref() == Some(mid.as_str())
             && active == ASREngine::Whisper
-            && !granite_loaded
-            && !qwen3_loaded
+            && gguf_loaded.is_empty()
             && same_device
         {
-            println!(
-                "[INFO] Whisper model '{}' is already loaded — skipping reload",
-                mid
-            );
+            log::info!("[INFO] Whisper model '{}' is already loaded — skipping reload", mid);
             return Ok("Already loaded".to_string());
         }
 
         // 5. Unload any competing engines before loading.
-        if granite_loaded {
-            println!("[INFO] Unloading Granite before switching to Whisper");
-            granite_arc.lock().unwrap().unload();
-        }
-        if qwen3_loaded {
-            println!("[INFO] Unloading Qwen3 before switching to Whisper");
-            qwen3_arc.lock().unwrap().unload();
+        for (engine, manager) in gguf_loaded {
+            log::info!("[INFO] Unloading {} before switching to Whisper", engine.label());
+            manager.lock_or_recover().unload();
         }
 
         // 6. Load the requested Whisper model.
-        let mut whisper = whisper_arc.lock().unwrap();
+        let mut whisper = whisper_arc.lock_or_recover();
         let res = whisper.initialize(Some(&mid), force_cpu);
         if res.is_ok() {
-            *active_engine_arc.lock().unwrap() = ASREngine::Whisper;
+            *active_engine_arc.lock_or_recover() = ASREngine::Whisper;
         }
         res
     })
@@ -187,7 +184,27 @@ pub async fn init_qwen3(
     init_gguf(state, app, ASREngine::Qwen3, model_id, use_gpu).await
 }
 
-/// Loads a Granite or Qwen3 model (unloading every other engine first) and
+#[tauri::command]
+pub fn list_parakeet_models() -> Result<Vec<GgufModelInfo>, String> {
+    gguf_asr::list_available(gguf_asr::PARAKEET_MODELS)
+}
+
+#[tauri::command]
+pub fn get_parakeet_status(state: State<AudioState>) -> Result<GgufStatus, String> {
+    Ok(state.gguf_snapshot(ASREngine::Parakeet).expect("GGUF engine"))
+}
+
+#[tauri::command]
+pub async fn init_parakeet(
+    state: State<'_, AudioState>,
+    app: tauri::AppHandle,
+    model_id: Option<String>,
+    use_gpu: Option<bool>,
+) -> Result<CommandResult<String>, String> {
+    init_gguf(state, app, ASREngine::Parakeet, model_id, use_gpu).await
+}
+
+/// Loads a Granite, Qwen3 or Parakeet model (unloading every other engine first) and
 /// makes that engine active. Runs on a blocking thread: loading takes seconds
 /// and would otherwise freeze the macOS main thread.
 async fn init_gguf(
@@ -197,7 +214,7 @@ async fn init_gguf(
     model_id: Option<String>,
     use_gpu: Option<bool>,
 ) -> Result<CommandResult<String>, String> {
-    if state.recording_handle.lock().unwrap().is_some() {
+    if state.recording_handle.lock_or_recover().is_some() {
         return Ok(CommandResult::err(
             "already_recording",
             "Cannot switch models while recording",
@@ -215,7 +232,7 @@ async fn init_gguf(
         ));
     }
     let target = state.gguf_manager(engine).expect("GGUF engine");
-    let others: Vec<_> = [ASREngine::Granite, ASREngine::Qwen3]
+    let others: Vec<_> = [ASREngine::Granite, ASREngine::Qwen3, ASREngine::Parakeet]
         .into_iter()
         .filter(|e| *e != engine)
         .filter_map(|e| state.gguf_manager(e))
@@ -230,7 +247,7 @@ async fn init_gguf(
             let same_model = model_id.is_none() || status.model_id.as_deref() == model_id.as_deref();
             let same_device = manager.device_key() == crate::gpu::Target::resolve(force_cpu).key();
             drop(manager);
-            if status.loaded && same_model && same_device && *active.lock().unwrap() == engine {
+            if status.loaded && same_model && same_device && *active.lock_or_recover() == engine {
                 return Ok("Already loaded".to_string());
             }
         }

@@ -1,4 +1,5 @@
 use crate::llm::LLMEngine;
+use crate::lock::Recover as _;
 use crate::state::AudioState;
 use tauri::State;
 
@@ -9,8 +10,12 @@ pub fn check_grammar_llm_available() -> bool {
 }
 
 #[tauri::command]
-pub async fn init_llm(state: State<'_, AudioState>, use_gpu: bool, device_id: Option<String>) -> Result<String, String> {
-    println!("[COMMAND] init_llm requested. use_gpu: {}", use_gpu);
+pub async fn init_llm(
+    state: State<'_, AudioState>,
+    use_gpu: bool,
+    device_id: Option<String>,
+) -> Result<String, String> {
+    log::info!("[COMMAND] init_llm requested. use_gpu: {}", use_gpu);
 
     // One load at a time: a second request waits for the first, then finds it
     // loaded, instead of loading another ~1.5 GB copy and dropping one.
@@ -21,10 +26,8 @@ pub async fn init_llm(state: State<'_, AudioState>, use_gpu: bool, device_id: Op
     let _model_operation = state.begin_model_operation()?;
     // FlowScribe isn't under the ASR model gate; don't open its weights in a
     // models folder that is being moved.
-    if crate::commands::models_moving() {
-        return Err(
-            "The models folder is being moved; FlowScribe loads once the move finishes".into(),
-        );
+    if crate::commands::downloader::models_moving() {
+        return Err("The models folder is being moved; FlowScribe loads once the move finishes".into());
     }
 
     let llm_handle = state.llm.clone();
@@ -37,16 +40,15 @@ pub async fn init_llm(state: State<'_, AudioState>, use_gpu: bool, device_id: Op
         if llm.is_some() {
             return Ok("LLM already initialized".to_string());
         }
-        let engine = LLMEngine::new_on(use_gpu, device_id.as_deref()).map_err(|e| format!("Failed to load LLM: {e}"))?;
+        let engine =
+            LLMEngine::new_on(use_gpu, device_id.as_deref()).map_err(|e| format!("Failed to load LLM: {e}"))?;
         *llm = Some(engine);
-        println!("[SUCCESS] Grammar LLM initialized!");
+        log::info!("[SUCCESS] Grammar LLM initialized!");
         Ok("Grammar LLM initialized successfully".to_string())
     })
     .await
     .map_err(|e| format!("JoinError: {e}"))?
 }
-
-
 
 /// Clean up a transcript with FlowScribe.
 #[tauri::command]
@@ -55,35 +57,39 @@ pub async fn correct_text(
     state: State<'_, AudioState>,
     text: String,
     style: Option<String>,
+    vocabulary: Option<Vec<String>>,
+    app_context: Option<String>,
 ) -> Result<String, String> {
     let text = text.trim().to_string();
     if text.is_empty() {
         return Ok(String::new());
     }
-    println!(
-        "[LLM] correct_text request received. Input length: {}",
-        text.len()
-    );
+    log::info!("[LLM] correct_text request received. Input length: {}", text.len());
     let llm_handle = state.llm.clone();
     let _model_operation = state.begin_model_operation()?;
     // v3 context: which recognizer produced the text, the clean-up level, the
     // app being typed into (still frontmost at this point) and the dictionary.
-    let engine_tag = match *state.active_engine.lock().unwrap() {
-        crate::types::ASREngine::Whisper => "whisper",
-        crate::types::ASREngine::Granite => "granite",
-        crate::types::ASREngine::Qwen3 => "qwen3",
-    };
+    let engine_tag = state.active_engine.lock_or_recover().flowscribe_tag();
     // The Accessibility lookup waits for the main thread (see
     // context::on_main_thread), so do it on the blocking pool, not a Tokio worker.
-    let app_category =
+    let app_category = if let Some(context) = app_context {
+        crate::context::app_category_for(&context)
+    } else {
         tauri::async_runtime::spawn_blocking(move || crate::context::active_app_category(&app))
             .await
-            .unwrap_or("generic");
+            .unwrap_or("generic")
+    };
+    let mut vocab = crate::context::load_custom_vocabulary_from_settings().0;
+    let extra = vocabulary.unwrap_or_default();
+    if extra.len() > 200 || extra.iter().any(|word| word.len() > 480) {
+        return Err("Profile vocabulary is too large".into());
+    }
+    vocab.extend(extra);
     let request = crate::llm::FlowRequest {
         engine: engine_tag.to_string(),
         level: crate::llm::level_for_style(style.as_deref()).to_string(),
         app: app_category.to_string(),
-        vocab: crate::context::load_custom_vocabulary_from_settings().0,
+        vocab,
         prev: None,
     };
 
@@ -91,7 +97,7 @@ pub async fn correct_text(
         let _model_operation = _model_operation;
         let mut llm_guard = llm_handle.lock().map_err(|e| e.to_string())?;
         if let Some(engine) = llm_guard.as_mut() {
-            println!(
+            log::info!(
                 "[LLM] Cleaning transcript (engine={}, level={}, app={}, vocab={})",
                 request.engine,
                 request.level,
@@ -100,14 +106,11 @@ pub async fn correct_text(
             );
             match engine.clean_transcript(&text, &request) {
                 Ok(formatted) => {
-                    println!(
-                        "[LLM] Correction finished. Output length: {}",
-                        formatted.len()
-                    );
+                    log::info!("[LLM] Correction finished. Output length: {}", formatted.len());
                     Ok(formatted)
                 }
                 Err(e) => {
-                    eprintln!("[LLM] Correction failed: {}", e);
+                    log::warn!("[LLM] Correction failed: {}", e);
                     Ok(text)
                 }
             }

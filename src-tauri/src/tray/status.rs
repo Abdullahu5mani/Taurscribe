@@ -11,6 +11,7 @@
 //! A detected call shows the meeting app's own icon (macOS) or a camera (elsewhere)
 //! with a coloured dot.
 
+use crate::lock::Recover as _;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -74,7 +75,9 @@ pub fn menu_status_line() -> Option<String> {
     let s = STATUS.lock().ok()?;
     let d = s.detail.clone()?;
     match s.state {
-        AppState::PasteFailed | AppState::Error | AppState::MicBlocked | AppState::NothingHeard => Some(format!("⚠︎ {d}")),
+        AppState::PasteFailed | AppState::Error | AppState::MicBlocked | AppState::NothingHeard => {
+            Some(format!("⚠︎ {d}"))
+        }
         _ => None,
     }
 }
@@ -82,7 +85,9 @@ pub fn menu_status_line() -> Option<String> {
 /// Current call as (platform, process, pid).
 pub fn current_meeting_full() -> Option<(String, Option<String>, Option<u32>)> {
     let s = STATUS.lock().ok()?;
-    s.meeting.as_ref().map(|m| (m.platform.clone(), m.process.clone(), m.pid))
+    s.meeting
+        .as_ref()
+        .map(|m| (m.platform.clone(), m.process.clone(), m.pid))
 }
 
 /// Sets the tray to `state`. `detail` is shown in the tooltip (and, for errors,
@@ -96,7 +101,11 @@ pub fn set(
     pid: Option<u32>,
     detail: Option<String>,
 ) -> Result<(), String> {
-    let meeting = platform.map(|p| Meeting { platform: p.to_string(), process: process.map(str::to_string), pid });
+    let meeting = platform.map(|p| Meeting {
+        platform: p.to_string(),
+        process: process.map(str::to_string),
+        pid,
+    });
     let generation = {
         let mut s = STATUS.lock().map_err(|e| e.to_string())?;
         s.meeting = meeting;
@@ -150,17 +159,22 @@ pub fn render(app: &AppHandle) -> Result<(), String> {
     };
     let (icon, template) = icon_for(app, state, meeting.as_ref());
     let tooltip = tooltip_for(app, state, meeting.as_ref(), detail.as_deref(), since);
-    let Some(tray) = app.tray_by_id("main-tray") else { return Ok(()) };
-    tray.set_icon(Some(icon)).map_err(|e| format!("Failed to set tray icon: {e}"))?;
+    let Some(tray) = app.tray_by_id("main-tray") else {
+        return Ok(());
+    };
+    tray.set_icon(Some(icon))
+        .map_err(|e| format!("Failed to set tray icon: {e}"))?;
     #[cfg(target_os = "macos")]
     {
-        tray.set_icon_as_template(template).map_err(|e| format!("Failed to set icon as template: {e}"))?;
+        tray.set_icon_as_template(template)
+            .map_err(|e| format!("Failed to set icon as template: {e}"))?;
         // Icon only; an empty title clears any old text (set_title(None) leaves it).
         let _ = tray.set_title(Some(""));
     }
     let _ = template;
-    tray.set_tooltip(Some(format!("Taurscribe — {tooltip}"))).map_err(|e| format!("Failed to set tooltip: {e}"))?;
-    println!("[TRAY] {:?}: {}", state, tooltip.replace('\n', " | "));
+    tray.set_tooltip(Some(format!("Taurscribe — {tooltip}")))
+        .map_err(|e| format!("Failed to set tooltip: {e}"))?;
+    log::info!("[TRAY] {:?}: {}", state, tooltip.replace('\n', " | "));
     Ok(())
 }
 
@@ -225,7 +239,16 @@ fn png(bytes: &[u8]) -> Image<'static> {
 }
 
 /// Coloured icons keep their colour; everything else is monochrome.
-const COLOURED: [&str; 7] = ["dictating", "paused", "done", "nothing-heard", "paste-failed", "error", "mic-blocked"];
+#[cfg(target_os = "macos")]
+const COLOURED: [&str; 7] = [
+    "dictating",
+    "paused",
+    "done",
+    "nothing-heard",
+    "paste-failed",
+    "error",
+    "mic-blocked",
+];
 
 #[cfg(target_os = "macos")]
 fn status_icon(id: &str) -> (Image<'static>, bool) {
@@ -326,7 +349,12 @@ fn light_taskbar() -> bool {
         }
     }
     let out = std::process::Command::new("reg")
-        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "SystemUsesLightTheme"])
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "/v",
+            "SystemUsesLightTheme",
+        ])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output();
     let light = out
@@ -359,10 +387,14 @@ pub(super) fn platform_display_name(p: &str) -> &str {
 }
 
 fn engine_name(app: &AppHandle) -> &'static str {
-    match app.try_state::<AudioState>().map(|s| *s.active_engine.lock().unwrap()) {
+    match app
+        .try_state::<AudioState>()
+        .map(|s| *s.active_engine.lock_or_recover())
+    {
         Some(crate::types::ASREngine::Whisper) => "Whisper",
         Some(crate::types::ASREngine::Granite) => "Granite Speech 5",
         Some(crate::types::ASREngine::Qwen3) => "Qwen3-ASR",
+        Some(crate::types::ASREngine::Parakeet) => "Parakeet",
         None => "the speech model",
     }
 }
@@ -401,27 +433,54 @@ fn tooltip_for(
             } else {
                 format!("{label}'s audio")
             };
-            let verb = if state == AppState::Paused { "Paused recording" } else { "Recording" };
+            let verb = if state == AppState::Paused {
+                "Paused recording"
+            } else {
+                "Recording"
+            };
             format!("{verb} {plat} call ({label})\nYour microphone + {source}\nTranscribing with {engine} · since {started}")
         }
-        (AppState::Recording, None) => format!("Recording dictation from your microphone\nTranscribing with {engine} · since {started}"),
+        (AppState::Recording, None) => {
+            format!("Recording dictation from your microphone\nTranscribing with {engine} · since {started}")
+        }
         (AppState::Paused, None) => format!("Dictation paused · started {started}"),
         (AppState::Ready, Some(m)) => {
             let plat = platform_display_name(&m.platform);
-            format!("In a {plat} call ({})\nNot recording · choose “Record {plat} Call” in this menu", app_label(m))
+            format!(
+                "In a {plat} call ({})\nNot recording · choose “Record {plat} Call” in this menu",
+                app_label(m)
+            )
         }
         (AppState::Ready, None) => idle_tooltip(app).to_string(),
         (AppState::Processing | AppState::ProcessingSpeech, _) => format!("Processing spoken audio with {engine}"),
-        (AppState::ProcessingMeeting, _) => format!("Processing meeting audio: transcribing with {engine} and separating speakers"),
-        (AppState::ProcessingFile, _) => format!("Processing file audio with {engine}{}", detail.map(|d| format!("\n{d}")).unwrap_or_default()),
+        (AppState::ProcessingMeeting, _) => {
+            format!("Processing meeting audio: transcribing with {engine} and separating speakers")
+        }
+        (AppState::ProcessingFile, _) => format!(
+            "Processing file audio with {engine}{}",
+            detail.map(|d| format!("\n{d}")).unwrap_or_default()
+        ),
         (AppState::LoadingModel, _) => format!("Loading {engine}"),
-        (AppState::Downloading, _) => detail.map(|d| format!("Downloading {d}")).unwrap_or_else(|| "Downloading a model".to_string()),
+        (AppState::Downloading, _) => detail
+            .map(|d| format!("Downloading {d}"))
+            .unwrap_or_else(|| "Downloading a model".to_string()),
         (AppState::Grammar, _) => "Correcting grammar (FlowScribe)".to_string(),
-        (AppState::Done, _) => detail.map(|d| format!("Done · {d}")).unwrap_or_else(|| "Done — transcript pasted".to_string()),
-        (AppState::NothingHeard, _) => detail.unwrap_or("Nothing heard — no speech in the recording").to_string(),
-        (AppState::PasteFailed, _) => detail.map(|d| format!("{d}\nThe transcript is in Taurscribe")).unwrap_or_else(|| "Couldn't paste — the transcript is in Taurscribe".to_string()),
-        (AppState::Error, _) => detail.map(|d| format!("Error: {d}")).unwrap_or_else(|| "Something went wrong — open Taurscribe".to_string()),
-        (AppState::MicBlocked, _) => "Microphone access is blocked\nAllow Taurscribe in System Settings → Privacy & Security → Microphone".to_string(),
+        (AppState::Done, _) => detail
+            .map(|d| format!("Done · {d}"))
+            .unwrap_or_else(|| "Done — transcript pasted".to_string()),
+        (AppState::NothingHeard, _) => detail
+            .unwrap_or("Nothing heard — no speech in the recording")
+            .to_string(),
+        (AppState::PasteFailed, _) => detail
+            .map(|d| format!("{d}\nThe transcript is in Taurscribe"))
+            .unwrap_or_else(|| "Couldn't paste — the transcript is in Taurscribe".to_string()),
+        (AppState::Error, _) => detail
+            .map(|d| format!("Error: {d}"))
+            .unwrap_or_else(|| "Something went wrong — open Taurscribe".to_string()),
+        (AppState::MicBlocked, _) => {
+            "Microphone access is blocked\nAllow Taurscribe in System Settings → Privacy & Security → Microphone"
+                .to_string()
+        }
         (AppState::Cancelled, _) => "Recording discarded".to_string(),
     }
 }

@@ -6,7 +6,7 @@ pub enum AppState {
     Ready,
     Recording, // mic (dictation) or a meeting (with meeting info)
     Paused,
-    Processing, // unspecified; shown as processing spoken audio
+    Processing,        // unspecified; shown as processing spoken audio
     ProcessingSpeech,  // transcribing a finished dictation
     ProcessingMeeting, // transcribing + separating speakers of a meeting
     ProcessingFile,    // transcribing an imported audio file
@@ -29,25 +29,63 @@ pub enum ASREngine {
     // load as Whisper.
     #[serde(alias = "cohere")]
     Whisper,
-    /// Granite Speech 5. Replaced Parakeet Nemotron, so saved "parakeet"
-    /// settings load as Granite.
-    #[serde(alias = "parakeet")]
+    /// Granite Speech 5 (fast, English).
     Granite,
     Qwen3,
+    /// Parakeet TDT (fast, 25 European languages, punctuated). Older builds
+    /// used "parakeet" for Parakeet Nemotron, which ran on this same family.
+    Parakeet,
+}
+
+impl ASREngine {
+    /// The engine's id in settings, history and the frontend.
+    pub fn id(self) -> &'static str {
+        match self {
+            ASREngine::Whisper => "whisper",
+            ASREngine::Granite => "granite",
+            ASREngine::Qwen3 => "qwen3",
+            ASREngine::Parakeet => "parakeet",
+        }
+    }
+
+    /// The engine's name in logs and on live text.
+    pub fn label(self) -> &'static str {
+        match self {
+            ASREngine::Whisper => "Whisper",
+            ASREngine::Granite => "Granite",
+            ASREngine::Qwen3 => "Qwen3",
+            ASREngine::Parakeet => "Parakeet",
+        }
+    }
+
+    /// The recognizer tag FlowScribe was trained on (whisper, granite or
+    /// qwen3). Parakeet writes punctuated, cased text like Qwen3.
+    pub fn flowscribe_tag(self) -> &'static str {
+        match self {
+            ASREngine::Parakeet => "qwen3",
+            engine => engine.id(),
+        }
+    }
+
+    /// The settings key holding the engine's chosen model.
+    pub fn model_setting(self) -> &'static str {
+        match self {
+            ASREngine::Whisper => "whisper_model",
+            ASREngine::Granite => "granite_model",
+            ASREngine::Qwen3 => "qwen3_model",
+            ASREngine::Parakeet => "parakeet_model",
+        }
+    }
 }
 
 /// Recording mode: hold keys down the whole time, or press once to start / again to stop.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum RecordingMode {
+    #[default]
     Hold,
     Toggle,
-}
-
-impl Default for RecordingMode {
-    fn default() -> Self {
-        RecordingMode::Hold
-    }
 }
 
 /// Hotkey binding — up to 2 keyboard keys held simultaneously.
@@ -135,4 +173,74 @@ pub struct EngineSelectionState {
     pub loaded_model_id: Option<String>,
     pub backend: String,
     pub engine_loading: bool,
+    pub can_unload_asr: bool,
+    pub asr_models_loaded: bool,
+}
+
+/// What the main window's close button does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseBehavior {
+    /// Hide the window; the app keeps running in the tray / menu bar.
+    Tray,
+    /// Quit the app.
+    Quit,
+}
+
+impl CloseBehavior {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "tray" => Some(Self::Tray),
+            "quit" => Some(Self::Quit),
+            _ => None,
+        }
+    }
+}
+
+/// Which audio a call recording captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallAudioSource {
+    /// The microphone only.
+    Mic,
+    /// The microphone and the call's audio, on two channels.
+    DualChannel,
+}
+
+impl CallAudioSource {
+    /// Accepts the frontend's and older settings' names; anything else is the microphone.
+    pub fn parse(value: &str) -> Self {
+        match value.to_lowercase().as_str() {
+            "dual_channel" | "dual" | "system" => Self::DualChannel,
+            _ => Self::Mic,
+        }
+    }
+
+    /// The name the frontend and `CaptureMode::from_source` use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mic => "mic",
+            Self::DualChannel => "dual_channel",
+        }
+    }
+}
+
+#[cfg(test)]
+mod setting_enum_tests {
+    use super::{CallAudioSource, CloseBehavior};
+
+    #[test]
+    fn close_behavior_accepts_only_its_two_names() {
+        assert_eq!(CloseBehavior::parse("tray"), Some(CloseBehavior::Tray));
+        assert_eq!(CloseBehavior::parse("quit"), Some(CloseBehavior::Quit));
+        assert_eq!(CloseBehavior::parse("minimize"), None);
+    }
+
+    #[test]
+    fn call_audio_source_reads_old_names_and_writes_one() {
+        for name in ["dual_channel", "dual", "System"] {
+            assert_eq!(CallAudioSource::parse(name), CallAudioSource::DualChannel);
+        }
+        assert_eq!(CallAudioSource::parse("mic"), CallAudioSource::Mic);
+        assert_eq!(CallAudioSource::parse("anything"), CallAudioSource::Mic);
+        assert_eq!(CallAudioSource::DualChannel.as_str(), "dual_channel");
+    }
 }

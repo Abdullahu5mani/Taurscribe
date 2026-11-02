@@ -4,7 +4,7 @@ use crate::types::{ASREngine, HotkeyBinding};
 use crate::vad::VADManager;
 use crate::whisper::WhisperManager;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, RwLock,
 };
 
@@ -42,6 +42,41 @@ impl Drop for RecordingTransitionGuard {
     }
 }
 
+/// A dictation's final transcription, still running after its microphone has
+/// been closed. The next recording may start meanwhile; anything that needs
+/// the recorder fully idle (moving storage, deleting models, resetting) waits.
+pub struct FinalPassGuard(Arc<AtomicUsize>);
+
+impl Drop for FinalPassGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl RecordingTransitionGuard {
+    /// Ends this stop's transition so another recording can start, while the
+    /// stopped dictation's final pass carries on under the returned guard.
+    pub fn into_final_pass(self, passes: &Arc<AtomicUsize>) -> FinalPassGuard {
+        // Counted before the transition ends: never a moment with neither held.
+        passes.fetch_add(1, Ordering::AcqRel);
+        drop(self);
+        FinalPassGuard(passes.clone())
+    }
+}
+
+impl ModelOperationGuard {
+    /// Loading needs exclusivity; inference can share residency with capture.
+    pub fn into_shared(mut self) -> Self {
+        if self.exclusive {
+            let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            activity.exclusive = false;
+            activity.active_operations += 1;
+            self.exclusive = false;
+        }
+        self
+    }
+}
+
 impl Drop for ModelOperationGuard {
     fn drop(&mut self) {
         if let Ok(mut activity) = self.activity.lock() {
@@ -68,6 +103,8 @@ pub struct AudioState {
     pub recording_handle: Arc<Mutex<Option<RecordingHandle>>>,
     pub(crate) recording_file_priority: Arc<Mutex<Option<crate::asr_priority::Foreground>>>,
     recording_transition: Arc<AtomicBool>,
+    /// Dictation final passes running after their capture stopped.
+    pub(crate) final_passes: Arc<AtomicUsize>,
     pub voice_enrollment_active: Arc<AtomicBool>,
 
     // The Whisper AI engine. Wrapped in Arc<Mutex<>> so it can be shared and used by multiple threads.
@@ -82,6 +119,7 @@ pub struct AudioState {
     pub whisper_status: Arc<Mutex<crate::whisper::WhisperStatus>>,
     pub granite_status: Arc<Mutex<crate::gguf_asr::GgufStatus>>,
     pub qwen3_status: Arc<Mutex<crate::gguf_asr::GgufStatus>>,
+    pub parakeet_status: Arc<Mutex<crate::gguf_asr::GgufStatus>>,
 
     // The Voice Activity Detector. Also shared.
     pub vad: Arc<Mutex<VADManager>>,
@@ -94,6 +132,7 @@ pub struct AudioState {
 
     // Accumulates the live transcript during a recording session
     pub session_transcript: Arc<Mutex<String>>,
+    pub session_vocabulary: Arc<Mutex<Vec<String>>>,
 
     // The Gemma LLM engine (optional, loaded on demand)
     pub llm: Arc<Mutex<Option<crate::llm::LLMEngine>>>,
@@ -106,14 +145,15 @@ pub struct AudioState {
     // macOS fix: Arc-wrapped for async command access.
     pub selected_input_device: Arc<Mutex<Option<String>>>,
 
-
     // What happens when the user clicks the window close button.
     // "tray"  → hide to system tray (default)
     // "quit"  → exit the process
-    pub close_behavior: Arc<Mutex<String>>,
+    pub close_behavior: Arc<Mutex<crate::types::CloseBehavior>>,
 
     // Qwen3-ASR (GGUF through transcribe.cpp), loaded on demand.
     pub qwen3: Arc<Mutex<GgufAsrManager>>,
+    // Parakeet TDT (GGUF through transcribe.cpp), loaded on demand.
+    pub parakeet: Arc<Mutex<GgufAsrManager>>,
 
     // When true the global hotkey listener ignores all key events.
     // Used to prevent accidental recording while the user is re-binding
@@ -144,7 +184,7 @@ pub struct AudioState {
     pub meeting_detector: Arc<crate::meeting_detector::MeetingDetectorManager>,
 
     // Active audio recording mode: "mic" or "dual_channel"
-    pub audio_source_mode: Arc<Mutex<String>>,
+    pub audio_source_mode: Arc<Mutex<crate::types::CallAudioSource>>,
 
     // Auto-record calls when a meeting is detected
     pub auto_record_meetings: Arc<AtomicBool>,
@@ -172,18 +212,41 @@ impl AudioState {
         })
     }
 
+    /// For work that needs the recorder idle: no recording starting or
+    /// stopping, and no stopped dictation still being transcribed.
     pub fn begin_recording_transition(&self) -> Result<RecordingTransitionGuard, String> {
+        if self.final_passes.load(Ordering::Acquire) > 0 {
+            return Err("A recording is starting or finishing; try again in a moment".to_string());
+        }
+        let guard = self.begin_recording_session_transition()?;
+        // A stop may have handed over to a final pass between the two checks.
+        if self.final_passes.load(Ordering::Acquire) > 0 {
+            return Err("A recording is starting or finishing; try again in a moment".to_string());
+        }
+        Ok(guard)
+    }
+
+    /// For starting and stopping a recording: these only exclude each other,
+    /// so a new dictation can start while the last one is still transcribed.
+    pub fn begin_recording_session_transition(&self) -> Result<RecordingTransitionGuard, String> {
         self.recording_transition
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| {
-                "A recording is starting or finishing; try again in a moment".to_string()
-            })?;
+            .map_err(|_| "A recording is starting or finishing; try again in a moment".to_string())?;
         Ok(RecordingTransitionGuard(self.recording_transition.clone()))
+    }
+
+    pub fn recording_session_transition_active(&self) -> bool {
+        self.recording_transition.load(Ordering::Acquire)
     }
 
     /// True while a recording is starting or stopping (including its final pass).
     pub fn recording_transition_active(&self) -> bool {
-        self.recording_transition.load(Ordering::Acquire)
+        self.recording_transition.load(Ordering::Acquire) || self.final_pass_active()
+    }
+
+    /// True while stopped recordings are still being transcribed.
+    pub fn final_pass_active(&self) -> bool {
+        self.final_passes.load(Ordering::Acquire) > 0
     }
 
     pub fn begin_model_operation(&self) -> Result<ModelOperationGuard, String> {
@@ -202,11 +265,7 @@ impl AudioState {
         let mut activity = self.model_activity.lock().map_err(|e| e.to_string())?;
         if activity.exclusive
             || activity.active_operations > 0
-            || self
-                .recording_handle
-                .lock()
-                .map_err(|e| e.to_string())?
-                .is_some()
+            || self.recording_handle.lock().map_err(|e| e.to_string())?.is_some()
         {
             return Err("An audio or model operation is in progress".into());
         }
@@ -217,31 +276,31 @@ impl AudioState {
         })
     }
 
-    pub fn new(
-        whisper: WhisperManager,
-        granite: GgufAsrManager,
-        vad: VADManager,
-        qwen3: GgufAsrManager,
-    ) -> Self {
+    pub fn new(whisper: WhisperManager, granite: GgufAsrManager, vad: VADManager, qwen3: GgufAsrManager) -> Self {
+        let parakeet = GgufAsrManager::parakeet();
         Self {
             recording_handle: Arc::new(Mutex::new(None)),
             recording_file_priority: Arc::new(Mutex::new(None)),
             recording_transition: Arc::new(AtomicBool::new(false)),
+            final_passes: Arc::new(AtomicUsize::new(0)),
             voice_enrollment_active: Arc::new(AtomicBool::new(false)),
             whisper_status: whisper.status_handle(),
             granite_status: granite.status_handle(),
             qwen3_status: qwen3.status_handle(),
+            parakeet_status: parakeet.status_handle(),
             whisper: Arc::new(Mutex::new(whisper)),
             granite: Arc::new(Mutex::new(granite)),
             vad: Arc::new(Mutex::new(vad)),
             last_recording_path: Arc::new(Mutex::new(None)),
             active_engine: Arc::new(Mutex::new(ASREngine::Whisper)),
+            session_vocabulary: Arc::new(Mutex::new(Vec::new())),
             session_transcript: Arc::new(Mutex::new(String::new())),
             llm: Arc::new(Mutex::new(None)),
             hotkey_config: Arc::new(RwLock::new(HotkeyBinding::default())),
             selected_input_device: Arc::new(Mutex::new(None)),
-            close_behavior: Arc::new(Mutex::new("tray".to_string())),
+            close_behavior: Arc::new(Mutex::new(crate::types::CloseBehavior::Tray)),
             qwen3: Arc::new(Mutex::new(qwen3)),
+            parakeet: Arc::new(Mutex::new(parakeet)),
             hotkey_suppressed: Arc::new(AtomicBool::new(false)),
             recording_paused: Arc::new(AtomicBool::new(false)),
             model_loaded: Arc::new(AtomicBool::new(false)),
@@ -250,7 +309,7 @@ impl AudioState {
             auto_unload_seconds: Arc::new(AtomicU64::new(1800)),
             last_activity_timestamp: Arc::new(AtomicU64::new(0)),
             meeting_detector: Arc::new(crate::meeting_detector::MeetingDetectorManager::new()),
-            audio_source_mode: Arc::new(Mutex::new("mic".to_string())),
+            audio_source_mode: Arc::new(Mutex::new(crate::types::CallAudioSource::Mic)),
             auto_record_meetings: Arc::new(AtomicBool::new(false)),
             last_recording_is_dual_channel: Arc::new(AtomicBool::new(false)),
             last_recording_is_in_person: Arc::new(AtomicBool::new(false)),
@@ -285,14 +344,18 @@ impl AudioState {
             ASREngine::Qwen3 => crate::gguf_asr::list_available(QWEN3_MODELS)
                 .map(|v| !v.is_empty())
                 .unwrap_or(false),
+            ASREngine::Parakeet => crate::gguf_asr::list_available(crate::gguf_asr::PARAKEET_MODELS)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false),
         }
     }
 
-    /// The GGUF manager behind `engine` (Granite or Qwen3); None for Whisper.
+    /// The GGUF manager behind `engine` (Granite, Qwen3 or Parakeet); None for Whisper.
     pub fn gguf_manager(&self, engine: ASREngine) -> Option<Arc<Mutex<GgufAsrManager>>> {
         match engine {
             ASREngine::Granite => Some(self.granite.clone()),
             ASREngine::Qwen3 => Some(self.qwen3.clone()),
+            ASREngine::Parakeet => Some(self.parakeet.clone()),
             ASREngine::Whisper => None,
         }
     }
@@ -307,6 +370,7 @@ impl AudioState {
         let handle = match engine {
             ASREngine::Granite => &self.granite_status,
             ASREngine::Qwen3 => &self.qwen3_status,
+            ASREngine::Parakeet => &self.parakeet_status,
             ASREngine::Whisper => return None,
         };
         Some(handle.lock().unwrap_or_else(|e| e.into_inner()).clone())
@@ -315,7 +379,7 @@ impl AudioState {
     /// True when any ASR engine has a model loaded (from the snapshots).
     pub fn any_asr_loaded(&self) -> bool {
         self.whisper_snapshot().model.is_some()
-            || [ASREngine::Granite, ASREngine::Qwen3]
+            || [ASREngine::Granite, ASREngine::Qwen3, ASREngine::Parakeet]
                 .into_iter()
                 .any(|e| self.gguf_snapshot(e).is_some_and(|s| s.loaded))
     }
@@ -328,18 +392,27 @@ impl AudioState {
         let activity = self.model_activity.lock().map_err(|e| e.to_string())?;
         if activity.active_operations > 0
             || activity.exclusive
-            || self
-                .recording_handle
-                .lock()
-                .map_err(|e| e.to_string())?
-                .is_some()
-            || self
-                .engine_loading
-                .load(std::sync::atomic::Ordering::Acquire)
+            || self.recording_session_transition_active()
+            || self.recording_handle.lock().map_err(|e| e.to_string())?.is_some()
+            || self.engine_loading.load(std::sync::atomic::Ordering::Acquire)
         {
             return Err("An audio or model operation is in progress".into());
         }
         self.unload_asr_managers()
+    }
+
+    /// Non-blocking availability for manual unload controls. The unload itself
+    /// rechecks the operation gate, so an out-of-date UI cannot interrupt work.
+    pub fn manual_model_unload_available(&self) -> bool {
+        let Ok(activity) = self.model_activity.try_lock() else {
+            return false;
+        };
+        activity.active_operations == 0
+            && !activity.exclusive
+            && !self.recording_transition_active()
+            && !self.voice_enrollment_active.load(Ordering::Acquire)
+            && !self.engine_loading.load(Ordering::Acquire)
+            && self.recording_handle.try_lock().is_ok_and(|handle| handle.is_none())
     }
 
     /// Unloads every ASR model for a caller that already holds the exclusive
@@ -352,6 +425,7 @@ impl AudioState {
     }
 
     fn unload_asr_managers(&self) -> Result<Vec<&'static str>, String> {
+        crate::memory::with_platform_pool(crate::speaker_embedding::release_speaker_session_if_idle);
         let mut unloaded = Vec::new();
 
         {
@@ -375,7 +449,17 @@ impl AudioState {
                 unloaded.push("qwen3");
             }
         }
+        {
+            let mut p = self.parakeet.lock().map_err(|e| e.to_string())?;
+            if p.get_status().loaded {
+                p.unload();
+                unloaded.push("parakeet");
+            }
+        }
 
+        if !unloaded.is_empty() {
+            crate::memory::request_idle_reclaim();
+        }
         Ok(unloaded)
     }
 }
@@ -385,9 +469,32 @@ mod model_activity_tests {
     use super::*;
 
     #[test]
+    fn loaded_background_models_share_residency_with_capture_but_still_block_unload() {
+        let state = AudioState::new(
+            WhisperManager::new(),
+            GgufAsrManager::granite(),
+            VADManager::new().unwrap(),
+            GgufAsrManager::qwen3(),
+        );
+        let loading = state.begin_exclusive_model_operation().unwrap();
+        assert!(state.begin_model_operation().is_err());
+        let inference = loading.into_shared();
+        let capture = state.begin_model_operation().unwrap();
+        assert!(state.begin_exclusive_model_operation().is_err());
+        assert!(state.unload_all_loaded_asr().is_err());
+        drop(inference);
+        assert!(state.begin_exclusive_model_operation().is_err());
+        drop(capture);
+        assert!(state.begin_exclusive_model_operation().is_ok());
+    }
+    #[test]
     fn enrollment_reserves_capture_and_models_until_the_worker_finishes() {
-        let state = AudioState::new(WhisperManager::new(), GgufAsrManager::granite(),
-            VADManager::new().unwrap(), GgufAsrManager::qwen3());
+        let state = AudioState::new(
+            WhisperManager::new(),
+            GgufAsrManager::granite(),
+            VADManager::new().unwrap(),
+            GgufAsrManager::qwen3(),
+        );
         let guard = state.begin_voice_enrollment().unwrap();
         let (release, wait) = std::sync::mpsc::channel();
         let (done, finished) = std::sync::mpsc::channel();
@@ -412,8 +519,12 @@ mod model_activity_tests {
 
     #[test]
     fn denied_enrollment_releases_its_capture_reservation() {
-        let state = AudioState::new(WhisperManager::new(), GgufAsrManager::granite(),
-            VADManager::new().unwrap(), GgufAsrManager::qwen3());
+        let state = AudioState::new(
+            WhisperManager::new(),
+            GgufAsrManager::granite(),
+            VADManager::new().unwrap(),
+            GgufAsrManager::qwen3(),
+        );
         let busy = state.begin_model_operation().unwrap();
         assert!(state.begin_voice_enrollment().is_err());
         assert!(!state.recording_transition_active());
@@ -442,9 +553,7 @@ mod model_activity_tests {
         drop(task); // cancelling the command future does not cancel native work
         assert!(state.begin_exclusive_model_operation().is_err());
         release.send(()).unwrap();
-        finished
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        finished.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(state.begin_exclusive_model_operation().is_ok());
     }
 
@@ -464,6 +573,35 @@ mod model_activity_tests {
         assert!(state.begin_model_operation().is_err());
         drop(switch);
         assert!(state.unload_all_loaded_asr().is_ok());
+    }
+
+    #[test]
+    fn manual_unload_is_only_available_when_all_audio_work_is_idle() {
+        let state = AudioState::new(
+            WhisperManager::new(),
+            GgufAsrManager::granite(),
+            VADManager::new().unwrap(),
+            GgufAsrManager::qwen3(),
+        );
+        assert!(state.manual_model_unload_available());
+        let transcription = state.begin_model_operation().unwrap();
+        assert!(!state.manual_model_unload_available());
+        assert!(state.unload_all_loaded_asr().is_err());
+        drop(transcription);
+        let transition = state.begin_recording_session_transition().unwrap();
+        assert!(!state.manual_model_unload_available());
+        assert!(state.unload_all_loaded_asr().is_err());
+        drop(transition);
+        state.final_passes.fetch_add(1, Ordering::Release);
+        assert!(!state.manual_model_unload_available());
+        state.final_passes.fetch_sub(1, Ordering::Release);
+        let enrollment = state.begin_voice_enrollment().unwrap();
+        assert!(!state.manual_model_unload_available());
+        drop(enrollment);
+        state.engine_loading.store(true, Ordering::Release);
+        assert!(!state.manual_model_unload_available());
+        state.engine_loading.store(false, Ordering::Release);
+        assert!(state.manual_model_unload_available());
     }
 
     #[test]
@@ -498,6 +636,27 @@ mod model_activity_tests {
         assert!(state.begin_recording_transition().is_err());
         assert!(state.clone().begin_recording_transition().is_err());
         drop(first);
+        assert!(state.begin_recording_transition().is_ok());
+    }
+
+    #[test]
+    fn a_dictation_final_pass_lets_the_next_recording_start_but_not_idle_work() {
+        let state = AudioState::new(
+            WhisperManager::new(),
+            GgufAsrManager::granite(),
+            VADManager::new().unwrap(),
+            GgufAsrManager::qwen3(),
+        );
+        let stop = state.begin_recording_session_transition().unwrap();
+        let final_pass = stop.into_final_pass(&state.final_passes);
+        // The next dictation can start and stop meanwhile…
+        let next = state.begin_recording_session_transition().unwrap();
+        drop(next);
+        // …but storage moves, model deletes and resets still wait.
+        assert!(state.recording_transition_active());
+        assert!(state.begin_recording_transition().is_err());
+        drop(final_pass);
+        assert!(!state.recording_transition_active());
         assert!(state.begin_recording_transition().is_ok());
     }
 

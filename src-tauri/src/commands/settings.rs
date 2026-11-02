@@ -1,3 +1,4 @@
+use crate::lock::{Recover as _, RecoverRw as _};
 use crate::state::AudioState;
 use crate::tray;
 use crate::types::{ASREngine, AppState, EngineSelectionState, HotkeyBinding};
@@ -20,7 +21,7 @@ pub fn get_backend_info(state: State<AudioState>) -> Result<String, String> {
 }
 
 fn backend_info(state: &AudioState) -> String {
-    let active = *state.active_engine.lock().unwrap();
+    let active = *state.active_engine.lock_or_recover();
     match active {
         ASREngine::Whisper => state.whisper_snapshot().backend,
         engine => state.gguf_snapshot(engine).map(|s| s.backend).unwrap_or_default(),
@@ -28,20 +29,28 @@ fn backend_info(state: &AudioState) -> String {
 }
 
 #[tauri::command]
-pub fn get_engine_selection_state(
-    state: State<AudioState>,
-) -> Result<EngineSelectionState, String> {
+pub fn get_engine_selection_state(state: State<AudioState>) -> Result<EngineSelectionState, String> {
     Ok(engine_selection_state(&state))
 }
 
-fn engine_selection_state(state: &AudioState) -> EngineSelectionState {
-    let active = *state.active_engine.lock().unwrap();
-    let active_engine = match active {
-        ASREngine::Whisper => "whisper",
-        ASREngine::Granite => "granite",
-        ASREngine::Qwen3 => "qwen3",
+/// Restore an idle engine selection without allocating its model weights.
+#[tauri::command]
+pub fn select_idle_asr_engine(state: State<AudioState>, engine: ASREngine) -> Result<(), String> {
+    select_idle_engine(&state, engine)
+}
+
+fn select_idle_engine(state: &AudioState, engine: ASREngine) -> Result<(), String> {
+    let _idle = state.begin_exclusive_model_operation()?;
+    if state.model_loaded.load(Ordering::Relaxed) {
+        return Err("Unload the current model before restoring an idle engine".into());
     }
-    .to_string();
+    *state.active_engine.lock().map_err(|e| e.to_string())? = engine;
+    Ok(())
+}
+
+fn engine_selection_state(state: &AudioState) -> EngineSelectionState {
+    let active = *state.active_engine.lock_or_recover();
+    let active_engine = active.id().to_string();
 
     let (selected_model_id, loaded_engine, loaded_model_id, backend) = match active {
         ASREngine::Whisper => {
@@ -54,9 +63,9 @@ fn engine_selection_state(state: &AudioState) -> EngineSelectionState {
                 whisper.backend,
             )
         }
-        ASREngine::Granite | ASREngine::Qwen3 => {
+        ASREngine::Granite | ASREngine::Qwen3 | ASREngine::Parakeet => {
             let status = state.gguf_snapshot(active).expect("GGUF engine");
-            let family = if active == ASREngine::Granite { "granite" } else { "qwen3" };
+            let family = active.id();
             let loaded = status.loaded.then(|| status.model_id.clone()).flatten();
             (
                 status.model_id.clone(),
@@ -74,15 +83,15 @@ fn engine_selection_state(state: &AudioState) -> EngineSelectionState {
         loaded_model_id,
         backend,
         engine_loading: state.engine_loading.load(Ordering::Relaxed),
+        can_unload_asr: state.manual_model_unload_available(),
+        asr_models_loaded: state.any_asr_loaded(),
     }
 }
-
-
 
 /// Return the current hotkey binding
 #[tauri::command]
 pub fn get_hotkey(state: State<AudioState>) -> HotkeyBinding {
-    state.hotkey_config.read().unwrap().clone()
+    state.hotkey_config.read_or_recover().clone()
 }
 
 /// Update the hotkey binding — takes effect immediately (no restart needed).
@@ -90,12 +99,9 @@ pub fn get_hotkey(state: State<AudioState>) -> HotkeyBinding {
 #[tauri::command]
 pub fn set_hotkey(state: State<AudioState>, binding: HotkeyBinding) -> Result<(), String> {
     if binding.keys.len() != 2 {
-        return Err(format!(
-            "Hotkey must be exactly 2 keys, got {}",
-            binding.keys.len()
-        ));
+        return Err(format!("Hotkey must be exactly 2 keys, got {}", binding.keys.len()));
     }
-    *state.hotkey_config.write().unwrap() = binding;
+    *state.hotkey_config.write_or_recover() = binding;
     Ok(())
 }
 
@@ -110,20 +116,16 @@ pub fn set_hotkey_suppressed(state: State<AudioState>, suppressed: bool) {
 /// Set the preferred input device. Pass None to revert to the system default.
 #[tauri::command]
 pub fn set_input_device(state: State<AudioState>, name: Option<String>) {
-    *state.selected_input_device.lock().unwrap() = name;
+    *state.selected_input_device.lock_or_recover() = name;
 }
-
 
 /// Set the close-button behavior. "tray" hides to tray; "quit" exits the process.
 #[tauri::command]
 pub fn set_close_behavior(state: State<AudioState>, behavior: String) -> Result<(), String> {
-    match behavior.as_str() {
-        "tray" | "quit" => {
-            *state.close_behavior.lock().unwrap() = behavior;
-            Ok(())
-        }
-        _ => Err(format!("Unknown close behavior: {}", behavior)),
-    }
+    let parsed =
+        crate::types::CloseBehavior::parse(&behavior).ok_or_else(|| format!("Unknown close behavior: {behavior}"))?;
+    *state.close_behavior.lock_or_recover() = parsed;
+    Ok(())
 }
 
 /// Shows or hides the menu-bar / system-tray icon. The choice is saved by the
@@ -177,9 +179,7 @@ pub fn set_tray_state(
     )?;
 
     let loaded = state.model_loaded.load(std::sync::atomic::Ordering::Relaxed);
-    let meeting_info = meeting_platform
-        .as_deref()
-        .and_then(|plat| meeting_pid.map(|pid| (plat, pid)));
+    let meeting_info = meeting_platform.as_deref().zip(meeting_pid);
     let is_recording = matches!(app_state, AppState::Recording | AppState::Paused);
     tray::update_tray_menu(&app, loaded, meeting_info, is_recording);
 
@@ -202,6 +202,23 @@ mod status_tests {
         )
     }
 
+    #[test]
+    fn idle_selection_restores_the_engine_without_loading_weights() {
+        let state = test_state();
+        for engine in [ASREngine::Granite, ASREngine::Qwen3, ASREngine::Parakeet] {
+            select_idle_engine(&state, engine).unwrap();
+            assert_eq!(*state.active_engine.lock().unwrap(), engine);
+            assert!(!state.model_loaded.load(Ordering::Relaxed));
+            assert!(engine_selection_state(&state).loaded_engine.is_none());
+        }
+        let capture = state.begin_model_operation().unwrap();
+        assert!(select_idle_engine(&state, ASREngine::Whisper).is_err());
+        drop(capture);
+        state.model_loaded.store(true, Ordering::Relaxed);
+        assert!(select_idle_engine(&state, ASREngine::Whisper).is_err());
+        assert_eq!(*state.active_engine.lock().unwrap(), ASREngine::Parakeet);
+    }
+
     /// Runs `f` on another thread and fails if it does not return promptly
     /// (the old code blocked until the engine lock was released).
     fn returns_promptly<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -209,12 +226,18 @@ mod status_tests {
         std::thread::spawn(move || {
             let _ = tx.send(f());
         });
-        rx.recv_timeout(Duration::from_secs(2)).expect("status command blocked on a busy engine")
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("status command blocked on a busy engine")
     }
 
     #[test]
     fn status_commands_do_not_wait_for_a_transcribing_engine() {
-        for engine in [ASREngine::Whisper, ASREngine::Granite, ASREngine::Qwen3] {
+        for engine in [
+            ASREngine::Whisper,
+            ASREngine::Granite,
+            ASREngine::Qwen3,
+            ASREngine::Parakeet,
+        ] {
             let state = test_state();
             *state.active_engine.lock().unwrap() = engine;
             // Read once while idle, like the UI's first poll.
@@ -231,6 +254,7 @@ mod status_tests {
                         ASREngine::Whisper => _whisper = Some(state.whisper.lock().unwrap()),
                         ASREngine::Granite => _gguf = Some(state.granite.lock().unwrap()),
                         ASREngine::Qwen3 => _gguf = Some(state.qwen3.lock().unwrap()),
+                        ASREngine::Parakeet => _gguf = Some(state.parakeet.lock().unwrap()),
                     }
                     locked_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
