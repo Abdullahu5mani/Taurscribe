@@ -1,10 +1,15 @@
 import { useEffect, useState, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Store } from "@tauri-apps/plugin-store";
 import { MEETING_KEYS, DEFAULT_AUTORECORD_DELAY } from "./settings/types";
 import { scheduleAutoRecord } from "../utils/autoRecord";
 import "./MeetingBanner.css";
+import { settingsStore } from "../settings";
+import { EVENTS } from "../events";
+import { callIdentity } from "../hooks/useRecordingMeeting";
+
+/** How long a dismissed call stays dismissed after its room stops being detected. */
+export const CALL_RESTART_GRACE_MS = 30_000;
 
 export interface MeetingInfo {
     pid: number;
@@ -21,11 +26,14 @@ export interface MeetingInfo {
 interface MeetingBannerProps {
     meeting: MeetingInfo | null;
     isRecording: boolean;
+    isProcessing?: boolean;
     onStartDualRecording: () => void;
+    /** Throws away the recording auto-record just started (✕ within its window). */
+    onDiscardRecording?: () => void;
     suppressBanner?: boolean;
 }
 
-export function MeetingBanner({ meeting, isRecording, onStartDualRecording, suppressBanner }: MeetingBannerProps) {
+export function MeetingBanner({ meeting, isRecording, isProcessing = false, onStartDualRecording, onDiscardRecording, suppressBanner }: MeetingBannerProps) {
     const [dismissedMeetingKey, setDismissedMeetingKey] = useState<string | null>(null);
     const [autoRecordCountdown, setAutoRecordCountdown] = useState<number | null>(null);
     const [bannerEnabled, setBannerEnabled] = useState(true);
@@ -38,6 +46,10 @@ export function MeetingBanner({ meeting, isRecording, onStartDualRecording, supp
     isRecordingRef.current = isRecording;
     const onStartDualRecordingRef = useRef(onStartDualRecording);
     onStartDualRecordingRef.current = onStartDualRecording;
+    const onDiscardRecordingRef = useRef(onDiscardRecording);
+    onDiscardRecordingRef.current = onDiscardRecording;
+    // ✕ pressed while auto-record was still starting: discard once it records.
+    const discardWhenRecordingRef = useRef(false);
 
     const cancelAutoRecord = () => {
         cancelAutoRecordRef.current?.();
@@ -45,23 +57,41 @@ export function MeetingBanner({ meeting, isRecording, onStartDualRecording, supp
         setAutoRecordCountdown(null);
     };
 
-    // Identifies the call by its process, not its window title: titles change
-    // mid-call (browser tab badges like "(1) Meet – …", Zoom renaming its window),
-    // and a title change must not undo a dismissal or restart the auto-record
-    // countdown. A new call clears the dismissal when `meeting` goes null.
-    const meetingKey = meeting ? `${meeting.pid}:${meeting.platform}` : "";
+    // Identifies the call by its room, or by its process when it has no URL;
+    // never by its window title: titles change mid-call (browser tab badges
+    // like "(1) Meet – …", Zoom renaming its window), and a title change must
+    // not undo a dismissal or restart the auto-record countdown.
+    const identity = meeting ? callIdentity(meeting) : null;
+    const meetingKey = identity?.key ?? "";
     const isDismissed = Boolean(meetingKey && dismissedMeetingKey === meetingKey);
+    // Whether the call that just ended was known by its room.
+    const lastByRoomRef = useRef(false);
 
     useEffect(() => {
-        if (!meeting) {
+        discardWhenRecordingRef.current = false;
+        if (identity) {
+            lastByRoomRef.current = identity.byRoom;
+            // Another call: an earlier call's dismissal is over.
+            setDismissedMeetingKey(key => key === identity.key ? key : null);
+            if (consumedMeetingKeyRef.current !== identity.key) consumedMeetingKeyRef.current = null;
+            return;
+        }
+        const forget = () => {
             setDismissedMeetingKey(null);
             consumedMeetingKeyRef.current = null;
-        }
+        };
+        // A browser's audio process restarting reads as the call ending and
+        // the same room being detected again moments later: keep the dismissal
+        // through that. A desktop app's call (known by its process) is over.
+        if (!lastByRoomRef.current) { forget(); return; }
+        const timer = setTimeout(forget, CALL_RESTART_GRACE_MS);
+        return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the meeting's identity (meetingKey), not on every new meeting object from the detector
     }, [meetingKey]);
 
     useEffect(() => {
         let disposed = false;
-        const subscription = listen<boolean>("auto-record-meetings-changed", () => {
+        const subscription = listen<boolean>(EVENTS.autoRecordMeetingsChanged, () => {
             if (disposed) return;
             // Cancel synchronously, including an outstanding settings read.
             cancelAutoRecord();
@@ -81,7 +111,7 @@ export function MeetingBanner({ meeting, isRecording, onStartDualRecording, supp
         let bannerRevision = 0;
         let unlisten: (() => void) | undefined;
         void (async () => {
-            const store = await Store.load("settings.json");
+            const store = await settingsStore();
             if (disposed) return;
             unlisten = await store.onChange((key, value) => {
                 if (disposed) return;
@@ -104,7 +134,7 @@ export function MeetingBanner({ meeting, isRecording, onStartDualRecording, supp
     useEffect(() => {
         // A call in an app the detector doesn't know (should_record false) is
         // only offered: a DAW or a voice tool can look like one.
-        if (!autoRecordReady || !meeting || isDismissed || !meeting.should_record || consumedMeetingKeyRef.current === meetingKey) {
+        if (!autoRecordReady || !meeting || isDismissed || isProcessing || !meeting.should_record || consumedMeetingKeyRef.current === meetingKey) {
             cancelAutoRecord();
             return;
         }
@@ -115,7 +145,7 @@ export function MeetingBanner({ meeting, isRecording, onStartDualRecording, supp
             loadSettings: () =>
                 Promise.all([
                     invoke<boolean>("get_auto_record_meetings"),
-                    Store.load("settings.json").then((s) => s.get<number>(MEETING_KEYS.autoRecordDelay)).catch(() => undefined),
+                    settingsStore().then((s) => s.get<number>(MEETING_KEYS.autoRecordDelay)).catch(() => undefined),
                 ]).then(([autoRecord, delay]) => [autoRecord, delay ?? undefined] as [boolean, number | undefined]),
             defaultDelay: DEFAULT_AUTORECORD_DELAY,
             isRecording: () => isRecordingRef.current,
@@ -132,21 +162,29 @@ export function MeetingBanner({ meeting, isRecording, onStartDualRecording, supp
             if (cancelAutoRecordRef.current === cancel) cancelAutoRecordRef.current = null;
         };
         // should_record: the same process can go from an offered call to a known one.
-    }, [meetingKey, isDismissed, meeting?.should_record, autoRecordRevision, autoRecordReady]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the meeting's identity (meetingKey), not on every new meeting object from the detector
+    }, [meetingKey, isDismissed, isProcessing, meeting?.should_record, autoRecordRevision, autoRecordReady]);
 
-    // A manual/hotkey recording consumes this countdown, even if it stops
-    // before the original timer would have expired. Stopping doesn't re-arm it.
+    // A manual/hotkey recording consumes auto-record for this call, even if it
+    // stops at once; stopping doesn't re-arm it. Auto-record's own recording
+    // (already marked consumed) keeps its discard window.
     useEffect(() => {
-        if (isRecording) {
+        if (!isRecording) return;
+        if (discardWhenRecordingRef.current) {
+            discardWhenRecordingRef.current = false;
+            onDiscardRecordingRef.current?.();
+        }
+        if (consumedMeetingKeyRef.current !== meetingKey) {
             consumedMeetingKeyRef.current = meetingKey;
             cancelAutoRecord();
         }
     }, [isRecording, meetingKey]);
 
-    // The meetings view shows its own header pill; the auto-record countdown
-    // above keeps running either way.
-    // Auto-record still counts down when the banner is hidden.
-    if (!meeting || isDismissed || isRecording || suppressBanner || (!bannerEnabled && autoRecordCountdown === null)) {
+    // While an auto-recording can still be discarded, the banner shows even when
+    // banners are off or the meetings view shows its own header pill: its ✕ is
+    // the way to discard. Otherwise a recording hides it.
+    const discarding = autoRecordCountdown !== null;
+    if (!meeting || isDismissed || (isRecording && !discarding) || ((suppressBanner || !bannerEnabled) && !discarding)) {
         return null;
     }
 
@@ -178,12 +216,12 @@ export function MeetingBanner({ meeting, isRecording, onStartDualRecording, supp
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
-                background: "linear-gradient(135deg, #1e293b, #0f172a)",
-                border: "1px solid #3b82f6",
+                background: "var(--modal-bg)",
+                border: "1px solid var(--brand)",
                 borderRadius: "8px",
                 padding: "10px 16px",
                 margin: "8px 0 12px 0",
-                color: "#f8fafc"
+                color: "var(--text-primary)"
             }}
             role="alert"
         >
@@ -198,20 +236,23 @@ export function MeetingBanner({ meeting, isRecording, onStartDualRecording, supp
                         <span className="meeting-title-label">{displayTitle}</span>
                     </div>
                     <div className="meeting-banner-sub">
-                        {autoRecordCountdown !== null
-                            ? `Auto-recording in ${autoRecordCountdown}s • press ✕ to cancel`
+                        {isProcessing ? "Finishing the previous recording…"
+                            : discarding
+                            ? (isRecording ? `Recording this call • press ✕ within ${autoRecordCountdown}s to discard it` : "Starting to record this call…")
                             : "Active Call Detected • Ready for Dual-Channel Recording (Mic + Call Audio)"}
                     </div>
                 </div>
             </div>
 
             <div className="meeting-banner-actions">
-                <button
+                {!discarding && <button
                     type="button"
                     data-testid="meeting-banner-record-btn"
                     id="meeting-banner-record-btn"
                     className="meeting-banner-btn-record"
+                    disabled={isProcessing}
                     onClick={() => {
+                        if (isProcessing) return;
                         consumedMeetingKeyRef.current = meetingKey;
                         cancelAutoRecord();
                         onStartDualRecording();
@@ -219,7 +260,7 @@ export function MeetingBanner({ meeting, isRecording, onStartDualRecording, supp
                     title="Record your voice on Channel 1 and call participants on Channel 2"
                 >
                     <span>Record Call</span>
-                </button>
+                </button>}
 
                 <button
                     type="button"
@@ -229,9 +270,12 @@ export function MeetingBanner({ meeting, isRecording, onStartDualRecording, supp
                     onClick={() => {
                         cancelAutoRecord();
                         setDismissedMeetingKey(meetingKey);
+                        if (!discarding) return;
+                        if (isRecordingRef.current) onDiscardRecordingRef.current?.();
+                        else discardWhenRecordingRef.current = true;
                     }}
-                    title="Dismiss notification"
-                    aria-label="Dismiss meeting notification"
+                    title={discarding ? "Discard this recording" : "Dismiss notification"}
+                    aria-label={discarding ? "Discard the call recording" : "Dismiss meeting notification"}
                 >
                     ✕
                 </button>

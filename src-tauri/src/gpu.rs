@@ -26,6 +26,7 @@
 //! ONNX Runtime (CAM++ voiceprints) uses CoreML on Apple Silicon; elsewhere its
 //! tiny model runs on the CPU (DirectML fails it for many input lengths).
 
+use crate::lock::RecoverRw as _;
 use serde::Serialize;
 
 #[cfg(all(feature = "gpu-amd", windows))]
@@ -56,7 +57,7 @@ pub struct GpuDevice {
 pub const fn build_flavor() -> &'static str {
     if cfg!(target_os = "macos") {
         "apple"
-    } else if cfg!(any(feature = "gpu-nvidia", feature = "windows-nvidia")) {
+    } else if cfg!(feature = "gpu-nvidia") {
         "nvidia"
     } else if cfg!(feature = "gpu-amd") {
         "amd"
@@ -71,7 +72,7 @@ pub const fn build_flavor() -> &'static str {
 
 /// True when this build's whisper.cpp has a GPU backend.
 pub const fn whisper_gpu_compiled() -> bool {
-    cfg!(target_os = "macos") || cfg!(any(feature = "gpu-nvidia", feature = "windows-nvidia", feature = "gpu-amd", feature = "gpu-vulkan"))
+    cfg!(target_os = "macos") || cfg!(any(feature = "gpu-nvidia", feature = "gpu-amd", feature = "gpu-vulkan"))
 }
 
 /// Human-readable name of a flavor, for the UI.
@@ -88,7 +89,8 @@ pub fn flavor_label(flavor: &str) -> &'static str {
 
 fn vendor_from_name(name: &str) -> Vendor {
     let n = name.to_lowercase();
-    if n.contains("nvidia") || n.contains("geforce") || n.contains("quadro") || n.contains("rtx") || n.contains("tesla") {
+    if n.contains("nvidia") || n.contains("geforce") || n.contains("quadro") || n.contains("rtx") || n.contains("tesla")
+    {
         Vendor::Nvidia
     } else if n.contains("amd") || n.contains("radeon") || n.contains("ati ") || n.starts_with("ati") {
         Vendor::Amd
@@ -219,7 +221,12 @@ fn merge_nvidia_smi(out: &mut Vec<GpuDevice>, smi: Vec<(String, f32)>) {
         if let Some(at) = out.iter().position(open) {
             out[at].vram_gb = Some(vram);
         } else if out.iter().filter(|d| d.vendor == Vendor::Nvidia).count() < rows {
-            out.push(GpuDevice { name, vendor: Vendor::Nvidia, discrete: true, vram_gb: Some(vram) });
+            out.push(GpuDevice {
+                name,
+                vendor: Vendor::Nvidia,
+                discrete: true,
+                vram_gb: Some(vram),
+            });
         }
     }
 }
@@ -234,9 +241,12 @@ fn quiet(cmd: &mut std::process::Command) -> &mut std::process::Command {
 }
 
 fn nvidia_smi() -> Option<Vec<(String, f32)>> {
-    let out = quiet(std::process::Command::new("nvidia-smi").args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]))
-        .output()
-        .ok()?;
+    let out = quiet(
+        std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]),
+    )
+    .output()
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -252,7 +262,10 @@ fn nvidia_smi() -> Option<Vec<(String, f32)>> {
 
 #[cfg(target_os = "macos")]
 fn platform_devices() -> Vec<GpuDevice> {
-    let Ok(out) = std::process::Command::new("system_profiler").args(["SPDisplaysDataType", "-json"]).output() else {
+    let Ok(out) = std::process::Command::new("system_profiler")
+        .args(["SPDisplaysDataType", "-json"])
+        .output()
+    else {
         return Vec::new();
     };
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
@@ -262,11 +275,25 @@ fn platform_devices() -> Vec<GpuDevice> {
         .flatten()
         .map(|g| {
             let name = g["sppci_model"].as_str().unwrap_or("GPU").to_string();
-            let vendor = if cfg!(target_arch = "aarch64") { Vendor::Apple } else { vendor_from_name(&name) };
+            let vendor = if cfg!(target_arch = "aarch64") {
+                Vendor::Apple
+            } else {
+                vendor_from_name(&name)
+            };
             // Apple Silicon's GPU counts as "discrete": it is the fast path there.
-            let discrete = cfg!(target_arch = "aarch64") || g["sppci_bus"].as_str() == Some("spdisplays_pcie_device") || vendor == Vendor::Amd;
-            let vram_gb = g["spdisplays_vram"].as_str().or(g["_spdisplays_vram"].as_str()).and_then(parse_vram_gb);
-            GpuDevice { name, vendor, discrete, vram_gb }
+            let discrete = cfg!(target_arch = "aarch64")
+                || g["sppci_bus"].as_str() == Some("spdisplays_pcie_device")
+                || vendor == Vendor::Amd;
+            let vram_gb = g["spdisplays_vram"]
+                .as_str()
+                .or(g["_spdisplays_vram"].as_str())
+                .and_then(parse_vram_gb);
+            GpuDevice {
+                name,
+                vendor,
+                discrete,
+                vram_gb,
+            }
         })
         .collect()
 }
@@ -314,11 +341,19 @@ fn platform_devices() -> Vec<GpuDevice> {
             let discrete = match vendor {
                 Vendor::Nvidia => true,
                 // "AMD Radeon(TM) Graphics" / "Radeon 780M" are APUs; cards carry an RX/Pro model.
-                Vendor::Amd => { let n = name.to_lowercase(); n.contains(" rx ") || n.contains("rx ") || n.contains("pro w") || n.contains("radeon vii") }
+                Vendor::Amd => {
+                    let n = name.to_lowercase();
+                    n.contains(" rx ") || n.contains("rx ") || n.contains("pro w") || n.contains("radeon vii")
+                }
                 Vendor::Intel => intel_is_discrete(&name),
                 _ => false,
             };
-            Some(GpuDevice { name, vendor, discrete, vram_gb: None })
+            Some(GpuDevice {
+                name,
+                vendor,
+                discrete,
+                vram_gb: None,
+            })
         })
         .collect()
 }
@@ -332,13 +367,18 @@ fn platform_devices() -> Vec<GpuDevice> {
         .map(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
-                .filter(|l| { let l = l.to_lowercase(); l.contains("vga") || l.contains("3d controller") || l.contains("display controller") })
+                .filter(|l| {
+                    let l = l.to_lowercase();
+                    l.contains("vga") || l.contains("3d controller") || l.contains("display controller")
+                })
                 .filter_map(|l| l.splitn(3, ':').nth(2).map(|s| s.trim().to_string()))
                 .collect()
         })
         .unwrap_or_default();
     let mut out = Vec::new();
-    let Ok(dir) = std::fs::read_dir("/sys/class/drm") else { return out };
+    let Ok(dir) = std::fs::read_dir("/sys/class/drm") else {
+        return out;
+    };
     let mut seen = std::collections::HashSet::new();
     for e in dir.flatten() {
         let fname = e.file_name().to_string_lossy().to_string();
@@ -346,7 +386,9 @@ fn platform_devices() -> Vec<GpuDevice> {
             continue;
         }
         let dev = e.path().join("device");
-        let Ok(canon) = std::fs::canonicalize(&dev) else { continue };
+        let Ok(canon) = std::fs::canonicalize(&dev) else {
+            continue;
+        };
         if !seen.insert(canon) {
             continue;
         }
@@ -374,7 +416,12 @@ fn platform_devices() -> Vec<GpuDevice> {
             Vendor::Intel => intel_is_discrete(&name),
             _ => false,
         };
-        out.push(GpuDevice { name, vendor, discrete, vram_gb });
+        out.push(GpuDevice {
+            name,
+            vendor,
+            discrete,
+            vram_gb,
+        });
     }
     out
 }
@@ -457,7 +504,11 @@ pub fn compute_devices() -> Vec<ComputeDevice> {
                 id: device_id(&d.kind, &d.description),
                 name: d.description.trim().to_string(),
                 backend: backend_label(&d.kind),
-                kind: if d.device_type == transcribe_cpp::DeviceType::Igpu { "igpu" } else { "gpu" },
+                kind: if d.device_type == transcribe_cpp::DeviceType::Igpu {
+                    "igpu"
+                } else {
+                    "gpu"
+                },
                 memory_gb: (d.memory_total > 0).then(|| d.memory_total as f32 / 1_073_741_824.0),
                 usable: true,
                 note: None,
@@ -493,19 +544,19 @@ const NPU_NOTE: &str = "Whisper, Granite, Qwen3 and FlowScribe run on ggml, whic
 static PREFERRED: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 pub fn preferred_device() -> String {
-    PREFERRED.read().unwrap().clone().unwrap_or_else(|| AUTO_DEVICE.into())
+    PREFERRED
+        .read_or_recover()
+        .clone()
+        .unwrap_or_else(|| AUTO_DEVICE.into())
 }
 
 pub fn set_preferred_device(id: &str) {
-    *PREFERRED.write().unwrap() = Some(id.to_string());
+    *PREFERRED.write_or_recover() = Some(id.to_string());
 }
 
 /// Reads the saved choice from settings.json; called once at startup.
 pub fn load_preferred_device() {
-    let saved = crate::mcp_server::settings_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get(DEVICE_SETTING)?.as_str().map(str::to_string));
+    let saved = crate::mcp_server::read_settings().and_then(|v| v.get(DEVICE_SETTING)?.as_str().map(str::to_string));
     if let Some(id) = saved {
         set_preferred_device(&id);
     }
@@ -564,11 +615,14 @@ impl Target {
             Target::Cpu => None,
             Target::Auto => best(),
             Target::Gpu(id) => {
-                if registry_gpus().iter().any(|d| &device_id(&d.kind, &d.description) == id) {
+                if registry_gpus()
+                    .iter()
+                    .any(|d| &device_id(&d.kind, &d.description) == id)
+                {
                     Some(id.clone())
                 } else {
                     // An eGPU unplugged or a driver gone since it was chosen.
-                    println!("[GPU] Chosen device '{id}' not found; using the best GPU");
+                    log::info!("[GPU] Chosen device '{id}' not found; using the best GPU");
                     best()
                 }
             }
@@ -578,7 +632,9 @@ impl Target {
     /// The registry device to load transcribe.cpp models on.
     pub fn transcribe_device(&self) -> Option<transcribe_cpp::Device> {
         let id = self.gpu_id()?;
-        registry_gpus().into_iter().find(|d| device_id(&d.kind, &d.description) == id)
+        registry_gpus()
+            .into_iter()
+            .find(|d| device_id(&d.kind, &d.description) == id)
     }
 
     /// whisper.cpp's `gpu_device`: the position among GPUs in the registry.
@@ -665,13 +721,20 @@ fn npus() -> Vec<String> {
     .output() else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
 fn npus() -> Vec<String> {
     // amdxdna (AMD Ryzen AI), intel_vpu (Intel AI Boost), qaic …
-    let Ok(dir) = std::fs::read_dir("/sys/class/accel") else { return Vec::new() };
+    let Ok(dir) = std::fs::read_dir("/sys/class/accel") else {
+        return Vec::new();
+    };
     dir.flatten()
         .filter_map(|e| {
             let driver = std::fs::read_link(e.path().join("device/driver")).ok()?;
@@ -727,13 +790,15 @@ pub fn report() -> GpuReport {
 /// model and persists the setting itself).
 #[tauri::command]
 pub fn set_compute_device(id: String) {
-    println!("[GPU] Compute device set to '{id}'");
+    log::info!("[GPU] Compute device set to '{id}'");
     set_preferred_device(&id);
 }
 
 #[tauri::command]
 pub async fn get_gpu_report() -> Result<GpuReport, String> {
-    tauri::async_runtime::spawn_blocking(report).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(report)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -741,7 +806,12 @@ mod tests {
     use super::*;
 
     fn dev(vendor: Vendor, discrete: bool) -> GpuDevice {
-        GpuDevice { name: String::new(), vendor, discrete, vram_gb: None }
+        GpuDevice {
+            name: String::new(),
+            vendor,
+            discrete,
+            vram_gb: None,
+        }
     }
 
     #[test]
@@ -752,7 +822,10 @@ mod tests {
         assert!(!worth_using("amd", &vm));
         assert!(!worth_using("vulkan", &vm));
         assert!(worth_using("cpu", &vm));
-        assert!(worth_using("nvidia", &[dev(Vendor::Intel, false), dev(Vendor::Nvidia, true)]));
+        assert!(worth_using(
+            "nvidia",
+            &[dev(Vendor::Intel, false), dev(Vendor::Nvidia, true)]
+        ));
         assert!(!worth_using("nvidia", &[dev(Vendor::Amd, true)]));
         assert!(worth_using("vulkan", &[dev(Vendor::Intel, false)]));
         assert!(worth_using("adreno", &[dev(Vendor::Qualcomm, false)]));
@@ -790,24 +863,55 @@ mod tests {
 
     #[test]
     fn every_nvidia_gpu_gets_its_own_vram() {
-        let nvidia = |name: &str| GpuDevice { name: name.into(), vendor: Vendor::Nvidia, discrete: true, vram_gb: None };
+        let nvidia = |name: &str| GpuDevice {
+            name: name.into(),
+            vendor: Vendor::Nvidia,
+            discrete: true,
+            vram_gb: None,
+        };
         let vram = |out: &[GpuDevice]| out.iter().map(|d| (d.name.clone(), d.vram_gb)).collect::<Vec<_>>();
         let smi = |rows: &[(&str, f32)]| rows.iter().map(|(n, v)| (n.to_string(), *v)).collect::<Vec<_>>();
 
         // Windows: the same names, but nvidia-smi lists the cards in another order.
-        let mut out = vec![dev(Vendor::Intel, false), nvidia("NVIDIA GeForce RTX 4090"), nvidia("NVIDIA GeForce RTX 3060")];
-        merge_nvidia_smi(&mut out, smi(&[("NVIDIA GeForce RTX 3060", 12.0), ("NVIDIA GeForce RTX 4090", 24.0)]));
-        assert_eq!(vram(&out), vec![(String::new(), None), ("NVIDIA GeForce RTX 4090".into(), Some(24.0)), ("NVIDIA GeForce RTX 3060".into(), Some(12.0))]);
+        let mut out = vec![
+            dev(Vendor::Intel, false),
+            nvidia("NVIDIA GeForce RTX 4090"),
+            nvidia("NVIDIA GeForce RTX 3060"),
+        ];
+        merge_nvidia_smi(
+            &mut out,
+            smi(&[("NVIDIA GeForce RTX 3060", 12.0), ("NVIDIA GeForce RTX 4090", 24.0)]),
+        );
+        assert_eq!(
+            vram(&out),
+            vec![
+                (String::new(), None),
+                ("NVIDIA GeForce RTX 4090".into(), Some(24.0)),
+                ("NVIDIA GeForce RTX 3060".into(), Some(12.0))
+            ]
+        );
 
         // Linux: lspci names never match nvidia-smi's, so rows go in order.
-        let mut out = vec![nvidia("NVIDIA Corporation GA102 [GeForce RTX 3090]"), nvidia("NVIDIA Corporation GA102 [GeForce RTX 3090]")];
-        merge_nvidia_smi(&mut out, smi(&[("NVIDIA GeForce RTX 3090", 24.0), ("NVIDIA GeForce RTX 3090", 24.0)]));
-        assert_eq!(out.iter().map(|d| d.vram_gb).collect::<Vec<_>>(), vec![Some(24.0), Some(24.0)]);
+        let mut out = vec![
+            nvidia("NVIDIA Corporation GA102 [GeForce RTX 3090]"),
+            nvidia("NVIDIA Corporation GA102 [GeForce RTX 3090]"),
+        ];
+        merge_nvidia_smi(
+            &mut out,
+            smi(&[("NVIDIA GeForce RTX 3090", 24.0), ("NVIDIA GeForce RTX 3090", 24.0)]),
+        );
+        assert_eq!(
+            out.iter().map(|d| d.vram_gb).collect::<Vec<_>>(),
+            vec![Some(24.0), Some(24.0)]
+        );
 
         // The OS listing found none of them.
         let mut out = Vec::new();
         merge_nvidia_smi(&mut out, smi(&[("NVIDIA A100", 80.0), ("NVIDIA A100", 80.0)]));
-        assert_eq!(vram(&out), vec![("NVIDIA A100".into(), Some(80.0)), ("NVIDIA A100".into(), Some(80.0))]);
+        assert_eq!(
+            vram(&out),
+            vec![("NVIDIA A100".into(), Some(80.0)), ("NVIDIA A100".into(), Some(80.0))]
+        );
 
         // One card: its row lands on it whatever either tool calls it.
         let mut out = vec![nvidia("NVIDIA Corporation GA106 [GeForce RTX 3060]")];
@@ -828,9 +932,15 @@ mod tests {
         assert_eq!(Target::from_id("auto"), Target::Auto);
         assert_eq!(Target::from_id(""), Target::Auto);
         assert_eq!(Target::from_id("cpu"), Target::Cpu);
-        assert_eq!(Target::from_id("vulkan:AMD Radeon(TM) Graphics"), Target::Gpu("vulkan:AMD Radeon(TM) Graphics".into()));
+        assert_eq!(
+            Target::from_id("vulkan:AMD Radeon(TM) Graphics"),
+            Target::Gpu("vulkan:AMD Radeon(TM) Graphics".into())
+        );
         assert_eq!(Target::Gpu("cuda:X".into()).key(), "cuda:X");
-        assert_eq!(device_id("Vulkan", " NVIDIA GeForce RTX 5070 "), "vulkan:NVIDIA GeForce RTX 5070");
+        assert_eq!(
+            device_id("Vulkan", " NVIDIA GeForce RTX 5070 "),
+            "vulkan:NVIDIA GeForce RTX 5070"
+        );
         // A device that isn't present falls back to the best GPU, as Auto does.
         let missing = Target::Gpu("cuda:no such card".into());
         assert_eq!(missing.whisper_gpu_index(), Target::Auto.whisper_gpu_index());

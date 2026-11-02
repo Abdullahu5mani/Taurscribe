@@ -1,13 +1,13 @@
-/// Active-application context detection.
-///
-/// Returns a short string describing the currently focused application/window
-/// (e.g. "Visual Studio Code – main.rs") that is injected into Whisper's
-/// `initial_prompt` to bias decoding toward domain-relevant vocabulary.
-///
-/// Platform coverage:
-///   Windows → GetForegroundWindow + GetWindowTextW (Win32, zero deps)
-///   macOS   → AXFocusedApplication + kAXTitleAttribute (Accessibility API)
-///   Linux   → xdotool (X11 / XWayland); None when xdotool is missing or on pure Wayland
+//! Active-application context detection.
+//!
+//! Returns a short string describing the currently focused application/window
+//! (e.g. "Visual Studio Code – main.rs") that is injected into Whisper's
+//! `initial_prompt` to bias decoding toward domain-relevant vocabulary.
+//!
+//! Platform coverage:
+//!   Windows → GetForegroundWindow + GetWindowTextW (Win32, zero deps)
+//!   macOS   → AXFocusedApplication + kAXTitleAttribute (Accessibility API)
+//!   Linux   → xdotool (X11 / XWayland); None when xdotool is missing or on pure Wayland
 
 /// Return the title of the currently focused window, or `None` if it cannot
 /// be determined (unsupported platform, permission denied, empty title).
@@ -60,9 +60,7 @@ fn windows_context() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn macos_context() -> Option<String> {
-    use accessibility_sys::{
-        kAXErrorSuccess, AXUIElementCopyAttributeValue, AXUIElementCreateSystemWide,
-    };
+    use accessibility_sys::{kAXErrorSuccess, AXUIElementCopyAttributeValue, AXUIElementCreateSystemWide};
     use core_foundation::{
         base::{CFRelease, CFTypeRef, TCFType},
         string::{CFString, CFStringRef},
@@ -78,11 +76,7 @@ fn macos_context() -> Option<String> {
         // Get the frontmost application element
         let cf_app_attr = CFString::new("AXFocusedApplication");
         let mut focused_app: CFTypeRef = std::ptr::null();
-        let err = AXUIElementCopyAttributeValue(
-            system,
-            cf_app_attr.as_CFTypeRef() as *const _,
-            &mut focused_app,
-        );
+        let err = AXUIElementCopyAttributeValue(system, cf_app_attr.as_CFTypeRef() as *const _, &mut focused_app);
         CFRelease(system as CFTypeRef);
 
         if err != kAXErrorSuccess || focused_app.is_null() {
@@ -137,49 +131,52 @@ fn linux_context() -> Option<String> {
 /// Extracts technical/domain keywords based on the focused application or window title.
 pub fn infer_domain_keywords(window_title: &str) -> Vec<&'static str> {
     let lower = window_title.to_lowercase();
+    let tokens: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+    let has = |names: &[&str]| {
+        names.iter().any(|name| {
+            if name.contains(' ') {
+                lower.contains(name)
+            } else {
+                tokens.contains(name)
+            }
+        })
+    };
 
     // Code editors & IDEs
-    if lower.contains("visual studio code")
-        || lower.contains("code")
-        || lower.contains("cursor")
-        || lower.contains("sublime")
-        || lower.contains("xcode")
-        || lower.contains("intellij")
-        || lower.contains("pycharm")
-        || lower.contains("webstorm")
-        || lower.contains("rustrover")
-        || lower.contains("nvim")
-        || lower.contains("terminal")
-        || lower.contains("iterm")
-    {
-        return vec!["function", "async", "await", "commit", "merge", "repo", "branch", "debug"];
+    if has(&[
+        "visual studio code",
+        "vs code",
+        "vscode",
+        "cursor",
+        "sublime",
+        "xcode",
+        "intellij",
+        "pycharm",
+        "webstorm",
+        "rustrover",
+        "nvim",
+        "terminal",
+        "iterm",
+        "iterm2",
+    ]) {
+        return vec![
+            "function", "async", "await", "commit", "merge", "repo", "branch", "debug",
+        ];
     }
 
     // Meeting & communication apps
-    if lower.contains("slack")
-        || lower.contains("discord")
-        || lower.contains("teams")
-        || lower.contains("zoom")
-        || lower.contains("meet")
-    {
+    if has(&["slack", "discord", "teams", "zoom", "meet"]) {
         return vec!["agenda", "action item", "sync", "timeline", "standup"];
     }
 
     // Medical / Clinical software
-    if lower.contains("epic")
-        || lower.contains("cerner")
-        || lower.contains("ehr")
-        || lower.contains("clinical")
-    {
+    // "Epic" alone also identifies a games launcher.
+    if has(&["epic hyperspace", "cerner", "ehr", "clinical"]) {
         return vec!["patient", "dosage", "diagnosis", "symptoms", "prescription"];
     }
 
     // Legal / Contract tools
-    if lower.contains("docusign")
-        || lower.contains("contract")
-        || lower.contains("clio")
-        || lower.contains("legal")
-    {
+    if has(&["docusign", "contract", "clio", "legal"]) {
         return vec!["clause", "agreement", "party", "jurisdiction", "indemnity"];
     }
 
@@ -253,7 +250,7 @@ pub fn load_custom_vocabulary_from_settings() -> (Vec<String>, bool) {
         return (Vec::new(), true);
     };
 
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
+    let Some(json) = crate::mcp_server::parse_settings(&content) else {
         return (Vec::new(), true);
     };
 
@@ -282,28 +279,121 @@ pub fn load_custom_vocabulary_from_settings() -> (Vec<String>, bool) {
 /// on. Checked in order, so specific apps win over generic words.
 pub fn app_category_for(title: &str) -> &'static str {
     let t = title.to_lowercase();
-    let tokens: std::collections::HashSet<&str> =
-        t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let tokens: std::collections::HashSet<&str> = t
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
     // Single words match whole words ("zed" not in "authorized"); phrases and
     // file extensions match as substrings.
     let has = |words: &[&str]| {
-        words.iter().any(|w| if w.contains(' ') || w.starts_with('.') { t.contains(w) } else { tokens.contains(w) })
+        words.iter().any(|w| {
+            if w.contains(' ') || w.starts_with('.') {
+                t.contains(w)
+            } else {
+                tokens.contains(w)
+            }
+        })
     };
-    if has(&["terminal", "iterm", "iterm2", "warp", "ghostty", "powershell", "command prompt", "cmd.exe", "alacritty", "kitty", "wezterm", "konsole", "bash", "zsh"]) {
+    if has(&[
+        "terminal",
+        "iterm",
+        "iterm2",
+        "warp",
+        "ghostty",
+        "powershell",
+        "command prompt",
+        "cmd.exe",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "konsole",
+        "bash",
+        "zsh",
+    ]) {
         "terminal"
-    } else if has(&["visual studio", "vs code", "vscode", "xcode", "cursor", "zed", "intellij", "pycharm", "webstorm", "android studio", "sublime", "neovim", "vim", "github", "gitlab", ".rs", ".ts", ".py", ".js", ".go"]) {
+    } else if has(&[
+        "visual studio",
+        "vs code",
+        "vscode",
+        "xcode",
+        "cursor",
+        "zed",
+        "intellij",
+        "pycharm",
+        "webstorm",
+        "android studio",
+        "sublime",
+        "neovim",
+        "vim",
+        "github",
+        "gitlab",
+        ".rs",
+        ".ts",
+        ".py",
+        ".js",
+        ".go",
+    ]) {
         "code_editor"
-    } else if has(&["chatgpt", "claude", "gemini", "perplexity", "copilot", "grok", "deepseek"]) {
+    } else if has(&[
+        "chatgpt",
+        "claude",
+        "gemini",
+        "perplexity",
+        "copilot",
+        "grok",
+        "deepseek",
+    ]) {
         "ai_prompt"
-    } else if has(&["mail", "outlook", "gmail", "thunderbird", "spark", "superhuman", "proton"]) {
+    } else if has(&[
+        "mail",
+        "outlook",
+        "gmail",
+        "thunderbird",
+        "spark",
+        "superhuman",
+        "proton",
+    ]) {
         "email"
-    } else if has(&["slack", "teams", "discord", "messages", "whatsapp", "telegram", "signal", "messenger", "imessage", "google chat", "wechat"]) {
+    } else if has(&[
+        "slack",
+        "teams",
+        "discord",
+        "messages",
+        "whatsapp",
+        "telegram",
+        "signal",
+        "messenger",
+        "imessage",
+        "google chat",
+        "wechat",
+    ]) {
         "chat"
-    } else if has(&["calendar", "reminders", "todoist", "things", "ticktick", "asana", "trello", "linear", "jira"]) {
+    } else if has(&[
+        "calendar",
+        "reminders",
+        "todoist",
+        "things",
+        "ticktick",
+        "asana",
+        "trello",
+        "linear",
+        "jira",
+    ]) {
         "calendar_task"
-    } else if has(&["notes", "obsidian", "notion", "bear", "evernote", "onenote", "logseq", "craft"]) {
+    } else if has(&[
+        "notes", "obsidian", "notion", "bear", "evernote", "onenote", "logseq", "craft",
+    ]) {
         "notes"
-    } else if has(&["word", "pages", "google docs", "docs.google", "libreoffice", "writer", "scrivener", "overleaf"]) {
+    } else if has(&[
+        "word",
+        "pages",
+        "google docs",
+        "docs.google",
+        "libreoffice",
+        "writer",
+        "scrivener",
+        "overleaf",
+    ]) {
         "document"
     } else if has(&["google search", "bing", "duckduckgo", "new tab", "search"]) {
         "search"
@@ -343,10 +433,17 @@ const MAIN_THREAD_TIMEOUT: std::time::Duration = std::time::Duration::from_milli
 /// lookups are thread-safe and `f` runs directly. None if the main thread does
 /// not answer within `MAIN_THREAD_TIMEOUT` (never call this from the main thread
 /// on macOS: it would wait for itself until the timeout).
-fn on_main_thread<T: Send + 'static>(app: &tauri::AppHandle, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) fn on_main_thread<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     #[cfg(target_os = "macos")]
     {
-        run_via(|job| app.run_on_main_thread(job).map_err(|e| e.to_string()), f, MAIN_THREAD_TIMEOUT)
+        run_via(
+            |job| app.run_on_main_thread(job).map_err(|e| e.to_string()),
+            f,
+            MAIN_THREAD_TIMEOUT,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -411,6 +508,15 @@ pub fn get_active_context_preview(
 ) -> Result<serde_json::Value, String> {
     // Sync command: Tauri runs it on the main thread, where AX calls are allowed.
     let active_window = get_active_context();
+    #[cfg(target_os = "macos")]
+    let active_window = if include_window {
+        match (active_window, macos_focused_window_title()) {
+            (Some(app), Some(window)) => Some(format!("{app} {window}")),
+            (app, _) => app,
+        }
+    } else {
+        active_window
+    };
     let prompt = build_dynamic_prompt(&custom_vocab, active_window.as_deref().filter(|_| include_window));
 
     Ok(serde_json::json!({
@@ -462,6 +568,58 @@ fn replace_whole_word_ci(text: &str, term: &str, replacement: &str) -> String {
     out
 }
 
+/// Focused destination window in Quartz global coordinates (top-left origin).
+/// Called on the main thread before showing the non-activating overlay.
+#[cfg(target_os = "macos")]
+pub(crate) fn focused_window_bounds() -> Option<(f64, f64, f64, f64)> {
+    use accessibility_sys::*;
+    use core_foundation::{
+        base::{CFType, TCFType},
+        string::CFString,
+    };
+    use core_graphics::geometry::{CGPoint, CGSize};
+    unsafe {
+        let system = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as _);
+        let copy = |element: &CFType, name: &str| -> Option<CFType> {
+            let key = CFString::new(name);
+            let mut out = std::ptr::null();
+            (AXUIElementCopyAttributeValue(element.as_CFTypeRef() as _, key.as_concrete_TypeRef(), &mut out)
+                == kAXErrorSuccess
+                && !out.is_null())
+            .then(|| CFType::wrap_under_create_rule(out))
+        };
+        let app = copy(&system, "AXFocusedApplication")?;
+        AXUIElementSetMessagingTimeout(app.as_CFTypeRef() as _, 0.15);
+        let window = copy(&app, "AXFocusedWindow")?;
+        let position = copy(&window, "AXPosition")?;
+        let size = copy(&window, "AXSize")?;
+        if AXValueGetType(position.as_CFTypeRef() as _) != kAXValueTypeCGPoint
+            || AXValueGetType(size.as_CFTypeRef() as _) != kAXValueTypeCGSize
+        {
+            return None;
+        }
+        let mut point = CGPoint::new(0.0, 0.0);
+        let mut dimensions = CGSize::new(0.0, 0.0);
+        if !AXValueGetValue(
+            position.as_CFTypeRef() as _,
+            kAXValueTypeCGPoint,
+            &mut point as *mut _ as _,
+        ) || !AXValueGetValue(
+            size.as_CFTypeRef() as _,
+            kAXValueTypeCGSize,
+            &mut dimensions as *mut _ as _,
+        ) {
+            return None;
+        }
+        (dimensions.width > 0.0 && dimensions.height > 0.0).then_some((
+            point.x,
+            point.y,
+            dimensions.width,
+            dimensions.height,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod context_tests {
     use super::*;
@@ -476,7 +634,12 @@ mod context_tests {
 
     #[test]
     fn vocabulary_casing_handles_symbols_and_dollar_signs() {
-        let vocab = vec!["C++".to_string(), ".NET".to_string(), "$HOME".to_string(), "Node.js".to_string()];
+        let vocab = vec![
+            "C++".to_string(),
+            ".NET".to_string(),
+            "$HOME".to_string(),
+            "Node.js".to_string(),
+        ];
         let raw = "we use c++ and .net, set $home, then run node.js";
         assert_eq!(
             apply_custom_vocabulary_casing(raw, &vocab),
@@ -487,15 +650,24 @@ mod context_tests {
     #[test]
     fn vocabulary_casing_only_matches_whole_words() {
         let vocab = vec!["Rust".to_string(), "C".to_string()];
-        assert_eq!(apply_custom_vocabulary_casing("trust rust, crusty", &vocab), "trust Rust, crusty");
+        assert_eq!(
+            apply_custom_vocabulary_casing("trust rust, crusty", &vocab),
+            "trust Rust, crusty"
+        );
         assert_eq!(apply_custom_vocabulary_casing("abc c++ c", &vocab), "abc C++ C");
-        assert_eq!(apply_custom_vocabulary_casing("rust_lang rustacean", &vocab), "rust_lang rustacean");
+        assert_eq!(
+            apply_custom_vocabulary_casing("rust_lang rustacean", &vocab),
+            "rust_lang rustacean"
+        );
     }
 
     #[test]
     fn vocabulary_casing_handles_unicode_and_blank_terms() {
         let vocab = vec!["  ".to_string(), "Zoë".to_string(), "Café".to_string()];
-        assert_eq!(apply_custom_vocabulary_casing("ask zoë at the café", &vocab), "ask Zoë at the Café");
+        assert_eq!(
+            apply_custom_vocabulary_casing("ask zoë at the café", &vocab),
+            "ask Zoë at the Café"
+        );
         assert_eq!(apply_custom_vocabulary_casing("zoëy", &vocab), "zoëy");
         assert_eq!(apply_custom_vocabulary_casing("", &vocab), "");
         assert_eq!(apply_custom_vocabulary_casing("same", &[]), "same");
@@ -505,7 +677,10 @@ mod context_tests {
     fn prompt_includes_the_given_window_and_its_domain_words() {
         let vocab = vec!["Tauri".to_string()];
         let p = build_dynamic_prompt(&vocab, Some("  Visual Studio Code - main.rs  ")).unwrap();
-        assert_eq!(p, "Tauri. Active: Visual Studio Code - main.rs. function, async, await, commit, merge, repo, branch, debug");
+        assert_eq!(
+            p,
+            "Tauri. Active: Visual Studio Code - main.rs. function, async, await, commit, merge, repo, branch, debug"
+        );
         let only_window = build_dynamic_prompt(&[], Some("Finder")).unwrap();
         assert_eq!(only_window, "Active: Finder");
         assert!(build_dynamic_prompt(&[], Some("   ")).is_none());
@@ -569,9 +744,25 @@ mod context_tests {
     }
 
     #[test]
+    fn unrelated_window_titles_do_not_add_domain_prompt_words() {
+        for title in [
+            "Epic Games Launcher",
+            "Barcode Generator - Google Chrome",
+            "Zip code lookup - Safari",
+            "Steam - Teamspeak settings",
+            "Reggae playlist - Spotify",
+        ] {
+            assert!(infer_domain_keywords(title).is_empty(), "{title}");
+        }
+    }
+
+    #[test]
     fn test_app_category_for() {
         assert_eq!(app_category_for("Slack"), "chat");
-        assert_eq!(app_category_for("Google Chrome Inbox (3) - jane@acme.com - Gmail"), "email");
+        assert_eq!(
+            app_category_for("Google Chrome Inbox (3) - jane@acme.com - Gmail"),
+            "email"
+        );
         assert_eq!(app_category_for("Code main.rs — taurscribe"), "code_editor");
         assert_eq!(app_category_for("iTerm2"), "terminal");
         assert_eq!(app_category_for("Safari ChatGPT"), "ai_prompt");

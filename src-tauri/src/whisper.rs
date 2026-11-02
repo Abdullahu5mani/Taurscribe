@@ -1,13 +1,10 @@
 use crate::utils::strip_whitelisted_sound_captions;
-use rubato::{
-    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
-}; // Import tools for resampling audio (changing sample rate)
+use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction}; // Import tools for resampling audio (changing sample rate)
 use std::borrow::Cow;
 use std::ffi::c_void; // Import raw pointer types for interacting with C code
 use std::os::raw::c_char; // Import C-style character types
 use whisper_rs::{
-    print_system_info, set_log_callback, FullParams, SamplingStrategy, WhisperContext,
-    WhisperContextParameters,
+    print_system_info, set_log_callback, FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters,
 }; // Import the Whisper AI library functions
 
 /// whisper.cpp exposes GGML capability flags. Older builds used `CUDA = 1`; newer builds
@@ -59,9 +56,10 @@ fn decode_language_with(model_id: Option<&str>, setting: Option<&str>) -> Option
 
 /// The `whisper_language` value the frontend saves in settings.json.
 fn language_setting() -> Option<String> {
-    let text = std::fs::read_to_string(crate::mcp_server::settings_path()?).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-    json.get("whisper_language")?.as_str().map(str::to_string)
+    crate::mcp_server::read_settings()?
+        .get("whisper_language")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// The system language as a Whisper language code, looked up once.
@@ -119,14 +117,14 @@ fn system_locale() -> Option<String> {
 }
 
 fn log_whisper_system_report(context: &str, info: &str) {
-    println!(
+    log::info!(
         "[WHISPER] GGML / whisper.cpp system info — {} (verify GPU flags below)",
         context
     );
     for line in info.lines() {
         let t = line.trim();
         if !t.is_empty() {
-            println!("[WHISPER]   {}", t);
+            log::info!("[WHISPER]   {}", t);
         }
     }
 }
@@ -143,7 +141,7 @@ fn warn_whisper_backend_mismatch(info: &str, backend: &GpuBackend) {
         || info.contains("METAL = 1")
         || info.contains("COREML = 1");
     if !has_gpu_flag {
-        println!(
+        log::info!(
             "[WHISPER] ⚠ Declared backend is {} but system info shows no CUDA/VULKAN/METAL/COREML = 1 — confirm GPU use with nvidia-smi / Task Manager during transcription.",
             backend
         );
@@ -191,12 +189,24 @@ pub struct ModelInfo {
 }
 
 /// The Manager that controls the Whisper AI
+/// How a full transcription decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decoding {
+    /// Beam search (greedy on macOS, where Core ML can hang in beam search).
+    Accurate,
+    /// One greedy path, as the live preview decodes.
+    Fast,
+}
+
 pub struct WhisperManager {
     context: Option<WhisperContext>, // The loaded AI brain (can be None if not loaded yet)
-    last_transcript: String,         // Memorizes what was said previously (context)
-    backend: GpuBackend,             // Current hardware being used (CPU/GPU)
-    current_model: Option<String>,   // Name of the currently loaded model
-    device_key: String,              // gpu::Target key the model was loaded for
+    /// Decoder state reused by `keep_ready` while a recording lasts, so each
+    /// run doesn't allocate (and free) the model's caches again.
+    ready_state: Option<whisper_rs::WhisperState>,
+    last_transcript: String,       // Memorizes what was said previously (context)
+    backend: GpuBackend,           // Current hardware being used (CPU/GPU)
+    current_model: Option<String>, // Name of the currently loaded model
+    device_key: String,            // gpu::Target key the model was loaded for
     resampler: Option<(u32, usize, Box<SincFixedIn<f32>>)>, // (Sample Rate, Chunk Size, Resampler)
     /// Copy of (model, backend) kept up to date by `initialize` / `unload`, so the
     /// UI can read it without waiting on this manager's lock.
@@ -237,11 +247,18 @@ unsafe extern "C" fn null_log_callback(_level: u32, _text: *const c_char, _user_
     // Do nothing — suppress all whisper.cpp / ggml log output.
 }
 
+impl Default for WhisperManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WhisperManager {
     /// Create a new Whisper Manager (Constructor)
     pub fn new() -> Self {
         Self {
-            context: None,                  // Start with no model loaded
+            context: None, // Start with no model loaded
+            ready_state: None,
             last_transcript: String::new(), // Start with empty memory
             backend: GpuBackend::Cpu,       // Assume CPU until we prove otherwise
             current_model: None,            // No model selected yet
@@ -260,7 +277,10 @@ impl WhisperManager {
     }
 
     fn publish_status(&self) {
-        let status = WhisperStatus { model: self.current_model.clone(), backend: self.backend.to_string() };
+        let status = WhisperStatus {
+            model: self.current_model.clone(),
+            backend: self.backend.to_string(),
+        };
         *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }
 
@@ -275,8 +295,7 @@ impl WhisperManager {
         let mut models = Vec::new(); // List to hold our findings
 
         // Read all files in that directory
-        let entries = std::fs::read_dir(&models_dir)
-            .map_err(|e| format!("Failed to read models directory: {}", e))?;
+        let entries = std::fs::read_dir(&models_dir).map_err(|e| format!("Failed to read models directory: {}", e))?;
 
         for entry in entries {
             let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
@@ -286,10 +305,7 @@ impl WhisperManager {
                 // Get the filename (e.g. "ggml-tiny.bin")
                 if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
                     // Filter: Must start with ggml-, end with .bin, and NOT be silero (VAD)
-                    if file_name.starts_with("ggml-")
-                        && file_name.ends_with(".bin")
-                        && !file_name.contains("silero")
-                    {
+                    if file_name.starts_with("ggml-") && file_name.ends_with(".bin") && !file_name.contains("silero") {
                         // Calculate file size in MB
                         let size_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
                         let size_mb = size_bytes as f32 / (1024.0 * 1024.0);
@@ -309,11 +325,7 @@ impl WhisperManager {
                         // Strip any quantization suffix (e.g. "-q5_1", "-q5_0", "-q4_0")
                         // so that "small.en-q5_1" looks for "ggml-small.en-encoder.mlmodelc",
                         // not the non-existent "ggml-small.en-q5_1-encoder.mlmodelc".
-                        let base_id = if let Some(pos) = id.find("-q") {
-                            &id[..pos]
-                        } else {
-                            &id
-                        };
+                        let base_id = if let Some(pos) = id.find("-q") { &id[..pos] } else { &id };
                         let encoder_dir_name = format!("ggml-{}-encoder.mlmodelc", base_id);
                         let has_coreml = models_dir.join(&encoder_dir_name).is_dir();
 
@@ -331,7 +343,7 @@ impl WhisperManager {
         }
 
         // Sort the list by size (smallest models first)
-        models.sort_by(|a, b| a.size_mb.partial_cmp(&b.size_mb).unwrap());
+        models.sort_by(|a, b| a.size_mb.total_cmp(&b.size_mb));
 
         Ok(models)
     }
@@ -405,167 +417,171 @@ impl WhisperManager {
     /// Used when starting a completely new recording session
     pub fn clear_context(&mut self) {
         self.last_transcript.clear();
-        println!("[INFO] Context cleared - starting fresh");
+        log::info!("[INFO] Context cleared - starting fresh");
     }
 
     /// Unload the model to free memory
     pub fn unload(&mut self) {
-        if self.context.is_some() {
-            println!("[INFO] Unloading Whisper model...");
-            let resampler_buffer_len = self
-                .resampler
-                .as_ref()
-                .map(|(_, size, _)| *size)
-                .unwrap_or(0);
-            crate::memory::maybe_log_process_memory_with_sizes(
-                "whisper before unload",
-                &[
-                    ("last_transcript_chars", self.last_transcript.len()),
-                    ("resampler_input_samples", resampler_buffer_len),
-                ],
-            );
-            self.context = None;
-            self.current_model = None;
-            self.backend = GpuBackend::Cpu;
-            self.publish_status();
-            // Also clear resampler to save a bit more
-            self.resampler = None;
-            crate::memory::trim_process_memory();
-            crate::memory::maybe_log_process_memory_with_sizes(
-                "whisper after unload",
-                &[("last_transcript_chars", self.last_transcript.len())],
-            );
-            println!("[SUCCESS] Whisper model unloaded");
-        }
+        crate::memory::with_platform_pool(|| {
+            if self.context.is_some() {
+                log::info!("[INFO] Unloading Whisper model...");
+                let resampler_buffer_len = self.resampler.as_ref().map(|(_, size, _)| *size).unwrap_or(0);
+                crate::memory::maybe_log_process_memory_with_sizes(
+                    "whisper before unload",
+                    &[
+                        ("last_transcript_chars", self.last_transcript.len()),
+                        ("resampler_input_samples", resampler_buffer_len),
+                    ],
+                );
+                self.ready_state = None;
+                self.context = None;
+                self.current_model = None;
+                self.backend = GpuBackend::Cpu;
+                self.publish_status();
+                // Also clear resampler to save a bit more
+                self.resampler = None;
+                self.last_transcript = String::new();
+                crate::memory::trim_process_memory();
+                crate::memory::maybe_log_process_memory_with_sizes(
+                    "whisper after unload",
+                    &[("last_transcript_chars", self.last_transcript.len())],
+                );
+                log::info!("[SUCCESS] Whisper model unloaded");
+            }
+        })
     }
 
     /// Initialize (Load) the Whisper Brain
     /// This loads the model file from disk into memory (and GPU)
-    pub fn initialize(
-        &mut self,
-        model_id: Option<&str>,
-        force_cpu: bool,
-    ) -> Result<String, String> {
-        // Disable noisy C++ logs
-        unsafe {
-            // We explicitely define result type to satisfy the E0308 error.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            let callback: unsafe extern "C" fn(u32, *const c_char, *mut c_void) = null_log_callback;
+    pub fn initialize(&mut self, model_id: Option<&str>, force_cpu: bool) -> Result<String, String> {
+        crate::memory::with_platform_pool(|| {
+            // Disable noisy C++ logs
+            unsafe {
+                // We explicitely define result type to satisfy the E0308 error.
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let callback: unsafe extern "C" fn(u32, *const c_char, *mut c_void) = null_log_callback;
 
-            #[cfg(target_os = "windows")]
-            let callback: unsafe extern "C" fn(i32, *const c_char, *mut c_void) = null_log_callback;
+                #[cfg(target_os = "windows")]
+                let callback: unsafe extern "C" fn(i32, *const c_char, *mut c_void) = null_log_callback;
 
-            set_log_callback(Some(callback), std::ptr::null_mut());
-        }
+                set_log_callback(Some(callback), std::ptr::null_mut());
+            }
 
-        // Find the folder
-        let models_dir = Self::get_models_dir()?;
+            // Find the folder
+            let models_dir = Self::get_models_dir()?;
 
-        // Pick the model: Use argument if provided, or find a fallback
-        let target_model = match model_id {
-            Some(id) => id.to_string(),
-            None => {
-                let default_id = "tiny.en-q5_1";
-                if models_dir.join(format!("ggml-{}.bin", default_id)).exists() {
-                    default_id.to_string()
-                } else {
-                    // Fallback: Try to find ANY available model
-                    println!(
-                        "[INFO] Default model '{}' not found. Checking for other models...",
-                        default_id
-                    );
-                    match Self::list_available_models() {
-                        Ok(models) if !models.is_empty() => {
-                            // Use the first one (smallest usually, due to sorting)
-                            let fallback = models.first().unwrap().id.clone();
-                            println!("[INFO] Auto-selecting fallback model: '{}'", fallback);
-                            fallback
-                        }
-                        _ => {
-                            println!("[WARN] No models found. Initialization will likely fail.");
-                            default_id.to_string()
+            // Pick the model: Use argument if provided, or find a fallback
+            let target_model = match model_id {
+                Some(id) => id.to_string(),
+                None => {
+                    let default_id = "tiny.en-q5_1";
+                    if models_dir.join(format!("ggml-{}.bin", default_id)).exists() {
+                        default_id.to_string()
+                    } else {
+                        // Fallback: Try to find ANY available model
+                        log::info!(
+                            "[INFO] Default model '{}' not found. Checking for other models...",
+                            default_id
+                        );
+                        match Self::list_available_models() {
+                            Ok(models) if !models.is_empty() => {
+                                // Use the first one (smallest usually, due to sorting)
+                                let fallback = models.first().unwrap().id.clone();
+                                log::info!("[INFO] Auto-selecting fallback model: '{}'", fallback);
+                                fallback
+                            }
+                            _ => {
+                                log::info!("[WARN] No models found. Initialization will likely fail.");
+                                default_id.to_string()
+                            }
                         }
                     }
                 }
-            }
-        };
-        let file_name = format!("ggml-{}.bin", target_model);
-        let absolute_path = models_dir.join(&file_name);
-
-        // Verify file exists
-        if !absolute_path.exists() {
-            return Err(format!(
-                "Model not found: '{}'. Please download the Base model from Settings > Download Manager.",
-                file_name
-            ));
-        }
-
-        // Drop any existing context first so GPU/CPU reload does not briefly hold two models in VRAM.
-        if self.context.is_some() {
-            self.unload();
-        }
-
-        println!(
-            "[INFO] Loading Whisper model from disk: '{}'{}",
-            absolute_path.display(),
-            if force_cpu { " [CPU-only mode]" } else { "" }
-        );
-
-        // Try to load with GPU acceleration first (unless force_cpu). If that fails, fallback to CPU.
-        // A build without a whisper GPU backend (the CPU flavor) must not attempt
-        // a GPU context: it succeeds on the CPU and is then mislabeled.
-        let target = if crate::gpu::whisper_gpu_compiled() { crate::gpu::Target::resolve(force_cpu) } else { crate::gpu::Target::Cpu };
-        let (ctx, backend) = if target == crate::gpu::Target::Cpu {
-            self.try_cpu(&absolute_path)?
-        } else {
-            let (ctx, backend) = self.try_gpu(&absolute_path, target.whisper_gpu_index())
-                .or_else(|_| self.try_cpu(&absolute_path))?;
-            // A build with two GPU backends reports both in its system info;
-            // the chosen device says which one runs.
-            let backend = match (&target, &backend) {
-                (_, GpuBackend::Cpu) => backend,
-                (crate::gpu::Target::Gpu(id), _) if id.starts_with("vulkan:") => GpuBackend::Vulkan,
-                (crate::gpu::Target::Gpu(id), _) if id.starts_with("cuda:") => GpuBackend::Cuda,
-                _ => backend,
             };
-            (ctx, backend)
-        };
-        self.device_key = target.key();
+            let file_name = format!("ggml-{}.bin", target_model);
+            let absolute_path = models_dir.join(&file_name);
 
-        // Save the loaded state
-        self.context = Some(ctx);
-        self.backend = backend.clone();
-        self.current_model = Some(target_model.to_string());
-        self.publish_status();
+            // Verify file exists
+            if !absolute_path.exists() {
+                return Err(format!(
+                    "The Whisper model file '{}' isn't downloaded. Download a speech model in Settings → Models.",
+                    file_name
+                ));
+            }
 
-        let backend_msg = format!("Backend: {}", backend);
-        println!("[INFO] {}", backend_msg);
-        println!(
-            "[WHISPER] Resolved compute backend: {} (see GGML system info above when applicable)",
-            backend
-        );
-        println!("[INFO] Model loaded: {}", target_model);
+            // Drop any existing context first so GPU/CPU reload does not briefly hold two models in VRAM.
+            if self.context.is_some() {
+                self.unload();
+            }
 
-        println!("[INFO] Warming up {} compute backend...", backend);
-        println!("[DEBUG] Creating warmup audio buffer...");
-        let warmup_audio = vec![0.0_f32; 16000]; // Create 1 second of silence
-        println!("[DEBUG] Starting transcribe_chunk for warmup...");
-        match self.transcribe_chunk(&warmup_audio, 16000) {
-            Ok(_) => println!("[INFO] {} warm-up complete", backend),
-            Err(e) => println!("[WARN] Warm-up failed (not critical): {}", e),
-        }
-        println!("[DEBUG] Initialization sequence finished.");
+            log::info!(
+                "[INFO] Loading Whisper model from disk: '{}'{}",
+                absolute_path.display(),
+                if force_cpu { " [CPU-only mode]" } else { "" }
+            );
 
-        Ok(backend_msg)
+            // Try to load with GPU acceleration first (unless force_cpu). If that fails, fallback to CPU.
+            // A build without a whisper GPU backend (the CPU flavor) must not attempt
+            // a GPU context: it succeeds on the CPU and is then mislabeled.
+            let target = if crate::gpu::whisper_gpu_compiled() {
+                crate::gpu::Target::resolve(force_cpu)
+            } else {
+                crate::gpu::Target::Cpu
+            };
+            let (ctx, backend) = if target == crate::gpu::Target::Cpu {
+                self.try_cpu(&absolute_path)?
+            } else {
+                let (ctx, backend) = self
+                    .try_gpu(&absolute_path, target.whisper_gpu_index())
+                    .or_else(|_| self.try_cpu(&absolute_path))?;
+                // A build with two GPU backends reports both in its system info;
+                // the chosen device says which one runs.
+                let backend = match (&target, &backend) {
+                    (_, GpuBackend::Cpu) => backend,
+                    (crate::gpu::Target::Gpu(id), _) if id.starts_with("vulkan:") => GpuBackend::Vulkan,
+                    (crate::gpu::Target::Gpu(id), _) if id.starts_with("cuda:") => GpuBackend::Cuda,
+                    _ => backend,
+                };
+                (ctx, backend)
+            };
+            self.device_key = target.key();
+
+            // Save the loaded state
+            self.ready_state = None;
+            self.context = Some(ctx);
+            self.backend = backend.clone();
+            self.current_model = Some(target_model.to_string());
+            self.publish_status();
+
+            let backend_msg = format!("Backend: {}", backend);
+            log::info!("[INFO] {}", backend_msg);
+            log::info!(
+                "[WHISPER] Resolved compute backend: {} (see GGML system info above when applicable)",
+                backend
+            );
+            log::info!("[INFO] Model loaded: {}", target_model);
+
+            log::info!("[INFO] Warming up {} compute backend...", backend);
+            log::info!("[DEBUG] Creating warmup audio buffer...");
+            let warmup_audio = vec![0.0_f32; 16000]; // Create 1 second of silence
+            log::info!("[DEBUG] Starting transcribe_chunk for warmup...");
+            match self.transcribe_chunk(&warmup_audio, 16000) {
+                Ok(_) => log::info!("[INFO] {} warm-up complete", backend),
+                Err(e) => log::info!("[WARN] Warm-up failed (not critical): {}", e),
+            }
+            // A new model starts with no context: neither the warm-up's text nor an
+            // earlier session's. A recording that started while this model loaded
+            // relies on it (see recording.rs reset_engine_context).
+            self.last_transcript.clear();
+            log::info!("[DEBUG] Initialization sequence finished.");
+
+            Ok(backend_msg)
+        })
     }
 
     /// Helper: Try to initialize with GPU settings
-    fn try_gpu(
-        &self,
-        model_path: &std::path::Path,
-        gpu_device: i32,
-    ) -> Result<(WhisperContext, GpuBackend), String> {
-        println!("[GPU] Attempting GPU acceleration on GPU #{gpu_device}...");
+    fn try_gpu(&self, model_path: &std::path::Path, gpu_device: i32) -> Result<(WhisperContext, GpuBackend), String> {
+        log::info!("[GPU] Attempting GPU acceleration on GPU #{gpu_device}...");
 
         // Configure Whisper to use GPU
         let mut params = WhisperContextParameters::default();
@@ -574,12 +590,15 @@ impl WhisperManager {
         params.flash_attn(true); // Flash Attention: fused QK^T·V kernel — faster + less VRAM on CUDA/Metal
 
         // Attempt load
-        match WhisperContext::new_with_params(model_path.to_str().unwrap(), params) {
+        let model_path_text = model_path
+            .to_str()
+            .ok_or_else(|| format!("The model path {} cannot be read as text", model_path.display()))?;
+        match WhisperContext::new_with_params(model_path_text, params) {
             Ok(ctx) => {
                 let info = print_system_info();
                 log_whisper_system_report("after GPU context creation (use_gpu=true)", info);
-                let mut backend = infer_whisper_backend_from_system_info(info)
-                    .unwrap_or_else(|| self.detect_gpu_backend());
+                let mut backend =
+                    infer_whisper_backend_from_system_info(info).unwrap_or_else(|| self.detect_gpu_backend());
                 // If whisper.cpp was built with CoreML, it may report COREML = 1,
                 // but CoreML is only active if the matching {stem}-encoder.mlmodelc directory exists.
                 if matches!(backend, GpuBackend::CoreML) {
@@ -599,14 +618,14 @@ impl WhisperManager {
                     }
                 }
                 warn_whisper_backend_mismatch(info, &backend);
-                println!(
+                log::info!(
                     "[SUCCESS] ✓ Whisper loaded with GPU offload — inferred backend: {} (from GGML flags where available)",
                     backend
                 );
                 Ok((ctx, backend))
             }
             Err(e) => {
-                println!("[GPU] ✗ GPU failed: {:?}", e);
+                log::info!("[GPU] ✗ GPU failed: {:?}", e);
                 Err(format!("GPU failed: {:?}", e))
             }
         }
@@ -617,7 +636,7 @@ impl WhisperManager {
         // The flavor fixes which GPU backend whisper.cpp was compiled with.
         if cfg!(target_os = "macos") {
             GpuBackend::Metal
-        } else if cfg!(any(feature = "gpu-nvidia", feature = "windows-nvidia")) {
+        } else if cfg!(feature = "gpu-nvidia") {
             GpuBackend::Cuda
         } else if cfg!(feature = "gpu-amd") {
             GpuBackend::Rocm
@@ -647,11 +666,8 @@ impl WhisperManager {
     }
 
     /// Helper: Fallback to slow CPU mode
-    fn try_cpu(
-        &self,
-        model_path: &std::path::Path,
-    ) -> Result<(WhisperContext, GpuBackend), String> {
-        println!("[GPU] Falling back to CPU...");
+    fn try_cpu(&self, model_path: &std::path::Path) -> Result<(WhisperContext, GpuBackend), String> {
+        log::info!("[GPU] Falling back to CPU...");
 
         // whisper-rs `Default` sets `use_gpu` from `cfg!(feature = "_gpu")`, so on CUDA/Vulkan
         // builds the default is `true` — we must force CPU explicitly.
@@ -659,11 +675,14 @@ impl WhisperManager {
         params.use_gpu(false);
         params.flash_attn(false);
 
-        match WhisperContext::new_with_params(model_path.to_str().unwrap(), params) {
+        let model_path_text = model_path
+            .to_str()
+            .ok_or_else(|| format!("The model path {} cannot be read as text", model_path.display()))?;
+        match WhisperContext::new_with_params(model_path_text, params) {
             Ok(ctx) => {
                 let info = print_system_info();
                 log_whisper_system_report("after CPU context creation (use_gpu=false)", info);
-                println!("[SUCCESS] ✓ Whisper CPU backend loaded (no GPU offload)");
+                log::info!("[SUCCESS] ✓ Whisper CPU backend loaded (no GPU offload)");
                 Ok((ctx, GpuBackend::Cpu))
             }
             Err(e) => Err(format!("Failed to load model: {:?}", e)),
@@ -677,181 +696,223 @@ impl WhisperManager {
         samples: &[f32],        // Raw audio numbers
         input_sample_rate: u32, // e.g. 48000 Hz
     ) -> Result<String, String> {
-        crate::memory::maybe_log_process_memory_with_sizes(
-            "whisper before transcribe_chunk",
-            &[
-                ("input_samples", samples.len()),
-                (
-                    "input_audio_bytes",
-                    samples.len() * std::mem::size_of::<f32>(),
-                ),
-                ("context_chars", self.last_transcript.len()),
-            ],
-        );
-        // Get access to the loaded brain
-        let ctx = self
-            .context
-            .as_mut()
-            .ok_or("Whisper context not initialized")?;
+        crate::memory::with_platform_pool(|| {
+            crate::memory::maybe_log_process_memory_with_sizes(
+                "whisper before transcribe_chunk",
+                &[
+                    ("input_samples", samples.len()),
+                    ("input_audio_bytes", std::mem::size_of_val(samples)),
+                    ("context_chars", self.last_transcript.len()),
+                ],
+            );
+            // Get access to the loaded brain
+            let ctx = self.context.as_mut().ok_or("Whisper context not initialized")?;
 
-        // 🔧 STEP 1: Resample Audio
-        let audio_data: Cow<[f32]> = if input_sample_rate != 16000 {
-            // Check if we need to (re)create the resampler
-            let needs_new = match &self.resampler {
-                Some((rate, size, _)) => *rate != input_sample_rate || *size != samples.len(),
-                None => true,
-            };
-
-            if needs_new {
-                // sinc_len 64 + oversampling 32 are more than sufficient for 16kHz
-                // speech and are ~5x faster than the audiophile-grade 256/128 defaults.
-                let params = SincInterpolationParameters {
-                    sinc_len: 64,
-                    f_cutoff: 0.95,
-                    interpolation: SincInterpolationType::Linear,
-                    window: WindowFunction::BlackmanHarris2,
-                    oversampling_factor: 32,
+            // 🔧 STEP 1: Resample Audio
+            let audio_data: Cow<[f32]> = if input_sample_rate != 16000 {
+                // Check if we need to (re)create the resampler
+                let needs_new = match &self.resampler {
+                    Some((rate, size, _)) => *rate != input_sample_rate || *size != samples.len(),
+                    None => true,
                 };
-                let resampler = SincFixedIn::<f32>::new(
-                    16000_f64 / input_sample_rate as f64,
-                    2.0,
-                    params,
-                    samples.len(),
-                    1,
-                )
-                .map_err(|e| format!("Failed to create resampler: {:?}", e))?;
-                self.resampler = Some((input_sample_rate, samples.len(), Box::new(resampler)));
-            }
 
-            let (_, _, resampler) = self.resampler.as_mut().unwrap();
-            let waves_in = vec![samples.to_vec()];
-            let mut waves_out = resampler
-                .process(&waves_in, None)
-                .map_err(|e| format!("Resampling failed: {:?}", e))?;
-            Cow::Owned(waves_out.swap_remove(0))
-        } else {
-            Cow::Borrowed(samples)
-        };
-        crate::memory::maybe_log_process_memory_with_sizes(
-            "whisper after resample",
-            &[
-                ("input_samples", samples.len()),
-                ("resampled_samples", audio_data.len()),
-                (
-                    "resampled_audio_bytes",
-                    audio_data.len() * std::mem::size_of::<f32>(),
-                ),
-                ("context_chars", self.last_transcript.len()),
-            ],
-        );
+                if needs_new {
+                    // sinc_len 64 + oversampling 32 are more than sufficient for 16kHz
+                    // speech and are ~5x faster than the audiophile-grade 256/128 defaults.
+                    let params = SincInterpolationParameters {
+                        sinc_len: 64,
+                        f_cutoff: 0.95,
+                        interpolation: SincInterpolationType::Linear,
+                        window: WindowFunction::BlackmanHarris2,
+                        oversampling_factor: 32,
+                    };
+                    let resampler =
+                        SincFixedIn::<f32>::new(16000_f64 / input_sample_rate as f64, 2.0, params, samples.len(), 1)
+                            .map_err(|e| format!("Failed to create resampler: {:?}", e))?;
+                    self.resampler = Some((input_sample_rate, samples.len(), Box::new(resampler)));
+                }
 
-        // 🧠 STEP 2: Create a state for this specific transcription task
-        let mut state = ctx
-            .create_state()
-            .map_err(|e| format!("Failed to create state: {:?}", e))?;
+                let (_, _, resampler) = self.resampler.as_mut().unwrap();
+                let waves_in = vec![samples.to_vec()];
+                let mut waves_out = resampler
+                    .process(&waves_in, None)
+                    .map_err(|e| format!("Resampling failed: {:?}", e))?;
+                Cow::Owned(waves_out.swap_remove(0))
+            } else {
+                Cow::Borrowed(samples)
+            };
+            crate::memory::maybe_log_process_memory_with_sizes(
+                "whisper after resample",
+                &[
+                    ("input_samples", samples.len()),
+                    ("resampled_samples", audio_data.len()),
+                    ("resampled_audio_bytes", audio_data.len() * std::mem::size_of::<f32>()),
+                    ("context_chars", self.last_transcript.len()),
+                ],
+            );
 
-        // ⚙️ STEP 3: Configure Transcription Parameters
-        // (declared first: `params` borrows it)
-        let language = decode_language(self.current_model.as_deref());
-        // "Greedy" strategy picks the most likely word immediately (fastest)
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+            // 🧠 STEP 2: Create a state for this specific transcription task
+            let mut state = ctx
+                .create_state()
+                .map_err(|e| format!("Failed to create state: {:?}", e))?;
 
-        // Dynamically pick thread count: half the logical cores (min 4, max 8)
-        // so audio capture threads aren't starved during live chunked transcription.
-        let n_threads = (std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            / 2)
-        .max(4)
-        .min(8) as i32;
-        params.set_n_threads(n_threads);
-        params.set_translate(false);
-        params.set_language(language.as_deref());
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-        // OpenAI Whisper: suppress_non_speech_tokens — masks tokenizer “event” tokens
-        // (music, applause, …) during decoding. See whisper/tokenizer.py in upstream Whisper.
-        params.set_suppress_nst(true);
+            // ⚙️ STEP 3: Configure Transcription Parameters
+            // (declared first: `params` borrows it)
+            let language = decode_language(self.current_model.as_deref());
+            // "Greedy" strategy picks the most likely word immediately (fastest)
+            let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
 
-        // ── Speed optimizations for live chunked transcription ──────────────
-        // Dynamic audio context: whisper's encoder attention is O(n²) in frame
-        // count. Shrinking audio_ctx to match actual audio length (rounded up to
-        // the nearest multiple of 64) halves encoder time for typical 4–8s chunks
-        // without truncating any audio — we never set it smaller than the content.
-        let n_mel_frames = audio_data.len() / 160; // whisper hop_length = 160 samples
-        let audio_ctx = if n_mel_frames < 1500 {
-            ((n_mel_frames + 63) / 64 * 64).max(64) as i32
-        } else {
-            0 // full context for unusually long chunks
-        };
-        params.set_audio_ctx(audio_ctx);
+            // Dynamically pick thread count: half the logical cores (min 4, max 8)
+            // so audio capture threads aren't starved during live chunked transcription.
+            let n_threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) / 2).clamp(4, 8) as i32;
+            params.set_n_threads(n_threads);
+            params.set_translate(false);
+            params.set_language(language.as_deref());
+            params.set_print_special(false);
+            params.set_print_progress(false);
+            params.set_print_realtime(false);
+            params.set_print_timestamps(false);
+            // OpenAI Whisper: suppress_non_speech_tokens — masks tokenizer “event” tokens
+            // (music, applause, …) during decoding. See whisper/tokenizer.py in upstream Whisper.
+            params.set_suppress_nst(true);
 
-        params.set_no_timestamps(true); // skip timestamp token generation entirely
-        params.set_single_segment(true); // one chunk = one segment; no split overhead
-        params.set_max_tokens(128); // cap decoder to prevent hallucination loops on noise
-        params.set_temperature_inc(0.0); // disable fallback retries — VAD already filters silence
+            // ── Speed optimizations for live chunked transcription ──────────────
+            // Dynamic audio context: whisper's encoder attention is O(n²) in frame
+            // count. Shrinking audio_ctx to match actual audio length (rounded up to
+            // the nearest multiple of 64) halves encoder time for typical 4–8s chunks
+            // without truncating any audio — we never set it smaller than the content.
+            let n_mel_frames = audio_data.len() / 160; // whisper hop_length = 160 samples
+            let audio_ctx = if n_mel_frames < 1500 {
+                (n_mel_frames.div_ceil(64) * 64).max(64) as i32
+            } else {
+                0 // full context for unusually long chunks
+            };
+            params.set_audio_ctx(audio_ctx);
 
-        // 🧠 STEP 4: Context / Prompting
-        // We feed the PREVIOUS text as a "prompt" to the AI.
-        // This helps it understand context (e.g. if previous sentence was "The", next is likely "cat")
-        if !self.last_transcript.is_empty() {
-            params.set_initial_prompt(&self.last_transcript);
-        }
+            params.set_no_timestamps(true); // skip timestamp token generation entirely
+            params.set_single_segment(true); // one chunk = one segment; no split overhead
+            params.set_max_tokens(128); // cap decoder to prevent hallucination loops on noise
+            params.set_temperature_inc(0.0); // disable fallback retries — VAD already filters silence
 
-        // Start timing the performance
-        let start = std::time::Instant::now();
-
-        // 🚀 STEP 5: Run the AI!
-        state
-            .full(params, audio_data.as_ref())
-            .map_err(|e| format!("Transcription failed: {:?}", e))?;
-
-        // 📝 STEP 6: Extract the text from the result
-        let num_segments = state.full_n_segments();
-        let mut transcript = String::new();
-        for i in 0..num_segments {
-            if let Some(segment) = state.get_segment(i) {
-                transcript.push_str(&segment.to_string());
-            }
-        }
-
-        // Strip caption tags before context prompt — raw "(music)" in initial_prompt
-        // strongly biases the next chunk toward the same hallucination.
-        let final_text = strip_whitelisted_sound_captions(transcript.trim());
-
-        // Update our "memory" so next chunk uses this text as context
-        // NOTE: We accumulate text throughout the whole recording session
-        if !final_text.is_empty() {
+            // 🧠 STEP 4: Context / Prompting
+            // We feed the PREVIOUS text as a "prompt" to the AI.
+            // This helps it understand context (e.g. if previous sentence was "The", next is likely "cat")
             if !self.last_transcript.is_empty() {
-                self.last_transcript.push(' '); // Add a space
+                params.set_initial_prompt(&self.last_transcript);
             }
-            self.last_transcript.push_str(&final_text);
-        }
 
-        // Print performance stats
-        let duration = start.elapsed();
-        let audio_duration_sec = audio_data.len() as f32 / 16000.0;
-        let speedup = audio_duration_sec / duration.as_secs_f32();
+            // Start timing the performance
+            let start = std::time::Instant::now();
 
-        println!(
-            "[PERF] Processed {:.2}s audio in {:.0}ms | Speed: {:.1}x",
-            audio_duration_sec,
-            duration.as_millis(),
-            speedup
-        );
-        crate::memory::maybe_log_process_memory_with_sizes(
-            "whisper after transcribe_chunk",
-            &[
-                ("resampled_samples", audio_data.len()),
-                ("segments", num_segments as usize),
-                ("final_text_chars", final_text.len()),
-                ("session_context_chars", self.last_transcript.len()),
-            ],
-        );
+            // 🚀 STEP 5: Run the AI!
+            state
+                .full(params, audio_data.as_ref())
+                .map_err(|e| format!("Transcription failed: {:?}", e))?;
 
-        Ok(final_text)
+            // 📝 STEP 6: Extract the text from the result
+            let num_segments = state.full_n_segments();
+            let mut transcript = String::new();
+            for i in 0..num_segments {
+                if let Some(segment) = state.get_segment(i) {
+                    transcript.push_str(&segment.to_string());
+                }
+            }
+
+            // Strip caption tags before context prompt — raw "(music)" in initial_prompt
+            // strongly biases the next chunk toward the same hallucination.
+            let final_text = strip_whitelisted_sound_captions(transcript.trim());
+
+            // Update our "memory" so next chunk uses this text as context
+            // NOTE: We accumulate text throughout the whole recording session
+            if !final_text.is_empty() {
+                if !self.last_transcript.is_empty() {
+                    self.last_transcript.push(' '); // Add a space
+                }
+                self.last_transcript.push_str(&final_text);
+                retain_prompt_tail(&mut self.last_transcript);
+            }
+
+            // Print performance stats
+            let duration = start.elapsed();
+            let audio_duration_sec = audio_data.len() as f32 / 16000.0;
+            let speedup = audio_duration_sec / duration.as_secs_f32();
+
+            log::info!(
+                "[PERF] Processed {:.2}s audio in {:.0}ms | Speed: {:.1}x",
+                audio_duration_sec,
+                duration.as_millis(),
+                speedup
+            );
+            crate::memory::maybe_log_process_memory_with_sizes(
+                "whisper after transcribe_chunk",
+                &[
+                    ("resampled_samples", audio_data.len()),
+                    ("segments", num_segments as usize),
+                    ("final_text_chars", final_text.len()),
+                    ("session_context_chars", self.last_transcript.len()),
+                ],
+            );
+
+            Ok(final_text)
+        })
+    }
+
+    /// Runs the model over `seconds` of silence and discards the result, so a
+    /// GPU that would otherwise idle while someone talks stays at full speed.
+    /// The live preview's context is left alone. Setting `cancel` (Stop) ends
+    /// the run early.
+    pub fn keep_ready(
+        &mut self,
+        seconds: f32,
+        cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        crate::memory::with_platform_pool(|| {
+            let ctx = self.context.as_mut().ok_or("Whisper context not initialized")?;
+            if self.ready_state.is_none() {
+                self.ready_state = Some(
+                    ctx.create_state()
+                        .map_err(|e| format!("Failed to create state: {:?}", e))?,
+                );
+            }
+            let state = self.ready_state.as_mut().expect("created above");
+            let samples = (16_000.0 * seconds.clamp(1.0, 30.0)) as usize;
+            let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+            params.set_n_threads(
+                std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(1, 4) as i32)
+                    .unwrap_or(4),
+            );
+            params.set_print_special(false);
+            params.set_print_progress(false);
+            params.set_print_realtime(false);
+            params.set_print_timestamps(false);
+            // The encoder over just this audio, as the live preview runs it, and
+            // a single decoder step: enough work to hold the GPU's clocks.
+            params.set_audio_ctx(((samples / 160).div_ceil(64) * 64).clamp(64, 1500) as i32);
+            params.set_no_context(true);
+            params.set_single_segment(true);
+            params.set_no_timestamps(true);
+            params.set_max_tokens(1);
+            params.set_temperature_inc(0.0);
+            unsafe extern "C" fn abort(user_data: *mut std::ffi::c_void) -> bool {
+                // The caller's Arc outlives this synchronous full() call.
+                unsafe { &*(user_data as *const std::sync::atomic::AtomicBool) }
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            }
+            unsafe {
+                params.set_abort_callback(Some(abort));
+                params.set_abort_callback_user_data(std::sync::Arc::as_ptr(cancel) as *mut std::ffi::c_void);
+            }
+            state
+                .full(params, &vec![0.0_f32; samples])
+                .map_err(|e| format!("Keep-ready run failed: {:?}", e))?;
+            Ok(())
+        })
+    }
+
+    /// Frees the state `keep_ready` kept for this recording.
+    pub fn end_keep_ready(&mut self) {
+        self.ready_state = None;
     }
 
     /// Optimized: Transcribe raw audio data that is ALREADY loaded
@@ -859,8 +920,13 @@ impl WhisperManager {
     ///
     /// `initial_prompt` — optional text injected before decoding to bias Whisper
     /// toward the vocabulary of the active application (e.g. the window title).
-    pub fn transcribe_audio_data(&mut self, audio_data: &[f32], initial_prompt: Option<&str>) -> Result<String, String> {
-        self.transcribe_audio_data_timed(audio_data, initial_prompt).map(|out|out.text)
+    pub fn transcribe_audio_data(
+        &mut self,
+        audio_data: &[f32],
+        initial_prompt: Option<&str>,
+    ) -> Result<String, String> {
+        self.transcribe_audio_data_timed(audio_data, initial_prompt)
+            .map(|out| out.text)
     }
 
     pub fn transcribe_audio_data_timed(
@@ -871,127 +937,150 @@ impl WhisperManager {
         self.transcribe_audio_data_timed_cancellable(audio_data, initial_prompt, None)
     }
     pub fn transcribe_audio_data_timed_cancellable(
-        &mut self, audio_data: &[f32], initial_prompt: Option<&str>,
+        &mut self,
+        audio_data: &[f32],
+        initial_prompt: Option<&str>,
         cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<crate::meeting_transcript::TimedTranscript,String> {
-        if let Some(cancel)=cancel.as_ref(){crate::meeting_job::check(cancel)?;}
+    ) -> Result<crate::meeting_transcript::TimedTranscript, String> {
+        self.transcribe_full(audio_data, initial_prompt, cancel, Decoding::Accurate)
+    }
 
-        let ctx = self
-            .context
-            .as_mut()
-            .ok_or("Whisper context not initialized")?;
-
-        println!(
-            "[PROCESSING] Transcribing {} samples ({}s)...",
-            audio_data.len(),
-            audio_data.len() as f32 / 16000.0
-        );
-        let start = std::time::Instant::now();
-
-        // Create state
-        let mut state = ctx
-            .create_state()
-            .map_err(|e| format!("Failed to create state: {:?}", e))?;
-
-        // Declared before `params`, which borrows it.
-        let language = decode_language(self.current_model.as_deref());
-
-        // CoreML file decoding can hang in the BeamSearch path on macOS even
-        // though the same context works with the live Greedy decoder. Keep the
-        // higher-accuracy BeamSearch path on other platforms.
-        #[cfg(target_os = "macos")]
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        #[cfg(not(target_os = "macos"))]
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: 5,
-            patience: -1.0,
-        });
-        // Cap at 8 threads — memory-bandwidth saturation means no benefit beyond that.
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8) as i32)
-            .unwrap_or(8);
-        params.set_n_threads(n_threads);
-        params.set_translate(false);
-        params.set_language(language.as_deref());
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-        params.set_token_timestamps(false);
-        if let Some(flag)=cancel.as_ref() {
-            unsafe extern "C" fn abort(user_data: *mut std::ffi::c_void) -> bool {
-                // The owning Arc remains alive until the synchronous full() call returns.
-                unsafe { &*(user_data as *const std::sync::atomic::AtomicBool) }.load(std::sync::atomic::Ordering::Relaxed)
+    /// Like `transcribe_audio_data_timed_cancellable`, decoding with `decoding`.
+    pub fn transcribe_full(
+        &mut self,
+        audio_data: &[f32],
+        initial_prompt: Option<&str>,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        decoding: Decoding,
+    ) -> Result<crate::meeting_transcript::TimedTranscript, String> {
+        crate::memory::with_platform_pool(|| {
+            if let Some(cancel) = cancel.as_ref() {
+                crate::meeting_job::check(cancel)?;
             }
-            // The pinned whisper-rs safe wrapper casts a boxed trait object to
-            // the closure type. Pass a stable AtomicBool directly instead.
-            unsafe {
-                params.set_abort_callback(Some(abort));
-                params.set_abort_callback_user_data(std::sync::Arc::as_ptr(flag) as *mut std::ffi::c_void);
+
+            let ctx = self.context.as_mut().ok_or("Whisper context not initialized")?;
+
+            log::info!(
+                "[PROCESSING] Transcribing {} samples ({}s)...",
+                audio_data.len(),
+                audio_data.len() as f32 / 16000.0
+            );
+            let start = std::time::Instant::now();
+
+            // Create state
+            let mut state = ctx
+                .create_state()
+                .map_err(|e| format!("Failed to create state: {:?}", e))?;
+            let state_ms = start.elapsed().as_millis();
+
+            // Declared before `params`, which borrows it.
+            let language = decode_language(self.current_model.as_deref());
+
+            // CoreML file decoding can hang in the BeamSearch path on macOS even
+            // though the same context works with the live Greedy decoder. Keep the
+            // higher-accuracy BeamSearch path on other platforms.
+            let beam = decoding == Decoding::Accurate && !cfg!(target_os = "macos");
+            let mut params = if beam {
+                FullParams::new(SamplingStrategy::BeamSearch {
+                    beam_size: 5,
+                    patience: -1.0,
+                })
+            } else {
+                FullParams::new(SamplingStrategy::Greedy { best_of: 1 })
+            };
+            // Cap at 8 threads — memory-bandwidth saturation means no benefit beyond that.
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get().min(8) as i32)
+                .unwrap_or(8);
+            params.set_n_threads(n_threads);
+            params.set_translate(false);
+            params.set_language(language.as_deref());
+            params.set_print_special(false);
+            params.set_print_progress(false);
+            params.set_print_realtime(false);
+            params.set_print_timestamps(false);
+            params.set_token_timestamps(false);
+            if let Some(flag) = cancel.as_ref() {
+                unsafe extern "C" fn abort(user_data: *mut std::ffi::c_void) -> bool {
+                    // The owning Arc remains alive until the synchronous full() call returns.
+                    unsafe { &*(user_data as *const std::sync::atomic::AtomicBool) }
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                }
+                // The pinned whisper-rs safe wrapper casts a boxed trait object to
+                // the closure type. Pass a stable AtomicBool directly instead.
+                unsafe {
+                    params.set_abort_callback(Some(abort));
+                    params.set_abort_callback_user_data(std::sync::Arc::as_ptr(flag) as *mut std::ffi::c_void);
+                }
             }
-        }
 
-        // Timestamps are never shown, but whisper.cpp needs them to move through
-        // audio longer than one 30 s window: without them it can stop a window
-        // early after a pause and jump to the next, dropping the speech between.
-        params.set_no_timestamps(false);
-        params.set_max_tokens(256); // reasonable cap for a full recording pass
-        params.set_suppress_nst(true);
+            // Timestamps are never shown, but whisper.cpp needs them to move through
+            // audio longer than one 30 s window: without them it can stop a window
+            // early after a pause and jump to the next, dropping the speech between.
+            params.set_no_timestamps(false);
+            params.set_max_tokens(256); // reasonable cap for a full recording pass
+            params.set_suppress_nst(true);
 
-        // Inject active-app context as initial prompt so Whisper favours
-        // domain-relevant vocabulary (e.g. code identifiers, document titles).
-        if let Some(prompt) = initial_prompt {
-            if !prompt.trim().is_empty() {
-                params.set_initial_prompt(prompt);
-                println!("[WHISPER] initial_prompt: \"{}\"", prompt);
+            // Inject active-app context as initial prompt so Whisper favours
+            // domain-relevant vocabulary (e.g. code identifiers, document titles).
+            if let Some(prompt) = initial_prompt {
+                if !prompt.trim().is_empty() {
+                    params.set_initial_prompt(prompt);
+                    log::info!("[WHISPER] initial_prompt: \"{}\"", crate::log_file::spoken(prompt));
+                }
             }
-        }
 
-        // Run
-        state
-            .full(params, audio_data)
-            .map_err(|e| format!("Transcription failed: {:?}", e))?;
-        if let Some(cancel)=cancel.as_ref(){crate::meeting_job::check(cancel)?;}
-
-        // Extract
-        let num_segments = state.full_n_segments();
-        let mut transcript = String::new();
-        let mut units = Vec::new();
-        for i in 0..num_segments {
-            if let Some(segment) = state.get_segment(i) {
-                units.push(crate::meeting_transcript::TimedText { start_ms: segment.start_timestamp().max(0) as u64 * 10, end_ms: segment.end_timestamp().max(0) as u64 * 10, text: segment.to_string() });
-                transcript.push_str(&segment.to_string());
-                transcript.push(' ');
+            // Run
+            state
+                .full(params, audio_data)
+                .map_err(|e| format!("Transcription failed: {:?}", e))?;
+            if let Some(cancel) = cancel.as_ref() {
+                crate::meeting_job::check(cancel)?;
             }
-        }
 
-        let duration = start.elapsed();
-        let audio_duration = audio_data.len() as f32 / 16000.0;
-        let speedup = audio_duration / duration.as_secs_f32();
+            // Extract
+            let num_segments = state.full_n_segments();
+            let mut transcript = String::new();
+            let mut units = Vec::new();
+            for i in 0..num_segments {
+                if let Some(segment) = state.get_segment(i) {
+                    units.push(crate::meeting_transcript::TimedText {
+                        start_ms: segment.start_timestamp().max(0) as u64 * 10,
+                        end_ms: segment.end_timestamp().max(0) as u64 * 10,
+                        text: segment.to_string(),
+                    });
+                    transcript.push_str(&segment.to_string());
+                    transcript.push(' ');
+                }
+            }
 
-        println!(
-            "[PERF] Transcribed sequence in {:.0}ms | Speed: {:.1}x",
-            duration.as_millis(),
-            speedup
-        );
+            let duration = start.elapsed();
+            let audio_duration = audio_data.len() as f32 / 16000.0;
+            let speedup = audio_duration / duration.as_secs_f32();
 
-        let mut result = crate::meeting_transcript::TimedTranscript { text: strip_whitelisted_sound_captions(transcript.trim()), units };
-        if !result.covers_text() { result.units.clear(); }
-        Ok(result)
+            log::info!(
+                "[PERF] Transcribed sequence in {:.0}ms (state {state_ms}ms) | Speed: {:.1}x",
+                duration.as_millis(),
+                speedup
+            );
+
+            let mut result = crate::meeting_transcript::TimedTranscript {
+                text: strip_whitelisted_sound_captions(transcript.trim()),
+                units,
+            };
+            if !result.covers_text() {
+                result.units.clear();
+            }
+            Ok(result)
+        })
     }
 
     /// Helper: Load and prepare a WAV file for VAD/Whisper
     /// Handles reading, mono conversion, and resampling in one go
     pub fn load_audio(&self, file_path: &str) -> Result<Vec<f32>, String> {
-        println!("[I/O] Loading audio file: {}", file_path);
+        log::info!("[I/O] Loading audio file: {}", file_path);
 
-        let (mut mono, sample_rate) =
-            crate::audio_decode::decode_audio_mono_f32(std::path::Path::new(file_path))?;
-        if sample_rate != 16000 {
-            let resampled = crate::audio_preprocess::resample_mono_to_16k(&mono, sample_rate)?;
-            drop(mono);
-            mono = resampled;
-        }
+        let mono = crate::audio_decode::decode_audio_mono_16k(std::path::Path::new(file_path))?;
         Ok(mono)
     }
 }
@@ -1004,8 +1093,14 @@ mod tests {
     fn model_names_describe_size_language_and_quantization() {
         assert_eq!(WhisperManager::format_model_name("tiny.en-q5_1"), "Tiny English (Q5_1)");
         assert_eq!(WhisperManager::format_model_name("base"), "Base Multilingual");
-        assert_eq!(WhisperManager::format_model_name("medium.en-q5_0"), "Medium English (Q5_0)");
-        assert_eq!(WhisperManager::format_model_name("large-v3-turbo-q8_0"), "Large V3 Turbo Multilingual (Q8_0)");
+        assert_eq!(
+            WhisperManager::format_model_name("medium.en-q5_0"),
+            "Medium English (Q5_0)"
+        );
+        assert_eq!(
+            WhisperManager::format_model_name("large-v3-turbo-q8_0"),
+            "Large V3 Turbo Multilingual (Q8_0)"
+        );
         assert_eq!(WhisperManager::format_model_name("large-v3"), "Large V3 Multilingual");
         assert_eq!(WhisperManager::format_model_name("large-v2"), "Large V2 Multilingual");
     }
@@ -1044,5 +1139,34 @@ mod tests {
     fn unknown_model_files_keep_their_id() {
         assert_eq!(WhisperManager::format_model_name("custom-finetune"), "custom-finetune");
         assert_eq!(WhisperManager::format_model_name(""), "");
+    }
+}
+
+// Whisper consumes a small prompt window; retaining an entire meeting wastes
+// memory and repeatedly tokenizes text that cannot enter that window.
+fn retain_prompt_tail(text: &mut String) {
+    const MAX_BYTES: usize = 1024;
+    if text.len() <= MAX_BYTES {
+        return;
+    }
+    let mut start = text.len() - MAX_BYTES;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(space) = text[start..].find(char::is_whitespace) {
+        start += space + text[start + space..].chars().next().unwrap().len_utf8();
+    }
+    text.drain(..start);
+}
+
+#[cfg(test)]
+mod bounded_context_tests {
+    #[test]
+    fn long_multilingual_meeting_keeps_only_recent_decoder_context() {
+        let mut text = "日本語の発言 hello ".repeat(10000);
+        text.push_str("the final commitment");
+        super::retain_prompt_tail(&mut text);
+        assert!(text.len() <= 1024);
+        assert!(text.ends_with("the final commitment"));
     }
 }

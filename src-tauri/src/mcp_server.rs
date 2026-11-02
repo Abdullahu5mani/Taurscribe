@@ -51,16 +51,23 @@ fn handle(msg: &Value) -> Option<Value> {
     Some(match method {
         "initialize" => {
             let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
-            let version = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(PROTOCOL_VERSIONS[0]);
-            ok(id, json!({
-                "protocolVersion": version,
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "taurscribe", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Taurscribe transcripts on this computer (read-only). Use `search` to find \
-                    dictations, file transcripts and meetings by words, `list_meetings` / `list_transcripts` \
-                    to browse by date, then `get_meeting` / `get_transcript` for full text. Dates are ISO \
-                    (YYYY-MM-DD) in UTC.",
-            }))
+            let version = PROTOCOL_VERSIONS
+                .iter()
+                .find(|v| **v == asked)
+                .copied()
+                .unwrap_or(PROTOCOL_VERSIONS[0]);
+            ok(
+                id,
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "taurscribe", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": "Taurscribe transcripts on this computer (read-only). Use `search` to find \
+                        dictations, file transcripts and meetings by words, `list_meetings` / `list_transcripts` \
+                        to browse by date, then `get_meeting` / `get_transcript` for full text. Dates are ISO \
+                        (YYYY-MM-DD) in UTC.",
+                }),
+            )
         }
         "ping" => ok(id, json!({})),
         "tools/list" => ok(id, json!({ "tools": tool_list() })),
@@ -68,15 +75,20 @@ fn handle(msg: &Value) -> Option<Value> {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let result = if !enabled() {
-                Err("LLM access to Taurscribe is turned off. Turn on Settings → App → LLM access (MCP) in \
+                Err(
+                    "LLM access to Taurscribe is turned off. Turn on Settings → App → LLM access (MCP) in \
                      Taurscribe, then try again."
-                    .to_string())
+                        .to_string(),
+                )
             } else {
                 open_db().and_then(|db| call_tool(&db, name, &args))
             };
             match result {
                 Ok(text) => ok(id, json!({ "content": [{ "type": "text", "text": text }] })),
-                Err(e) => ok(id, json!({ "content": [{ "type": "text", "text": e }], "isError": true })),
+                Err(e) => ok(
+                    id,
+                    json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+                ),
             }
         }
         _ => error(id, -32601, &format!("method not found: {method}")),
@@ -95,7 +107,7 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 
 /// Tauri's store keeps settings.json in the app data dir (data dir / identifier).
 pub fn settings_path() -> Option<std::path::PathBuf> {
-    Some(dirs::data_dir()?.join("taurscribe").join("settings.json"))
+    Some(crate::test_profile::settings_dir().ok()?.join("settings.json"))
 }
 
 /// Removes a UTF-8 byte-order mark from settings.json, which Notepad and
@@ -105,9 +117,12 @@ pub fn settings_path() -> Option<std::path::PathBuf> {
 pub fn strip_settings_bom() {
     if let Some(path) = settings_path() {
         match strip_bom(&path) {
-            Ok(true) => println!("[SETTINGS] Removed a byte-order mark from {}", path.display()),
+            Ok(true) => log::info!("[SETTINGS] Removed a byte-order mark from {}", path.display()),
             Ok(false) => {}
-            Err(e) => eprintln!("[SETTINGS] Could not check {} for a byte-order mark: {e}", path.display()),
+            Err(e) => log::warn!(
+                "[SETTINGS] Could not check {} for a byte-order mark: {e}",
+                path.display()
+            ),
         }
     }
 }
@@ -118,7 +133,9 @@ fn strip_bom(path: &std::path::Path) -> std::io::Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") else { return Ok(false) };
+    let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") else {
+        return Ok(false);
+    };
     crate::storage::write_atomic(path, rest)?;
     Ok(true)
 }
@@ -130,24 +147,32 @@ pub fn parse_settings(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()
 }
 
+/// The frontend's settings.json, read now. Every backend reader goes through
+/// here so a byte-order mark (Notepad adds one on save) is stripped everywhere.
+pub fn read_settings() -> Option<Value> {
+    parse_settings(&std::fs::read_to_string(settings_path()?).ok()?)
+}
+
 fn enabled() -> bool {
-    settings_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| parse_settings(&s))
+    read_settings()
         .and_then(|v| v.get(ENABLED_KEY).and_then(Value::as_bool))
         .unwrap_or(false)
 }
 
 fn open_db() -> Result<Connection, String> {
-    let path = dirs::data_local_dir()
-        .ok_or("no data directory")?
-        .join("Taurscribe")
-        .join("transcript_history.db");
+    let path = crate::storage::app_data_root()?.join("transcript_history.db");
     if !path.exists() {
         return Err("No Taurscribe transcripts yet.".into());
     }
-    Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .map_err(|e| format!("could not open the Taurscribe database: {e}"))
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("could not open the Taurscribe database: {e}"))?;
+    // Wait for the app's writes rather than failing with "database is locked".
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| format!("could not open the Taurscribe database: {e}"))?;
+    Ok(conn)
 }
 
 /// Runs one tool for the `taurscribe` CLI. The CLI is the user's own terminal,
@@ -162,7 +187,9 @@ pub fn latest_transcript() -> Option<(i64, String)> {
     open_db()
         .ok()?
         .query_row(
-            &format!("SELECT id, transcript FROM transcriptions WHERE {KIND_SQL} = 'dictation' ORDER BY id DESC LIMIT 1"),
+            &format!(
+                "SELECT id, transcript FROM transcriptions WHERE {KIND_SQL} = 'dictation' ORDER BY id DESC LIMIT 1"
+            ),
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -172,8 +199,10 @@ pub fn latest_transcript() -> Option<(i64, String)> {
 // ── tools ───────────────────────────────────────────────────────────────────
 
 fn tool_list() -> Value {
-    let date = |what: &str| json!({ "type": "string", "description": format!("{what} date, YYYY-MM-DD (UTC), inclusive") });
-    let limit = json!({ "type": "integer", "description": format!("Max results (default {DEFAULT_LIMIT}, max {MAX_LIMIT})") });
+    let date =
+        |what: &str| json!({ "type": "string", "description": format!("{what} date, YYYY-MM-DD (UTC), inclusive") });
+    let limit =
+        json!({ "type": "integer", "description": format!("Max results (default {DEFAULT_LIMIT}, max {MAX_LIMIT})") });
     let read_only = json!({ "readOnlyHint": true, "openWorldHint": false });
     json!([
         {
@@ -234,11 +263,32 @@ fn tool_list() -> Value {
 }
 
 fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<String, String> {
-    let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
-    let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let id = || args.get("id").and_then(Value::as_i64).ok_or("`id` is required".to_string());
+    let s = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, MAX_LIMIT);
+    let id = || {
+        args.get("id")
+            .and_then(Value::as_i64)
+            .ok_or("`id` is required".to_string())
+    };
     match name {
-        "search" => search(db, &s("query").ok_or("`query` is required")?, s("kind").as_deref(), s("from"), s("to"), limit),
+        "search" => search(
+            db,
+            &s("query").ok_or("`query` is required")?,
+            s("kind").as_deref(),
+            s("from"),
+            s("to"),
+            limit,
+        ),
         "list_meetings" => list_meetings(db, s("from"), s("to"), s("person"), limit),
         "get_meeting" => get_meeting(db, id()?),
         "list_transcripts" => list_transcripts(db, s("kind").as_deref(), s("from"), s("to"), limit),
@@ -250,20 +300,31 @@ fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<String, String
 
 /// `created_at` bounds for ISO dates ("to" includes that whole day).
 fn date_bounds(from: &Option<String>, to: &Option<String>) -> (String, String) {
-    (from.clone().unwrap_or_default(), to.as_ref().map(|t| format!("{t}\u{10FFFF}")).unwrap_or_else(|| "\u{10FFFF}".into()))
+    (
+        from.clone().unwrap_or_default(),
+        to.as_ref()
+            .map(|t| format!("{t}\u{10FFFF}"))
+            .unwrap_or_else(|| "\u{10FFFF}".into()),
+    )
 }
 
 /// Dictations are recorded from the mic; anything else came from a file.
 /// Derived rather than read from the `kind` column: the server opens the DB
 /// read-only and may meet one the app has not migrated yet.
-const KIND_SQL: &str = crate::commands::KIND_FROM_SOURCE_SQL;
+const KIND_SQL: &str = crate::commands::history::KIND_FROM_SOURCE_SQL;
 
 fn like_all(column: &str, words: usize) -> String {
-    (0..words).map(|_| format!("{column} LIKE ? ESCAPE '\\'")).collect::<Vec<_>>().join(" AND ")
+    (0..words)
+        .map(|_| format!("{column} LIKE ? ESCAPE '\\'"))
+        .collect::<Vec<_>>()
+        .join(" AND ")
 }
 
 fn like_arg(word: &str) -> String {
-    format!("%{}%", word.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
+    format!(
+        "%{}%",
+        word.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    )
 }
 
 /// ~160 characters around the first match.
@@ -295,7 +356,14 @@ fn snippet(text: &str, word: &str) -> String {
     s.replace('\n', " ")
 }
 
-fn search(db: &Connection, query: &str, kind: Option<&str>, from: Option<String>, to: Option<String>, limit: i64) -> Result<String, String> {
+fn search(
+    db: &Connection,
+    query: &str,
+    kind: Option<&str>,
+    from: Option<String>,
+    to: Option<String>,
+    limit: i64,
+) -> Result<String, String> {
     let words: Vec<&str> = query.split_whitespace().collect();
     let (lo, hi) = date_bounds(&from, &to);
     let mut out = Vec::new();
@@ -303,19 +371,39 @@ fn search(db: &Connection, query: &str, kind: Option<&str>, from: Option<String>
     if kind != Some("meeting") {
         let sql = format!(
             "SELECT id, created_at, {KIND_SQL} AS kind, transcript, audio_source FROM transcriptions \
-             WHERE {} AND created_at >= ? AND created_at <= ? {} ORDER BY created_at DESC LIMIT ?",
+             WHERE {} AND created_at >= ? AND created_at <= ? {} ORDER BY created_at DESC, id DESC LIMIT ?",
             like_all("transcript", words.len()),
-            match kind { Some("dictation") => format!("AND {KIND_SQL} = 'dictation'"), Some("file") => format!("AND {KIND_SQL} = 'file'"), _ => String::new() },
+            match kind {
+                Some("dictation") => format!("AND {KIND_SQL} = 'dictation'"),
+                Some("file") => format!("AND {KIND_SQL} = 'file'"),
+                _ => String::new(),
+            },
         );
         let mut args: Vec<rusqlite::types::Value> = words.iter().map(|w| like_arg(w).into()).collect();
         args.extend([lo.clone().into(), hi.clone().into(), limit.into()]);
         let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params_from_iter(args), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?)))
+            .query_map(params_from_iter(args), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })
             .map_err(|e| e.to_string())?;
         for (id, at, k, text, src) in rows.filter_map(Result::ok) {
-            let from_file = if k == "file" { format!(" · {}", src.unwrap_or_default()) } else { String::new() };
-            let line = format!("- {k} #{id} · {}{from_file}\n  {}", &at[..16.min(at.len())], snippet(&text, words[0]));
+            let from_file = if k == "file" {
+                format!(" · {}", src.unwrap_or_default())
+            } else {
+                String::new()
+            };
+            let line = format!(
+                "- {k} #{id} · {}{from_file}\n  {}",
+                &at[..16.min(at.len())],
+                snippet(&text, words[0])
+            );
             out.push((at, line));
         }
     }
@@ -325,17 +413,29 @@ fn search(db: &Connection, query: &str, kind: Option<&str>, from: Option<String>
         let hay = "(title || ' ' || transcript_raw)";
         let sql = format!(
             "SELECT id, created_at, title, platform, transcript_raw FROM meetings \
-             WHERE {} AND created_at >= ? AND created_at <= ? ORDER BY created_at DESC LIMIT ?",
+             WHERE {} AND created_at >= ? AND created_at <= ? ORDER BY created_at DESC, id DESC LIMIT ?",
             like_all(hay, words.len())
         );
         let mut args: Vec<rusqlite::types::Value> = words.iter().map(|w| like_arg(w).into()).collect();
         args.extend([lo.into(), hi.into(), limit.into()]);
         let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params_from_iter(args), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))
+            .query_map(params_from_iter(args), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
             .map_err(|e| e.to_string())?;
         for (id, at, title, platform, text) in rows.filter_map(Result::ok) {
-            let line = format!("- meeting #{id} · {} · {title} ({platform})\n  {}", &at[..16.min(at.len())], snippet(&text, words[0]));
+            let line = format!(
+                "- meeting #{id} · {} · {title} ({platform})\n  {}",
+                &at[..16.min(at.len())],
+                snippet(&text, words[0])
+            );
             out.push((at, line));
         }
     }
@@ -344,10 +444,20 @@ fn search(db: &Connection, query: &str, kind: Option<&str>, from: Option<String>
     out.sort_by(|a, b| b.0.cmp(&a.0));
     out.truncate(limit.max(0) as usize);
     let out: Vec<String> = out.into_iter().map(|(_, line)| line).collect();
-    Ok(if out.is_empty() { format!("Nothing matched “{query}”.") } else { format!("{} result(s) for “{query}”:\n{}", out.len(), out.join("\n")) })
+    Ok(if out.is_empty() {
+        format!("Nothing matched “{query}”.")
+    } else {
+        format!("{} result(s) for “{query}”:\n{}", out.len(), out.join("\n"))
+    })
 }
 
-fn list_meetings(db: &Connection, from: Option<String>, to: Option<String>, person: Option<String>, limit: i64) -> Result<String, String> {
+fn list_meetings(
+    db: &Connection,
+    from: Option<String>,
+    to: Option<String>,
+    person: Option<String>,
+    limit: i64,
+) -> Result<String, String> {
     let (lo, hi) = date_bounds(&from, &to);
     let person_sql = if person.is_some() {
         "AND id IN (SELECT meeting_id FROM meeting_turns WHERE lower(speaker_name) = lower(?))"
@@ -356,7 +466,7 @@ fn list_meetings(db: &Connection, from: Option<String>, to: Option<String>, pers
     };
     let sql = format!(
         "SELECT id, created_at, title, platform, app_name, duration_ms FROM meetings \
-         WHERE created_at >= ? AND created_at <= ? {person_sql} ORDER BY created_at DESC LIMIT ?"
+         WHERE created_at >= ? AND created_at <= ? {person_sql} ORDER BY created_at DESC, id DESC LIMIT ?"
     );
     let mut args: Vec<rusqlite::types::Value> = vec![lo.into(), hi.into()];
     if let Some(p) = &person {
@@ -365,7 +475,9 @@ fn list_meetings(db: &Connection, from: Option<String>, to: Option<String>, pers
     args.push(limit.into());
     let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
     let rows: Vec<(i64, String, String, String, String, i64)> = stmt
-        .query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        .query_map(params_from_iter(args), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
         .collect();
@@ -385,14 +497,23 @@ fn list_meetings(db: &Connection, from: Option<String>, to: Option<String>, pers
 }
 
 fn speakers(db: &Connection, meeting_id: i64) -> Vec<String> {
-    db.prepare("SELECT speaker_name FROM meeting_turns WHERE meeting_id = ? GROUP BY speaker_name ORDER BY MIN(start_ms)")
-        .and_then(|mut s| s.query_map([meeting_id], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect()))
-        .unwrap_or_default()
+    db.prepare(
+        "SELECT speaker_name FROM meeting_turns WHERE meeting_id = ? GROUP BY speaker_name ORDER BY MIN(start_ms)",
+    )
+    .and_then(|mut s| {
+        s.query_map([meeting_id], |r| r.get::<_, String>(0))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+    })
+    .unwrap_or_default()
 }
 
 fn clock(ms: i64) -> String {
     let s = ms.max(0) / 1000;
-    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
 }
 
 fn get_meeting(db: &Connection, id: i64) -> Result<String, String> {
@@ -403,7 +524,14 @@ fn get_meeting(db: &Connection, id: i64) -> Result<String, String> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )
         .map_err(|_| format!("No meeting #{id}."))?;
-    let mut out = vec![format!("# {title}"), format!("Meeting #{id} · {} UTC · {platform} in {app} · {}", &at[..16.min(at.len())], clock(ms))];
+    let mut out = vec![
+        format!("# {title}"),
+        format!(
+            "Meeting #{id} · {} UTC · {platform} in {app} · {}",
+            &at[..16.min(at.len())],
+            clock(ms)
+        ),
+    ];
     if !url.is_empty() {
         out.push(format!("Link: {url}"));
     }
@@ -418,7 +546,12 @@ fn get_meeting(db: &Connection, id: i64) -> Result<String, String> {
         out.push("\n## Action items".into());
         for a in items {
             let task = a.get("task").and_then(Value::as_str).unwrap_or("");
-            let who = a.get("assignee").and_then(Value::as_str).filter(|w| !w.is_empty()).map(|w| format!(" ({w})")).unwrap_or_default();
+            let who = a
+                .get("assignee")
+                .and_then(Value::as_str)
+                .filter(|w| !w.is_empty())
+                .map(|w| format!(" ({w})"))
+                .unwrap_or_default();
             out.push(format!("- {task}{who}"));
         }
     }
@@ -433,15 +566,27 @@ fn get_meeting(db: &Connection, id: i64) -> Result<String, String> {
         .filter(|t: &(i64, String, String)| !t.2.trim().is_empty())
         .collect();
     if turns.is_empty() {
-        let raw: String = db.query_row("SELECT transcript_raw FROM meetings WHERE id = ?", [id], |r| r.get(0)).unwrap_or_default();
+        let raw: String = db
+            .query_row("SELECT transcript_raw FROM meetings WHERE id = ?", [id], |r| r.get(0))
+            .unwrap_or_default();
         out.push(raw);
     } else {
-        out.extend(turns.into_iter().map(|(t, who, text)| format!("[{}] {who}: {}", clock(t), text.trim())));
+        out.extend(
+            turns
+                .into_iter()
+                .map(|(t, who, text)| format!("[{}] {who}: {}", clock(t), text.trim())),
+        );
     }
     Ok(out.join("\n"))
 }
 
-fn list_transcripts(db: &Connection, kind: Option<&str>, from: Option<String>, to: Option<String>, limit: i64) -> Result<String, String> {
+fn list_transcripts(
+    db: &Connection,
+    kind: Option<&str>,
+    from: Option<String>,
+    to: Option<String>,
+    limit: i64,
+) -> Result<String, String> {
     let (lo, hi) = date_bounds(&from, &to);
     let kind_sql = match kind {
         Some("dictation") => format!("AND {KIND_SQL} = 'dictation'"),
@@ -450,11 +595,13 @@ fn list_transcripts(db: &Connection, kind: Option<&str>, from: Option<String>, t
     };
     let sql = format!(
         "SELECT id, created_at, {KIND_SQL}, audio_source, engine, transcript FROM transcriptions \
-         WHERE created_at >= ? AND created_at <= ? {kind_sql} ORDER BY created_at DESC LIMIT ?"
+         WHERE created_at >= ? AND created_at <= ? {kind_sql} ORDER BY created_at DESC, id DESC LIMIT ?"
     );
     let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
     let rows: Vec<(i64, String, String, Option<String>, String, String)> = stmt
-        .query_map(rusqlite::params![lo, hi, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        .query_map(rusqlite::params![lo, hi, limit], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
         .collect();
@@ -463,8 +610,16 @@ fn list_transcripts(db: &Connection, kind: Option<&str>, from: Option<String>, t
     }
     let mut out = vec![format!("{} transcript(s):", rows.len())];
     for (id, at, k, src, engine, text) in rows {
-        let file = if k == "file" { format!(" · {}", src.unwrap_or_default()) } else { String::new() };
-        out.push(format!("- {k} #{id} · {}{file} · {engine}\n  {}", &at[..16.min(at.len())], snippet(&text, "")));
+        let file = if k == "file" {
+            format!(" · {}", src.unwrap_or_default())
+        } else {
+            String::new()
+        };
+        out.push(format!(
+            "- {k} #{id} · {}{file} · {engine}\n  {}",
+            &at[..16.min(at.len())],
+            snippet(&text, "")
+        ));
     }
     Ok(out.join("\n"))
 }
@@ -477,7 +632,11 @@ fn get_transcript(db: &Connection, id: i64) -> Result<String, String> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .map_err(|_| format!("No transcript #{id}."))?;
-    let source = if kind == "file" { format!("from file {}", src.unwrap_or_default()) } else { "dictated into the microphone".into() };
+    let source = if kind == "file" {
+        format!("from file {}", src.unwrap_or_default())
+    } else {
+        "dictated into the microphone".into()
+    };
     let length = ms.map(|m| format!(" · {}", clock(m))).unwrap_or_default();
     Ok(format!(
         "Transcript #{id} · {} UTC · {source}{length} · {engine}{}\n\n{}",
@@ -504,14 +663,23 @@ fn list_people(db: &Connection) -> Result<String, String> {
         let recent: Vec<String> = db
             .prepare(
                 "SELECT m.id, m.title FROM meetings m WHERE m.id IN \
-                 (SELECT meeting_id FROM meeting_turns WHERE speaker_id = ?) ORDER BY m.created_at DESC LIMIT 3",
+                 (SELECT meeting_id FROM meeting_turns WHERE speaker_id = ?) ORDER BY m.created_at DESC, m.id DESC LIMIT 3",
             )
-            .and_then(|mut s| s.query_map([&pid], |r| Ok(format!("#{} {}", r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map(|rows| rows.filter_map(Result::ok).collect()))
+            .and_then(|mut s| {
+                s.query_map([&pid], |r| {
+                    Ok(format!("#{} {}", r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map(|rows| rows.filter_map(Result::ok).collect())
+            })
             .unwrap_or_default();
         out.push(format!(
             "- {name} · {count} meeting(s) · last seen {}{}",
             &seen[..10.min(seen.len())],
-            if recent.is_empty() { String::new() } else { format!(" · recent: {}", recent.join("; ")) }
+            if recent.is_empty() {
+                String::new()
+            } else {
+                format!(" · recent: {}", recent.join("; "))
+            }
         ));
     }
     Ok(out.join("\n"))
@@ -536,8 +704,7 @@ mod tests {
     use super::*;
 
     fn db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
-        crate::commands::meetings::ensure_meetings_schema(&c).unwrap();
+        let c = crate::test_support::meetings_db();
         c.execute_batch(
             "CREATE TABLE transcriptions (id INTEGER PRIMARY KEY, created_at TEXT, transcript TEXT, engine TEXT,
                duration_ms INTEGER, grammar_llm_used INTEGER, processing_time_ms INTEGER, model_id TEXT, audio_source TEXT);
@@ -558,12 +725,31 @@ mod tests {
     fn search_finds_every_kind_and_filters() {
         let d = db();
         let all = search(&d, "budget", None, None, None, 20).unwrap();
-        assert!(all.contains("dictation #1") && all.contains("file #2") && all.contains("meeting #7"), "{all}");
+        assert!(
+            all.contains("dictation #1") && all.contains("file #2") && all.contains("meeting #7"),
+            "{all}"
+        );
         let files = search(&d, "budget", Some("file"), None, None, 20).unwrap();
-        assert!(files.contains("file #2") && !files.contains("dictation #1") && !files.contains("meeting"), "{files}");
-        let dated = search(&d, "budget", None, Some("2026-09-21".into()), Some("2026-09-21".into()), 20).unwrap();
-        assert!(dated.contains("file #2") && !dated.contains("#1 ") && !dated.contains("meeting"), "{dated}");
-        assert!(search(&d, "budget sarah", None, None, None, 20).unwrap().contains("dictation #1"));
+        assert!(
+            files.contains("file #2") && !files.contains("dictation #1") && !files.contains("meeting"),
+            "{files}"
+        );
+        let dated = search(
+            &d,
+            "budget",
+            None,
+            Some("2026-09-21".into()),
+            Some("2026-09-21".into()),
+            20,
+        )
+        .unwrap();
+        assert!(
+            dated.contains("file #2") && !dated.contains("#1 ") && !dated.contains("meeting"),
+            "{dated}"
+        );
+        assert!(search(&d, "budget sarah", None, None, None, 20)
+            .unwrap()
+            .contains("dictation #1"));
         assert!(search(&d, "100%", None, None, None, 20).unwrap().starts_with("Nothing"));
     }
 
@@ -572,7 +758,10 @@ mod tests {
         let d = db();
         let two = search(&d, "budget", None, None, None, 2).unwrap();
         assert!(two.starts_with("2 result(s)"), "{two}");
-        assert!(two.contains("meeting #7") && two.contains("file #2") && !two.contains("dictation #1"), "{two}");
+        assert!(
+            two.contains("meeting #7") && two.contains("file #2") && !two.contains("dictation #1"),
+            "{two}"
+        );
         assert!(two.find("meeting #7") < two.find("file #2"), "newest first: {two}");
     }
 
@@ -589,8 +778,13 @@ mod tests {
     fn meeting_reads_as_a_labelled_transcript() {
         let d = db();
         let m = get_meeting(&d, 7).unwrap();
-        assert!(m.contains("# Budget sync") && m.contains("[0:03] Sarah: Yes, the budget is final."), "{m}");
-        assert!(list_meetings(&d, None, None, Some("sarah".into()), 20).unwrap().contains("#7"));
+        assert!(
+            m.contains("# Budget sync") && m.contains("[0:03] Sarah: Yes, the budget is final."),
+            "{m}"
+        );
+        assert!(list_meetings(&d, None, None, Some("sarah".into()), 20)
+            .unwrap()
+            .contains("#7"));
         assert!(list_people(&d).unwrap().contains("Sarah · 0 meeting(s)"));
     }
 
@@ -648,16 +842,25 @@ mod tests {
         assert!(call_tool(&d, "search", &json!({})).is_err());
         assert!(call_tool(&d, "get_meeting", &json!({})).is_err());
         assert!(call_tool(&d, "nope", &json!({})).is_err());
-        assert!(call_tool(&d, "get_transcript", &json!({"id": 999})).unwrap_err().contains("No transcript #999"));
+        assert!(call_tool(&d, "get_transcript", &json!({"id": 999}))
+            .unwrap_err()
+            .contains("No transcript #999"));
         let t = call_tool(&d, "get_transcript", &json!({"id": 2})).unwrap();
-        assert!(t.contains("from file lecture.mp3") && t.contains("Lecture about budget planning"), "{t}");
+        assert!(
+            t.contains("from file lecture.mp3") && t.contains("Lecture about budget planning"),
+            "{t}"
+        );
         // Limits are clamped rather than rejected.
-        assert!(call_tool(&d, "list_transcripts", &json!({"limit": -5})).unwrap().starts_with("1 transcript(s)"));
+        assert!(call_tool(&d, "list_transcripts", &json!({"limit": -5}))
+            .unwrap()
+            .starts_with("1 transcript(s)"));
     }
 
     #[test]
     fn protocol_basics() {
-        let init = handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})).unwrap();
+        let init =
+            handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}))
+                .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
         assert!(handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let tools = handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
