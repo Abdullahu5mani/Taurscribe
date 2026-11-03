@@ -1,5 +1,6 @@
 import { useCallback, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { log } from "../utils/log";
 
 export interface ModelInfo {
     id: string;
@@ -23,6 +24,9 @@ export interface Qwen3ModelInfo {
     requires_gpu?: boolean;
 }
 
+/** A Parakeet model (list_parakeet_models). */
+export type ParakeetModelInfo = Qwen3ModelInfo;
+
 export interface GraniteStatus {
     loaded: boolean;
     model_id: string | null;
@@ -31,7 +35,7 @@ export interface GraniteStatus {
 }
 
 /**
- * Manages the Whisper, Granite and Qwen3 model lists and provides a refresh function.
+ * Manages the Whisper, Granite, Qwen3 and Parakeet model lists and provides a refresh function.
  */
 export function useModels(setHeaderStatus: (msg: string, dur?: number) => void) {
     const [models, setModels] = useState<ModelInfo[]>([]);
@@ -40,19 +44,23 @@ export function useModels(setHeaderStatus: (msg: string, dur?: number) => void) 
     const [currentGraniteModel, setCurrentGraniteModel] = useState<string | null>(null);
     const [qwen3Models, setQwen3Models] = useState<Qwen3ModelInfo[]>([]);
     const [currentQwen3Model, setCurrentQwen3Model] = useState<string | null>(null);
+    const [parakeetModels, setParakeetModels] = useState<ParakeetModelInfo[]>([]);
+    const [currentParakeetModel, setCurrentParakeetModel] = useState<string | null>(null);
 
     const refreshModels = useCallback(async (showToast = true) => {
         try {
-            console.log("[INFO] Refreshing model lists...");
-            const [modelList, pModels, qModels] = await Promise.all([
+            log.debug("[INFO] Refreshing model lists...");
+            const [modelList, pModels, qModels, parakeetList] = await Promise.all([
                 invoke<ModelInfo[]>("list_models"),
                 invoke<GraniteModelInfo[]>("list_granite_models"),
                 invoke<Qwen3ModelInfo[]>("list_qwen3_models"),
+                invoke<ParakeetModelInfo[]>("list_parakeet_models").then(list => list ?? [], () => []),
             ]);
 
             setModels(modelList);
             setGraniteModels(pModels);
             setQwen3Models(qModels);
+            setParakeetModels(parakeetList);
 
             setCurrentModel(prev => {
                 if (modelList.length === 0) return null;
@@ -69,12 +77,17 @@ export function useModels(setHeaderStatus: (msg: string, dur?: number) => void) 
                 if (prev && qModels.some(model => model.id === prev)) return prev;
                 return qModels[0].id;
             });
+            setCurrentParakeetModel(prev => {
+                if (parakeetList.length === 0) return null;
+                if (prev && parakeetList.some(model => model.id === prev)) return prev;
+                return parakeetList[0].id;
+            });
 
             if (showToast) {
                 setHeaderStatus("Model list refreshed!");
             }
         } catch (e) {
-            console.error("Failed to refresh models:", e);
+            log.error("Failed to refresh models:", e);
         }
     }, [setHeaderStatus]);
 
@@ -91,6 +104,10 @@ export function useModels(setHeaderStatus: (msg: string, dur?: number) => void) 
         setQwen3Models,
         currentQwen3Model,
         setCurrentQwen3Model,
+        parakeetModels,
+        setParakeetModels,
+        currentParakeetModel,
+        setCurrentParakeetModel,
         refreshModels,
     };
 }

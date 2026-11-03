@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { CommandResult } from "../types/session";
 
 /** The ASR engines (mirrors `ASREngine` in src-tauri/src/types.rs). */
-export type EngineId = "whisper" | "granite" | "qwen3";
+export type EngineId = "whisper" | "granite" | "qwen3" | "parakeet";
 
 /** Thrown by `loadEngineModel` / `ensureEngineModel`: the backend's `CommandResult` error. */
 export class EngineLoadError extends Error {
@@ -19,6 +19,7 @@ const LOAD_COMMAND: Record<EngineId, string> = {
     whisper: "switch_model",
     granite: "init_granite",
     qwen3: "init_qwen3",
+    parakeet: "init_parakeet",
 };
 
 /** Whether `modelId` is the model currently loaded for `engine`. */
@@ -27,9 +28,7 @@ export async function isEngineModelLoaded(engine: EngineId, modelId: string): Pr
         const loaded = ((await invoke<string | null>("get_current_model")) ?? "").trim();
         return loaded !== "" && loaded === modelId;
     }
-    const status = await invoke<{ loaded: boolean; model_id?: string | null }>(
-        engine === "granite" ? "get_granite_status" : "get_qwen3_status",
-    );
+    const status = await invoke<{ loaded: boolean; model_id?: string | null }>(`get_${engine}_status`);
     return status.loaded && status.model_id === modelId;
 }
 

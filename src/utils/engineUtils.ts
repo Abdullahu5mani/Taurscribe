@@ -9,5 +9,6 @@ export function getEngineForModelId(id: string): ASREngine | null {
     if (id.startsWith("granite")) return "granite";
     if (id.startsWith("whisper")) return "whisper";
     if (id.startsWith("qwen3")) return "qwen3";
+    if (id.startsWith("parakeet")) return "parakeet";
     return null;
 }

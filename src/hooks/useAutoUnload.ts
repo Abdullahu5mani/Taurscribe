@@ -1,9 +1,12 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { EVENTS } from "../events";
 import { Store } from "@tauri-apps/plugin-store";
 import type { ASREngine } from "./useEngineSwitch";
 import { serialTasks } from "../utils/serialTasks";
+import { settingsStore } from "../settings";
+import { log } from "../utils/log";
 
 export interface AutoUnloadOption {
     label: string;
@@ -12,8 +15,11 @@ export interface AutoUnloadOption {
     description: string;
 }
 
+/** Settings key: load the chosen speech model at launch (unset means yes). */
+export const LOAD_MODEL_ON_LAUNCH_KEY = "load_model_on_launch";
+
 export const AUTO_UNLOAD_OPTIONS: AutoUnloadOption[] = [
-    { label: "Immediately", shortLabel: "⚡ Instant", value: 1, description: "Unload right after each transcription (frees VRAM instantly)" },
+    { label: "Immediately", shortLabel: "⚡ Instant", value: 1, description: "Unload right after each transcription. Frees memory at once, but every dictation waits for the model to load again" },
     { label: "5 minutes", shortLabel: "5m", value: 300, description: "Unload after 5 minutes of inactivity" },
     { label: "15 minutes", shortLabel: "15m", value: 900, description: "Unload after 15 minutes of inactivity" },
     { label: "30 minutes", shortLabel: "30m", value: 1800, description: "Unload after 30 minutes of inactivity (Recommended)" },
@@ -60,7 +66,7 @@ export function useAutoUnload({
         const revision = preferenceRevisionRef.current;
         const init = async () => {
             try {
-                const store = await Store.load("settings.json");
+                const store = await settingsStore();
                 storeRef.current = store;
                 const saved = await store.get<number>("auto_unload_timeout_secs");
                 if (!isMounted || revision !== preferenceRevisionRef.current) return;
@@ -72,7 +78,7 @@ export function useAutoUnload({
                     if (isMounted && revision === preferenceRevisionRef.current) setTimeoutSeconds(seconds);
                 });
             } catch (e) {
-                console.warn("[AUTO-UNLOAD] Failed to load settings.json:", e);
+                log.warn("[AUTO-UNLOAD] Failed to load settings.json:", e);
             }
         };
         init();
@@ -86,11 +92,15 @@ export function useAutoUnload({
     useEffect(() => {
         let unlisten: (() => void) | undefined;
         let active = true;
-        listen<{ timeout_seconds: number; unloaded_engines: string[] }>(
-            "model-auto-unloaded",
+        listen<{ timeout_seconds: number; unloaded_engines: string[]; reason?: string }>(
+            EVENTS.modelAutoUnloaded,
             (event) => {
                 if (!active) return;
                 setLoadedEngine(null);
+                if (event.payload.reason === "nuextract") {
+                    setHeaderStatus("Speech model unloaded to make room for NuExtract. It loads again when you dictate.", 7000);
+                    return;
+                }
                 const timeoutLabel = formatTimeoutLabel(event.payload.timeout_seconds);
                 const msg = event.payload.timeout_seconds === 1
                     ? "Model unloaded immediately after transcription — VRAM freed"
@@ -99,7 +109,7 @@ export function useAutoUnload({
             },
         ).then((fn) => {
             if (active) unlisten = fn; else fn();
-        }).catch(console.error);
+        }).catch(log.error);
 
         return () => {
             active = false;
@@ -116,7 +126,7 @@ export function useAutoUnload({
                 try {
                     await invoke("set_auto_unload_timeout", { seconds: newSeconds });
                 } catch (e) {
-                    console.error("[AUTO-UNLOAD] Failed to apply timeout:", e);
+                    log.error("[AUTO-UNLOAD] Failed to apply timeout:", e);
                     if (mountedRef.current && revision === preferenceRevisionRef.current) {
                         setTimeoutSeconds(appliedTimeoutRef.current);
                         setHeaderStatus(`Failed to change auto-unload timeout: ${e}`, 6000);
@@ -125,12 +135,12 @@ export function useAutoUnload({
                 }
                 appliedTimeoutRef.current = newSeconds;
                 try {
-                    const store = storeRef.current ?? (await Store.load("settings.json"));
+                    const store = storeRef.current ?? (await settingsStore());
                     storeRef.current = store;
                     await store.set("auto_unload_timeout_secs", newSeconds);
                     await store.save();
                 } catch (e) {
-                    console.error("[AUTO-UNLOAD] Failed to save timeout:", e);
+                    log.error("[AUTO-UNLOAD] Failed to save timeout:", e);
                     if (mountedRef.current && revision === preferenceRevisionRef.current) {
                         setHeaderStatus(`Auto-unload timeout applied, but could not save the preference: ${e}`, 6000);
                     }

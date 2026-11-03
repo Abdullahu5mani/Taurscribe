@@ -58,12 +58,14 @@ export interface RecordingOutcome {
 }
 
 export interface EngineSelectionState {
-  active_engine: "whisper" | "granite" | "qwen3";
+  active_engine: "whisper" | "granite" | "qwen3" | "parakeet";
   selected_model_id: string | null;
-  loaded_engine: "whisper" | "granite" | "qwen3" | null;
+  loaded_engine: "whisper" | "granite" | "qwen3" | "parakeet" | null;
   loaded_model_id: string | null;
   backend: string;
   engine_loading: boolean;
+  can_unload_asr: boolean;
+  asr_models_loaded: boolean;
 }
 
 export interface SessionNoticeAction {

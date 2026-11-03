@@ -1,4 +1,4 @@
-import type { TrayState } from "../App";
+import type { TrayState } from "../utils/tray";
 import { useState, useRef, startTransition } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Store } from "@tauri-apps/plugin-store";
@@ -6,8 +6,9 @@ import type { ModelInfo, GraniteModelInfo, Qwen3ModelInfo } from "./useModels";
 import type { DownloadProgress } from "../components/settings/types";
 import type { EngineSelectionState, SessionNotice } from "../types/session";
 import { loadEngineModel } from "../utils/engineLoader";
+import { log } from "../utils/log";
 
-export type ASREngine = "whisper" | "granite" | "qwen3";
+export type ASREngine = "whisper" | "granite" | "qwen3" | "parakeet";
 
 interface UseEngineSwitchParams {
     models: ModelInfo[];
@@ -19,6 +20,9 @@ interface UseEngineSwitchParams {
     setCurrentModel: (id: string) => void;
     setCurrentGraniteModel: (id: string) => void;
     setCurrentQwen3Model: (id: string) => void;
+    parakeetModels?: Qwen3ModelInfo[];
+    currentParakeetModel?: string | null;
+    setCurrentParakeetModel?: (id: string) => void;
     setBackendInfo: (info: string) => void;
     storeRef: React.RefObject<Store | null>;
     setHeaderStatus: (msg: string, dur?: number, isProcessing?: boolean) => void;
@@ -28,13 +32,15 @@ interface UseEngineSwitchParams {
     computeDevice?: string;
     setComputeDevice?: (id: string) => Promise<void>;
     isRecordingRef: React.RefObject<boolean>;
+    /** True while a file in Files is being transcribed. */
+    isFileTranscribingRef?: React.RefObject<boolean>;
     downloadProgressRef: React.RefObject<Record<string, DownloadProgress>>;
     setSessionPhase?: (phase: "idle" | "loading_model" | "recording" | "paused" | "processing" | "success" | "warning" | "error") => void;
     setSessionNotice?: (notice: SessionNotice | null) => void;
 }
 
 /**
- * Manages the active ASR engine (Whisper / Granite / Qwen3-ASR),
+ * Manages the active ASR engine (Whisper / Granite / Qwen3-ASR / Parakeet),
  * loading state, and engine-switch handlers.
  */
 export function useEngineSwitch({
@@ -47,6 +53,9 @@ export function useEngineSwitch({
     setCurrentModel,
     setCurrentGraniteModel,
     setCurrentQwen3Model,
+    parakeetModels = [],
+    currentParakeetModel = null,
+    setCurrentParakeetModel,
     setBackendInfo,
     storeRef,
     setHeaderStatus,
@@ -56,6 +65,7 @@ export function useEngineSwitch({
     computeDevice = "auto",
     setComputeDevice,
     isRecordingRef,
+    isFileTranscribingRef,
     downloadProgressRef,
     setSessionPhase,
     setSessionNotice,
@@ -95,6 +105,20 @@ export function useEngineSwitch({
         setHeaderStatus(message, 60_000);
 
         try {
+            // A file being transcribed holds its model until it finishes. The
+            // switch waits for it, and the loading state (set at once, not in
+            // a transition) keeps Files from starting the next file meanwhile:
+            // that file then runs on the new model.
+            if (isFileTranscribingRef?.current) {
+                setIsLoading(true);
+                setLoadingMessage("Switching after the current file…");
+                setHeaderStatus("Switching models after the current file finishes…", 600_000, true);
+                while (isFileTranscribingRef.current) {
+                    await new Promise((resolve) => setTimeout(resolve, 150));
+                }
+                setLoadingMessage(message);
+                setHeaderStatus(message, 60_000);
+            }
             await setTrayState("loading_model");
             await fn();
         } catch (error) {
@@ -133,7 +157,7 @@ export function useEngineSwitch({
             }
         }
         if (isLoading || isLoadingRef.current) {
-            console.log("[LOADING] Skipping handleModelChange — already loading");
+            log.debug("[LOADING] Skipping handleModelChange — already loading");
             return;
         }
 
@@ -178,7 +202,7 @@ export function useEngineSwitch({
     const handleSwitchToWhisper = async () => {
         if (isRecordingRef.current) return;
         if (isLoading || isLoadingRef.current) {
-            console.log("[LOADING] Skipping handleSwitchToWhisper — already loading");
+            log.debug("[LOADING] Skipping handleSwitchToWhisper — already loading");
             return;
         }
         // After unload, active tab is still Whisper — must reload, not return (Granite/Qwen3 already check `loaded`).
@@ -217,7 +241,7 @@ export function useEngineSwitch({
             return;
         }
         if (isLoading || isLoadingRef.current) {
-            console.log("[LOADING] Skipping handleSwitchToGranite — already loading");
+            log.debug("[LOADING] Skipping handleSwitchToGranite — already loading");
             return;
         }
 
@@ -302,6 +326,44 @@ export function useEngineSwitch({
         });
     };
 
+    const handleSwitchToParakeet = async (targetModelOverride?: string) => {
+        if (isRecordingRef.current || isLoadingRef.current) return;
+        const progress = downloadProgressRef.current ?? {};
+        if (Object.keys(progress).some(key => key.startsWith("parakeet"))) {
+            setHeaderStatus("Parakeet is still downloading — please wait", 3000);
+            return;
+        }
+        if (parakeetModels.length === 0) {
+            setActiveEngine("parakeet");
+            activeEngineRef.current = "parakeet";
+            return;
+        }
+        if (isLoading || isLoadingRef.current) return;
+        const targetModel = targetModelOverride || currentParakeetModel || parakeetModels[0].id;
+        if (activeEngine === "parakeet") {
+            const status = await invoke<{ loaded: boolean; model_id?: string }>("get_parakeet_status").catch(() => null);
+            if (status?.loaded && status.model_id === targetModel) return;
+        }
+        await withEngineLoad("parakeet", "Loading Parakeet...", async () => {
+            await loadEngineModel("parakeet", targetModel, asrBackend === "gpu");
+            setCurrentParakeetModel?.(targetModel);
+            setActiveEngine("parakeet");
+            activeEngineRef.current = "parakeet";
+            setLoadedEngine("parakeet");
+            setSessionNotice?.(null);
+            if (storeRef.current) {
+                await storeRef.current.set("parakeet_model", targetModel);
+                await storeRef.current.set("active_engine", "parakeet");
+                await storeRef.current.save();
+            }
+            setBackendInfo(await invoke<string>("get_backend_info"));
+            setHeaderStatus("Switched to Parakeet");
+        }).catch(error => {
+            setHeaderStatus(`Error switching to Parakeet: ${error}`, 5000);
+            setSessionPhase?.("error");
+        });
+    };
+
     // ── CPU / GPU hot-swap ────────────────────────────────────────────────
     /**
      * Runs the speech engine on the GPU or CPU and reloads the loaded model.
@@ -320,7 +382,8 @@ export function useEngineSwitch({
         const hasModel =
             (engine === "whisper" && !!currentModel) ||
             (engine === "granite" && !!(currentGraniteModel || graniteModels.length > 0)) ||
-            (engine === "qwen3" && qwen3Models.length > 0);
+            (engine === "qwen3" && qwen3Models.length > 0) ||
+            (engine === "parakeet" && parakeetModels.length > 0);
 
         // Heavy-path: reload active model on the new backend via withEngineLoad
         await withEngineLoad(engine, hasModel ? `Reloading on ${label}...` : `Selecting ${label}...`, async () => {
@@ -353,6 +416,12 @@ export function useEngineSwitch({
                 setLoadedEngine("qwen3");
                 setBackendInfo(await invoke<string>("get_backend_info"));
                 setHeaderStatus(`Qwen3-ASR running on ${label}`);
+            } else if (engine === "parakeet") {
+                const pid = currentParakeetModel || parakeetModels[0]?.id;
+                await loadEngineModel("parakeet", pid, useGpu);
+                setLoadedEngine("parakeet");
+                setBackendInfo(await invoke<string>("get_backend_info"));
+                setHeaderStatus(`Parakeet running on ${label}`);
             }
         }).catch(e => {
             setHeaderStatus(`Failed to switch to ${label}: ${e}`, 5000);
@@ -384,6 +453,7 @@ export function useEngineSwitch({
         handleSwitchToWhisper,
         handleSwitchToGranite,
         handleSwitchToQwen3,
+        handleSwitchToParakeet,
         handleToggleAsrBackend,
     };
 }

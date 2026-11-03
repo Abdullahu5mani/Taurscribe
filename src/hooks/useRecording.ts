@@ -1,16 +1,22 @@
-import type { TrayState } from "../App";
+import { matchAppProfile, type AppProfile } from "../utils/appProfiles";
+import type { TrayState } from "../utils/tray";
 import { useState, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { ModelInfo, GraniteModelInfo, Qwen3ModelInfo } from "./useModels";
 import type { ASREngine } from "./useEngineSwitch";
+import { wordsUsed } from "../utils/learnedWords";
 import { applyDictionary, applySnippets } from "./usePersonalization";
 import { isEngineModelLoaded } from "../utils/engineLoader";
 import { ensureMeetingPermissions, permissionNotice } from "../utils/meetingPermissions";
 import type { DictEntry, SnippetEntry } from "./usePersonalization";
 import type { CommandResult, RecordingOutcome, SessionNotice } from "../types/session";
+import { log } from "../utils/log";
+import { afterTextNotice, pasteFailure, preview, storeFinalText } from "../utils/dictationOutcome";
+import { EVENTS } from "../events";
 
 interface UseRecordingParams {
+    profilesRef?: React.RefObject<AppProfile[]>;
     activeEngineRef: React.RefObject<ASREngine>;
     models: ModelInfo[];
     graniteModels: GraniteModelInfo[];
@@ -18,6 +24,8 @@ interface UseRecordingParams {
     currentModel: string | null;
     currentGraniteModel: string | null;
     currentQwen3Model: string | null;
+    parakeetModels?: Qwen3ModelInfo[];
+    currentParakeetModel?: string | null;
     asrBackend: "gpu" | "cpu";
     isFileTranscribingRef?: React.RefObject<boolean>;
     setCurrentModel: (id: string) => void;
@@ -30,11 +38,15 @@ interface UseRecordingParams {
     setHeaderStatus: (msg: string, dur?: number, isProcessing?: boolean) => void;
     setTrayState: (state: TrayState, meeting?: undefined, detail?: string) => Promise<void>;
     setIsSettingsOpen: (open: boolean) => void;
+    /** Opens Settings → Models (for a meeting refused without speaker models). */
+    openModelSettings?: () => void;
     playStart?: () => void;
     playPaste?: () => void;
     playError?: () => void;
     dictionaryRef: React.RefObject<DictEntry[]>;
     snippetsRef: React.RefObject<SnippetEntry[]>;
+    /** The custom vocabulary, to name the user's words in the overlay. */
+    vocabularyRef?: React.RefObject<string[]>;
     /** Called after each successful save_transcript_history — lets the parent refresh the history UI. */
     onHistorySaved?: () => void;
     setSessionPhase?: (phase: "idle" | "loading_model" | "recording" | "paused" | "processing" | "success" | "warning" | "error") => void;
@@ -42,6 +54,9 @@ interface UseRecordingParams {
     setSessionTranscript?: (transcript: string) => void;
     setSessionLatency?: (latency: number | null) => void;
 }
+
+/** `recording-model-loading`: a model loading beside a recording that already started. */
+type BackgroundLoadResult = { loading: boolean; model_id?: string; error?: string };
 
 type OverlayPhase =
     | "recording"
@@ -69,6 +84,7 @@ const TERMINAL_OVERLAY_PHASES = new Set<OverlayPhase>([
  * including post-processing (grammar LM).
  */
 export function useRecording({
+    profilesRef,
     activeEngineRef,
     models,
     graniteModels,
@@ -76,6 +92,8 @@ export function useRecording({
     currentModel,
     currentGraniteModel,
     currentQwen3Model,
+    parakeetModels = [],
+    currentParakeetModel = null,
     asrBackend,
     isFileTranscribingRef,
     setCurrentModel,
@@ -88,11 +106,13 @@ export function useRecording({
     setHeaderStatus,
     setTrayState,
     setIsSettingsOpen,
+    openModelSettings,
     playStart,
     playPaste,
     playError,
     dictionaryRef,
     snippetsRef,
+    vocabularyRef,
     onHistorySaved,
     setSessionPhase,
     setSessionNotice,
@@ -127,6 +147,7 @@ export function useRecording({
     const overlayHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const overlaySessionIdRef = useRef(0);
     const overlayTerminalRef = useRef(false);
+    const overlayBatchActiveRef = useRef(false);
     const overlayCommandChainRef = useRef<Promise<void>>(Promise.resolve());
     const liveTranscriptRef = useRef("");
     const callAudioNoticeRef = useRef<string | null>(null);
@@ -170,25 +191,138 @@ export function useRecording({
         return queued;
     };
 
-    const emitOverlayState = async (phase: OverlayPhase, text?: string, ms?: number) => {
-        if (!hotkeySessionRef.current || !enableOverlayRef.current) return;
+    // Dictations stopped but not yet pasted. A new dictation may start while
+    // earlier ones are still being transcribed; their text is pasted in the
+    // order they were spoken, each waiting for the one before it.
+    const pendingClipsRef = useRef(0);
+    const [pendingDictations, setPendingDictations] = useState(0);
+    // Of those, the ones whose text is ready and only waits to paste: behind a
+    // newer recording (nothing pastes while one is held) or an earlier paste.
+    const waitingClipsRef = useRef(0);
+    const [waitingDictations, setWaitingDictations] = useState(0);
+    const pasteTurnRef = useRef<Promise<void>>(Promise.resolve());
+    const lastOverlayRef = useRef<{ phase: OverlayPhase; text?: string; ms?: number; words?: string[] } | null>(null);
+
+    /** Earlier dictations not yet pasted, as the overlay counts them. */
+    const queuedClips = () =>
+        Math.max(0, pendingClipsRef.current - (isRecordingRef.current ? 0 : 1));
+    /** Of `queuedClips`, those already transcribed and waiting to paste. */
+    const waitingClips = () => Math.min(waitingClipsRef.current, queuedClips());
+
+    const activeProfileRef = useRef<AppProfile | null>(null);
+    const targetContextRef = useRef("");
+    const emitOverlayState = async (phase: OverlayPhase, text?: string, ms?: number, words?: string[]) => {
+        if ((!hotkeySessionRef.current && !overlayBatchActiveRef.current) || !enableOverlayRef.current) return;
+        // Completion belongs to the whole queue. An older clip must not turn
+        // the newer capture or its unfinished processing into "Pasted".
+        if (TERMINAL_OVERLAY_PHASES.has(phase) && (pendingClipsRef.current > 0 || isRecordingRef.current || startingRef.current)) {
+            phase = isRecordingRef.current ? (isPausedRef.current ? "paused" : "recording") : "transcribing";
+            text = undefined; ms = undefined; words = undefined;
+            overlayTerminalRef.current = false;
+        } else if (isRecordingRef.current && phase !== "recording" && phase !== "paused") {
+            refreshOverlayQueue();
+            return;
+        }
         const isTerminal = TERMINAL_OVERLAY_PHASES.has(phase);
         if (overlayTerminalRef.current && !isTerminal) return;
         const sessionId = overlaySessionIdRef.current;
         const engine = activeEngineRef.current;
+        const profile = activeProfileRef.current?.name;
+        const queued = queuedClips();
+        const waiting = waitingClips();
+        lastOverlayRef.current = { phase, text, ms, words };
         return queueOverlayCommand(sessionId, async () => {
+            // State first: a window shown before it draws its last dictation's result.
+            await invoke("set_overlay_state", { phase, text, ms, engine, profile, queued, waiting, words }).catch(() => { });
             await invoke("show_overlay").catch(() => { });
-            await invoke("set_overlay_state", { phase, text, ms, engine }).catch(() => { });
         });
     };
 
-    const hideOverlay = () => {
+    /** Re-sends the overlay's current state when the queue count changes. */
+    const refreshOverlayQueue = () => {
+        const last = lastOverlayRef.current;
+        if (!last || (!hotkeySessionRef.current && !overlayBatchActiveRef.current) || !enableOverlayRef.current) return;
         const sessionId = overlaySessionIdRef.current;
         const engine = activeEngineRef.current;
+        const profile = activeProfileRef.current?.name;
+        const queued = queuedClips();
+        const waiting = waitingClips();
+        void queueOverlayCommand(sessionId, async () => {
+            await invoke("set_overlay_state", { ...last, engine, profile, queued, waiting }).catch(() => { });
+        });
+    };
+
+    /**
+     * Joins the paste queue: `turn` resolves when every earlier dictation has
+     * pasted (or given up) and no newer one is being recorded, so a paste never
+     * lands while the hotkey is held; `finish` must run once, on every path.
+     */
+    const queueClip = () => {
+        const previous = pasteTurnRef.current;
+        let release = () => { };
+        pasteTurnRef.current = new Promise<void>((resolve) => { release = resolve; });
+        pendingClipsRef.current += 1;
+        setPendingDictations(pendingClipsRef.current);
+        let finished = false;
+        let waiting = false;
+        const setWaiting = (value: boolean) => {
+            if (waiting === value || (value && finished)) return;
+            waiting = value;
+            waitingClipsRef.current += value ? 1 : -1;
+            setWaitingDictations(waitingClipsRef.current);
+            refreshOverlayQueue();
+        };
+        const blocked = () => (isRecordingRef.current && !meetingSessionRef.current) ||
+            (startingRef.current && startEventGenerationRef.current === null);
+        // Called once the clip has its text. Counts as waiting to paste only
+        // while something holds it: an earlier paste or a newer recording.
+        const turn = async () => {
+            let earlierPasted = false;
+            void previous.then(() => { earlierPasted = true; });
+            await Promise.resolve();
+            if (!earlierPasted || blocked()) setWaiting(true);
+            await previous;
+            // A backend-confirmed Start may still be awaiting its command
+            // reply after Stop. It no longer owns a pending capture, so it
+            // must not prevent the stopped clip from finishing its paste.
+            while (blocked()) {
+                setWaiting(true);
+                await new Promise((resolve) => setTimeout(resolve, 60));
+            }
+            setWaiting(false);
+        };
+        const finish = () => {
+            if (finished) return;
+            setWaiting(false);
+            finished = true;
+            pendingClipsRef.current -= 1;
+            setPendingDictations(pendingClipsRef.current);
+            release();
+            refreshOverlayQueue();
+        };
+        return { turn, finish };
+    };
+
+    const hideOverlay = (sessionId = overlaySessionIdRef.current) => {
+        const engine = activeEngineRef.current;
         return queueOverlayCommand(sessionId, async () => {
+            // Re-check when the serialized command actually executes.
+            if (pendingClipsRef.current > 0 || isRecordingRef.current || startingRef.current) return;
             await invoke("hide_overlay").catch(() => { });
+            if (sessionId !== overlaySessionIdRef.current || pendingClipsRef.current > 0 || isRecordingRef.current || startingRef.current) return;
+            overlayBatchActiveRef.current = false;
             await invoke("set_overlay_state", { phase: "hidden", engine }).catch(() => { });
         });
+    };
+
+    const scheduleOverlayHide = (delay: number) => {
+        clearPendingOverlayHide();
+        if (pendingClipsRef.current > 0 || isRecordingRef.current || startingRef.current) return;
+        const sessionId = overlaySessionIdRef.current;
+        overlayHideTimerRef.current = setTimeout(() => {
+            overlayHideTimerRef.current = null;
+            void hideOverlay(sessionId);
+        }, delay);
     };
 
     const resetRecordingSession = () => {
@@ -202,7 +336,6 @@ export function useRecording({
         totalPausedMsRef.current = 0;
         setIsDualChannelRecording(false);
         setIsInPersonRecording(false);
-        setDualLevels({ mic: 0, system: 0 });
     };
 
     const showNotice = (notice: SessionNotice | null) => {
@@ -215,7 +348,6 @@ export function useRecording({
     const [isDualChannelRecording, setIsDualChannelRecording] = useState(false);
     // An in-person meeting: one microphone, saved to Meetings like a call.
     const [isInPersonRecording, setIsInPersonRecording] = useState(false);
-    const [dualLevels, setDualLevels] = useState<{ mic: number; system: number }>({ mic: 0, system: 0 });
 
     useEffect(() => {
         let disposed = false;
@@ -224,7 +356,7 @@ export function useRecording({
             isVoiceEnrollingRef.current = active;
             setIsVoiceEnrolling(active);
         };
-        const subscription = listen<{ active: boolean }>("voice-enrollment-state", ({ payload }) => {
+        const subscription = listen<{ active: boolean }>(EVENTS.voiceEnrollmentState, ({ payload }) => {
             receivedEvent = true;
             if (!disposed) update(payload.active);
         });
@@ -239,7 +371,7 @@ export function useRecording({
     // Recordings can start or stop outside the UI (control server, tray). Follow
     // the backend so the UI never keeps showing RECORDING for a stopped session.
     useEffect(() => {
-        const unlistenPromise = listen<{ is_recording: boolean; is_dual_channel: boolean; is_in_person?: boolean }>("recording-state", (event) => {
+        const unlistenPromise = listen<{ is_recording: boolean; is_dual_channel: boolean; is_in_person?: boolean }>(EVENTS.recordingState, (event) => {
             const { is_recording, is_dual_channel, is_in_person = false } = event.payload;
             recordingEventVersionRef.current += 1;
             if (is_recording && !isRecordingRef.current) {
@@ -250,7 +382,9 @@ export function useRecording({
                 startEventGenerationRef.current = startInFlight ? recordingGenerationRef.current : null;
                 recordingSessionRef.current += 1;
                 if (isProcessingTranscriptRef.current) {
-                    hotkeySessionRef.current = false;
+                    // The earlier dictation finishes in the background; this
+                    // start's own hotkey session is set by the start itself.
+                    if (!startInFlight) hotkeySessionRef.current = false;
                     setProcessingTranscript(false);
                 }
                 resetRecordingSession();
@@ -280,35 +414,29 @@ export function useRecording({
         return () => {
             unlistenPromise.then((unlisten) => unlisten());
         };
-    }, []);
-
-    useEffect(() => {
-        const unlistenPromise = listen<{ mic: number; system: number }>("dual-audio-levels", (event) => {
-            if (!isRecordingRef.current || !meetingSessionRef.current) return;
-            setDualLevels(event.payload);
-        });
-        return () => {
-            unlistenPromise.then((unlisten) => unlisten());
-        };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- subscribed once; the handlers read current state through refs
     }, []);
 
     useEffect(() => {
         let disposed = false;
-        const subscription = listen<{ status: string; message: string }>("meeting-audio-status", ({ payload }) => {
+        const subscription = listen<{ status: string; message: string }>(EVENTS.meetingAudioStatus, ({ payload }) => {
             if (disposed || !isRecordingRef.current || !meetingSessionRef.current) return;
             if (payload.status === "restored") {
                 const kept = callAudioNoticeRef.current === "meeting_audio_fallback"
-                    || callAudioNoticeRef.current === "meeting_audio_failed";
+                    || callAudioNoticeRef.current === "meeting_audio_failed"
+                    || callAudioNoticeRef.current === "meeting_mic_lost";
                 if (callAudioNoticeRef.current && !kept) showNotice(null);
                 return;
             }
             const retryable = payload.status === "silent";
             const failed = payload.status === "failed";
             const fallback = payload.status === "fallback";
+            // The microphone is gone for good but the call is still being recorded.
+            const micLost = payload.status === "mic_lost";
             showNotice({
                 level: failed ? "error" : "warning",
-                code: retryable ? "meeting_audio_unverified" : fallback ? "meeting_audio_fallback" : failed ? "meeting_audio_failed" : "meeting_audio_recovering",
-                title: retryable ? "Check call audio" : fallback ? "Recording all system audio" : failed ? "Meeting audio stopped" : "Meeting audio interrupted",
+                code: retryable ? "meeting_audio_unverified" : fallback ? "meeting_audio_fallback" : failed ? "meeting_audio_failed" : micLost ? "meeting_mic_lost" : "meeting_audio_recovering",
+                title: retryable ? "Check call audio" : fallback ? "Recording all system audio" : failed ? "Meeting audio stopped" : micLost ? "Your microphone stopped" : "Meeting audio interrupted",
                 message: payload.message, sticky: true,
                 actions: retryable ? [
                     { id: "retry-call-audio", label: "Retry call audio", onClick: () => {
@@ -319,6 +447,7 @@ export function useRecording({
             });
         });
         return () => { disposed = true; void subscription.then(unlisten => unlisten()); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- subscribed once; the handlers read current state through refs
     }, []);
 
     const startRecordingOnce = async (generation: number, fromHotkey = false, audioSource?: string) => {
@@ -326,7 +455,7 @@ export function useRecording({
         // its own "recording started" event.
         const isCurrent = () => generation === recordingGenerationRef.current;
         hotkeySessionRef.current = fromHotkey; // tracks hotkey session independent of overlay toggle
-        let effectiveAudioSource = audioSource;
+        let effectiveAudioSource = audioSource ?? (fromHotkey ? "mic" : undefined);
         if (!effectiveAudioSource) {
             try {
                 effectiveAudioSource = await invoke<string>("get_audio_source_mode");
@@ -337,6 +466,18 @@ export function useRecording({
         if (!isCurrent()) return;
         const isDual = effectiveAudioSource === "dual_channel";
         const isInPerson = effectiveAudioSource === "in_person";
+        activeProfileRef.current = null;
+        targetContextRef.current = "";
+        if (!isDual && !isInPerson && profilesRef?.current?.length) {
+            try {
+                const context = await invoke<{ active_window?: string }>("get_active_context_preview", { customVocab: [], includeWindow: true });
+                if (!isCurrent()) return;
+                targetContextRef.current = context?.active_window ?? "";
+                const profile = matchAppProfile(profilesRef.current, targetContextRef.current);
+                activeProfileRef.current = profile ? { ...profile, vocabulary: [...profile.vocabulary] } : null;
+            } catch { /* Unsupported app detection falls back to global settings. */ }
+        }
+
         const isMeeting = isDual || isInPerson;
         if (isDual) {
             try {
@@ -355,6 +496,7 @@ export function useRecording({
         setIsInPersonRecording(isInPerson);
         meetingSessionRef.current = isMeeting;
         if (fromHotkey) {
+            overlayBatchActiveRef.current = enableOverlayRef.current;
             overlaySessionIdRef.current += 1;
             overlayTerminalRef.current = false;
         }
@@ -381,7 +523,7 @@ export function useRecording({
                 missingHeader: "No Granite models installed!",
                 missingNotice: {
                     title: "Granite is not installed",
-                    message: "Download Granite from Settings or switch to Whisper or Qwen3 before recording.",
+                    message: "Download Granite from Settings or switch to another installed engine before recording.",
                 },
             },
             qwen3: {
@@ -390,6 +532,14 @@ export function useRecording({
                 select: null,
                 label: "Qwen3-ASR",
                 missingHeader: "No Qwen3-ASR model installed. Download it from Settings.",
+                missingNotice: null,
+            },
+            parakeet: {
+                installed: parakeetModels,
+                selected: currentParakeetModel ?? "",
+                select: null,
+                label: "Parakeet",
+                missingHeader: "No Parakeet model installed. Download it from Settings.",
                 missingNotice: null,
             },
         }[currentEngine];
@@ -426,6 +576,13 @@ export function useRecording({
             return;
         }
 
+        // A start that ends without its recording (failed or superseded) still
+        // records what a background load that ended meanwhile left in memory.
+        const settleEarlyBackgroundLoad = () => {
+            const early = earlyBackgroundLoadRef.current;
+            earlyBackgroundLoadRef.current = null;
+            if (early) setLoadedEngine(early.error ? null : currentEngine);
+        };
         let mutedByStart = false;
         try {
             await setTrayState("recording");
@@ -435,19 +592,35 @@ export function useRecording({
             if (!fileHasPriority) playStart?.();
             if (muteBackgroundAudioRef.current && !isMeeting) {
                 await invoke("mute_system_audio").then(() => { mutedByStart = true; })
-                    .catch(e => console.warn("mute_system_audio failed:", e));
+                    .catch(e => log.warn("mute_system_audio failed:", e));
             }
             if (!isCurrent()) return;
+            // Set before the call: the load can finish (or fail) before it replies.
+            modelLoadingInBackgroundRef.current = backgroundLoad;
+            earlyBackgroundLoadRef.current = null;
             startInFlightGenerationRef.current = generation;
             startEventGenerationRef.current = null;
             let result: CommandResult<string>;
             try {
-                result = await invoke<CommandResult<string>>("start_recording", {
+                const startArgs = {
                     denoise: enableDenoiseRef.current,
                     modelId: targetModel, useGpu: asrBackend === "gpu",
                     engine: currentEngine, backgroundLoad,
+                    profileVocabulary: activeProfileRef.current?.vocabulary,
                     audioSource: isDual ? "dual_channel" : isInPerson ? "in_person" : "mic",
-                });
+                };
+                // Pressed again right after a stop: the last dictation's
+                // microphone takes a moment to close. Wait for it (its
+                // transcription carries on alongside) rather than failing.
+                for (let attempt = 0; ; attempt++) {
+                    try {
+                        result = await invoke<CommandResult<string>>("start_recording", startArgs);
+                        break;
+                    } catch (error) {
+                        if (attempt >= 30 || !String(error).includes("starting or finishing") || !isCurrent()) throw error;
+                        await new Promise((resolve) => setTimeout(resolve, 50));
+                    }
+                }
             } finally {
                 if (startInFlightGenerationRef.current === generation) startInFlightGenerationRef.current = null;
             }
@@ -459,7 +632,10 @@ export function useRecording({
                 generation = recordingGenerationRef.current;
             }
             startEventGenerationRef.current = null;
-            if (!isCurrent()) return;
+            if (!isCurrent()) {
+                settleEarlyBackgroundLoad();
+                return;
+            }
             if (!result.ok) throw result.error ?? new Error("Failed to start recording");
             if (fileHasPriority) playStart?.();
             // With a background load the model isn't in memory yet; the
@@ -472,6 +648,9 @@ export function useRecording({
                 recordingStartTimeRef.current = Date.now();
                 recordingSessionRef.current += 1;
             }
+            // The previous dictation, if still being transcribed, now finishes
+            // in the background: this session is the one that can be stopped.
+            if (isProcessingTranscriptRef.current) setProcessingTranscript(false);
             setIsRecording(true);
             isRecordingRef.current = true;
             setIsDualChannelRecording(isDual);
@@ -479,8 +658,12 @@ export function useRecording({
             setSessionPhase?.("recording");
             showNotice(null);
             if (backgroundLoad) {
-                modelLoadingInBackgroundRef.current = true;
-                setHeaderStatus(`Loading ${engineSetup.label}… keep talking`, 60_000);
+                // A load that ended while start_recording was in flight applies
+                // now that the recording is this session's.
+                const early = earlyBackgroundLoadRef.current;
+                earlyBackgroundLoadRef.current = null;
+                if (early) applyBackgroundLoadResultRef.current(early);
+                else if (modelLoadingInBackgroundRef.current) setHeaderStatus(`Loading ${engineSetup.label}… keep talking`, 60_000);
             }
             if (fromHotkey) {
                 clearPendingOverlayHide();
@@ -490,7 +673,7 @@ export function useRecording({
                             await invoke("show_overlay");
                             break;
                         } catch {
-                            if (attempt === 1) console.warn("show_overlay failed after retry");
+                            if (attempt === 1) log.warn("show_overlay failed after retry");
                         }
                     }
                     await new Promise(r => setTimeout(r, 80));
@@ -498,6 +681,7 @@ export function useRecording({
                 }
             }
         } catch (e) {
+            settleEarlyBackgroundLoad();
             if (!isCurrent()) return;
             const error = e as { code?: string; message?: string };
             const errStr = String(error.message ?? e);
@@ -505,7 +689,7 @@ export function useRecording({
                 setHeaderStatus("Recording already in progress", 2000);
                 return;
             }
-            console.error("Start recording failed:", e);
+            log.error("Start recording failed:", e);
             setHeaderStatus("Error: " + errStr, 5000);
             if (muteBackgroundAudioRef.current) {
                 await invoke("unmute_system_audio").catch(() => {});
@@ -518,9 +702,17 @@ export function useRecording({
             isRecordingRef.current = false;
             setIsDualChannelRecording(false);
             setIsInPersonRecording(false);
-            setDualLevels({ mic: 0, system: 0 });
             setSessionPhase?.("error");
-            showNotice(commandErrorToNotice(error, "Recording failed to start"));
+            showNotice(error.code === "meeting_models_missing"
+                ? {
+                    level: "error",
+                    code: "meeting_models_missing",
+                    title: "Install Meeting speakers first",
+                    message: errStr,
+                    sticky: true,
+                    actions: [{ id: "open-model-settings", label: "Open Models", onClick: () => (openModelSettings ?? (() => setIsSettingsOpen(true)))() }],
+                }
+                : commandErrorToNotice(error, "Recording failed to start"));
             if (fromHotkey) hideOverlay();
         } finally {
             // A cancelled request can finish muting after Stop already restored
@@ -533,43 +725,55 @@ export function useRecording({
 
     // A recording that started while its model was still loading.
     const modelLoadingInBackgroundRef = useRef(false);
+    // That load's result when it arrived before start_recording replied (a fast
+    // load, or one that failed at once): the recording isn't this session's yet,
+    // and a cancel would be refused while the start is still finishing.
+    const earlyBackgroundLoadRef = useRef<BackgroundLoadResult | null>(null);
     const cancelRecordingRef = useRef<(() => Promise<void>) | null>(null);
+    const applyBackgroundLoadResult = (payload: BackgroundLoadResult) => {
+        if (payload.error) {
+            // Nothing is in memory: don't show the engine as loaded, and let
+            // a later download auto-load it.
+            setLoadedEngine(null);
+            if (isRecordingRef.current && meetingSessionRef.current) {
+                // A meeting can't be redone: keep capturing. On stop the
+                // audio is kept (the final pass reports the missing model)
+                // so it can be transcribed with another model later.
+                setHeaderStatus("The speech model didn't load — the meeting keeps recording and its audio will be kept", 10000);
+                showNotice({
+                    level: "warning",
+                    code: "model_load_failed",
+                    title: "Model failed to load",
+                    message: `${payload.error}. The meeting is still being recorded; when you stop, its audio is kept so you can transcribe it with another model.`,
+                    sticky: true,
+                });
+                return;
+            }
+            setHeaderStatus(`Failed to load the model: ${payload.error}`, 6000);
+            showNotice(commandErrorToNotice({ code: "model_load_failed", message: payload.error }, "Model failed to load"));
+            // A dictation can't be transcribed or pasted: discard it.
+            if (isRecordingRef.current) void cancelRecordingRef.current?.();
+            return;
+        }
+        setLoadedEngine(activeEngineRef.current);
+        if (isRecordingRef.current) setHeaderStatus("Model loaded — transcribing", 2500);
+    };
+    const applyBackgroundLoadResultRef = useRef(applyBackgroundLoadResult);
+    applyBackgroundLoadResultRef.current = applyBackgroundLoadResult;
     useEffect(() => {
-        const unlistenPromise = listen<{ loading: boolean; model_id?: string; error?: string }>(
-            "recording-model-loading",
+        const unlistenPromise = listen<BackgroundLoadResult>(
+            EVENTS.recordingModelLoading,
             ({ payload }) => {
                 if (payload.loading) return;
                 modelLoadingInBackgroundRef.current = false;
-                if (payload.error) {
-                    // Nothing is in memory: don't show the engine as loaded, and let
-                    // a later download auto-load it.
-                    setLoadedEngine(null);
-                    if (isRecordingRef.current && meetingSessionRef.current) {
-                        // A meeting can't be redone: keep capturing. On stop the
-                        // audio is kept (the final pass reports the missing model)
-                        // so it can be transcribed with another model later.
-                        setHeaderStatus("The speech model didn't load — the meeting keeps recording and its audio will be kept", 10000);
-                        showNotice({
-                            level: "warning",
-                            code: "model_load_failed",
-                            title: "Model failed to load",
-                            message: `${payload.error}. The meeting is still being recorded; when you stop, its audio is kept so you can transcribe it with another model.`,
-                            sticky: true,
-                        });
-                        return;
-                    }
-                    setHeaderStatus(`Failed to load the model: ${payload.error}`, 6000);
-                    showNotice(commandErrorToNotice({ code: "model_load_failed", message: payload.error }, "Model failed to load"));
-                    // A dictation can't be transcribed or pasted: discard it.
-                    if (isRecordingRef.current) void cancelRecordingRef.current?.();
+                if (startInFlightGenerationRef.current !== null) {
+                    earlyBackgroundLoadRef.current = payload;
                     return;
                 }
-                setLoadedEngine(activeEngineRef.current);
-                if (isRecordingRef.current) setHeaderStatus("Model loaded — transcribing", 2500);
+                applyBackgroundLoadResultRef.current(payload);
             },
         );
         return () => { unlistenPromise.then((fn) => fn()).catch(() => {}); };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     // One start at a time: a second start request (a duplicate tray/hotkey event
@@ -581,7 +785,9 @@ export function useRecording({
             setHeaderStatus("Finish setting up your voice before recording", 4000);
             return;
         }
-        if (startingRef.current || isRecordingRef.current || isProcessingTranscriptRef.current) return;
+        // Final transcription runs independently of capture for both dictation
+        // and meetings. The native transition only covers device teardown.
+        if (startingRef.current || isRecordingRef.current) return;
         startingRef.current = true;
         recordingGenerationRef.current += 1;
         try {
@@ -645,6 +851,7 @@ export function useRecording({
         if (isProcessingTranscriptRef.current) return;
         recordingGenerationRef.current += 1;
         const wasRecording = isRecordingRef.current;
+        const wasMeeting = meetingSessionRef.current;
         const wasPaused = isPausedRef.current;
         const pausedAt = pausedAtRef.current;
         const pausedTotal = totalPausedMsRef.current;
@@ -654,14 +861,32 @@ export function useRecording({
         const setStopProcessing = (value: boolean) => {
             if (!superseded()) setProcessingTranscript(value);
         };
+        // Once a newer dictation has started, this one finishes in the
+        // background: it still pastes (in turn) and saves its history, but the
+        // app's status, tray and notices belong to the newer one.
+        const live = () => !superseded();
+        const ui = {
+            header: (...args: Parameters<typeof setHeaderStatus>) => { if (live()) setHeaderStatus(...args); },
+            tray: async (...args: Parameters<typeof setTrayState>) => { if (live()) await setTrayState(...args); },
+            phase: (phase: Parameters<NonNullable<typeof setSessionPhase>>[0]) => { if (live()) setSessionPhase?.(phase); },
+            notice: (notice: SessionNotice | null) => { if (live()) showNotice(notice); },
+            error: () => { if (live()) playError?.(); },
+            reset: () => { if (live()) resetRecordingSession(); },
+        };
         let stopAccepted = false;
         const currentEngine = activeEngineRef.current;
+        const sessionProfile = activeProfileRef.current;
+        const sessionContext = targetContextRef.current;
         const processingStartMs = Date.now();
         const isOverlay = hotkeySessionRef.current;              // true for any hotkey session
         const showOverlay = isOverlay && enableOverlayRef.current; // true only when overlay is enabled
-        console.log("[STOP] handleStopRecording called. GrammarLM:", enableGrammarLMRef.current);
+        log.debug("[STOP] handleStopRecording called. GrammarLM:", enableGrammarLMRef.current);
         setIsRecording(false);
         isRecordingRef.current = false;
+        // A meeting is never pasted, and its stop only returns once the whole
+        // meeting is transcribed: it must not hold dictations behind it in the
+        // paste queue or count as a clip in the overlay.
+        const clip = wasMeeting ? { turn: async () => { }, finish: () => { } } : queueClip();
         settlePauseWindow();
         // Taken now: the time spent processing after Stop is not recording time.
         const recordedMsAtStop = getEffectiveRecordingMs();
@@ -674,12 +899,13 @@ export function useRecording({
         }
 
         try {
-            await setTrayState(meetingSessionRef.current ? "processing_meeting" : "processing_speech");
+            // The tray only shows progress: stopping doesn't wait for it.
+            ui.tray(meetingSessionRef.current ? "processing_meeting" : "processing_speech").catch(() => { });
+            // Capture may have stopped elsewhere and a new session started. Stop only this one.
             if (superseded()) return;
-            if (currentEngine === "whisper") setHeaderStatus("Processing transcription...", 15_000, true);
+            if (currentEngine === "whisper") ui.header("Processing transcription...", 15_000, true);
 
             const stopResult = await invoke<CommandResult<RecordingOutcome>>("stop_recording");
-            if (superseded()) return;
             if (!stopResult.ok || !stopResult.data) {
                 throw stopResult.error ?? new Error("Failed to stop recording");
             }
@@ -690,6 +916,9 @@ export function useRecording({
             const captureNotice: SessionNotice | null = captureWarning
                 ? { level: "warning", code: "recording_incomplete", title: "Recording needs attention", message: captureWarning + recovery, sticky: true }
                 : null;
+            if (wasMeeting && outcome.kind !== "meeting") {
+                throw new Error("Meeting processing returned a dictation result; it was not pasted or added to the microphone feed.");
+            }
             let finalTrans = outcome.transcript;
             let grammarNotice: SessionNotice | null = null;
             let grammarApplied = false;
@@ -697,19 +926,17 @@ export function useRecording({
             // Meeting recordings belong to the meetings area only: the backend
             // saves and processes them there, and says which kind this was.
             // Never paste a meeting transcript or add it to dictation history.
-            meetingSessionRef.current = false;
+            if (live()) meetingSessionRef.current = false;
             if (outcome.kind === "meeting") {
-                if (muteBackgroundAudioRef.current) {
+                if (muteBackgroundAudioRef.current && live()) {
                     await invoke("unmute_system_audio").catch(() => {});
                 }
-                if (superseded()) return;
-                resetRecordingSession();
+                ui.reset();
                 setStopProcessing(false);
-                await setTrayState("done", undefined, "Meeting saved to Meetings");
-                if (superseded()) return;
-                setSessionPhase?.(captureNotice ? "warning" : "idle");
-                showNotice(captureNotice);
-                setHeaderStatus(captureNotice ? "Meeting saved with incomplete audio — check the warning" : "Meeting recording saved to Meetings", 6000);
+                await ui.tray("done", undefined, "Meeting saved to Meetings");
+                ui.phase(captureNotice ? "warning" : "idle");
+                ui.notice(captureNotice);
+                ui.header(captureNotice ? "Meeting saved with incomplete audio — check the warning" : "Meeting recording saved to Meetings", 6000);
                 if (isOverlay) {
                     hideOverlay();
                 }
@@ -717,89 +944,67 @@ export function useRecording({
             }
 
             // Apply custom dictionary substitutions (before grammar LLM)
+            const recognizedTrans = finalTrans;
             finalTrans = applyDictionary(finalTrans, dictionaryRef.current ?? []);
 
             // Measured by the backend from the audio captured.
             const recordingDurationMs = outcome.duration_ms ?? recordedMsAtStop;
-            if (outcome.too_short) {
-                setHeaderStatus("Recording too short — try holding a little longer", 5000);
-                if (muteBackgroundAudioRef.current) {
+            // Nothing to paste: say why and end the session.
+            const endWithoutText = async (overlayPhase: "too_short" | "nothing_heard", header: string, tray: string, notice: SessionNotice, overlayMs: number) => {
+                clip.finish();
+                ui.header(header, overlayPhase === "too_short" ? 5000 : 5500);
+                if (muteBackgroundAudioRef.current && live()) {
                     await invoke("unmute_system_audio").catch(() => {});
                 }
-                if (superseded()) return;
-                playError?.();
-                resetRecordingSession();
+                ui.error();
+                ui.reset();
                 setStopProcessing(false);
-                await setTrayState("nothing_heard", undefined, "Recording too short");
-                if (superseded()) return;
-                setSessionPhase?.("warning");
-                showNotice(captureNotice ?? {
+                await ui.tray("nothing_heard", undefined, tray);
+                ui.phase("warning");
+                ui.notice(captureNotice ?? notice);
+                if (showOverlay) {
+                    overlayTerminalRef.current = true;
+                    await emitOverlayState(overlayPhase);
+                    await new Promise(resolve => setTimeout(resolve, overlayMs));
+                }
+                if (isOverlay) hideOverlay();
+            };
+            if (outcome.too_short) {
+                await endWithoutText("too_short", "Recording too short — try holding a little longer", "Recording too short", {
                     level: "warning",
                     code: "recording_too_short",
                     title: "Recording too short",
                     message: "Hold the hotkey a little longer so the app has enough speech to process.",
                     sticky: true,
-                });
-                if (showOverlay) {
-                    overlayTerminalRef.current = true;
-                    await emitOverlayState("too_short");
-                    if (superseded()) return;
-                    await new Promise(resolve => setTimeout(resolve, 1000));
-                }
-                if (superseded()) return;
-                if (isOverlay) {
-                    hideOverlay();
-                }
+                }, 1000);
                 return;
             }
-
             if (!finalTrans.trim()) {
-                setHeaderStatus("Nothing was heard — check your mic input or try again", 5500);
-                if (muteBackgroundAudioRef.current) {
-                    await invoke("unmute_system_audio").catch(() => {});
-                }
-                if (superseded()) return;
-                playError?.();
-                resetRecordingSession();
-                setStopProcessing(false);
-                await setTrayState("nothing_heard", undefined, "Nothing heard — check your microphone");
-                if (superseded()) return;
-                setSessionPhase?.("warning");
-                showNotice(captureNotice ?? {
+                await endWithoutText("nothing_heard", "Nothing was heard — check your mic input or try again", "Nothing heard — check your microphone", {
                     level: "warning",
                     code: "nothing_heard",
                     title: "Nothing was heard",
                     message: "Check the selected microphone, input level, or background noise and try again.",
                     sticky: true,
-                });
-                if (showOverlay) {
-                    overlayTerminalRef.current = true;
-                    await emitOverlayState("nothing_heard");
-                    if (superseded()) return;
-                    await new Promise(resolve => setTimeout(resolve, 1100));
-                }
-                if (superseded()) return;
-                if (isOverlay) {
-                    hideOverlay();
-                }
+                }, 1100);
                 return;
             }
 
-            if (enableGrammarLMRef.current) {
+            if (enableGrammarLMRef.current && sessionProfile?.style !== "Original") {
                 if (showOverlay) {
                     emitOverlayState("correcting", liveTranscriptRef.current).catch(() => { });
                 }
-                setHeaderStatus("Correcting grammar...", 60_000, true);
-                void setTrayState("grammar");
+                ui.header("Correcting grammar...", 60_000, true);
+                void ui.tray("grammar");
                 try {
-                    const activeStyle = transcriptionStyleRef.current;
-                    finalTrans = await invoke("correct_text", { text: finalTrans, style: activeStyle });
-                    if (superseded()) return;
+                    const profile = sessionProfile;
+                    const activeStyle = profile && profile.style !== "Default" ? profile.style : transcriptionStyleRef.current;
+                    finalTrans = await invoke("correct_text", { text: finalTrans, style: activeStyle,
+                        vocabulary: profile?.vocabulary, appContext: sessionContext || undefined });
                     grammarApplied = true;
-                    setHeaderStatus("Transcribed & Corrected!");
+                    ui.header("Transcribed & Corrected!");
                 } catch (e) {
-                    if (superseded()) return;
-                    setHeaderStatus("Transcript ready — grammar step failed: " + e, 5000);
+                    ui.header("Transcript ready — grammar step failed: " + e, 5000);
                     grammarNotice = {
                         level: "warning",
                         code: "unknown",
@@ -807,7 +1012,7 @@ export function useRecording({
                         message: "The transcript is ready, but the grammar correction step failed.",
                         sticky: true,
                     };
-                    showNotice(grammarNotice);
+                    ui.notice(grammarNotice);
                 }
             }
 
@@ -815,94 +1020,77 @@ export function useRecording({
             finalTrans = applySnippets(finalTrans, snippetsRef.current ?? []);
 
             const totalMs = Date.now() - processingStartMs;
-            setLatestLatency(totalMs);
-            liveTranscriptRef.current = finalTrans;
-            setSessionTranscript?.(finalTrans);
-            setSessionLatency?.(totalMs);
+            if (live()) {
+                setLatestLatency(totalMs);
+                liveTranscriptRef.current = finalTrans;
+                setSessionTranscript?.(finalTrans);
+                setSessionLatency?.(totalMs);
+            }
 
             // Capture paste result without blocking history/unmute — a failed
             // paste means the transcript is still shown in the UI, just not
             // inserted into the target app.
             let pasteError: string | null = null;
+            let usedWords: string[] = [];
+            // Earlier dictations paste first, and nothing pastes while a newer
+            // one is being recorded.
+            await clip.turn();
             try {
+                // A meeting started after this dictation stopped. Preserve the
+                // result in history without typing into the meeting window.
+                if (superseded() && isRecordingRef.current && meetingSessionRef.current) {
+                    throw new Error("Paste skipped because a new meeting is recording; transcript saved in history");
+                }
                 const typeResult = await invoke<CommandResult<null>>("type_text", { text: finalTrans });
                 if (!typeResult.ok) {
                     pasteError = typeResult.error?.code ?? typeResult.error?.message ?? "paste_failed";
                 }
             } catch (e) {
                 pasteError = String(e);
-                console.warn("[INSERT] type_text failed:", pasteError);
+                log.warn("[INSERT] type_text failed:", pasteError);
             }
+            clip.finish();
 
-            if (superseded()) return;
-            if (muteBackgroundAudioRef.current) {
-                await invoke("unmute_system_audio").catch(e => console.warn("unmute_system_audio failed:", e));
-            }
-
-            // The backend saved the recognized text before deleting the
-            // recording; store the final text (dictionary, grammar, snippets)
-            // in the same entry. If the backend could not save it, try once
-            // more, and otherwise say so: the recording was kept.
-            let historyError: string | null = null;
-            if (outcome.history.status === "saved") {
-                try {
-                    await invoke("update_transcript_history", {
-                        id: outcome.history.id,
-                        transcript: finalTrans,
-                        grammarLlmUsed: grammarApplied,
-                        processingTimeMs: totalMs,
-                    });
-                } catch (e) {
-                    console.warn("Failed to update transcript history (the recognized text is saved):", e);
-                    historyError = "The recognized text is saved, but the final edits could not be stored in history.";
+            // The text is in the target app: say so now. Saving to history
+            // below takes a moment and is not something to wait on.
+            if (!pasteError) {
+                playPaste?.();
+                if (showOverlay) {
+                    overlayTerminalRef.current = true;
+                    // Names the replacements and vocabulary terms this dictation used.
+                    usedWords = wordsUsed(recognizedTrans, finalTrans, dictionaryRef.current ?? [], vocabularyRef?.current ?? []);
+                    await emitOverlayState("done", preview(finalTrans), totalMs, usedWords.length ? usedWords : undefined);
                 }
-                onHistorySaved?.();
-            } else if (outcome.history.status === "not_saved") {
-                try {
-                    const activeModelId =
-                        currentEngine === "whisper" ? currentModel :
-                        currentEngine === "granite" ? currentGraniteModel :
-                        currentEngine === "qwen3" ? currentQwen3Model : null;
-                    await invoke("save_transcript_history", {
-                        transcript: finalTrans,
-                        engine: currentEngine,
-                        durationMs: recordingDurationMs,
-                        grammarLlmUsed: grammarApplied,
-                        processingTimeMs: totalMs,
-                        modelId: activeModelId ?? null,
-                        audioSource: "microphone",
-                    });
-                    onHistorySaved?.();
-                } catch (e) {
-                    console.warn("Failed to save transcript history:", e);
-                    const kept = outcome.history.recording_path ? ` The recording is kept at ${outcome.history.recording_path}.` : "";
-                    historyError = `It couldn't be saved to history (${outcome.history.error}).${kept}`;
+                if (isOverlay) {
+                    // Long enough to read the words it used.
+                    scheduleOverlayHide(usedWords.length ? 2600 : 1500);
                 }
             }
-            if (superseded()) return;
-            const unsavedNotice: SessionNotice | null = historyError
-                ? { level: "warning", code: "history_not_saved", title: outcome.history.status === "saved" ? "Final edits not saved to history" : "Transcript not saved to history", message: [historyError, captureNotice?.message, grammarNotice?.message].filter(Boolean).join(" "), sticky: true }
-                : captureNotice
-                    ? { ...captureNotice, message: [captureNotice.message, grammarNotice?.message].filter(Boolean).join(" ") }
-                    : grammarNotice;
+            if (muteBackgroundAudioRef.current && live()) {
+                await invoke("unmute_system_audio").catch(e => log.warn("unmute_system_audio failed:", e));
+            }
+
+            const activeModelId =
+                currentEngine === "whisper" ? currentModel :
+                currentEngine === "granite" ? currentGraniteModel :
+                currentEngine === "qwen3" ? currentQwen3Model :
+                currentEngine === "parakeet" ? currentParakeetModel : null;
+            const history = await storeFinalText({
+                outcome, text: finalTrans, grammarApplied, processingTimeMs: totalMs, durationMs: recordingDurationMs,
+                engine: currentEngine, modelId: activeModelId ?? null, profileName: sessionProfile?.name,
+            });
+            if (history.saved) onHistorySaved?.();
+            const unsavedNotice = afterTextNotice(history, captureNotice, grammarNotice);
 
             if (pasteError) {
-                let headerMsg: string;
-                if (pasteError.includes("secure_input")) {
-                    headerMsg = "Couldn't paste — a password field has locked keyboard input";
-                } else if (pasteError.includes("console")) {
-                    headerMsg = "Couldn't paste — right-click → Paste in console windows";
-                } else {
-                    headerMsg = "Couldn't paste — transcript is shown above";
-                }
-                setHeaderStatus(headerMsg, 5000);
-                playError?.();
-                await setTrayState("paste_failed", undefined, headerMsg);
-                if (superseded()) return;
-                setSessionPhase?.("warning");
-                showNotice({
+                const { message: headerMsg, code } = pasteFailure(pasteError);
+                ui.header(headerMsg, 5000);
+                ui.error();
+                await ui.tray("paste_failed", undefined, headerMsg);
+                ui.phase("warning");
+                ui.notice({
                     level: "warning",
-                    code: pasteError.includes("secure_input") ? "paste_blocked_secure_input" : pasteError.includes("console") ? "paste_blocked_console" : "paste_failed",
+                    code,
                     title: "Transcript ready but paste was blocked",
                     message: [headerMsg, unsavedNotice?.message].filter(Boolean).join(" "),
                     sticky: true,
@@ -911,45 +1099,25 @@ export function useRecording({
                     overlayTerminalRef.current = true;
                     await emitOverlayState("paste_failed", finalTrans);
                 }
-                if (superseded()) return;
                 if (isOverlay) {
-                    clearPendingOverlayHide();
-                    overlayHideTimerRef.current = setTimeout(() => {
-                        overlayHideTimerRef.current = null;
-                        hideOverlay();
-                    }, 2000);
+                    scheduleOverlayHide(2000);
                 }
             } else {
                 // Clear the "Processing transcription..." status only when no
                 // grammar LM ran (the grammar branch already set its own message).
                 if (!enableGrammarLMRef.current) {
-                    setHeaderStatus(unsavedNotice ? unsavedNotice.title : "Done!", unsavedNotice ? 6000 : 900);
+                    ui.header(unsavedNotice ? unsavedNotice.title : "Done!", unsavedNotice ? 6000 : 900);
                 }
-                playPaste?.();
-                await setTrayState("done", undefined, finalTrans.slice(0, 60) + (finalTrans.length > 60 ? "…" : ""));
-                if (superseded()) return;
-                setSessionPhase?.(unsavedNotice ? "warning" : "success");
-                showNotice(unsavedNotice);
-                if (showOverlay) {
-                    const preview = finalTrans.slice(0, 60) + (finalTrans.length > 60 ? "…" : "");
-                    overlayTerminalRef.current = true;
-                    await emitOverlayState("done", preview, totalMs);
-                }
-                if (superseded()) return;
-                if (isOverlay) {
-                    clearPendingOverlayHide();
-                    overlayHideTimerRef.current = setTimeout(() => {
-                        overlayHideTimerRef.current = null;
-                        hideOverlay();
-                    }, 1500);
-                }
+                await ui.tray("done", undefined, preview(finalTrans));
+                ui.phase(unsavedNotice ? "warning" : "success");
+                ui.notice(unsavedNotice);
             }
 
             setStopProcessing(false);
-            await setTrayState("ready");
+            await ui.tray("ready");
         } catch (e) {
             if (superseded()) return;
-            console.error("Stop recording failed:", e);
+            log.error("Stop recording failed:", e);
             const error = e as { code?: string; message?: string };
             const errStr = String(error.message ?? e);
             // A native stop-state event confirms teardown even when final processing fails.
@@ -982,11 +1150,13 @@ export function useRecording({
                 hideOverlay();
             }
         } finally {
+            clip.finish();
+            if (overlayBatchActiveRef.current && !overlayHideTimerRef.current) scheduleOverlayHide(1500);
             if (session === recordingSessionRef.current) {
                 if (muteBackgroundAudioRef.current && !isRecordingRef.current) {
-                    invoke("unmute_system_audio").catch(e => console.warn("unmute_system_audio failed:", e));
+                    invoke("unmute_system_audio").catch(e => log.warn("unmute_system_audio failed:", e));
                 }
-                if (!startingRef.current) hotkeySessionRef.current = false;
+                if (!startingRef.current && pendingClipsRef.current === 0) hotkeySessionRef.current = false;
             }
         }
     };
@@ -1044,7 +1214,8 @@ export function useRecording({
             if (isCurrent()) {
                 setProcessingTranscript(false);
                 if (isOverlay) hideOverlay();
-                hotkeySessionRef.current = false;
+                if (pendingClipsRef.current === 0) hotkeySessionRef.current = false;
+                if (overlayBatchActiveRef.current) scheduleOverlayHide(1500);
             }
         }
     };
@@ -1070,21 +1241,42 @@ export function useRecording({
         }
     };
 
+    const handleAddBookmark = async () => {
+        if (!isRecordingRef.current || !meetingSessionRef.current) return;
+        try {
+            await invoke("add_recording_bookmark", {atMs: Math.round(getEffectiveRecordingMs()), label: ""});
+            setHeaderStatus("Bookmark saved", 2000);
+        } catch (error) { setHeaderStatus(`Bookmark failed: ${String(error)}`, 5000); }
+    };
+    const bookmarkHandlerRef = useRef(handleAddBookmark);
+    bookmarkHandlerRef.current = handleAddBookmark;
+    useEffect(() => {
+        let disposed = false;
+        let cleanup: (() => void) | undefined;
+        listen(EVENTS.hotkeyBookmark, () => { void bookmarkHandlerRef.current(); }).then(fn => { if (disposed) fn(); else cleanup = fn; });
+        return () => { disposed = true; cleanup?.(); };
+    }, []);
+
     return {
         isVoiceEnrolling,
         isRecording,
         isRecordingRef,
         isPaused,
         isProcessingTranscript,
+        pendingDictations,
+        waitingDictations,
         latestLatency,
         isDualChannelRecording,
         isInPersonRecording,
-        dualLevels,
         /** Recording time so far, not counting pauses. */
         getRecordingMs: getEffectiveRecordingMs,
         /** The live transcript of the recording so far. */
         getLiveTranscript: () => liveTranscriptRef.current,
+        /** False while a meeting the hotkey didn't start is recording: the hotkey
+         * dictates, and pressing it during a call must not end the call's recording. */
+        hotkeyMayStop: () => !meetingSessionRef.current || hotkeySessionRef.current,
         handleStartRecording,
+        handleAddBookmark,
         handlePauseRecording,
         handleResumeRecording,
         handleStopRecording,
