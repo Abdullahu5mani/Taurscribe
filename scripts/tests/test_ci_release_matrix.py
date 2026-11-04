@@ -11,10 +11,7 @@ Usage:
 """
 
 import os
-import re
 import stat
-import subprocess
-import sys
 import unittest
 from pathlib import Path
 
@@ -177,7 +174,7 @@ class TestTier1FeatureCoverage(unittest.TestCase):
 
     def test_f14_05_linux_cuda_stubs_path_specification(self):
         """F14-5: CUDA driver stubs path specification contract (/lib64/stubs)."""
-        stub_dir = "/usr/local/cuda-12.6/lib64/stubs"
+        stub_dir = "/usr/local/cuda-12.9/lib64/stubs"
         self.assertTrue(stub_dir.endswith("/lib64/stubs"))
 
     # --- Feature 15: Cross-Platform Build & Test Validation ---
@@ -236,7 +233,7 @@ class TestTier2BoundaryCornerCases(unittest.TestCase):
 
     def test_f6_b04_cargo_check_cross_target_flag_format(self):
         """F6-B4: Cargo cross check flag formatting requires explicit --target."""
-        flag = f"--target x86_64-apple-darwin"
+        flag = "--target x86_64-apple-darwin"
         self.assertIn("--target", flag)
         self.assertIn("x86_64-apple-darwin", flag)
 
@@ -328,7 +325,7 @@ class TestTier2BoundaryCornerCases(unittest.TestCase):
         """F14-B4: Validates libcuda.so stub symlink convention for build runners."""
         def make_stub_flag(stub_dir: str) -> str:
             return f"-L {stub_dir} -lcuda"
-        flag = make_stub_flag("/usr/local/cuda-12.6/lib64/stubs")
+        flag = make_stub_flag("/usr/local/cuda-12.9/lib64/stubs")
         self.assertIn("-lcuda", flag)
         self.assertIn("/lib64/stubs", flag)
 
@@ -400,7 +397,7 @@ class TestTier3CrossFeatureCombinations(unittest.TestCase):
             "target": "x86_64-unknown-linux-gnu",
             "cuda": True,
         }
-        stub_path = "/usr/local/cuda-12.6/lib64/stubs"
+        stub_path = "/usr/local/cuda-12.9/lib64/stubs"
         self.assertTrue(linux_matrix["cuda"])
         self.assertIn("cuda", stub_path)
 
@@ -452,8 +449,8 @@ class TestTier4RealWorldScenarios(unittest.TestCase):
         """Scenario 4: Linux CI headless runner with CUDA stubs and debian packaging."""
         steps = [
             ("checkout", "actions/checkout@v4"),
-            ("cuda_toolkit", "apt-get install cuda-toolkit-12-6"),
-            ("cuda_stubs", "export LIBRARY_PATH=/usr/local/cuda-12.6/lib64/stubs:$LIBRARY_PATH"),
+            ("cuda_toolkit", "apt-get install cuda-toolkit-12-9"),
+            ("cuda_stubs", "export LIBRARY_PATH=/usr/local/cuda-12.9/lib64/stubs:$LIBRARY_PATH"),
             ("rustflags", "export RUSTFLAGS='-C link-arg=-Wl,--allow-multiple-definition'"),
             ("build_deb", "bun run tauri build --bundles deb"),
             ("bundle_solibs", "scripts/bundle-linux-solibs.sh"),

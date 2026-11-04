@@ -15,7 +15,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Fast checks on one Linux runner before the platform builds: type check,
+  # lint, Rust formatting, the frontend and build-script tests, and the
+  # hermetic harness tests.
+  checks:
+    name: Checks (types, lint, tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+      - name: Install frontend dependencies
+        run: bun install --frozen-lockfile
+      - name: Type check
+        run: bun run typecheck
+      - name: Lint
+        run: bun run lint
+      - name: Frontend and build-script tests
+        run: bun run test
+      - name: Harness unit tests
+        working-directory: scripts/harness
+        run: python3 run_unit_tests.py
+      - name: Release workflow matrix tests
+        run: python3 -m unittest scripts/tests/test_ci_release_matrix.py
+      - name: Python lint
+        run: pipx run ruff==0.8.6 check scripts
+      # Clippy needs the native build, so it runs in the Apple Silicon build job.
+      - name: Setup Rust (rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Rust format
+        working-directory: src-tauri
+        run: cargo fmt --check
+
   build:
+    needs: checks
     strategy:
       fail-fast: false     # If one platform fails, don't automatically cancel the others. Helps debug multi-platform issues.
       matrix:
@@ -98,12 +134,12 @@ jobs:
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           # Install the toolkit (compiler, libraries, etc.)
-          sudo env DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get -y install cuda-toolkit-12-6
+          sudo env DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get -y install cuda-toolkit-12-9
 
           # Dynamically discover installed CUDA directory
           CUDA_DIR=$(find /usr/local -maxdepth 1 -type d -name "cuda*" | sort -V | tail -n 1)
           if [ -z "$CUDA_DIR" ] || [ ! -d "$CUDA_DIR" ]; then
-            CUDA_DIR="/usr/local/cuda-12.6"
+            CUDA_DIR="/usr/local/cuda-12.9"
           fi
           echo "Discovered CUDA at: $CUDA_DIR"
 
@@ -495,6 +531,8 @@ jobs:
           # are #[ignore]d and skipped.
           if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
             cargo test --release --target ${{ matrix.target }} --lib --tests
+            # Any lint fails the build.
+            cargo clippy --release --target ${{ matrix.target }} --all-targets -- -D warnings
           fi
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -527,8 +565,11 @@ jobs:
           # Force CUDA architectures:
           # In CI (headless), cmake cannot auto-detect the GPU architecture.
           # Only target desktop-relevant GPUs to keep CUDA compile times reasonable:
-          # 75 = Turing (RTX 2000), 86 = Ampere (RTX 3000), 89 = Ada (RTX 4000)
-          CMAKE_CUDA_ARCHITECTURES: "75;86;89"
+          # 75 = Turing (RTX 2000), 86 = Ampere (RTX 3000), 89 = Ada (RTX 4000),
+          # 120 = Blackwell (RTX 5000). Without 120, RTX 50 cards compile the
+          # kernels from PTX when a model loads: a slow first load, repeated
+          # whenever the driver's compute cache is full. 120 needs CUDA 12.8+.
+          CMAKE_CUDA_ARCHITECTURES: "75;86;89;120"
 
           # macOS: Set minimum deployment target for ONNX Runtime/CoreML support.
           MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.platform, 'macos') && '14.0' || '' }}
@@ -636,8 +677,11 @@ jobs:
           # Force CUDA architectures:
           # In CI (headless), cmake cannot auto-detect the GPU architecture.
           # Only target desktop-relevant GPUs to keep CUDA compile times reasonable:
-          # 75 = Turing (RTX 2000), 86 = Ampere (RTX 3000), 89 = Ada (RTX 4000)
-          CMAKE_CUDA_ARCHITECTURES: "75;86;89"
+          # 75 = Turing (RTX 2000), 86 = Ampere (RTX 3000), 89 = Ada (RTX 4000),
+          # 120 = Blackwell (RTX 5000). Without 120, RTX 50 cards compile the
+          # kernels from PTX when a model loads: a slow first load, repeated
+          # whenever the driver's compute cache is full. 120 needs CUDA 12.8+.
+          CMAKE_CUDA_ARCHITECTURES: "75;86;89;120"
           
           # macOS: Set minimum deployment target for ONNX Runtime/CoreML support.
           MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.platform, 'macos') && '14.0' || '' }}
