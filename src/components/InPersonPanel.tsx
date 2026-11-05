@@ -1,25 +1,13 @@
+import { useSyncedRef } from "../utils/useSyncedRef";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { IconCheck, IconMic, IconPause, IconPlay, IconRecord, IconStop, IconUsers, IconWarning, IconX } from "./Icons";
+import { IconMic, IconPause, IconPlay, IconRecord, IconStop, IconUsers, IconWarning, IconX } from "./Icons";
 import "./InPersonPanel.css";
+import { EVENTS } from "../events";
 
-/** What `get_my_voice` / `record_my_voice` report (commands/my_voice.rs). */
-export interface MyVoiceStatus {
-    enrolled: boolean;
-    speech_seconds: number | null;
-    created_at: string | null;
-    speaker_model_installed: boolean;
-}
-
-interface CommandResult<T> { ok: boolean; data?: T; error?: { code: string; message: string } }
-
-/** Read aloud for the voice setup: about 20 s, with varied sounds. */
-export const VOICE_PASSAGE =
-    "I'm setting up my voice so Taurscribe can tell when I'm the one speaking in a meeting. " +
-    "On Thursday afternoon we moved the budget review to the large room upstairs, and everyone agreed " +
-    "to bring their numbers, questions and quick sketches. If the projector fails again, we'll share " +
-    "screens from a laptop and keep going.";
+import { VoiceEnrollment, type MyVoiceStatus } from "./VoiceEnrollment";
+export { VOICE_PASSAGE, type MyVoiceStatus } from "./VoiceEnrollment";
 
 /** Settings key: the voice setup was offered once (set up or skipped). */
 export const VOICE_PROMPTED_KEY = "in_person_voice_prompted";
@@ -68,7 +56,7 @@ export function InPersonPanel({
 }: Props) {
     const [voice, setVoice] = useState<MyVoiceStatus | null>(null);
     const [setupOpen, setSetupOpen] = useState(false);
-    const [lines, setLines] = useState<string[]>([]);
+    const [lines, setLines] = useState<{ text: string; atMs: number }[]>([]);
     const [level, setLevel] = useState(0);
     const [elapsedMs, setElapsedMs] = useState(0);
     const feedRef = useRef<HTMLDivElement>(null);
@@ -80,21 +68,25 @@ export function InPersonPanel({
     }, []);
 
     // Live transcript and level of this recording only.
+    // The parent passes new getter functions each render; read the latest through refs
+    // so the subscription below is set up once per recording.
+    const liveTranscriptRef = useSyncedRef(getLiveTranscript);
+    const recordingMsRef = useSyncedRef(getRecordingMs);
     useEffect(() => {
         if (!recording) return;
-        const sofar = getLiveTranscript().trim();
-        setLines(sofar ? [sofar] : []);
-        const offChunk = listen<{ text: string }>("transcription-chunk", (e) => {
+        const sofar = liveTranscriptRef.current().trim();
+        setLines(sofar ? [{ text: sofar, atMs: 0 }] : []);
+        const offChunk = listen<{ text: string }>(EVENTS.transcriptionChunk, (e) => {
             const text = e.payload.text?.trim();
-            if (text) setLines((prev) => [...prev, text]);
+            if (text) setLines((prev) => [...prev, { text, atMs: recordingMsRef.current() }]);
         });
-        const offLevel = listen<number>("audio-level", (e) => setLevel(e.payload));
+        const offLevel = listen<number>(EVENTS.audioLevel, (e) => setLevel(e.payload));
         return () => {
             offChunk.then((f) => f());
             offLevel.then((f) => f());
             setLevel(0);
         };
-    }, [recording]);
+    }, [recording, liveTranscriptRef, recordingMsRef]);
 
     // Recording time, not counting pauses.
     useEffect(() => {
@@ -102,7 +94,7 @@ export function InPersonPanel({
         setElapsedMs(getRecordingMs());
         const id = setInterval(() => setElapsedMs(getRecordingMs()), 250);
         return () => clearInterval(id);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- getRecordingMs is read fresh on every tick
     }, [recording]);
 
     useEffect(() => {
@@ -145,7 +137,7 @@ export function InPersonPanel({
             {!separatorInstalled && (
                 <div className="inperson-note inperson-note--warn" data-testid="inperson-separator-missing">
                     <IconWarning size={14} />
-                    <span>Telling speakers apart needs the Meeting speakers download. Without it, voices are grouped roughly.</span>
+                    <span>Recording a meeting needs the Meeting speakers download, which tells the people in the room apart.</span>
                     <button id="inperson-separator-download-btn" data-testid="inperson-separator-download-btn" type="button" className="inperson-link" onClick={onOpenModelSettings}>Download</button>
                 </div>
             )}
@@ -175,8 +167,8 @@ export function InPersonPanel({
                                 className="inperson-btn inperson-btn--record"
 
                                 onClick={() => void start()}
-                                disabled={busyElsewhere || isProcessing}
-                                title={busyElsewhere ? "Stop the current recording first" : undefined}
+                                disabled={busyElsewhere || isProcessing || !separatorInstalled}
+                                title={busyElsewhere ? "Stop the current recording first" : !separatorInstalled ? "Install Meeting speakers first" : undefined}
                             >
                                 <IconRecord size={13} />
                                 <span>Start recording</span>
@@ -205,7 +197,12 @@ export function InPersonPanel({
                 {recording ? (
                     <div className="inperson-feed" ref={feedRef} data-testid="inperson-feed">
                         {lines.length === 0 && <p className="inperson-placeholder">Listening… the transcript appears here as people talk.</p>}
-                        {lines.map((line, i) => <p key={i} className="inperson-line">{line}</p>)}
+                        {lines.map((line, i) => (
+                            <p key={i} className="inperson-line">
+                                <span className="inperson-line-time">{formatClock(line.atMs)}</span>
+                                <span>{line.text}</span>
+                            </p>
+                        ))}
                     </div>
                 ) : (
                     <p className="inperson-intro">
@@ -236,90 +233,23 @@ function VoiceSetup({ voice, onSaved, onDone, onOpenModelSettings }: {
     onDone: (startAfter: boolean) => void;
     onOpenModelSettings: () => void;
 }) {
-    const [phase, setPhase] = useState<"idle" | "recording" | "done" | "error">("idle");
-    const [progress, setProgress] = useState({ elapsed: 0, total: 1, level: 0 });
-    const [error, setError] = useState<string | null>(null);
-
-    useEffect(() => {
-        if (phase !== "recording") return;
-        const off = listen<{ elapsed_ms: number; total_ms: number; level: number }>("my-voice-progress", (e) =>
-            setProgress({ elapsed: e.payload.elapsed_ms, total: e.payload.total_ms, level: e.payload.level }),
-        );
-        return () => { off.then((f) => f()); };
-    }, [phase]);
-
-    const record = async () => {
-        setError(null);
-        setProgress({ elapsed: 0, total: 1, level: 0 });
-        setPhase("recording");
-        try {
-            const res = await invoke<CommandResult<MyVoiceStatus>>("record_my_voice");
-            if (res.ok && res.data) {
-                onSaved(res.data);
-                setPhase("done");
-            } else {
-                setError(res.error?.message ?? "Couldn't save your voice");
-                setPhase("error");
-            }
-        } catch (e) {
-            setError(String(e));
-            setPhase("error");
-        }
-    };
-
-    const modelMissing = voice != null && !voice.speaker_model_installed;
+    const [current, setCurrent] = useState<MyVoiceStatus | null>(voice);
+    const ready = current?.enrolled || current?.pending;
     return (
         <div className="inperson-setup" data-testid="inperson-voice-setup">
-            <h3 className="inperson-setup-title">Set up your voice</h3>
-            <p className="inperson-setup-desc">
-                Everyone in the room is on one microphone. Read this once, and Taurscribe labels you “You” in every in-person meeting.
-                It takes about 20 seconds and stays on this computer.
-            </p>
-            {modelMissing ? (
-                <div className="inperson-note inperson-note--warn">
-                    <IconWarning size={14} />
-                    <span>This needs the speaker recognition model.</span>
-                    <button id="inperson-speaker-model-download-btn" data-testid="inperson-speaker-model-download-btn" type="button" className="inperson-link" onClick={onOpenModelSettings}>Download it</button>
-                </div>
-            ) : (
-                <blockquote className={`inperson-passage${phase === "recording" ? " inperson-passage--live" : ""}`}>{VOICE_PASSAGE}</blockquote>
-            )}
-            {phase === "recording" && (
-                <div className="inperson-meter">
-                    <IconMic size={12} />
-                    <span className="inperson-meter-track">
-                        <span className="inperson-meter-fill inperson-meter-fill--progress" style={{ width: `${Math.min(100, (progress.elapsed / progress.total) * 100)}%` }} />
-                    </span>
-                    <span className="inperson-meter-hint">{Math.max(0, Math.ceil((progress.total - progress.elapsed) / 1000))} s</span>
-                </div>
-            )}
-            {phase === "done" && (
-                <div className="inperson-saved"><IconCheck size={14} /><span>Your voice is saved.</span></div>
-            )}
-            {phase === "error" && error && (
-                <div className="inperson-note inperson-note--warn"><IconWarning size={14} /><span>{error}</span></div>
-            )}
+            <VoiceEnrollment idPrefix="inperson" title="Set up your voice"
+                description="Everyone in the room is on one microphone. Read this once, and Taurscribe labels you “You” in every in-person meeting. It stays on this computer."
+                speakerModel={{ progress: null, onDownload: onOpenModelSettings }}
+                onStatus={(v) => { setCurrent(v); onSaved(v); }} />
             <div className="inperson-setup-actions">
-                {phase === "done" ? (
+                {ready && (
                     <button id="inperson-voice-continue" data-testid="inperson-voice-continue" type="button" className="inperson-btn inperson-btn--record" onClick={() => onDone(true)}>
                         <IconRecord size={13} /><span>Start recording</span>
                     </button>
-                ) : (
-                    <>
-                        <button id="inperson-voice-record" data-testid="inperson-voice-record"
-                            type="button"
-                            className="inperson-btn inperson-btn--record"
-
-                            onClick={() => void record()}
-                            disabled={phase === "recording" || modelMissing}
-                        >
-                            <IconMic size={13} /><span>{phase === "recording" ? "Listening…" : phase === "error" ? "Try again" : "Start reading"}</span>
-                        </button>
-                        <button id="inperson-voice-skip" data-testid="inperson-voice-skip" type="button" className="inperson-btn" onClick={() => onDone(false)} disabled={phase === "recording"}>
-                            Skip
-                        </button>
-                    </>
                 )}
+                <button id="inperson-voice-skip" data-testid="inperson-voice-skip" type="button" className="inperson-btn" onClick={() => onDone(false)}>
+                    {ready ? "Close" : "Skip"}
+                </button>
             </div>
         </div>
     );

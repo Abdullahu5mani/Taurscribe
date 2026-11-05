@@ -1,3 +1,4 @@
+use crate::lock::Recover as _;
 use crate::types::CommandResult;
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -32,7 +33,7 @@ static MODELS_MOVING: AtomicBool = AtomicBool::new(false);
 /// already running. Checked and set under the download map's lock, so a
 /// download can't register in between.
 pub fn begin_models_move() -> Result<ModelsMoveGuard, String> {
-    let flags = cancel_flags().lock().unwrap();
+    let flags = cancel_flags().lock_or_recover();
     if !flags.is_empty() {
         return Err("Wait for model downloads to finish before moving the models folder.".into());
     }
@@ -55,23 +56,26 @@ impl Drop for ModelsMoveGuard {
 
 fn register_cancel_flag(model_id: &str, request_id: Option<&str>) -> Result<Arc<AtomicBool>, String> {
     let flag = Arc::new(AtomicBool::new(false));
-    let mut flags = cancel_flags().lock().unwrap();
+    let mut flags = cancel_flags().lock_or_recover();
     if MODELS_MOVING.load(Ordering::SeqCst) {
         return Err("The models folder is being moved; download again once the move finishes.".into());
     }
     if flags.contains_key(model_id) {
         return Err(format!("A download is already active for {}", model_id));
     }
-    flags.insert(model_id.to_string(), DownloadCancelState {
-        flag: Arc::clone(&flag),
-        finishing: false,
-        request_id: request_id.map(str::to_owned),
-    });
+    flags.insert(
+        model_id.to_string(),
+        DownloadCancelState {
+            flag: Arc::clone(&flag),
+            finishing: false,
+            request_id: request_id.map(str::to_owned),
+        },
+    );
     Ok(flag)
 }
 
 fn begin_finish_cancel_flag(model_id: &str, flag: &Arc<AtomicBool>) -> bool {
-    let mut flags = cancel_flags().lock().unwrap();
+    let mut flags = cancel_flags().lock_or_recover();
     if let Some(active) = flags.get_mut(model_id) {
         if Arc::ptr_eq(&active.flag, flag) {
             active.finishing = true;
@@ -82,8 +86,11 @@ fn begin_finish_cancel_flag(model_id: &str, flag: &Arc<AtomicBool>) -> bool {
 }
 
 fn unregister_cancel_flag(model_id: &str, flag: &Arc<AtomicBool>) {
-    let mut flags = cancel_flags().lock().unwrap();
-    if flags.get(model_id).is_some_and(|active| Arc::ptr_eq(&active.flag, flag)) {
+    let mut flags = cancel_flags().lock_or_recover();
+    if flags
+        .get(model_id)
+        .is_some_and(|active| Arc::ptr_eq(&active.flag, flag))
+    {
         flags.remove(model_id);
     }
 }
@@ -93,15 +100,27 @@ fn unregister_cancel_flag(model_id: &str, flag: &Arc<AtomicBool>) {
 struct StagedDownload(std::path::PathBuf);
 impl Drop for StagedDownload {
     fn drop(&mut self) {
-        if let Err(error) = clean_download_staging(&self.0) { eprintln!("[DOWNLOAD] {error}"); }
+        if let Err(error) = clean_download_staging(&self.0) {
+            log::warn!("[DOWNLOAD] {error}");
+        }
     }
 }
 fn clean_download_staging(path: &std::path::Path) -> Result<(), String> {
     let previous = path.join(".previous");
-    if previous.exists() && std::fs::read_dir(&previous).map_err(|e| e.to_string())?.next().is_some() {
-        return Err(format!("Previous model files retained for recovery at {}", previous.display()));
+    if previous.exists()
+        && std::fs::read_dir(&previous)
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_some()
+    {
+        return Err(format!(
+            "Previous model files retained for recovery at {}",
+            previous.display()
+        ));
     }
-    if path.exists() { std::fs::remove_dir_all(path).map_err(|e| e.to_string())?; }
+    if path.exists() {
+        std::fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -109,12 +128,18 @@ fn download_staging_dir(models: &std::path::Path, model_id: &str) -> std::path::
     models.join(format!(".download-{model_id}"))
 }
 
-fn publish_staged_files(files: &[&super::model_registry::ModelFile], staging: &std::path::Path, destination: &std::path::Path) -> Result<(), String> {
+fn publish_staged_files(
+    files: &[&super::model_registry::ModelFile],
+    staging: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<(), String> {
     // Full/quantized/standalone downloads may publish the same encoder.
     static PUBLISH: Mutex<()> = Mutex::new(());
     let _publish = PUBLISH.lock().map_err(|e| e.to_string())?;
     for file in files {
-        if !staging.join(file.filename).exists() { return Err(format!("Downloaded file is missing: {}", file.filename)); }
+        if !staging.join(file.filename).exists() {
+            return Err(format!("Downloaded file is missing: {}", file.filename));
+        }
     }
     std::fs::create_dir_all(destination).map_err(|e| e.to_string())?;
     let backup = staging.join(".previous");
@@ -127,51 +152,90 @@ fn publish_staged_files(files: &[&super::model_registry::ModelFile], staging: &s
                 let old = backup.join(file.filename);
                 std::fs::rename(&target, &old).map_err(|e| format!("Could not replace {}: {e}", target.display()))?;
                 Some(old)
-            } else { None };
+            } else {
+                None
+            };
             installed.push((target.clone(), previous));
-            std::fs::rename(staging.join(file.filename), &target).map_err(|e| format!("Could not install {}: {e}", target.display()))?;
+            std::fs::rename(staging.join(file.filename), &target)
+                .map_err(|e| format!("Could not install {}: {e}", target.display()))?;
         }
         Ok(())
     })();
     if result.is_err() {
         for (target, previous) in installed.into_iter().rev() {
-            if target.is_dir() { let _ = std::fs::remove_dir_all(&target); } else { let _ = std::fs::remove_file(&target); }
+            if target.is_dir() {
+                let _ = std::fs::remove_dir_all(&target);
+            } else {
+                let _ = std::fs::remove_file(&target);
+            }
             if let Some(previous) = previous {
-                std::fs::rename(&previous, &target).map_err(|e| format!("Could not restore {}: {e}; previous copy retained at {}", target.display(), previous.display()))?;
+                std::fs::rename(&previous, &target).map_err(|e| {
+                    format!(
+                        "Could not restore {}: {e}; previous copy retained at {}",
+                        target.display(),
+                        previous.display()
+                    )
+                })?;
             }
         }
     }
-    if result.is_ok() { let _ = std::fs::remove_dir_all(&backup); }
+    if result.is_ok() {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
     result
 }
 
-fn verify_archive_hash(path: &std::path::Path, expected: &str, cancel: &AtomicBool, mut progress: impl FnMut(u64)) -> Result<(), String> {
-    if expected.is_empty() { return Ok(()); }
+fn verify_archive_hash(
+    path: &std::path::Path,
+    expected: &str,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64),
+) -> Result<(), String> {
+    if expected.is_empty() {
+        return Ok(());
+    }
     use sha2::{Digest, Sha256};
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut hash = Sha256::new();
     let mut bytes = [0u8; 65536];
     let mut processed = 0;
     loop {
-        if cancel.load(Ordering::Relaxed) { return Err("Download cancelled by user".into()); }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Download cancelled by user".into());
+        }
         let count = file.read(&mut bytes).map_err(|e| e.to_string())?;
-        if count == 0 { break; }
+        if count == 0 {
+            break;
+        }
         hash.update(&bytes[..count]);
         processed += count as u64;
         progress(processed);
     }
-    if format!("{:x}", hash.finalize()) != expected { return Err("Download failed — archive hash mismatch".into()); }
+    if format!("{:x}", hash.finalize()) != expected {
+        return Err("Download failed — archive hash mismatch".into());
+    }
     Ok(())
 }
 
-fn copy_cancellable(mut input: impl Read, mut output: impl Write, cancel: &AtomicBool, mut progress: impl FnMut(u64)) -> Result<u64, String> {
+fn copy_cancellable(
+    mut input: impl Read,
+    mut output: impl Write,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64),
+) -> Result<u64, String> {
     let mut buffer = [0u8; 65536];
     let mut copied = 0;
     loop {
-        if cancel.load(Ordering::Relaxed) { return Err("Download cancelled by user".into()); }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Download cancelled by user".into());
+        }
         let count = input.read(&mut buffer).map_err(|e| e.to_string())?;
-        if cancel.load(Ordering::Relaxed) { return Err("Download cancelled by user".into()); }
-        if count == 0 { return Ok(copied); }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Download cancelled by user".into());
+        }
+        if count == 0 {
+            return Ok(copied);
+        }
         output.write_all(&buffer[..count]).map_err(|e| e.to_string())?;
         copied += count as u64;
         progress(copied);
@@ -248,7 +312,7 @@ pub fn scan_and_clean_stale_downloads() {
             continue;
         }
         let model_id = name.trim_end_matches(".downloading");
-        println!(
+        log::info!(
             "[STARTUP] Stale download lock found for '{}' — cleaning up orphaned files",
             model_id
         );
@@ -257,14 +321,14 @@ pub fn scan_and_clean_stale_downloads() {
             let _ = clean_download_staging(&download_staging_dir(&models_dir, model_id));
         }
         let _ = std::fs::remove_file(&path);
-        println!("[STARTUP] Cleaned up stale download for '{}'", model_id);
+        log::info!("[STARTUP] Cleaned up stale download for '{}'", model_id);
     }
 }
 
 /// Signal an in-progress download to stop. The worker owns file cleanup.
 #[tauri::command]
 pub async fn cancel_download(model_id: String, request_id: Option<String>) -> Result<bool, String> {
-    if let Some(active) = cancel_flags().lock().unwrap().get(&model_id) {
+    if let Some(active) = cancel_flags().lock_or_recover().get(&model_id) {
         if !active.finishing && (request_id.is_none() || request_id == active.request_id) {
             active.flag.store(true, Ordering::Relaxed);
             return Ok(true);
@@ -274,14 +338,21 @@ pub async fn cancel_download(model_id: String, request_id: Option<String>) -> Re
 }
 
 /// True while any model download is running.
+pub fn model_download_active(id: &str) -> bool {
+    cancel_flags()
+        .lock()
+        .map(|flags| flags.contains_key(id))
+        .unwrap_or(true)
+}
+
 pub fn any_download_active() -> bool {
-    !cancel_flags().lock().unwrap().is_empty()
+    !cancel_flags().lock_or_recover().is_empty()
 }
 
 /// Cancel all in-progress downloads. Called before factory reset so tasks get
 /// a clean cancellation signal before the process is killed.
 pub fn cancel_all_downloads() {
-    for active in cancel_flags().lock().unwrap().values() {
+    for active in cancel_flags().lock_or_recover().values() {
         if !active.finishing {
             active.flag.store(true, Ordering::Relaxed);
         }
@@ -309,8 +380,10 @@ fn model_source(config: &ModelConfig) -> Result<ModelSource<'_>, String> {
         let root = match std::env::var("TAURSCRIBE_LOCAL_MODEL_SOURCE_DIR") {
             Ok(path) if !path.trim().is_empty() => std::path::PathBuf::from(path),
             _ => {
-                let appdata = std::env::var("LOCALAPPDATA")
-                    .map_err(|_| "LOCALAPPDATA is not set; set TAURSCRIBE_LOCAL_MODEL_SOURCE_DIR for local model downloads".to_string())?;
+                let appdata = std::env::var("LOCALAPPDATA").map_err(|_| {
+                    "LOCALAPPDATA is not set; set TAURSCRIBE_LOCAL_MODEL_SOURCE_DIR for local model downloads"
+                        .to_string()
+                })?;
                 std::path::PathBuf::from(appdata)
                     .join("Taurscribe")
                     .join("local-model-sources")
@@ -337,38 +410,36 @@ fn copy_local_model_file(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<u64, String> {
-    if cancel.load(Ordering::Relaxed) { return Err("Download cancelled by user".into()); }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Download cancelled by user".into());
+    }
     if source.is_dir() {
         if destination.exists() {
             std::fs::remove_dir_all(destination)
                 .map_err(|e| format!("Failed to replace local model directory: {}", e))?;
         }
-        std::fs::create_dir_all(destination)
-            .map_err(|e| format!("Failed to create local model directory: {}", e))?;
+        std::fs::create_dir_all(destination).map_err(|e| format!("Failed to create local model directory: {}", e))?;
         let mut copied = 0u64;
-        for entry in std::fs::read_dir(source)
-            .map_err(|e| format!("Failed to read local model directory: {}", e))?
-        {
+        for entry in std::fs::read_dir(source).map_err(|e| format!("Failed to read local model directory: {}", e))? {
             let entry = entry.map_err(|e| format!("Failed to read local model entry: {}", e))?;
             let offset = copied;
-            copied += copy_local_model_file(&entry.path(), &destination.join(entry.file_name()), cancel, &mut |bytes| progress(offset + bytes))?;
+            copied += copy_local_model_file(
+                &entry.path(),
+                &destination.join(entry.file_name()),
+                cancel,
+                &mut |bytes| progress(offset + bytes),
+            )?;
         }
         return Ok(copied);
     }
 
     if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create local model parent directory: {}", e))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create local model parent directory: {}", e))?;
     }
     let input = File::open(source).map_err(|e| e.to_string())?;
     let output = File::create(destination).map_err(|e| e.to_string())?;
-    copy_cancellable(input, output, cancel, progress).map_err(|e| {
-        format!(
-            "Failed to copy local model file {}: {}",
-            source.display(),
-            e
-        )
-    })
+    copy_cancellable(input, output, cancel, progress)
+        .map_err(|e| format!("Failed to copy local model file {}: {}", source.display(), e))
 }
 
 // ── Verification store ────────────────────────────────────────────────────────
@@ -416,13 +487,35 @@ fn save_verified_store(store: &VerifiedStore) {
 /// this build. The CoreML ANE companion bundle (`.mlmodelc.zip`) is only
 /// usable on Apple Silicon — everywhere else it is skipped so users don't
 /// download hundreds of MB they can never execute.
-fn active_files<'a>(config: &'a ModelConfig) -> Vec<&'a ModelFile> {
+fn active_files(config: &ModelConfig) -> Vec<&ModelFile> {
     use super::model_registry::{coreml_companion_supported, is_coreml_bundle_file};
     let include_coreml = coreml_companion_supported();
     config
         .files
         .iter()
         .filter(|f| include_coreml || !is_coreml_bundle_file(f.filename, f.remote_path))
+        .collect()
+}
+
+/// A Whisper model downloaded before its Neural Engine encoder came bundled
+/// (or whose encoder folder was removed) is still installed: it runs without
+/// the encoder. Leave a missing encoder out of `active` when the model's other
+/// files are there, so the model shows as installed (and can be deleted once
+/// retired) and Settings offers the encoder on its own.
+fn installed_files<'a>(active: Vec<&'a ModelFile>, base_dir: &std::path::Path) -> Vec<&'a ModelFile> {
+    use super::model_registry::is_coreml_bundle_file;
+    let companion = |f: &ModelFile| is_coreml_bundle_file(f.filename, f.remote_path);
+    let has_main = active.iter().any(|f| !companion(f));
+    let main_present = active
+        .iter()
+        .filter(|f| !companion(f))
+        .all(|f| base_dir.join(f.filename).exists());
+    if !has_main || !main_present {
+        return active;
+    }
+    active
+        .into_iter()
+        .filter(|f| !companion(f) || base_dir.join(f.filename).exists())
         .collect()
 }
 
@@ -464,20 +557,19 @@ fn failed_verifications() -> &'static Mutex<FailedVerifications> {
 
 fn failed_recently(id: &str, active: &[&ModelFile], base_dir: &std::path::Path) -> bool {
     let signature = files_signature(active, base_dir);
-    failed_verifications().lock().unwrap().get(id) == Some(&signature)
+    failed_verifications().lock_or_recover().get(id) == Some(&signature)
 }
 
 fn remember_failed(id: &str, active: &[&ModelFile], base_dir: &std::path::Path) {
     let signature = files_signature(active, base_dir);
-    failed_verifications().lock().unwrap().insert(id.to_string(), signature);
+    failed_verifications()
+        .lock_or_recover()
+        .insert(id.to_string(), signature);
 }
 
 /// Verify an existing installation against the registry without downloading it
 /// again. This migrates models installed before verified.json receipts existed.
-fn verify_installed_model_files(
-    active: &[&ModelFile],
-    base_dir: &std::path::Path,
-) -> Result<String, String> {
+fn verify_installed_model_files(active: &[&ModelFile], base_dir: &std::path::Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
 
     let mut fingerprint_parts = Vec::with_capacity(active.len());
@@ -492,11 +584,13 @@ fn verify_installed_model_files(
 
         let file_path = base_dir.join(file_spec.filename);
         if file_path.is_dir() {
-            return Err(format!("Cannot verify {} without its original archive; download it again to verify", file_spec.filename));
+            return Err(format!(
+                "Cannot verify {} without its original archive; download it again to verify",
+                file_spec.filename
+            ));
         }
 
-        let mut file = File::open(&file_path)
-            .map_err(|e| format!("Could not open {}: {e}", file_path.display()))?;
+        let mut file = File::open(&file_path).map_err(|e| format!("Could not open {}: {e}", file_path.display()))?;
         let mut hasher = Sha256::new();
         loop {
             let count = file
@@ -536,13 +630,9 @@ pub struct DownloadProgressPayload {
 
 /// Clean up this attempt; the owning command emits one terminal event after
 /// it has released the native registration and all staging files.
-fn download_error_and_cleanup(
-    config: &ModelConfig,
-    base_dir: &std::path::Path,
-    message: &str,
-) -> String {
+fn download_error_and_cleanup(config: &ModelConfig, base_dir: &std::path::Path, message: &str) -> String {
     delete_model_files(config, base_dir);
-    eprintln!("[DOWNLOAD] {}", message);
+    log::warn!("[DOWNLOAD] {}", message);
     message.to_string()
 }
 
@@ -557,12 +647,8 @@ pub struct ModelStatus {
 // ── Commands ──────────────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn get_download_status(
-    _app: AppHandle,
-    model_ids: Vec<String>,
-) -> Result<Vec<ModelStatus>, String> {
-    let models_dir =
-        crate::utils::get_models_dir().map_err(|e| format!("Failed to get models dir: {}", e))?;
+pub async fn get_download_status(_app: AppHandle, model_ids: Vec<String>) -> Result<Vec<ModelStatus>, String> {
+    let models_dir = crate::utils::get_models_dir().map_err(|e| format!("Failed to get models dir: {}", e))?;
     let mut store = load_verified_store();
     let mut store_changed = false;
 
@@ -579,11 +665,11 @@ pub async fn get_download_status(
             // If download is currently in progress or actively being cancelled,
             // the model is definitely not downloaded.
             let is_downloading = lock_file_path(&id).map(|p| p.exists()).unwrap_or(false)
-                || cancel_flags().lock().unwrap().contains_key(&id);
+                || cancel_flags().lock_or_recover().contains_key(&id);
 
             // Only the files relevant on this platform count (the ANE
             // companion is Apple-Silicon-only and skipped elsewhere).
-            let active = active_files(&config);
+            let active = installed_files(active_files(&config), &base_dir);
 
             // Check all files exist on disk and sum their sizes.
             let mut all_exist = !is_downloading;
@@ -616,10 +702,7 @@ pub async fn get_download_status(
                 let expected_fp = active_fingerprint(&active);
                 if fingerprint_is_empty(&expected_fp) {
                     true
-                } else if store
-                    .get(&id)
-                    .is_some_and(|entry| entry.fingerprint == expected_fp)
-                {
+                } else if store.get(&id).is_some_and(|entry| entry.fingerprint == expected_fp) {
                     // A receipt written before archive hashes were checked is
                     // still trusted: its .bin files were hashed, and the
                     // extracted .mlmodelc can't be re-checked without its
@@ -633,7 +716,7 @@ pub async fn get_download_status(
                 } else {
                     match verify_installed_model_files(&active, &base_dir) {
                         Ok(computed_fp) if computed_fp == expected_fp => {
-                            println!("[VERIFY] Migrated existing verified model: {id}");
+                            log::info!("[VERIFY] Migrated existing verified model: {id}");
                             store.insert(
                                 id.clone(),
                                 VerifiedEntry {
@@ -650,7 +733,7 @@ pub async fn get_download_status(
                             false
                         }
                         Err(err) => {
-                            eprintln!("[VERIFY] Existing model {id} is unverified: {err}");
+                            log::warn!("[VERIFY] Existing model {id} is unverified: {err}");
                             remember_failed(&id, &active, &base_dir);
                             false
                         }
@@ -682,10 +765,18 @@ pub async fn download_model(app: AppHandle, model_id: String, request_id: Option
     let result = download_model_inner(&app, &model_id, &cancel_flag, request_id.as_deref()).await;
     let cancelled = begin_finish_cancel_flag(&model_id, &cancel_flag);
     remove_download_lock(&model_id);
-    let status = if cancelled { "cancelled" } else if result.is_ok() { "done" } else { "error" };
+    let status = if cancelled {
+        "cancelled"
+    } else if result.is_ok() {
+        "done"
+    } else {
+        "error"
+    };
     unregister_cancel_flag(&model_id, &cancel_flag);
     // Release native ownership before the UI refreshes status or retries.
-    let _ = app.emit("download-progress", DownloadProgressPayload {
+    let _ = app.emit(
+        crate::events::DOWNLOAD_PROGRESS,
+        DownloadProgressPayload {
             request_id: request_id.clone(),
             error: result.as_ref().err().cloned(),
             model_id: model_id.clone(),
@@ -694,8 +785,18 @@ pub async fn download_model(app: AppHandle, model_id: String, request_id: Option
             status: status.to_string(),
             current_file: 0,
             total_files: 0,
-        });
-    if cancelled { Err("Download cancelled by user".to_string()) } else { result }
+        },
+    );
+    if !cancelled && result.is_ok() && model_id == super::model_registry::SPEAKER_MODEL_ID {
+        // A voice recorded during setup before this model arrived.
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || super::my_voice::finish_pending_my_voice(&app));
+    }
+    if cancelled {
+        Err("Download cancelled by user".to_string())
+    } else {
+        result
+    }
 }
 
 /// Creates a file to download into. On failure the error goes through `fail`
@@ -707,16 +808,8 @@ fn create_download_file(path: &std::path::Path, fail: impl FnOnce(&str) -> Strin
 
 /// Fetches the LFS pointer for a HuggingFace file and returns its SHA-256 hash.
 /// Returns None if the fetch fails or the response is not an LFS pointer.
-async fn fetch_hf_lfs_sha256(
-    client: &Client,
-    repo: &str,
-    branch: &str,
-    remote_path: &str,
-) -> Option<String> {
-    let url = format!(
-        "https://huggingface.co/{}/raw/{}/{}",
-        repo, branch, remote_path
-    );
+async fn fetch_hf_lfs_sha256(client: &Client, repo: &str, branch: &str, remote_path: &str) -> Option<String> {
+    let url = format!("https://huggingface.co/{}/raw/{}/{}", repo, branch, remote_path);
     let res = client.get(&url).send().await.ok()?;
     if !res.status().is_success() {
         return None;
@@ -739,12 +832,12 @@ async fn download_model_inner(
     cancel_flag: &Arc<AtomicBool>,
     request_id: Option<&str>,
 ) -> Result<String, String> {
-    let config =
-        get_model_config(model_id).ok_or_else(|| format!("Unknown model ID: {}", model_id))?;
-    let models_dir =
-        crate::utils::get_models_dir().map_err(|e| format!("Failed to get models dir: {}", e))?;
+    let config = get_model_config(model_id).ok_or_else(|| format!("Unknown model ID: {}", model_id))?;
+    let models_dir = crate::utils::get_models_dir().map_err(|e| format!("Failed to get models dir: {}", e))?;
 
-    let destination = config.subdirectory.map_or(models_dir.clone(), |subdir| models_dir.join(subdir));
+    let destination = config
+        .subdirectory
+        .map_or(models_dir.clone(), |subdir| models_dir.join(subdir));
     let base_dir = download_staging_dir(&models_dir, model_id);
     clean_download_staging(&base_dir)?;
     std::fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
@@ -776,7 +869,7 @@ async fn download_model_inner(
 
         if let ModelSource::Local(local_dir) = &source {
             let source_path = local_dir.join(file_spec.remote_path);
-            println!(
+            log::info!(
                 "[DOWNLOAD] {} ({}/{}) from local {}",
                 model_id,
                 i + 1,
@@ -784,27 +877,40 @@ async fn download_model_inner(
                 source_path.display()
             );
             if !source_path.exists() {
-                return Err(fail(&format!("Local model file not found: {}", source_path.display()),
-                ));
+                return Err(fail(&format!("Local model file not found: {}", source_path.display())));
             }
-            let total = std::fs::metadata(&source_path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
-            let emit_copy = |bytes| { let _ = app.emit("download-progress", DownloadProgressPayload {
-                request_id: request_id.map(str::to_owned),
-                error: None,
-                model_id: model_id.into(), total_bytes: total, downloaded_bytes: bytes, status: "copying".into(),
-                current_file: (i + 1) as u32, total_files: files_count as u32,
-            }); };
+            let total = std::fs::metadata(&source_path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map_or(0, |m| m.len());
+            let emit_copy = |bytes| {
+                let _ = app.emit(
+                    crate::events::DOWNLOAD_PROGRESS,
+                    DownloadProgressPayload {
+                        request_id: request_id.map(str::to_owned),
+                        error: None,
+                        model_id: model_id.into(),
+                        total_bytes: total,
+                        downloaded_bytes: bytes,
+                        status: "copying".into(),
+                        current_file: (i + 1) as u32,
+                        total_files: files_count as u32,
+                    },
+                );
+            };
             emit_copy(0);
             let mut last_copy = 0;
             let mut last_copy_at = std::time::Instant::now();
             let copied = copy_local_model_file(&source_path, &download_path, cancel_flag, &mut |bytes| {
                 if progress_due(bytes, last_copy, last_copy_at.elapsed()) {
-                    emit_copy(bytes); last_copy = bytes; last_copy_at = std::time::Instant::now();
+                    emit_copy(bytes);
+                    last_copy = bytes;
+                    last_copy_at = std::time::Instant::now();
                 }
             })
-                .map_err(|e| fail(&e))?;
+            .map_err(|e| fail(&e))?;
             let _ = app.emit(
-                "download-progress",
+                crate::events::DOWNLOAD_PROGRESS,
                 DownloadProgressPayload {
                     request_id: request_id.map(str::to_owned),
                     error: None,
@@ -837,13 +943,7 @@ async fn download_model_inner(
                 ModelSource::Local(_) => unreachable!(),
             };
 
-            println!(
-                "[DOWNLOAD] {} ({}/{}) from {}",
-                model_id,
-                i + 1,
-                files_count,
-                url
-            );
+            log::info!("[DOWNLOAD] {} ({}/{}) from {}", model_id, i + 1, files_count, url);
 
             let res = client.get(&url).send().await.map_err(|e| {
                 let reason = if e.is_connect() || e.is_timeout() {
@@ -855,8 +955,7 @@ async fn download_model_inner(
             })?;
 
             if !res.status().is_success() {
-                return Err(fail(&format!("Download server returned HTTP {}", res.status()),
-                ));
+                return Err(fail(&format!("Download server returned HTTP {}", res.status())));
             }
 
             let total_size = res.content_length().unwrap_or(0);
@@ -898,8 +997,7 @@ async fn download_model_inner(
                 if let Err(e) = file.write_all(&chunk) {
                     drop(file);
                     let _ = std::fs::remove_file(&download_path);
-                    return Err(fail(&format!("Download failed — could not write file ({})", e),
-                    ));
+                    return Err(fail(&format!("Download failed — could not write file ({})", e)));
                 }
                 downloaded += chunk.len() as u64;
 
@@ -907,7 +1005,7 @@ async fn download_model_inner(
                     last_emit = downloaded;
                     last_emit_at = std::time::Instant::now();
                     let _ = app.emit(
-                        "download-progress",
+                        crate::events::DOWNLOAD_PROGRESS,
                         DownloadProgressPayload {
                             request_id: request_id.map(str::to_owned),
                             error: None,
@@ -926,31 +1024,48 @@ async fn download_model_inner(
 
         if is_zip {
             let archive_bytes = std::fs::metadata(&download_path).map_err(|e| e.to_string())?.len();
-            let emit_hash = |bytes| { let _ = app.emit("download-progress", DownloadProgressPayload {
-                request_id: request_id.map(str::to_owned),
-                error: None,
-                model_id: model_id.into(), total_bytes: archive_bytes, downloaded_bytes: bytes, status: "verifying".into(),
-                current_file: (i + 1) as u32, total_files: files_count as u32,
-            }); };
+            let emit_hash = |bytes| {
+                let _ = app.emit(
+                    crate::events::DOWNLOAD_PROGRESS,
+                    DownloadProgressPayload {
+                        request_id: request_id.map(str::to_owned),
+                        error: None,
+                        model_id: model_id.into(),
+                        total_bytes: archive_bytes,
+                        downloaded_bytes: bytes,
+                        status: "verifying".into(),
+                        current_file: (i + 1) as u32,
+                        total_files: files_count as u32,
+                    },
+                );
+            };
             emit_hash(0);
-            let expected = if !file_spec.sha1.is_empty() { file_spec.sha1.to_string() }
-                else if is_hf_repo { fetch_hf_lfs_sha256(&client, config.repo, config.branch, file_spec.remote_path).await.unwrap_or_default() }
-                else { String::new() };
+            let expected = if !file_spec.sha1.is_empty() {
+                file_spec.sha1.to_string()
+            } else if is_hf_repo {
+                fetch_hf_lfs_sha256(&client, config.repo, config.branch, file_spec.remote_path)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let mut last_hash = 0;
             let mut last_hash_at = std::time::Instant::now();
             verify_archive_hash(&download_path, &expected, cancel_flag, |bytes| {
                 if progress_due(bytes, last_hash, last_hash_at.elapsed()) {
-                    emit_hash(bytes); last_hash = bytes; last_hash_at = std::time::Instant::now();
+                    emit_hash(bytes);
+                    last_hash = bytes;
+                    last_hash_at = std::time::Instant::now();
                 }
             })
-                .map_err(|e| fail(&e))?;
+            .map_err(|e| fail(&e))?;
             emit_hash(archive_bytes);
         }
 
         if is_zip {
             // Emit extraction-start event so the UI can show the purple bar.
             let _ = app.emit(
-                "download-progress",
+                crate::events::DOWNLOAD_PROGRESS,
                 DownloadProgressPayload {
                     request_id: request_id.map(str::to_owned),
                     error: None,
@@ -963,7 +1078,7 @@ async fn download_model_inner(
                 },
             );
 
-            println!("[DOWNLOAD] Extracting zip: {:?}", download_path);
+            log::info!("[DOWNLOAD] Extracting zip: {:?}", download_path);
 
             let zip_fail = |detail: String| -> String {
                 let _ = std::fs::remove_file(&download_path);
@@ -972,11 +1087,12 @@ async fn download_model_inner(
 
             let zip_file = File::open(&download_path)
                 .map_err(|e| zip_fail(format!("Failed to open zip for extraction: {}", e)))?;
-            let mut archive = ZipArchive::new(zip_file)
-                .map_err(|e| zip_fail(format!("Failed to read zip archive: {}", e)))?;
+            let mut archive =
+                ZipArchive::new(zip_file).map_err(|e| zip_fail(format!("Failed to read zip archive: {}", e)))?;
             let mut total_extracted = 0u64;
             for entry_idx in 0..archive.len() {
-                total_extracted = total_extracted.saturating_add(archive.by_index(entry_idx).map_err(|e| zip_fail(e.to_string()))?.size());
+                total_extracted = total_extracted
+                    .saturating_add(archive.by_index(entry_idx).map_err(|e| zip_fail(e.to_string()))?.size());
             }
             let mut extracted = 0u64;
             let mut last_extracted = 0u64;
@@ -991,9 +1107,8 @@ async fn download_model_inner(
                     None => continue,
                 };
                 if entry.is_dir() {
-                    std::fs::create_dir_all(&outpath).map_err(|e| {
-                        zip_fail(format!("Failed to create dir during extraction: {}", e))
-                    })?;
+                    std::fs::create_dir_all(&outpath)
+                        .map_err(|e| zip_fail(format!("Failed to create dir during extraction: {}", e)))?;
                 } else {
                     if let Some(parent) = outpath.parent() {
                         std::fs::create_dir_all(parent)
@@ -1005,20 +1120,28 @@ async fn download_model_inner(
                     extracted += copy_cancellable(&mut entry, &mut out_file, cancel_flag, |bytes| {
                         let bytes = offset + bytes;
                         if progress_due(bytes, last_extracted, last_extract_at.elapsed()) {
-                            let _ = app.emit("download-progress", DownloadProgressPayload {
-                                request_id: request_id.map(str::to_owned),
-                                error: None,
-                                model_id: model_id.into(), total_bytes: total_extracted, downloaded_bytes: bytes, status: "extracting".into(),
-                                current_file: (i + 1) as u32, total_files: files_count as u32,
-                            });
-                            last_extracted = bytes; last_extract_at = std::time::Instant::now();
+                            let _ = app.emit(
+                                crate::events::DOWNLOAD_PROGRESS,
+                                DownloadProgressPayload {
+                                    request_id: request_id.map(str::to_owned),
+                                    error: None,
+                                    model_id: model_id.into(),
+                                    total_bytes: total_extracted,
+                                    downloaded_bytes: bytes,
+                                    status: "extracting".into(),
+                                    current_file: (i + 1) as u32,
+                                    total_files: files_count as u32,
+                                },
+                            );
+                            last_extracted = bytes;
+                            last_extract_at = std::time::Instant::now();
                         }
                     })
-                        .map_err(|e| zip_fail(format!("Failed to write extracted file: {}", e)))?;
+                    .map_err(|e| zip_fail(format!("Failed to write extracted file: {}", e)))?;
                 }
                 // Includes progress within large entries, not just completed files.
                 let _ = app.emit(
-                    "download-progress",
+                    crate::events::DOWNLOAD_PROGRESS,
                     DownloadProgressPayload {
                         request_id: request_id.map(str::to_owned),
                         error: None,
@@ -1040,11 +1163,11 @@ async fn download_model_inner(
             }
 
             std::fs::remove_file(&download_path).ok();
-            println!("[DOWNLOAD] Extraction complete.");
+            log::info!("[DOWNLOAD] Extraction complete.");
         }
     }
 
-    println!("[DOWNLOAD] Finished downloading {}", model_id);
+    log::info!("[DOWNLOAD] Finished downloading {}", model_id);
 
     // ── Auto-verify phase ─────────────────────────────────────────────────────
     let expected_fp = active_fingerprint(&active);
@@ -1052,7 +1175,9 @@ async fn download_model_inner(
     // Only skip verification entirely for non-HuggingFace repos with no hashes.
     // HuggingFace entries without pinned hashes use live LFS pointer metadata.
     if fingerprint_is_empty(&expected_fp) && !is_hf_repo {
-        if begin_finish_cancel_flag(model_id, cancel_flag) { return Err("Download cancelled by user".into()); }
+        if begin_finish_cancel_flag(model_id, cancel_flag) {
+            return Err("Download cancelled by user".into());
+        }
         publish_staged_files(&active, &base_dir, &destination)?;
         return Ok(format!("Downloaded to {:?}", destination));
     }
@@ -1080,12 +1205,9 @@ async fn download_model_inner(
         let expected_hash: String = if !file_spec.sha1.is_empty() {
             file_spec.sha1.to_string()
         } else if is_hf_repo {
-            match fetch_hf_lfs_sha256(&client, config.repo, config.branch, file_spec.remote_path)
+            fetch_hf_lfs_sha256(&client, config.repo, config.branch, file_spec.remote_path)
                 .await
-            {
-                Some(h) => h,
-                None => String::new(),
-            }
+                .unwrap_or_default()
         } else {
             String::new()
         };
@@ -1097,7 +1219,7 @@ async fn download_model_inner(
 
         let file_path = base_dir.join(file_spec.filename);
 
-        println!(
+        log::info!(
             "[VERIFY] SHA256 for {} ({}/{})...",
             file_spec.filename,
             i + 1,
@@ -1106,7 +1228,7 @@ async fn download_model_inner(
 
         // Emit initial progress for this file.
         let _ = app.emit(
-            "download-progress",
+            crate::events::DOWNLOAD_PROGRESS,
             DownloadProgressPayload {
                 request_id: request_id.map(str::to_owned),
                 error: None,
@@ -1127,11 +1249,10 @@ async fn download_model_inner(
         }
 
         let mut file = File::open(&file_path).map_err(|e| {
-            download_error_and_cleanup(&config, &base_dir,
-                &format!(
-                    "Download failed — could not read file for verification ({})",
-                    e
-                ),
+            download_error_and_cleanup(
+                &config,
+                &base_dir,
+                &format!("Download failed — could not read file for verification ({})", e),
             )
         })?;
         use sha2::{Digest, Sha256};
@@ -1141,7 +1262,9 @@ async fn download_model_inner(
 
         loop {
             let count = file.read(&mut buffer).map_err(|e| {
-                download_error_and_cleanup(&config, &base_dir,
+                download_error_and_cleanup(
+                    &config,
+                    &base_dir,
                     &format!("Download failed — verification read error ({})", e),
                 )
             })?;
@@ -1159,7 +1282,7 @@ async fn download_model_inner(
             if verified_bytes - last_emit > emit_threshold {
                 last_emit = verified_bytes;
                 let _ = app.emit(
-                    "download-progress",
+                    crate::events::DOWNLOAD_PROGRESS,
                     DownloadProgressPayload {
                         request_id: request_id.map(str::to_owned),
                         error: None,
@@ -1176,7 +1299,7 @@ async fn download_model_inner(
 
         // Final emit for this file at 100% of bytes processed so far.
         let _ = app.emit(
-            "download-progress",
+            crate::events::DOWNLOAD_PROGRESS,
             DownloadProgressPayload {
                 request_id: request_id.map(str::to_owned),
                 error: None,
@@ -1190,20 +1313,20 @@ async fn download_model_inner(
         );
 
         let hash_hex = hex::encode(hasher.finalize());
-        println!(
+        log::info!(
             "[VERIFY] {} — Expected: {}, Got: {}",
-            file_spec.filename, expected_hash, hash_hex
+            file_spec.filename,
+            expected_hash,
+            hash_hex
         );
 
         if hash_hex != expected_hash {
-            eprintln!("[VERIFY] Hash mismatch! Deleting corrupted files.");
+            log::warn!("[VERIFY] Hash mismatch! Deleting corrupted files.");
             let msg = format!(
                 "Download failed — file may be corrupted ({}). Try again.",
                 file_spec.filename
             );
-            return Err(download_error_and_cleanup(&config, &base_dir,
-                &msg,
-            ));
+            return Err(download_error_and_cleanup(&config, &base_dir, &msg));
         }
 
         computed_fp_parts.push(hash_hex);
@@ -1211,7 +1334,9 @@ async fn download_model_inner(
 
     // Close cancellation before publishing. A late cancel must never delete a
     // completed install or the previous version of a shared encoder.
-    if begin_finish_cancel_flag(model_id, cancel_flag) { return Err("Download cancelled by user".into()); }
+    if begin_finish_cancel_flag(model_id, cancel_flag) {
+        return Err("Download cancelled by user".into());
+    }
     publish_staged_files(&active, &base_dir, &destination)?;
 
     // All hashes matched — write to verified.json.
@@ -1229,7 +1354,7 @@ async fn download_model_inner(
     );
     save_verified_store(&store);
 
-    println!("[VERIFY] {} — all files verified ✅", model_id);
+    log::info!("[VERIFY] {} — all files verified ✅", model_id);
 
     Ok(format!("Downloaded and verified {:?}", destination))
 }
@@ -1240,14 +1365,13 @@ fn encoder_has_other_weights(
     deleting: &ModelConfig,
 ) -> Result<bool, String> {
     let base = encoder_name.trim_end_matches("-encoder.mlmodelc");
-    let entries = std::fs::read_dir(models_dir)
-        .map_err(|e| format!("Could not inspect models directory: {e}"))?;
+    let entries = std::fs::read_dir(models_dir).map_err(|e| format!("Could not inspect models directory: {e}"))?;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let is_variant = name == format!("{base}.bin")
-            || (name.starts_with(&format!("{base}-q")) && name.ends_with(".bin"));
+        let is_variant =
+            name == format!("{base}.bin") || (name.starts_with(&format!("{base}-q")) && name.ends_with(".bin"));
         if is_variant && !deleting.files.iter().any(|f| f.filename == name) {
             return Ok(true);
         }
@@ -1259,9 +1383,7 @@ fn encoder_has_standalone_owner(encoder_name: &str, deleting_id: &str) -> bool {
     load_verified_store().keys().any(|id| {
         id != deleting_id
             && id.ends_with("-coreml")
-            && get_model_config(id).is_some_and(|config| {
-                config.files.iter().any(|file| file.filename == encoder_name)
-            })
+            && get_model_config(id).is_some_and(|config| config.files.iter().any(|file| file.filename == encoder_name))
     })
 }
 
@@ -1272,10 +1394,17 @@ fn meeting_needs_model(model_id: &str) -> bool {
 }
 
 #[tauri::command]
-pub async fn delete_model(
-    app: AppHandle,
-    model_id: String,
-) -> Result<CommandResult<String>, String> {
+pub async fn delete_model(app: AppHandle, model_id: String) -> Result<CommandResult<String>, String> {
+    // A NuExtract job maps the weight file until inference finishes.
+    use tauri::Manager as _;
+    let _nu_operation = if model_id == crate::action_extraction::MODEL_ID {
+        Some(
+            app.state::<crate::state::AudioState>()
+                .begin_exclusive_model_operation()?,
+        )
+    } else {
+        None
+    };
     if models_moving() {
         return Ok(CommandResult::err(
             "models_moving",
@@ -1296,8 +1425,8 @@ pub async fn delete_model(
     if meeting_needs_model(&model_id) {
         use tauri::Manager;
         let state = app.state::<crate::state::AudioState>();
-        let busy = state.recording_transition_active()
-            || state.recording_handle.lock().map(|h| h.is_some()).unwrap_or(false);
+        let busy =
+            state.recording_transition_active() || state.recording_handle.lock().map(|h| h.is_some()).unwrap_or(false);
         if busy {
             return Ok(CommandResult::err(
                 "model_in_use",
@@ -1305,8 +1434,7 @@ pub async fn delete_model(
             ));
         }
     }
-    let models_dir =
-        crate::utils::get_models_dir().map_err(|e| format!("Failed to get models dir: {}", e))?;
+    let models_dir = crate::utils::get_models_dir().map_err(|e| format!("Failed to get models dir: {}", e))?;
 
     let base_dir = if let Some(subdir) = config.subdirectory {
         models_dir.join(subdir)
@@ -1319,7 +1447,10 @@ pub async fn delete_model(
     if model_id.ends_with("-coreml") {
         if let Some(encoder) = config.files.iter().find(|f| f.filename.ends_with("-encoder.mlmodelc")) {
             if encoder_has_other_weights(&models_dir, encoder.filename, &config)? {
-                return Ok(CommandResult::err("model_in_use", "Other installed Whisper models use this CoreML encoder"));
+                return Ok(CommandResult::err(
+                    "model_in_use",
+                    "Other installed Whisper models use this CoreML encoder",
+                ));
             }
         }
     }
@@ -1341,7 +1472,7 @@ pub async fn delete_model(
     for (i, file_spec) in config.files.iter().enumerate() {
         // Emit progress before each file deletion.
         let _ = app.emit(
-            "download-progress",
+            crate::events::DOWNLOAD_PROGRESS,
             DownloadProgressPayload {
                 request_id: None,
                 error: None,
@@ -1374,11 +1505,8 @@ pub async fn delete_model(
         }
     }
 
-    if config.subdirectory.is_some() {
-        if base_dir.exists() {
-            std::fs::remove_dir(&base_dir)
-                .map_err(|e| format!("Could not delete {}: {e}", base_dir.display()))?;
-        }
+    if config.subdirectory.is_some() && base_dir.exists() {
+        std::fs::remove_dir(&base_dir).map_err(|e| format!("Could not delete {}: {e}", base_dir.display()))?;
     }
 
     // Verification of other models is independent, including shared encoders.
@@ -1388,7 +1516,7 @@ pub async fn delete_model(
 
     // Emit final progress so frontend can clean up.
     let _ = app.emit(
-        "download-progress",
+        crate::events::DOWNLOAD_PROGRESS,
         DownloadProgressPayload {
             request_id: None,
             error: None,
@@ -1410,44 +1538,107 @@ mod tests {
     use crate::commands::model_registry::ModelFile;
 
     #[test]
+    fn a_whisper_model_without_its_encoder_is_installed_and_an_encoder_alone_is_not() {
+        let dir = std::env::temp_dir().join(format!("ts_installed_files_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = ModelFile {
+            filename: "ggml-tiny.bin",
+            remote_path: "ggml-tiny.bin",
+            sha1: "",
+        };
+        let enc = ModelFile {
+            filename: "ggml-tiny-encoder.mlmodelc",
+            remote_path: "ggml-tiny-encoder.mlmodelc.zip",
+            sha1: "",
+        };
+        let names = |files: Vec<&ModelFile>| files.iter().map(|f| f.filename).collect::<Vec<_>>();
+
+        // Nothing on disk: both files are still needed.
+        assert_eq!(
+            names(installed_files(vec![&bin, &enc], &dir)),
+            ["ggml-tiny.bin", "ggml-tiny-encoder.mlmodelc"]
+        );
+        // The .bin alone is an installed model; the encoder is offered separately.
+        std::fs::write(dir.join("ggml-tiny.bin"), b"x").unwrap();
+        assert_eq!(names(installed_files(vec![&bin, &enc], &dir)), ["ggml-tiny.bin"]);
+        // Both present: both count.
+        std::fs::create_dir_all(dir.join("ggml-tiny-encoder.mlmodelc")).unwrap();
+        assert_eq!(
+            names(installed_files(vec![&bin, &enc], &dir)),
+            ["ggml-tiny.bin", "ggml-tiny-encoder.mlmodelc"]
+        );
+        // A standalone encoder entry still needs its folder.
+        std::fs::remove_dir_all(dir.join("ggml-tiny-encoder.mlmodelc")).unwrap();
+        assert_eq!(names(installed_files(vec![&enc], &dir)), ["ggml-tiny-encoder.mlmodelc"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn copying_a_large_entry_reports_intermediate_bytes_and_stops_on_cancel() {
-        let input=vec![42u8;65536*5];let cancel=AtomicBool::new(false);let mut output=Vec::new();let mut progress=Vec::new();
-        let copied=copy_cancellable(std::io::Cursor::new(&input),&mut output,&cancel,|bytes|progress.push(bytes)).unwrap();
-        assert_eq!(copied,input.len() as u64);assert_eq!(output,input);
-        assert!(progress.len()>1 && progress[0]<copied);
-        let mut partial=Vec::new();
-        assert!(copy_cancellable(std::io::Cursor::new(&input),&mut partial,&cancel,|_|cancel.store(true,Ordering::Relaxed)).unwrap_err().contains("cancelled"));
-        assert_eq!(partial.len(),65536);
+        let input = vec![42u8; 65536 * 5];
+        let cancel = AtomicBool::new(false);
+        let mut output = Vec::new();
+        let mut progress = Vec::new();
+        let copied = copy_cancellable(std::io::Cursor::new(&input), &mut output, &cancel, |bytes| {
+            progress.push(bytes)
+        })
+        .unwrap();
+        assert_eq!(copied, input.len() as u64);
+        assert_eq!(output, input);
+        assert!(progress.len() > 1 && progress[0] < copied);
+        let mut partial = Vec::new();
+        assert!(
+            copy_cancellable(std::io::Cursor::new(&input), &mut partial, &cancel, |_| cancel
+                .store(true, Ordering::Relaxed))
+            .unwrap_err()
+            .contains("cancelled")
+        );
+        assert_eq!(partial.len(), 65536);
     }
 
     #[test]
     fn a_real_zip_entry_is_cancellable_before_it_finishes_extracting() {
-        let mut zip=zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        zip.start_file("weights.bin",zip::write::FileOptions::default()).unwrap();
-        zip.write_all(&vec![17u8;65536*5]).unwrap();
-        let archive=zip.finish().unwrap();let mut zip=ZipArchive::new(archive).unwrap();
-        let mut entry=zip.by_index(0).unwrap();let cancel=AtomicBool::new(false);let mut extracted=Vec::new();
-        let result=copy_cancellable(&mut entry,&mut extracted,&cancel,|_|cancel.store(true,Ordering::Relaxed));
-        assert!(result.unwrap_err().contains("cancelled"));assert_eq!(extracted.len(),65536);
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("weights.bin", zip::write::FileOptions::default())
+            .unwrap();
+        zip.write_all(&vec![17u8; 65536 * 5]).unwrap();
+        let archive = zip.finish().unwrap();
+        let mut zip = ZipArchive::new(archive).unwrap();
+        let mut entry = zip.by_index(0).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut extracted = Vec::new();
+        let result = copy_cancellable(&mut entry, &mut extracted, &cancel, |_| {
+            cancel.store(true, Ordering::Relaxed)
+        });
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert_eq!(extracted.len(), 65536);
     }
 
     #[test]
     fn slow_network_chunks_emit_activity_before_the_old_megabyte_threshold() {
-        assert!(progress_due(10_000,0,Duration::from_secs(1)));
-        assert!(!progress_due(0,0,Duration::from_secs(40)));
-        assert!(!progress_due(10_000,0,Duration::from_millis(10)));
-        assert!(progress_due(1_000_000,0,Duration::from_millis(10)));
+        assert!(progress_due(10_000, 0, Duration::from_secs(1)));
+        assert!(!progress_due(0, 0, Duration::from_secs(40)));
+        assert!(!progress_due(10_000, 0, Duration::from_millis(10)));
+        assert!(progress_due(1_000_000, 0, Duration::from_millis(10)));
     }
 
     #[test]
     fn archive_hashing_reports_incremental_progress_and_can_be_cancelled() {
-        use sha2::{Digest,Sha256};
-        let path=std::env::temp_dir().join(format!("archive-hash-{}",rand::random::<u64>()));
-        let bytes=vec![3u8;65536*3];std::fs::write(&path,&bytes).unwrap();
-        let expected=format!("{:x}",Sha256::digest(&bytes));let cancel=AtomicBool::new(false);let mut progress=Vec::new();
-        verify_archive_hash(&path,&expected,&cancel,|bytes|progress.push(bytes)).unwrap();
-        assert_eq!(*progress.last().unwrap(),bytes.len() as u64);assert!(progress.len()>1);
-        assert!(verify_archive_hash(&path,&expected,&cancel,|_|cancel.store(true,Ordering::Relaxed)).unwrap_err().contains("cancelled"));
+        use sha2::{Digest, Sha256};
+        let path = std::env::temp_dir().join(format!("archive-hash-{}", rand::random::<u64>()));
+        let bytes = vec![3u8; 65536 * 3];
+        std::fs::write(&path, &bytes).unwrap();
+        let expected = format!("{:x}", Sha256::digest(&bytes));
+        let cancel = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        verify_archive_hash(&path, &expected, &cancel, |bytes| progress.push(bytes)).unwrap();
+        assert_eq!(*progress.last().unwrap(), bytes.len() as u64);
+        assert!(progress.len() > 1);
+        assert!(
+            verify_archive_hash(&path, &expected, &cancel, |_| cancel.store(true, Ordering::Relaxed))
+                .unwrap_err()
+                .contains("cancelled")
+        );
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1505,8 +1696,16 @@ mod tests {
             repo: "test/repo",
             branch: "main",
             files: vec![
-                ModelFile { filename: "first.bin", remote_path: "first.bin", sha1: "" },
-                ModelFile { filename: "blocked", remote_path: "blocked", sha1: "" },
+                ModelFile {
+                    filename: "first.bin",
+                    remote_path: "first.bin",
+                    sha1: "",
+                },
+                ModelFile {
+                    filename: "blocked",
+                    remote_path: "blocked",
+                    sha1: "",
+                },
             ],
             subdirectory: None,
         };
@@ -1529,8 +1728,7 @@ mod tests {
 
     #[test]
     fn existing_install_verification_accepts_match_and_rejects_mismatch() {
-        let dir =
-            std::env::temp_dir().join(format!("taurscribe-verify-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("taurscribe-verify-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create verification test dir");
         std::fs::write(dir.join("model.bin"), b"hello").expect("write verification fixture");
 
@@ -1571,60 +1769,104 @@ mod tests {
 mod download_integrity_tests {
     use super::*;
     fn root() -> std::path::PathBuf {
-        let root=std::env::temp_dir().join(format!("taurscribe-download-integrity-{:016x}",rand::random::<u64>()));
-        std::fs::create_dir_all(&root).unwrap();root
+        let root = std::env::temp_dir().join(format!("taurscribe-download-integrity-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
     }
     #[test]
     fn abandoning_an_attempt_keeps_installed_weights_and_shared_encoder() {
-        let root=root();
-        let encoder=root.join("ggml-small.en-encoder.mlmodelc");std::fs::create_dir(&encoder).unwrap();
-        std::fs::write(encoder.join("model.mil"),b"installed encoder").unwrap();
-        for weights in ["ggml-small.en.bin","ggml-small.en-q5_1.bin"] {std::fs::write(root.join(weights),b"installed weights").unwrap();}
-        let stage=download_staging_dir(&root,"whisper-small-en");std::fs::create_dir(&stage).unwrap();
-        std::fs::write(stage.join("ggml-small.en.bin"),b"incomplete download").unwrap();
+        let root = root();
+        let encoder = root.join("ggml-small.en-encoder.mlmodelc");
+        std::fs::create_dir(&encoder).unwrap();
+        std::fs::write(encoder.join("model.mil"), b"installed encoder").unwrap();
+        for weights in ["ggml-small.en.bin", "ggml-small.en-q5_1.bin"] {
+            std::fs::write(root.join(weights), b"installed weights").unwrap();
+        }
+        let stage = download_staging_dir(&root, "whisper-small-en");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join("ggml-small.en.bin"), b"incomplete download").unwrap();
         drop(StagedDownload(stage.clone()));
         assert!(!stage.exists());
-        assert_eq!(std::fs::read(encoder.join("model.mil")).unwrap(),b"installed encoder");
-        for weights in ["ggml-small.en.bin","ggml-small.en-q5_1.bin"] {assert_eq!(std::fs::read(root.join(weights)).unwrap(),b"installed weights");}
+        assert_eq!(std::fs::read(encoder.join("model.mil")).unwrap(), b"installed encoder");
+        for weights in ["ggml-small.en.bin", "ggml-small.en-q5_1.bin"] {
+            assert_eq!(std::fs::read(root.join(weights)).unwrap(), b"installed weights");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn publishing_installs_complete_files_and_rolls_back_on_failure() {
-        let root=root();let stage=root.join("staging");let destination=root.join("installed");
-        std::fs::create_dir_all(stage.join("nested")).unwrap();std::fs::create_dir_all(&destination).unwrap();
-        std::fs::write(stage.join("first.bin"),b"new").unwrap();std::fs::write(stage.join("nested/second.bin"),b"second").unwrap();
-        std::fs::write(destination.join("first.bin"),b"original").unwrap();std::fs::write(destination.join("nested"),b"blocks directory creation").unwrap();
-        let first=ModelFile{filename:"first.bin",remote_path:"first.bin",sha1:""};let second=ModelFile{filename:"nested/second.bin",remote_path:"second.bin",sha1:""};
-        assert!(publish_staged_files(&[&first,&second],&stage,&destination).is_err());
-        assert_eq!(std::fs::read(destination.join("first.bin")).unwrap(),b"original");
-        assert_eq!(std::fs::read(destination.join("nested")).unwrap(),b"blocks directory creation");
-        std::fs::write(stage.join("first.bin"),b"complete replacement").unwrap();
-        publish_staged_files(&[&first],&stage,&destination).unwrap();
-        assert_eq!(std::fs::read(destination.join("first.bin")).unwrap(),b"complete replacement");
-        drop(StagedDownload(stage));std::fs::remove_dir_all(root).unwrap();
+        let root = root();
+        let stage = root.join("staging");
+        let destination = root.join("installed");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(stage.join("first.bin"), b"new").unwrap();
+        std::fs::write(stage.join("nested/second.bin"), b"second").unwrap();
+        std::fs::write(destination.join("first.bin"), b"original").unwrap();
+        std::fs::write(destination.join("nested"), b"blocks directory creation").unwrap();
+        let first = ModelFile {
+            filename: "first.bin",
+            remote_path: "first.bin",
+            sha1: "",
+        };
+        let second = ModelFile {
+            filename: "nested/second.bin",
+            remote_path: "second.bin",
+            sha1: "",
+        };
+        assert!(publish_staged_files(&[&first, &second], &stage, &destination).is_err());
+        assert_eq!(std::fs::read(destination.join("first.bin")).unwrap(), b"original");
+        assert_eq!(
+            std::fs::read(destination.join("nested")).unwrap(),
+            b"blocks directory creation"
+        );
+        std::fs::write(stage.join("first.bin"), b"complete replacement").unwrap();
+        publish_staged_files(&[&first], &stage, &destination).unwrap();
+        assert_eq!(
+            std::fs::read(destination.join("first.bin")).unwrap(),
+            b"complete replacement"
+        );
+        drop(StagedDownload(stage));
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn cleanup_retains_a_backup_that_could_not_be_restored() {
-        let root=root();let stage=root.join("staging");std::fs::create_dir_all(stage.join(".previous")).unwrap();
-        std::fs::write(stage.join(".previous/model.bin"),b"previous model").unwrap();
+        let root = root();
+        let stage = root.join("staging");
+        std::fs::create_dir_all(stage.join(".previous")).unwrap();
+        std::fs::write(stage.join(".previous/model.bin"), b"previous model").unwrap();
         drop(StagedDownload(stage.clone()));
         assert!(clean_download_staging(&stage).is_err());
-        assert_eq!(std::fs::read(stage.join(".previous/model.bin")).unwrap(),b"previous model");
+        assert_eq!(
+            std::fs::read(stage.join(".previous/model.bin")).unwrap(),
+            b"previous model"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn archives_require_matching_bytes_and_old_directory_receipts_are_not_trusted() {
-        use sha2::{Digest,Sha256};
-        let root=root();let archive=root.join("encoder.zip");
-        let bytes=b"approved archive bytes";let expected=format!("{:x}",Sha256::digest(bytes));
-        std::fs::write(&archive,bytes).unwrap();
-        verify_archive_hash(&archive,&expected,&AtomicBool::new(false), |_| {}).unwrap();
-        std::fs::write(&archive,b"truncated or corrupted archive").unwrap();
-        assert!(verify_archive_hash(&archive,&expected,&AtomicBool::new(false), |_| {}).unwrap_err().contains("hash mismatch"));
+        use sha2::{Digest, Sha256};
+        let root = root();
+        let archive = root.join("encoder.zip");
+        let bytes = b"approved archive bytes";
+        let expected = format!("{:x}", Sha256::digest(bytes));
+        std::fs::write(&archive, bytes).unwrap();
+        verify_archive_hash(&archive, &expected, &AtomicBool::new(false), |_| {}).unwrap();
+        std::fs::write(&archive, b"truncated or corrupted archive").unwrap();
+        assert!(
+            verify_archive_hash(&archive, &expected, &AtomicBool::new(false), |_| {})
+                .unwrap_err()
+                .contains("hash mismatch")
+        );
         std::fs::create_dir(root.join("encoder.mlmodelc")).unwrap();
-        let file=ModelFile{filename:"encoder.mlmodelc",remote_path:"encoder.mlmodelc.zip",sha1:"expected-archive-hash"};
-        assert!(verify_installed_model_files(&[&file],&root).is_err());
-        let legacy:VerifiedEntry=serde_json::from_str(r#"{"fingerprint":"hash","verified_at":"yesterday"}"#).unwrap();
+        let file = ModelFile {
+            filename: "encoder.mlmodelc",
+            remote_path: "encoder.mlmodelc.zip",
+            sha1: "expected-archive-hash",
+        };
+        assert!(verify_installed_model_files(&[&file], &root).is_err());
+        let legacy: VerifiedEntry =
+            serde_json::from_str(r#"{"fingerprint":"hash","verified_at":"yesterday"}"#).unwrap();
         assert!(!legacy.archive_hashes_checked);
         std::fs::remove_dir_all(root).unwrap();
     }
