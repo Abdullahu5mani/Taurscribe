@@ -9,10 +9,11 @@
 //! - Real-time mixed mono audio stream for live transcription models
 //! - Real-time dual level telemetry for frontend visualization
 
+use crate::lock::Recover as _;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crossbeam_channel::bounded;
-use std::collections::VecDeque;
 use crossbeam_channel::Sender;
+use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -36,6 +37,104 @@ pub enum DualChannelTarget {
 
 /// How often the watchdog re-checks which of the meeting app's processes do audio.
 const AUDIO_PROCESS_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// When to restart a broken meeting capture, and when to stop trying.
+///
+/// Audio devices take a few seconds to settle after AirPods switch into call
+/// mode or coreaudiod restarts. Three restarts back to back all landed inside
+/// that window on 2026-11-06 and ended the meeting after 4 seconds, and every
+/// restart builds and destroys a tap, which is itself hard on coreaudiod. So
+/// restarts wait 0, 1, 2, 4, then 8 s apart; the count resets once capture has
+/// run cleanly for a while; and a microphone that will not come back no longer
+/// ends a meeting whose call audio is still recording.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+mod recovery {
+    use std::time::{Duration, Instant};
+
+    /// Restarts allowed before giving up, unless capture runs cleanly in between.
+    pub const MAX_RESTARTS: u32 = 8;
+    /// Restarts in a row that could not even open a capture.
+    pub const MAX_FAILED_STARTS: u32 = 5;
+    pub const MAX_DELAY: Duration = Duration::from_secs(8);
+    /// Clean running time after which the restart count starts over.
+    pub const HEALTHY_AFTER: Duration = Duration::from_secs(30);
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Step {
+        /// Not yet: the devices may still be settling.
+        Wait,
+        /// Restart now; `to_system` after the first try (meeting-only taps can fail where all-system audio works).
+        Restart { to_system: bool },
+        /// Only the microphone is gone: keep recording the call without it.
+        KeepWithoutMic,
+        /// Nothing works: stop and save what was recorded.
+        GiveUp,
+    }
+
+    #[derive(Default)]
+    pub struct Recovery {
+        delay: Duration,
+        next_at: Option<Instant>,
+        restarts: u32,
+        failed_starts: u32,
+        last_restart: Option<Instant>,
+        mic_given_up: bool,
+    }
+
+    impl Recovery {
+        pub fn mic_given_up(&self) -> bool {
+            self.mic_given_up
+        }
+
+        /// Capture is fine right now.
+        pub fn healthy(&mut self, now: Instant) {
+            self.next_at = None;
+            if self.last_restart.is_none_or(|t| now.duration_since(t) >= HEALTHY_AFTER) {
+                self.restarts = 0;
+                self.delay = Duration::ZERO;
+            }
+        }
+
+        /// Something is broken; `mic_only` when the call audio is still arriving.
+        pub fn problem(&mut self, now: Instant, mic_only: bool) -> Step {
+            if mic_only && self.mic_given_up {
+                return Step::Wait;
+            }
+            let at = *self.next_at.get_or_insert(now + self.delay);
+            if now < at {
+                return Step::Wait;
+            }
+            self.next_at = None;
+            if self.restarts >= MAX_RESTARTS {
+                if mic_only {
+                    self.mic_given_up = true;
+                    return Step::KeepWithoutMic;
+                }
+                return Step::GiveUp;
+            }
+            self.restarts += 1;
+            self.delay = if self.delay.is_zero() {
+                Duration::from_secs(1)
+            } else {
+                (self.delay * 2).min(MAX_DELAY)
+            };
+            self.last_restart = Some(now);
+            Step::Restart {
+                to_system: self.restarts > 1,
+            }
+        }
+
+        pub fn started(&mut self) {
+            self.failed_starts = 0;
+        }
+
+        /// A restart could not open a capture. True when it is time to give up.
+        pub fn start_failed(&mut self) -> bool {
+            self.failed_starts += 1;
+            self.failed_starts >= MAX_FAILED_STARTS
+        }
+    }
+}
 
 /// The outermost `.app` bundle in an executable path, which an app and all of
 /// its helpers share: `/Applications/Google Chrome.app/Contents/Frameworks/…/
@@ -106,7 +205,9 @@ impl CallAudioHealth {
         if !self.seen && !self.warned && elapsed >= std::time::Duration::from_secs(15) {
             self.warned = true;
             true
-        } else { false }
+        } else {
+            false
+        }
     }
 }
 
@@ -117,13 +218,17 @@ const MAX_TRACK_LAG: usize = 48_000; // 1 s @ 48 kHz
 /// When one track is more than MAX_TRACK_LAG behind the other, fills the gap
 /// with silence so the other track is still recorded in step, and the backlog
 /// can't grow without bound. Returns the samples filled.
+/// One channel's audio chunks from a capture rig.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+type ChunkReceiver = crossbeam_channel::Receiver<Vec<f32>>;
+
 fn fill_stalled_track(mic: &mut VecDeque<f32>, sys: &mut VecDeque<f32>) -> usize {
     let lag = mic.len().abs_diff(sys.len());
     if lag <= MAX_TRACK_LAG {
         return 0;
     }
     let behind = if mic.len() < sys.len() { mic } else { sys };
-    behind.extend(std::iter::repeat(0.0).take(lag));
+    behind.extend(std::iter::repeat_n(0.0, lag));
     lag
 }
 
@@ -178,7 +283,10 @@ pub fn request_system_audio_retry() -> Result<(), String> {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn emit_call_audio_status(app: &AppHandle, status: &str, message: &str) {
-    let _ = app.emit("meeting-audio-status", serde_json::json!({ "status": status, "message": message }));
+    let _ = app.emit(
+        crate::events::MEETING_AUDIO_STATUS,
+        serde_json::json!({ "status": status, "message": message }),
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -191,8 +299,8 @@ fn announce_mic_fallback(app: &AppHandle, fell_back: bool) {
         .default_input_device()
         .and_then(|device| device.name().ok())
         .unwrap_or_else(|| "the default microphone".to_string());
-    eprintln!("[WARN] Meeting microphone fell back to {name}");
-    let _ = app.emit("audio-fallback", name);
+    log::warn!("[WARN] Meeting microphone fell back to {name}");
+    let _ = app.emit(crate::events::AUDIO_FALLBACK, name);
 }
 
 /// Snapshot of the current (or last) dual-channel capture's diagnostics.
@@ -228,10 +336,20 @@ struct CaptureRig {
 impl CaptureRig {
     /// Drain while joining: stopping the native tracks does not unblock a
     /// reader already sending to one of our full bounded queues.
-    fn shutdown(&mut self) -> (crossbeam_channel::Receiver<Vec<f32>>, crossbeam_channel::Receiver<Vec<f32>>) {
+    fn shutdown(
+        &mut self,
+    ) -> (
+        crossbeam_channel::Receiver<Vec<f32>>,
+        crossbeam_channel::Receiver<Vec<f32>>,
+    ) {
         self.session.stop();
         self.mic_stop.store(true, Ordering::Relaxed);
-        drain_capture_readers(&self.mic_rx, &self.sys_rx, self.mic_thread.take(), self.sys_thread.take())
+        drain_capture_readers(
+            &self.mic_rx,
+            &self.sys_rx,
+            self.mic_thread.take(),
+            self.sys_thread.take(),
+        )
     }
 }
 
@@ -241,27 +359,55 @@ fn drain_capture_readers(
     sys: &crossbeam_channel::Receiver<Vec<f32>>,
     mic_thread: Option<std::thread::JoinHandle<()>>,
     sys_thread: Option<std::thread::JoinHandle<()>>,
-) -> (crossbeam_channel::Receiver<Vec<f32>>, crossbeam_channel::Receiver<Vec<f32>>) {
+) -> (
+    crossbeam_channel::Receiver<Vec<f32>>,
+    crossbeam_channel::Receiver<Vec<f32>>,
+) {
     let (mic_tx, mic_tail) = crossbeam_channel::unbounded();
     let (sys_tx, sys_tail) = crossbeam_channel::unbounded();
     let drain = || {
-        for frames in mic.try_iter() { let _ = mic_tx.send(frames); }
-        for frames in sys.try_iter() { let _ = sys_tx.send(frames); }
+        for frames in mic.try_iter() {
+            let _ = mic_tx.send(frames);
+        }
+        for frames in sys.try_iter() {
+            let _ = sys_tx.send(frames);
+        }
     };
-    while mic_thread.as_ref().is_some_and(|t| !t.is_finished())
-        || sys_thread.as_ref().is_some_and(|t| !t.is_finished())
+    while mic_thread.as_ref().is_some_and(|t| !t.is_finished()) || sys_thread.as_ref().is_some_and(|t| !t.is_finished())
     {
         drain();
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        // Wake as soon as either capture thread hands over audio; otherwise
+        // check every few milliseconds whether both have finished.
+        crossbeam_channel::select! {
+            recv(mic) -> frames => match frames {
+                Ok(frames) => { let _ = mic_tx.send(frames); }
+                // A finished thread's channel is disconnected; don't spin on it.
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            },
+            recv(sys) -> frames => match frames {
+                Ok(frames) => { let _ = sys_tx.send(frames); }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            },
+            default(std::time::Duration::from_millis(5)) => {}
+        }
     }
-    if let Some(thread) = mic_thread { let _ = thread.join(); }
-    if let Some(thread) = sys_thread { let _ = thread.join(); }
+    if let Some(thread) = mic_thread {
+        let _ = thread.join();
+    }
+    if let Some(thread) = sys_thread {
+        let _ = thread.join();
+    }
     drain();
     (mic_tail, sys_tail)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn start_rig(target: DualChannelTarget, stop_signal: &Arc<AtomicBool>, mic_device: Option<&str>, loss: Arc<crate::audio::CaptureLoss>) -> Result<CaptureRig, String> {
+fn start_rig(
+    target: DualChannelTarget,
+    stop_signal: &Arc<AtomicBool>,
+    mic_device: Option<&str>,
+    loss: Arc<crate::audio::CaptureLoss>,
+) -> Result<CaptureRig, String> {
     use meeting_record::{capture, CaptureOptions, CaptureTarget, MicrophoneSource};
 
     let capture_target = match target {
@@ -277,10 +423,15 @@ fn start_rig(target: DualChannelTarget, stop_signal: &Arc<AtomicBool>, mic_devic
     let mic_stop = Arc::new(AtomicBool::new(false));
     let mut mic_fell_back = false;
     let custom_mic = if let Some(name) = mic_device {
-        match spawn_named_mic_capture(name, mic_tx.clone(), [stop_signal.clone(), mic_stop.clone()], loss.clone()) {
+        match spawn_named_mic_capture(
+            name,
+            mic_tx.clone(),
+            [stop_signal.clone(), mic_stop.clone()],
+            loss.clone(),
+        ) {
             Ok(handle) => handle,
             Err(e) => {
-                eprintln!("[WARN] Selected microphone '{name}' unavailable for the meeting ({e}); using the default");
+                log::warn!("[WARN] Selected microphone '{name}' unavailable for the meeting ({e}); using the default");
                 mic_fell_back = true;
                 None
             }
@@ -293,7 +444,11 @@ fn start_rig(target: DualChannelTarget, stop_signal: &Arc<AtomicBool>, mic_devic
         capture_target,
         CaptureOptions {
             mono: true,
-            microphone: if custom_mic.is_some() { None } else { Some(MicrophoneSource::Default) },
+            microphone: if custom_mic.is_some() {
+                None
+            } else {
+                Some(MicrophoneSource::Default)
+            },
         },
     )
     .map_err(|e| format!("Failed to initialize dual-channel audio capture: {}", e));
@@ -308,44 +463,52 @@ fn start_rig(target: DualChannelTarget, stop_signal: &Arc<AtomicBool>, mic_devic
         }
     };
 
-    println!(
+    log::info!(
         "[INFO] Dual-channel capture session initialized (target: {:?})",
         capture_target
     );
 
     let session_mic = session.clone();
     let stop_mic = stop_signal.clone();
-    let mic_thread = if let Some(handle) = custom_mic { handle } else { std::thread::spawn(move || {
-        crate::platform_tuning::apply_thread_performance_affinity();
-        let mut mic_frames = 0usize;
-        let mic_started = std::time::Instant::now();
-        let mut to_48k = MonoTo48k::new();
-        if let Some(track) = session_mic.microphone() {
-            println!(
-                "[INFO] Dual-channel mic track started: rate={:.1}Hz, channels={}",
-                track.sample_rate(),
-                track.channels()
-            );
-            while !stop_mic.load(Ordering::Relaxed) {
-                match track.recv() {
-                    Some(chunk) => {
-                        let mono_48k = to_48k.push(&chunk.frames, chunk.channels, chunk.sample_rate);
-                        mic_frames += mono_48k.len();
-                        if mic_tx.send(mono_48k).is_err() {
-                            break;
+    let mic_thread = if let Some(handle) = custom_mic {
+        handle
+    } else {
+        std::thread::spawn(move || {
+            crate::platform_tuning::apply_thread_performance_affinity();
+            let mut mic_frames = 0usize;
+            let mic_started = std::time::Instant::now();
+            let mut to_48k = MonoTo48k::new();
+            if let Some(track) = session_mic.microphone() {
+                log::info!(
+                    "[INFO] Dual-channel mic track started: rate={:.1}Hz, channels={}",
+                    track.sample_rate(),
+                    track.channels()
+                );
+                while !stop_mic.load(Ordering::Relaxed) {
+                    match track.recv() {
+                        Some(chunk) => {
+                            let mono_48k = to_48k.push(&chunk.frames, chunk.channels, chunk.sample_rate);
+                            mic_frames += mono_48k.len();
+                            if mic_tx.send(mono_48k).is_err() {
+                                break;
+                            }
                         }
+                        None => break,
                     }
-                    None => break,
+                }
+                let tail = to_48k.finish();
+                mic_frames += tail.len();
+                if !tail.is_empty() {
+                    let _ = mic_tx.send(tail);
                 }
             }
-            let tail = to_48k.finish();
-            mic_frames += tail.len();
-            if !tail.is_empty() {
-                let _ = mic_tx.send(tail);
-            }
-        }
-        println!("[CAPTURE] mic delivered {:.2}s of 48k samples over {:.2}s wall", mic_frames as f64 / 48_000.0, mic_started.elapsed().as_secs_f64());
-    }) };
+            log::info!(
+                "[CAPTURE] mic delivered {:.2}s of 48k samples over {:.2}s wall",
+                mic_frames as f64 / 48_000.0,
+                mic_started.elapsed().as_secs_f64()
+            );
+        })
+    };
 
     let session_sys = session.clone();
     let stop_sys = stop_signal.clone();
@@ -355,7 +518,7 @@ fn start_rig(target: DualChannelTarget, stop_signal: &Arc<AtomicBool>, mic_devic
         let sys_started = std::time::Instant::now();
         let mut to_48k = MonoTo48k::new();
         let track = session_sys.system_audio();
-        println!(
+        log::info!(
             "[INFO] Dual-channel sys track started: rate={:.1}Hz, channels={}",
             track.sample_rate(),
             track.channels()
@@ -377,16 +540,32 @@ fn start_rig(target: DualChannelTarget, stop_signal: &Arc<AtomicBool>, mic_devic
         if !tail.is_empty() {
             let _ = sys_tx.send(tail);
         }
-        println!("[CAPTURE] callers delivered {:.2}s of 48k samples over {:.2}s wall", sys_frames as f64 / 48_000.0, sys_started.elapsed().as_secs_f64());
+        log::info!(
+            "[CAPTURE] callers delivered {:.2}s of 48k samples over {:.2}s wall",
+            sys_frames as f64 / 48_000.0,
+            sys_started.elapsed().as_secs_f64()
+        );
     });
 
-    Ok(CaptureRig { session, mic_rx, sys_rx, mic_thread: Some(mic_thread), sys_thread: Some(sys_thread), mic_stop, mic_fell_back })
+    Ok(CaptureRig {
+        session,
+        mic_rx,
+        sys_rx,
+        mic_thread: Some(mic_thread),
+        sys_thread: Some(sys_thread),
+        mic_stop,
+        mic_fell_back,
+    })
 }
 
 /// (pid, owning app bundle path) of every process currently producing output.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn current_audio_processes(sys: &mut sysinfo::System) -> Vec<(u32, std::path::PathBuf)> {
-    let pids: Vec<u32> = meeting_record::meetings::audio_processes().into_iter().filter(|p| p.is_playing_audio).map(|p| p.pid).collect();
+    let pids: Vec<u32> = meeting_record::meetings::audio_processes()
+        .into_iter()
+        .filter(|p| p.is_playing_audio)
+        .map(|p| p.pid)
+        .collect();
     pids.into_iter()
         .filter_map(|pid| app_path_of(sys, pid).map(|path| (pid, path)))
         .collect()
@@ -403,7 +582,6 @@ fn app_path_of(sys: &mut sysinfo::System, pid: u32) -> Option<std::path::PathBuf
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn start_dual_channel_capture(
     target: DualChannelTarget,
-    _sample_rate: u32,
     file_tx: Sender<Vec<f32>>,
     whisper_tx: Sender<Vec<f32>>,
     app_handle: AppHandle,
@@ -418,13 +596,29 @@ pub fn start_dual_channel_capture(
         DualChannelTarget::Process(pid) => app_path_of(&mut sys, pid),
         DualChannelTarget::System => None,
     };
-    let initial_tapped: std::collections::HashSet<u32> = meeting_app.as_deref().map(|app| {
-        current_audio_processes(&mut sys).into_iter().filter(|(_, path)| path.as_path() == app).map(|(pid, _)| pid).collect()
-    }).unwrap_or_default();
+    let initial_tapped: std::collections::HashSet<u32> = meeting_app
+        .as_deref()
+        .map(|app| {
+            current_audio_processes(&mut sys)
+                .into_iter()
+                .filter(|(_, path)| path.as_path() == app)
+                .map(|(pid, _)| pid)
+                .collect()
+        })
+        .unwrap_or_default();
     SYSTEM_AUDIO_RETRY.store(false, Ordering::Release);
-    let rig = start_rig(target, &stop_signal, mic_device.as_deref(), loss.clone())?;
+    let rig = match start_rig(target, &stop_signal, mic_device.as_deref(), loss.clone()) {
+        Ok(rig) => {
+            crate::commands::permissions::note_system_audio_works();
+            rig
+        }
+        Err(e) => {
+            crate::commands::permissions::forget_system_audio_grant();
+            return Err(e);
+        }
+    };
     announce_mic_fallback(&app_handle, rig.mic_fell_back);
-    *DIAGNOSTICS.lock().unwrap() = Some(CaptureDiagnostics {
+    *DIAGNOSTICS.lock_or_recover() = Some(CaptureDiagnostics {
         active: true,
         target: format!("{:?}", target),
         watchdog_app: meeting_app.as_ref().map(|a| a.display().to_string()),
@@ -450,8 +644,13 @@ pub fn start_dual_channel_capture(
         let started = std::time::Instant::now();
         let mut call_health = CallAudioHealth::default();
         let mut current_target = target;
-        let mut health_retries = 0;
+        let mut recovery = recovery::Recovery::default();
         let mut recovery_waiting = false;
+        // A restart failed, so there is no live capture until the next one works.
+        let mut rig_dead = false;
+        let mut stalled = false;
+        let mut session_failed = false;
+        let mut interrupted_noted = false;
         let mut last_call_packet = std::time::Instant::now();
         let mut last_health_check = std::time::Instant::now();
 
@@ -461,9 +660,16 @@ pub fn start_dual_channel_capture(
         let mut tapped = initial_tapped;
         let mut last_process_check = std::time::Instant::now();
         match (&meeting_app, target) {
-            (Some(app), _) => println!("[INFO] Callers track watchdog on {} (tapped pids {:?})", app.display(), tapped),
+            (Some(app), _) => log::info!(
+                "[INFO] Callers track watchdog on {} (tapped pids {:?})",
+                app.display(),
+                tapped
+            ),
             (None, DualChannelTarget::Process(pid)) => {
-                println!("[INFO] Callers track watchdog off: cannot resolve the app of pid {}", pid)
+                log::info!(
+                    "[INFO] Callers track watchdog off: cannot resolve the app of pid {}",
+                    pid
+                )
             }
             _ => {}
         }
@@ -474,7 +680,7 @@ pub fn start_dual_channel_capture(
         let mut level_samples = 0usize;
 
         const CHUNK_SIZE: usize = 960; // 20ms @ 48kHz
-        // Without headphones the mic hears the callers too; take them back out.
+                                       // Without headphones the mic hears the callers too; take them back out.
         let mut aec = crate::echo_cancel::EchoCanceller::new();
 
         while !stop_combiner.load(Ordering::Relaxed) {
@@ -496,7 +702,6 @@ pub fn start_dual_channel_capture(
                     last_call_packet = std::time::Instant::now();
                     if recovery_waiting {
                         recovery_waiting = false;
-                        health_retries = 0;
                         emit_call_audio_status(&app_handle, "restored", "Meeting audio capture reconnected.");
                     }
                 }
@@ -510,65 +715,168 @@ pub fn start_dual_channel_capture(
             }
 
             if SYSTEM_AUDIO_RETRY.swap(false, Ordering::AcqRel) {
-                let (mic_tail, sys_tail) = restart_rig(&mut rig, DualChannelTarget::System, &stop_for_rig, mic_device.as_deref(), &app_handle, loss.clone());
+                let (mic_tail, sys_tail, restarted) = restart_rig(
+                    &mut rig,
+                    DualChannelTarget::System,
+                    &stop_for_rig,
+                    mic_device.as_deref(),
+                    &app_handle,
+                    loss.clone(),
+                );
                 mic_deque.extend(mic_tail.try_iter().flatten());
                 sys_deque.extend(sys_tail.try_iter().flatten());
+                rig_dead = restarted.is_err();
                 current_target = DualChannelTarget::System;
-                update_diagnostics(|d| { d.fell_back_to_system = true; d.target = "System".into(); d.tap_restarts += 1; });
-                emit_call_audio_status(&app_handle, "fallback", "Retrying with all system audio. Other apps' sounds may also be recorded.");
+                update_diagnostics(|d| {
+                    d.fell_back_to_system = true;
+                    d.target = "System".into();
+                    d.tap_restarts += 1;
+                });
+                emit_call_audio_status(
+                    &app_handle,
+                    "fallback",
+                    "Retrying with all system audio. Other apps' sounds may also be recorded.",
+                );
                 last_call_packet = std::time::Instant::now();
             }
 
-            if stop_combiner.load(Ordering::Relaxed) { break; }
+            if stop_combiner.load(Ordering::Relaxed) {
+                break;
+            }
             // Absence of packets while the call app has active output is a
             // stalled tap. Delivered silent packets are ordinary quiet time.
-            let check_health = last_health_check.elapsed() >= AUDIO_PROCESS_CHECK;
-            let stalled = if check_health {
+            // Both are only looked at once a second, so keep the last answer.
+            if last_health_check.elapsed() >= AUDIO_PROCESS_CHECK {
                 last_health_check = std::time::Instant::now();
-                last_call_packet.elapsed() >= std::time::Duration::from_secs(5)
-                    && meeting_app.as_deref().is_some_and(|app| current_audio_processes(&mut sys).iter().any(|(_, path)| path.as_path() == app))
-            } else { false };
+                stalled = !rig_dead
+                    && last_call_packet.elapsed() >= std::time::Duration::from_secs(5)
+                    && meeting_app.as_deref().is_some_and(|app| {
+                        current_audio_processes(&mut sys)
+                            .iter()
+                            .any(|(_, path)| path.as_path() == app)
+                    });
+                session_failed = !rig_dead && rig.session.failure().is_some();
+            }
+            let mic_down = rig_dead || rig.mic_thread.as_ref().is_some_and(|t| t.is_finished());
+            let sys_down = rig_dead || rig.sys_thread.as_ref().is_some_and(|t| t.is_finished());
+            let now = std::time::Instant::now();
 
-            if !stop_combiner.load(Ordering::Relaxed)
-                && (stalled || (check_health && rig.session.failure().is_some())
-                    || rig.mic_thread.as_ref().is_some_and(|t| t.is_finished())
-                    || rig.sys_thread.as_ref().is_some_and(|t| t.is_finished()))
-            {
-                loss.warn_meeting("Meeting audio capture was interrupted; some audio may be missing.".into());
-                if health_retries >= 2 {
-                    emit_call_audio_status(&app_handle, "failed", "Meeting audio capture could not recover. The captured recording will be saved.");
-                    let _ = app_handle.emit("audio-disconnected", serde_json::json!({ "code": "meeting_capture_lost", "message": "Meeting audio capture could not recover" }));
-                    stop_combiner.store(true, Ordering::Relaxed);
-                    break;
+            if !(stalled || session_failed || mic_down || sys_down) {
+                recovery.healthy(now);
+            } else {
+                // Call audio still arriving: only the microphone is gone.
+                let mic_only = mic_down && !sys_down && !stalled && !session_failed;
+                if !interrupted_noted && !(mic_only && recovery.mic_given_up()) {
+                    interrupted_noted = true;
+                    loss.warn_meeting("Meeting audio capture was interrupted; some audio may be missing.".into());
+                    emit_call_audio_status(
+                        &app_handle,
+                        "recovering",
+                        "Meeting audio capture was interrupted. Reconnecting…",
+                    );
                 }
-                health_retries += 1;
-                recovery_waiting = true;
-                emit_call_audio_status(&app_handle, "recovering", "Meeting audio capture was interrupted. Reconnecting…");
-                let retry_target = if health_retries == 1 { current_target } else { DualChannelTarget::System };
-                let (mic_tail, sys_tail) = restart_rig(&mut rig, retry_target, &stop_for_rig, mic_device.as_deref(), &app_handle, loss.clone());
-                mic_deque.extend(mic_tail.try_iter().flatten());
-                sys_deque.extend(sys_tail.try_iter().flatten());
-                current_target = if capture_diagnostics().is_some_and(|d| d.fell_back_to_system) { DualChannelTarget::System } else { retry_target };
-                update_diagnostics(|d| { d.tap_restarts += 1; d.target = format!("{:?}", current_target); d.fell_back_to_system |= current_target == DualChannelTarget::System; });
-                last_call_packet = std::time::Instant::now();
-                if stop_combiner.load(Ordering::Relaxed) { break; }
+                match recovery.problem(now, mic_only) {
+                    recovery::Step::Wait => {}
+                    recovery::Step::KeepWithoutMic => {
+                        log::warn!("[WARN] Microphone did not come back; recording the call without it");
+                        loss.warn_meeting(
+                            "Your microphone stopped; the other participants are still being recorded.".into(),
+                        );
+                        emit_call_audio_status(
+                            &app_handle,
+                            "mic_lost",
+                            "Your microphone stopped. Still recording the other participants.",
+                        );
+                    }
+                    recovery::Step::GiveUp => {
+                        emit_call_audio_status(
+                            &app_handle,
+                            "failed",
+                            "Meeting audio capture could not recover. The captured recording will be saved.",
+                        );
+                        let _ = app_handle.emit(crate::events::AUDIO_DISCONNECTED, serde_json::json!({ "code": "meeting_capture_lost", "message": "Meeting audio capture could not recover" }));
+                        stop_combiner.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    recovery::Step::Restart { to_system } => {
+                        recovery_waiting = true;
+                        let retry_target = if to_system {
+                            DualChannelTarget::System
+                        } else {
+                            current_target
+                        };
+                        let (mic_tail, sys_tail, restarted) = restart_rig(
+                            &mut rig,
+                            retry_target,
+                            &stop_for_rig,
+                            mic_device.as_deref(),
+                            &app_handle,
+                            loss.clone(),
+                        );
+                        mic_deque.extend(mic_tail.try_iter().flatten());
+                        sys_deque.extend(sys_tail.try_iter().flatten());
+                        (stalled, session_failed) = (false, false);
+                        last_call_packet = std::time::Instant::now();
+                        match restarted {
+                            Ok(()) => {
+                                rig_dead = false;
+                                interrupted_noted = false;
+                                recovery.started();
+                                current_target = if capture_diagnostics().is_some_and(|d| d.fell_back_to_system) {
+                                    DualChannelTarget::System
+                                } else {
+                                    retry_target
+                                };
+                                update_diagnostics(|d| {
+                                    d.tap_restarts += 1;
+                                    d.target = format!("{:?}", current_target);
+                                    d.fell_back_to_system |= current_target == DualChannelTarget::System;
+                                });
+                            }
+                            Err(e) => {
+                                rig_dead = true;
+                                if recovery.start_failed() {
+                                    loss.warn_meeting(format!("Meeting audio stopped and could not restart: {e}"));
+                                    emit_call_audio_status(&app_handle, "failed", "Meeting audio capture could not recover. The captured recording will be saved.");
+                                    let _ = app_handle.emit(crate::events::AUDIO_DISCONNECTED, serde_json::json!({
+                                        "code": "meeting_capture_lost",
+                                        "message": format!("meeting audio capture stopped and could not restart ({e})"),
+                                    }));
+                                    stop_combiner.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                        if stop_combiner.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                }
             }
 
             if call_health.needs_warning(started.elapsed()) {
                 emit_call_audio_status(&app_handle, "silent", "No sound from other participants has been captured yet. If someone is speaking, retry call audio or check System Audio Recording permission.");
             }
 
-            if let (Some(app), DualChannelTarget::Process(pid)) = (&meeting_app, current_target) {
+            if let (Some(app), DualChannelTarget::Process(pid), false) = (&meeting_app, current_target, rig_dead) {
                 if last_process_check.elapsed() >= AUDIO_PROCESS_CHECK {
                     last_process_check = std::time::Instant::now();
                     let new_pids = untapped_meeting_audio_pids(&tapped, app, &current_audio_processes(&mut sys));
                     if !new_pids.is_empty() {
-                        eprintln!(
+                        log::warn!(
                             "[WARN] Meeting app started audio in process(es) {:?} outside the callers tap; restarting the tap",
                             new_pids
                         );
-                        let (old_mic_rx, old_sys_rx) =
-                            restart_rig(&mut rig, DualChannelTarget::Process(pid), &stop_for_rig, mic_device.as_deref(), &app_handle, loss.clone());
+                        let (old_mic_rx, old_sys_rx, restarted) = restart_rig(
+                            &mut rig,
+                            DualChannelTarget::Process(pid),
+                            &stop_for_rig,
+                            mic_device.as_deref(),
+                            &app_handle,
+                            loss.clone(),
+                        );
+                        // A failed restart is picked up by the recovery above on the next pass.
+                        rig_dead = restarted.is_err();
                         // Keep whatever the old session had already delivered.
                         while let Ok(frames) = old_mic_rx.try_recv() {
                             mic_deque.extend(frames);
@@ -601,7 +909,9 @@ pub fn start_dual_channel_capture(
             let filled = fill_stalled_track(&mut mic_deque, &mut sys_deque);
             if filled > 0 {
                 if gap_filled_samples == 0 {
-                    eprintln!("[WARN] A dual-channel track stopped delivering audio; recording silence for it meanwhile");
+                    log::warn!(
+                        "[WARN] A dual-channel track stopped delivering audio; recording silence for it meanwhile"
+                    );
                 }
                 loss.gap_frames.fetch_add(filled as u64, Ordering::Relaxed);
                 gap_filled_samples += filled as u64;
@@ -612,16 +922,19 @@ pub fn start_dual_channel_capture(
             if available >= CHUNK_SIZE {
                 let chunks_to_process = available / CHUNK_SIZE;
                 for _ in 0..chunks_to_process {
-                    let (interleaved, mono_mix) = cancel_echo_and_mix(&mut aec, &mut mic_deque, &mut sys_deque, CHUNK_SIZE, false);
+                    let (interleaved, mono_mix) =
+                        cancel_echo_and_mix(&mut aec, &mut mic_deque, &mut sys_deque, CHUNK_SIZE, false);
                     let frames = mono_mix.len();
                     if frames == 0 {
                         continue;
                     }
                     level_samples += frames;
 
+                    // A dictation during the call takes the mic channel too.
+                    crate::meeting_dictation::feed_stereo(&interleaved);
                     let before = loss.file_frames.load(Ordering::Relaxed);
                     if loss.send_file(&file_tx, interleaved, 2) {
-                        let _ = app_handle.emit("recording-audio-dropped", "The disk fell behind and a moment of meeting audio was lost. Recording continues; the recording will be kept.");
+                        let _ = app_handle.emit(crate::events::RECORDING_AUDIO_DROPPED, "The disk fell behind and a moment of meeting audio was lost. Recording continues; the recording will be kept.");
                     }
                     dropped_file_samples += loss.file_frames.load(Ordering::Relaxed) - before;
                     if whisper_tx.try_send(mono_mix).is_err() {
@@ -630,9 +943,13 @@ pub fn start_dual_channel_capture(
                     }
                     if !warned_drop && (dropped_file_samples > 0 || dropped_transcriber_samples > 0) {
                         warned_drop = true;
-                        eprintln!(
+                        log::warn!(
                             "[WARN] Dual-channel capture is dropping audio: {} (queue full)",
-                            if dropped_file_samples > 0 { "recording file" } else { "live transcriber" }
+                            if dropped_file_samples > 0 {
+                                "recording file"
+                            } else {
+                                "live transcriber"
+                            }
                         );
                     }
                 }
@@ -640,13 +957,16 @@ pub fn start_dual_channel_capture(
 
             // Emit dual-channel level indicators to UI (~20 updates/sec)
             if last_level_emit.elapsed() >= std::time::Duration::from_millis(50) {
-                update_diagnostics(|d| { d.call_audio_seen = call_health.seen; d.call_audio_warning = call_health.warned; });
+                update_diagnostics(|d| {
+                    d.call_audio_seen = call_health.seen;
+                    d.call_audio_warning = call_health.warned;
+                });
                 if level_samples > 0 {
                     let mic_rms = (mic_sum_sq / level_samples as f32).sqrt().min(1.0);
                     let sys_rms = (sys_sum_sq / level_samples as f32).sqrt().min(1.0);
 
                     let _ = app_handle.emit(
-                        "dual-audio-levels",
+                        crate::events::DUAL_AUDIO_LEVELS,
                         serde_json::json!({
                             "mic": mic_rms,
                             "system": sys_rms
@@ -686,7 +1006,10 @@ pub fn start_dual_channel_capture(
         if remaining > 0 {
             let before = loss.file_frames.load(Ordering::Relaxed);
             if loss.send_file(&file_tx, interleaved, 2) {
-                let _ = app_handle.emit("recording-audio-dropped", "The last moment of the meeting audio could not be saved; the recording will be kept.");
+                let _ = app_handle.emit(
+                    crate::events::RECORDING_AUDIO_DROPPED,
+                    "The last moment of the meeting audio could not be saved; the recording will be kept.",
+                );
             }
             dropped_file_samples += loss.file_frames.load(Ordering::Relaxed) - before;
             if whisper_tx.try_send(mono_mix).is_err() {
@@ -705,15 +1028,15 @@ pub fn start_dual_channel_capture(
             d.gap_filled_seconds = secs(gap_filled_samples);
         });
         if dropped_file_samples > 0 || dropped_transcriber_samples > 0 {
-            eprintln!(
+            log::warn!(
                 "[WARN] Dual-channel audio dropped: {:.1}s from the recording file, {:.1}s from the live transcriber",
                 secs(dropped_file_samples),
                 secs(dropped_transcriber_samples)
             );
         } else {
-            println!("[INFO] Dual-channel capture: no audio dropped");
+            log::info!("[INFO] Dual-channel capture: no audio dropped");
         }
-        println!("[INFO] Dual-channel capture thread cleanly terminated");
+        log::info!("[INFO] Dual-channel capture thread cleanly terminated");
     });
 
     Ok(DualChannelCaptureHandle {
@@ -735,15 +1058,24 @@ fn restart_rig(
     mic_device: Option<&str>,
     app: &AppHandle,
     loss: Arc<crate::audio::CaptureLoss>,
-) -> (crossbeam_channel::Receiver<Vec<f32>>, crossbeam_channel::Receiver<Vec<f32>>) {
+) -> (ChunkReceiver, ChunkReceiver, Result<(), String>) {
     // The crate allows one capture session at a time: stop before starting anew.
     // A cpal microphone has to be released too before the new rig reopens it.
     let tail = rig.shutdown();
     let fresh = start_rig(target, stop_signal, mic_device, loss.clone()).or_else(|e| {
-        if target == DualChannelTarget::System { return Err(e); }
-        eprintln!("[WARN] Restarting the meeting tap failed ({}); falling back to system audio", e);
+        if target == DualChannelTarget::System {
+            return Err(e);
+        }
+        log::warn!(
+            "[WARN] Restarting the meeting tap failed ({}); falling back to system audio",
+            e
+        );
         update_diagnostics(|d| d.fell_back_to_system = true);
-        emit_call_audio_status(app, "fallback", "Using all system audio because meeting-only capture failed. Other apps' sounds may also be recorded.");
+        emit_call_audio_status(
+            app,
+            "fallback",
+            "Using all system audio because meeting-only capture failed. Other apps' sounds may also be recorded.",
+        );
         start_rig(DualChannelTarget::System, stop_signal, mic_device, loss.clone())
     });
     match fresh {
@@ -751,23 +1083,13 @@ fn restart_rig(
             let fell_back = new_rig.mic_fell_back;
             *rig = new_rig;
             announce_mic_fallback(app, fell_back);
-            tail
+            (tail.0, tail.1, Ok(()))
         }
+        // The old rig is shut down and stays that way; the caller decides
+        // whether to try again later or give up.
         Err(e) => {
-            loss.warn_meeting(format!("Meeting audio stopped and could not restart: {e}"));
-            stop_signal.store(true, Ordering::Relaxed);
-            // Both tracks are stopped now, and the recording would silently write
-            // nothing for the rest of the call. Tell the UI, which stops the
-            // recording and saves the meeting up to here.
-            eprintln!("[ERROR] Could not restart dual-channel capture ({}); meeting audio stopped", e);
-            let _ = app.emit(
-                "audio-disconnected",
-                serde_json::json!({
-                    "code": "meeting_capture_lost",
-                    "message": format!("meeting audio capture stopped and could not restart ({e})"),
-                }),
-            );
-            tail
+            log::warn!("[WARN] Could not restart dual-channel capture: {e}");
+            (tail.0, tail.1, Err(e))
         }
     }
 }
@@ -791,7 +1113,11 @@ fn spawn_named_mic_capture(
     if default_name.as_deref() == Some(name) {
         return Ok(None);
     }
-    if !host.input_devices().map_err(|e| e.to_string())?.any(|d| d.name().ok().as_deref() == Some(name)) {
+    if !host
+        .input_devices()
+        .map_err(|e| e.to_string())?
+        .any(|d| d.name().ok().as_deref() == Some(name))
+    {
         return Err("device not found".into());
     }
 
@@ -822,19 +1148,29 @@ fn spawn_named_mic_capture(
                 &config,
                 format,
                 move |data: &[f32]| {
-                    let out = callback_resampler.lock().unwrap_or_else(|e| e.into_inner()).push(data, channels, rate as f64);
+                    let out =
+                        callback_resampler
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(data, channels, rate as f64);
                     if !out.is_empty() {
                         send_named_mic_frames(&callback_tx, out, &callback_stops, &callback_loss);
                     }
                 },
                 move |e| {
-                    eprintln!("[ERROR] Meeting microphone stream error: {e}");
+                    log::error!("[ERROR] Meeting microphone stream error: {e}");
                     error_flag.store(true, Ordering::Relaxed);
                 },
             )
             .map_err(|e| e.to_string())?;
             stream.play().map_err(|e| e.to_string())?;
-            println!("[INFO] Dual-channel mic track: '{}' via cpal ({} ch, {} Hz, {:?})", name, channels, rate, format);
+            log::info!(
+                "[INFO] Dual-channel mic track: '{}' via cpal ({} ch, {} Hz, {:?})",
+                name,
+                channels,
+                rate,
+                format
+            );
             Ok((stream, to_48k, tx, stops, loss, failed))
         })();
         match opened {
@@ -867,14 +1203,20 @@ fn spawn_named_mic_capture(
 }
 
 fn send_named_mic_frames(
-    tx: &Sender<Vec<f32>>, frames: Vec<f32>, stops: &[Arc<AtomicBool>; 2], loss: &crate::audio::CaptureLoss,
+    tx: &Sender<Vec<f32>>,
+    frames: Vec<f32>,
+    stops: &[Arc<AtomicBool>; 2],
+    loss: &crate::audio::CaptureLoss,
 ) {
     // Full queues always lose requested audio. A callback after intentional
     // Stop can meet a closed receiver; that is outside the capture window.
     let lost = match tx.try_send(frames) {
         Err(crossbeam_channel::TrySendError::Full(frames)) => frames.len(),
         Err(crossbeam_channel::TrySendError::Disconnected(frames))
-            if !stops.iter().any(|s| s.load(Ordering::Relaxed)) => frames.len(),
+            if !stops.iter().any(|s| s.load(Ordering::Relaxed)) =>
+        {
+            frames.len()
+        }
         _ => 0,
     };
     loss.input_frames.fetch_add(lost as u64, Ordering::Relaxed);
@@ -890,7 +1232,10 @@ struct MonoTo48k {
 
 impl MonoTo48k {
     fn new() -> Self {
-        Self { rate: 0, resampler: None }
+        Self {
+            rate: 0,
+            resampler: None,
+        }
     }
 
     fn push(&mut self, frames: &[f32], channels: u32, sample_rate: f64) -> Vec<f32> {
@@ -914,7 +1259,7 @@ impl MonoTo48k {
                     self.rate = rate;
                 }
                 Err(e) => {
-                    eprintln!("[ERROR] Meeting audio resampler: {}", e);
+                    log::error!("[ERROR] Meeting audio resampler: {}", e);
                     out.extend(mono);
                     return out;
                 }
@@ -922,7 +1267,7 @@ impl MonoTo48k {
         }
         match self.resampler.as_mut().unwrap().push(&mono) {
             Ok(resampled) => out.extend(resampled),
-            Err(e) => eprintln!("[ERROR] Meeting audio resample failed: {}", e),
+            Err(e) => log::error!("[ERROR] Meeting audio resample failed: {}", e),
         }
         out
     }
@@ -942,7 +1287,6 @@ impl MonoTo48k {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn start_dual_channel_capture(
     _target: DualChannelTarget,
-    _sample_rate: u32,
     _file_tx: Sender<Vec<f32>>,
     _whisper_tx: Sender<Vec<f32>>,
     _app_handle: AppHandle,
@@ -958,7 +1302,105 @@ mod track_tests {
     use super::*;
 
     fn deque(n: usize, v: f32) -> VecDeque<f32> {
-        std::iter::repeat(v).take(n).collect()
+        std::iter::repeat_n(v, n).collect()
+    }
+
+    mod restart_policy {
+        use super::super::recovery::{Recovery, Step, HEALTHY_AFTER, MAX_FAILED_STARTS, MAX_RESTARTS};
+        use std::time::{Duration, Instant};
+
+        /// Steps the policy at `now` until it does something other than wait.
+        fn next(r: &mut Recovery, now: &mut Instant, mic_only: bool) -> (Step, Duration) {
+            let from = *now;
+            loop {
+                let step = r.problem(*now, mic_only);
+                if step != Step::Wait {
+                    return (step, now.duration_since(from));
+                }
+                *now += Duration::from_millis(100);
+            }
+        }
+
+        #[test]
+        fn restarts_wait_longer_each_time_instead_of_three_in_a_row() {
+            let mut r = Recovery::default();
+            let mut now = Instant::now();
+            let mut waits = vec![];
+            for _ in 0..6 {
+                let (step, waited) = next(&mut r, &mut now, false);
+                assert!(matches!(step, Step::Restart { .. }));
+                waits.push(waited.as_secs());
+            }
+            assert_eq!(waits, vec![0, 1, 2, 4, 8, 8]);
+        }
+
+        #[test]
+        fn the_first_restart_keeps_the_meeting_tap_and_later_ones_use_system_audio() {
+            let mut r = Recovery::default();
+            let mut now = Instant::now();
+            assert_eq!(next(&mut r, &mut now, false).0, Step::Restart { to_system: false });
+            assert_eq!(next(&mut r, &mut now, false).0, Step::Restart { to_system: true });
+        }
+
+        #[test]
+        fn it_gives_up_only_after_the_restarts_run_out() {
+            let mut r = Recovery::default();
+            let mut now = Instant::now();
+            for _ in 0..MAX_RESTARTS {
+                assert!(matches!(next(&mut r, &mut now, false).0, Step::Restart { .. }));
+            }
+            assert_eq!(next(&mut r, &mut now, false).0, Step::GiveUp);
+        }
+
+        #[test]
+        fn a_missing_mic_never_ends_a_meeting_whose_call_audio_still_records() {
+            let mut r = Recovery::default();
+            let mut now = Instant::now();
+            for _ in 0..MAX_RESTARTS {
+                assert!(matches!(next(&mut r, &mut now, true).0, Step::Restart { .. }));
+            }
+            assert_eq!(next(&mut r, &mut now, true).0, Step::KeepWithoutMic);
+            assert!(r.mic_given_up());
+            // From then on it just keeps recording, no more restarts for the mic.
+            for _ in 0..50 {
+                now += Duration::from_secs(1);
+                assert_eq!(r.problem(now, true), Step::Wait);
+            }
+        }
+
+        #[test]
+        fn running_cleanly_for_a_while_starts_the_count_over() {
+            let mut r = Recovery::default();
+            let mut now = Instant::now();
+            for _ in 0..4 {
+                next(&mut r, &mut now, false);
+            }
+            // A blip right after a restart does not reset anything.
+            now += Duration::from_secs(1);
+            r.healthy(now);
+            assert_eq!(next(&mut r, &mut now, false).1, Duration::from_secs(8));
+            now += HEALTHY_AFTER;
+            r.healthy(now);
+            assert_eq!(
+                next(&mut r, &mut now, false),
+                (Step::Restart { to_system: false }, Duration::ZERO)
+            );
+        }
+
+        #[test]
+        fn repeated_failures_to_open_a_capture_give_up() {
+            let mut r = Recovery::default();
+            for _ in 1..MAX_FAILED_STARTS {
+                assert!(!r.start_failed());
+            }
+            assert!(r.start_failed());
+            let mut r = Recovery::default();
+            for _ in 1..MAX_FAILED_STARTS {
+                r.start_failed();
+            }
+            r.started();
+            assert!(!r.start_failed());
+        }
     }
 
     #[test]
@@ -999,7 +1441,10 @@ mod tests {
     #[test]
     fn late_mic_callback_after_stop_is_not_loss_but_full_queues_still_are() {
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let stops = [std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))];
+        let stops = [
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ];
         let loss = crate::audio::CaptureLoss::default();
         super::send_named_mic_frames(&tx, vec![0.1; 1024], &stops, &loss);
         super::send_named_mic_frames(&tx, vec![0.2; 1024], &stops, &loss);
@@ -1047,9 +1492,15 @@ mod tests {
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (mic, sys) = super::drain_capture_readers(&mic_rx, &sys_rx, Some(mic), Some(sys));
-            done.send((mic.iter().flatten().collect::<Vec<_>>(), sys.iter().flatten().collect::<Vec<_>>())).unwrap();
+            done.send((
+                mic.iter().flatten().collect::<Vec<_>>(),
+                sys.iter().flatten().collect::<Vec<_>>(),
+            ))
+            .unwrap();
         });
-        let (mic, sys) = result.recv_timeout(std::time::Duration::from_secs(2)).expect("full queues must not deadlock shutdown");
+        let (mic, sys) = result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("full queues must not deadlock shutdown");
         assert_eq!(mic, vec![0.0, 1.0, 2.0]);
         assert_eq!(sys, vec![10.0, 11.0, 12.0]);
     }
@@ -1057,14 +1508,22 @@ mod tests {
     #[test]
     fn app_bundle_path_groups_an_app_with_its_helpers() {
         let chrome = PathBuf::from("/Applications/Google Chrome.app");
-        assert_eq!(app_bundle_path(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")), chrome);
+        assert_eq!(
+            app_bundle_path(Path::new(
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            )),
+            chrome
+        );
         assert_eq!(
             app_bundle_path(Path::new(
                 "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/1/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
             )),
             chrome
         );
-        assert_eq!(app_bundle_path(Path::new("/usr/bin/afplay")), PathBuf::from("/usr/bin/afplay"));
+        assert_eq!(
+            app_bundle_path(Path::new("/usr/bin/afplay")),
+            PathBuf::from("/usr/bin/afplay")
+        );
     }
 
     #[test]
@@ -1072,9 +1531,9 @@ mod tests {
         let chrome = PathBuf::from("/Applications/Google Chrome.app");
         let tapped: HashSet<u32> = [100].into_iter().collect();
         let current = vec![
-            (100, chrome.clone()),                                   // already tapped
-            (200, chrome.clone()),                                   // new Chrome audio -> restart
-            (300, PathBuf::from("/Applications/Spotify.app")),       // other app -> ignored
+            (100, chrome.clone()),                             // already tapped
+            (200, chrome.clone()),                             // new Chrome audio -> restart
+            (300, PathBuf::from("/Applications/Spotify.app")), // other app -> ignored
         ];
         assert_eq!(untapped_meeting_audio_pids(&tapped, &chrome, &current), vec![200]);
     }
@@ -1093,13 +1552,19 @@ mod tests {
         let (tx, _rx) = crossbeam_channel::bounded(4);
         let stops = [Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))];
         // start_rig falls back to the default microphone on this error.
-        assert!(super::spawn_named_mic_capture("Taurscribe test mic that does not exist", tx, stops, Arc::new(crate::audio::CaptureLoss::default())).is_err());
+        assert!(super::spawn_named_mic_capture(
+            "Taurscribe test mic that does not exist",
+            tx,
+            stops,
+            Arc::new(crate::audio::CaptureLoss::default())
+        )
+        .is_err());
     }
 
     #[test]
     fn test_stereo_interleaving() {
-        let mic = vec![0.1f32, 0.2, 0.3];
-        let sys = vec![0.7f32, 0.8, 0.9];
+        let mic = [0.1f32, 0.2, 0.3];
+        let sys = [0.7f32, 0.8, 0.9];
         let mut interleaved = Vec::with_capacity(mic.len() * 2);
         let mut mono_mix = Vec::with_capacity(mic.len());
         for i in 0..mic.len() {
@@ -1126,13 +1591,23 @@ mod tests {
         let chunk = vec![0.5f32; 512];
         let out: usize = (0..8000).map(|_| t.push(&chunk, 1, 44100.0).len()).sum();
         let exact = 8000.0 * 512.0 * 48000.0 / 44100.0;
-        assert!(out as f64 <= exact + 1.0 && out as f64 >= exact - 1115.0, "{out} vs {exact}");
+        assert!(
+            out as f64 <= exact + 1.0 && out as f64 >= exact - 1115.0,
+            "{out} vs {exact}"
+        );
 
         // A rate change flushes what the old resampler held instead of dropping it.
         let mut t = super::MonoTo48k::new();
-        assert!(t.push(&vec![0.5f32; 700], 1, 44100.0).is_empty(), "less than one block is buffered");
+        assert!(
+            t.push(&vec![0.5f32; 700], 1, 44100.0).is_empty(),
+            "less than one block is buffered"
+        );
         let after_switch = t.push(&vec![0.5f32; 480], 1, 48000.0);
-        assert_eq!(after_switch.len(), 762 + 480, "700 frames at 44.1 kHz = 762 at 48 kHz, then 480 as-is");
+        assert_eq!(
+            after_switch.len(),
+            762 + 480,
+            "700 frames at 44.1 kHz = 762 at 48 kHz, then 480 as-is"
+        );
     }
 
     #[test]

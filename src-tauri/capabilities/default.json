@@ -9,6 +9,8 @@
   "permissions": [
     "core:default",
     "core:window:allow-close",
+    "core:window:allow-set-theme",
+    "core:window:allow-set-background-color",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-start-dragging",
