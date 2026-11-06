@@ -70,16 +70,74 @@ test("the hotkey starts, then stops after the debounce window", async () => {
     expect(invoked).toContain("cli_ui_ready");
 });
 
-test("key chatter: a second start within 350 ms is ignored", async () => {
+test("a start that failed is not retried by presses within 350 ms", async () => {
+    refs.handleStartRecordingRef.current = async () => { events.push("start"); }; // never records
     await mount();
     await fire("hotkey-start-recording");
-    refs.isRecordingRef.current = false; // even if the first start failed
     await fire("hotkey-start-recording");
     expect(events).toEqual(["start"]);
     await wait(360);
     await fire("hotkey-start-recording");
     expect(events).toEqual(["start", "start"]);
 });
+
+test("hold-to-talk: let go and held again while it starts keeps recording", async () => {
+    let release!: () => void;
+    startGate = new Promise((r) => { release = r; });
+    await mount();
+    const starting = fire("hotkey-start-recording");
+    await wait(0);
+    await fire("hotkey-stop-recording");
+    await fire("hotkey-start-recording"); // held down again
+    release();
+    await starting;
+    await wait(300);
+    expect(events).toEqual(["start"]);
+    expect(refs.isRecordingRef.current).toBe(true);
+    await fire("hotkey-stop-recording");
+    expect(events).toEqual(["start", "stop"]);
+});
+
+test("a second dictation right after a quick one starts at once", async () => {
+    await mount();
+    await fire("hotkey-start-recording");
+    await fire("hotkey-stop-recording");
+    await fire("hotkey-start-recording");
+    expect(events).toEqual(["start", "stop", "start"]);
+    expect(refs.isRecordingRef.current).toBe(true);
+});
+
+test("held again while the last dictation is stopping: it starts once the stop is done", async () => {
+    let release!: () => void;
+    await mount();
+    await fire("hotkey-start-recording");
+    stopGate = new Promise((r) => { release = r; });
+    const stopping = fire("hotkey-stop-recording");
+    await wait(0);
+    refs.isRecordingRef.current = true; // still winding down
+    await fire("hotkey-start-recording");
+    release();
+    await stopping;
+    await wait(0);
+    expect(events).toEqual(["start", "stop", "start"]);
+    expect(refs.isRecordingRef.current).toBe(true);
+});
+
+for (const presses of [2, 3, 4, 5]) {
+    test(`toggle pressed ${presses} times while it starts ends in the state of the last press`, async () => {
+        let release!: () => void;
+        startGate = new Promise((r) => { release = r; });
+        await mount();
+        const starting = fire("hotkey-toggle-recording");
+        await wait(0);
+        for (let i = 1; i < presses; i++) await fire("hotkey-toggle-recording");
+        release();
+        await starting;
+        await wait(300);
+        expect(refs.isRecordingRef.current).toBe(presses % 2 === 1);
+        expect(events).toEqual(presses % 2 === 1 ? ["start"] : ["start", "stop"]);
+    });
+}
 
 test("toggle: press to start, press to stop", async () => {
     await mount();
@@ -202,9 +260,108 @@ test("unmounting removes every listener", async () => {
     expect(listeners.size).toBe(0);
 });
 
-test("meeting imports retain the recording guard", async () => {
-    await mount(); refs.isMeetingImportingRef.current = true;
+test("a meeting import can finish in the background while a new capture starts", async () => {
+    refs.isMeetingImportingRef.current = true;
+    await mount();
     await fire("hotkey-start-recording");
-    expect(events).toEqual(["error-sound"]);
-    expect(statuses).toContain("Wait for the meeting import to finish before recording");
+    expect(events).toEqual(["start"]);
+});
+
+test("hold-to-talk during a meeting recording dictates into it and leaves the meeting running", async () => {
+    refs.isRecordingRef.current = true;
+    refs.hotkeyMayStopRef = { current: () => false };
+    await mount();
+    await fire("hotkey-start-recording");
+    await wait(360);
+    await fire("hotkey-stop-recording");
+    // The meeting is never stopped or restarted; the dictation taps its mic.
+    expect(events).toEqual([]);
+    expect(invoked).toContain("start_meeting_dictation");
+    expect(invoked).toContain("stop_meeting_dictation");
+    expect(invoked.indexOf("start_meeting_dictation")).toBeLessThan(invoked.indexOf("stop_meeting_dictation"));
+});
+
+test("the toggle hotkey dictates during a meeting recording it didn't start, without ending it", async () => {
+    refs.isRecordingRef.current = true;
+    refs.hotkeyMayStopRef = { current: () => false };
+    await mount();
+    await fire("hotkey-toggle-recording");
+    expect(events).toEqual([]);
+    expect(invoked).toContain("start_meeting_dictation");
+    // A second press ends the dictation, not the meeting.
+    await fire("hotkey-toggle-recording");
+    expect(events).toEqual([]);
+    expect(invoked).toContain("stop_meeting_dictation");
+});
+
+test("`taurscribe stop` still ends a meeting recording, and the hotkey ends one it started", async () => {
+    refs.isRecordingRef.current = true;
+    refs.hotkeyMayStopRef = { current: () => false };
+    await mount();
+    await fire("hotkey-stop-recording", { source: "cli" });
+    expect(events).toEqual(["stop"]);
+
+    refs.isRecordingRef.current = true;
+    refs.hotkeyMayStopRef.current = () => true;
+    await wait(360);
+    await fire("hotkey-toggle-recording");
+    expect(events).toEqual(["stop", "stop"]);
+});
+
+const withSilenceClock = async (check: (clock: { advance: (ms: number) => void; pending: () => number; warnings: boolean[] }) => Promise<void>) => {
+    const warnings: boolean[] = [];
+    refs.setShowSilenceWarning = (value: boolean) => warnings.push(value);
+    const view = await mount();
+    const originalSet = globalThis.setTimeout, originalClear = globalThis.clearTimeout;
+    let now = 0, next = 0;
+    const tasks = new Map<number, { at: number; callback: () => void }>();
+    globalThis.setTimeout = ((callback: () => void, ms = 0) => { const id = ++next; tasks.set(id, { at: now + ms, callback }); return id; }) as any;
+    globalThis.clearTimeout = ((id: number) => { tasks.delete(id); }) as any;
+    try {
+        await check({ warnings, pending: () => tasks.size, advance: (ms) => {
+            now += ms;
+            for (const [id, task] of [...tasks]) if (task.at <= now) { tasks.delete(id); task.callback(); }
+        } });
+    } finally {
+        view.unmount();
+        globalThis.setTimeout = originalSet; globalThis.clearTimeout = originalClear;
+    }
+};
+
+test("meeting listeners stay quiet through a full minute of microphone silence", async () => {
+    refs.isRecordingRef.current = true;
+    refs.isMeetingRecordingRef = { current: true };
+    await withSilenceClock(async clock => {
+        await fire("audio-level", .5);
+        await fire("audio-level", 0);
+        clock.advance(60_000);
+        await fire("audio-level", 0);
+        expect(clock.pending()).toBe(0);
+        expect(clock.warnings).not.toContain(true);
+    });
+});
+
+test("switching to a meeting cancels a pending dictation silence warning", async () => {
+    refs.isRecordingRef.current = true;
+    refs.isMeetingRecordingRef = { current: false };
+    await withSilenceClock(async clock => {
+        await fire("audio-level", 0);
+        expect(clock.pending()).toBe(1);
+        refs.isMeetingRecordingRef.current = true;
+        await fire("audio-level", 0);
+        clock.advance(60_000);
+        expect(clock.pending()).toBe(0);
+        expect(clock.warnings).not.toContain(true);
+    });
+});
+
+test("dictation still warns for a silent microphone and clears when sound returns", async () => {
+    refs.isRecordingRef.current = true;
+    await withSilenceClock(async clock => {
+        await fire("audio-level", 0);
+        clock.advance(3000);
+        expect(clock.warnings.at(-1)).toBe(true);
+        await fire("audio-level", .5);
+        expect(clock.warnings.at(-1)).toBe(false);
+    });
 });
