@@ -1,0 +1,19 @@
+/* The call being recorded: its transcript so far (LiveMeetingTranscript.tsx). */
+.live-transcript { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 0; padding: 12px 14px; border: 1px solid var(--border-color); border-radius: 6px; background: var(--bg-card); }
+.live-transcript-head { display: flex; align-items: center; gap: 10px; }
+.live-transcript-title { border: 0; padding: 0; background: none; color: var(--text-primary); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.live-transcript-state { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.live-transcript-state i { width: 6px; height: 6px; border-radius: 50%; background: var(--brand); animation: live-transcript-beat 1.4s ease-in-out infinite; }
+.live-transcript-state--paused { color: var(--text-muted); }
+.live-transcript-btn { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 4px; border: 1px solid var(--border-color); background: rgba(var(--ink-rgb), 0.04); color: var(--text-primary); font: inherit; font-size: 12px; cursor: pointer; }
+.live-transcript-btn:hover:not(:disabled) { background: rgba(var(--ink-rgb), 0.08); }
+.live-transcript-btn:disabled { opacity: 0.5; cursor: default; }
+.live-transcript-progress { display: block; height: 3px; border-radius: 999px; background: rgba(var(--ink-rgb), 0.08); overflow: hidden; }
+.live-transcript-progress > span { display: block; height: 100%; background: var(--brand); transition: width 0.3s linear; }
+.live-transcript-list { list-style: none; margin: 0; padding: 0; max-height: 240px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+.live-transcript-list li { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 8px; font-size: 13.5px; line-height: 1.5; color: var(--text-primary); }
+.live-transcript-list time { font: 400 11.5px/1.9 var(--font-mono); color: var(--text-muted); }
+.live-transcript-empty, .live-transcript-note { margin: 0; font-size: 12px; color: var(--text-muted); }
+.live-transcript-error { margin: 0; font-size: 12px; color: var(--error-light); }
+@keyframes live-transcript-beat { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .live-transcript-state i { animation: none; } }

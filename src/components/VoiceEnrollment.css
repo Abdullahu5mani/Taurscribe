@@ -1,0 +1,85 @@
+/* "Your voice" recorder (VoiceEnrollment.tsx), used by setup and in-person meetings. */
+.venroll {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg, 12px);
+  background: var(--bg-tertiary, rgba(var(--ink-rgb), 0.02));
+}
+
+.venroll-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.venroll-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.venroll-title { font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
+.venroll-desc { font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); }
+.venroll-ok { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: 12.5px; color: var(--success); }
+
+.venroll-passage {
+  margin: 0;
+  padding: 12px 14px;
+  border-left: 2px solid var(--border-hover, rgba(var(--ink-rgb), 0.2));
+  border-radius: 0 var(--radius-md, 10px) var(--radius-md, 10px) 0;
+  background: rgba(var(--ink-rgb), 0.03);
+  font-size: 14.5px;
+  line-height: 1.7;
+  color: var(--text-primary);
+}
+.venroll--live .venroll-passage {
+  border-left-color: var(--brand, var(--brand));
+  background: rgba(var(--brand-rgb, 240, 160, 80), 0.05);
+}
+/* While reading, the words not reached yet are dimmer. */
+.venroll-word { color: var(--text-muted); transition: color 0.25s ease; }
+.venroll-word--read { color: var(--text-primary); }
+
+.venroll-live { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 12px; }
+.venroll-meter { display: inline-flex; align-items: center; gap: 8px; color: var(--text-secondary); }
+.venroll-bars { display: inline-flex; align-items: center; gap: 2px; height: 16px; }
+.venroll-bar { width: 3px; height: 100%; border-radius: 2px; background: rgba(var(--ink-rgb), 0.1); transition: background 0.08s linear; }
+.venroll-bar--on { background: var(--success); }
+.venroll-progress {
+  display: block;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(var(--ink-rgb), 0.08);
+  overflow: hidden;
+}
+.venroll-progress-fill { display: block; height: 100%; border-radius: inherit; background: var(--brand, var(--brand)); transition: width 0.15s linear; }
+.venroll-progress-fill--ok { background: var(--success); }
+.venroll-status { grid-column: 1 / -1; font-size: 12.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.venroll-status--warn { color: var(--warning, var(--warning-text)); }
+.venroll-device { grid-column: 1 / -1; font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.venroll-result { display: flex; flex-direction: column; gap: 8px; margin: 0; font-size: 12.5px; color: var(--text-secondary); }
+.venroll-result > span:first-child { display: inline-flex; align-items: center; gap: 6px; }
+.venroll-download { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; font-size: 12px; color: var(--text-muted); }
+.venroll-error { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: 12.5px; color: var(--error-light, var(--error-light)); }
+.venroll-note { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-muted); }
+
+.venroll-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.venroll-hint { font-size: 12px; color: var(--text-muted); }
+.venroll-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-hover, rgba(var(--ink-rgb), 0.2));
+  background: rgba(var(--ink-rgb), 0.04);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.venroll-btn:hover:not(:disabled) { background: rgba(var(--ink-rgb), 0.08); }
+.venroll-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.venroll-btn--primary { border-color: transparent; background: var(--brand, var(--brand)); color: var(--brand-ink, var(--brand-ink)); }
+.venroll-btn--primary:hover:not(:disabled) { background: var(--brand, var(--brand)); filter: brightness(1.08); }
+.venroll-btn:focus-visible, .venroll-link:focus-visible { outline: 2px solid rgba(var(--brand-rgb, 240, 160, 80), 0.8); outline-offset: 2px; }
+.venroll-link { border: 0; padding: 0; background: none; color: var(--brand, var(--brand)); font: inherit; cursor: pointer; text-decoration: underline; }
+
+@media (prefers-reduced-motion: reduce) {
+  .venroll-word, .venroll-bar, .venroll-progress-fill { transition: none; }
+}

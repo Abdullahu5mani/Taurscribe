@@ -111,7 +111,7 @@ export function PostProcessingTab({
                                 aria-pressed={llmBackend === 'gpu'}
                                 aria-label="Run Grammar LLM on GPU"
                             >
-                                <IconBolt size={12} style={{ color: '#facc15' }} /> GPU
+                                <IconBolt size={12} style={{ color: 'var(--warning-text)' }} /> GPU
                             </button>
                             <button
                                 type="button"

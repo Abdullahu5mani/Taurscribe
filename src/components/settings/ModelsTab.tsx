@@ -1,27 +1,13 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Store } from '@tauri-apps/plugin-store';
 import type { DownloadableModel, DownloadProgress } from './types';
 import { ModelRow } from './ModelRow';
 import { MEETING_SPEAKERS_ID, cancelMeetingSpeakers, deleteMeetingSpeakers, downloadMeetingSpeakers, meetingSpeakersModel, meetingSpeakersProgress } from '../../utils/meetingSpeakers';
 import { ComputeDeviceCard } from './ComputeDeviceCard';
-import { AUTO_UNLOAD_OPTIONS } from '../../hooks/useAutoUnload';
-import {
-    computeModelRecommendation,
-    getWhisperTierFromModelId,
-    type OnboardingUseCase,
-    type SystemInfo,
-} from '../../modelRecommendations';
+import { AUTO_UNLOAD_OPTIONS, LOAD_MODEL_ON_LAUNCH_KEY } from '../../hooks/useAutoUnload';
+import { settingsStore } from "../../settings";
+import { log } from "../../utils/log";
 
-type WhisperTier = 'Tiny' | 'Base' | 'Small' | 'Medium' | 'Large';
-type WhisperLanguage = 'english' | 'multilingual';
-type WhisperOptimization = 'quantized' | 'full';
-
-const TIERS: WhisperTier[] = ['Tiny', 'Base', 'Small', 'Medium', 'Large'];
-const WHISPER_LANGUAGES: { value: WhisperLanguage; label: string; description: string }[] = [
-    { value: 'english', label: 'English', description: 'Best if you only dictate English.' },
-    { value: 'multilingual', label: 'Multilingual', description: 'Use this for non-English or mixed-language speech.' },
-];
 /** What multilingual Whisper models are told the speech is (settings key `whisper_language`, read by whisper.rs). */
 const SPOKEN_LANGUAGES: { value: string; label: string }[] = [
     { value: 'auto', label: 'Detect automatically' },
@@ -33,74 +19,6 @@ const SPOKEN_LANGUAGES: { value: string; label: string }[] = [
     { value: 'hi', label: 'Hindi' }, { value: 'ur', label: 'Urdu' }, { value: 'ja', label: 'Japanese' },
     { value: 'ko', label: 'Korean' }, { value: 'zh', label: 'Chinese' }, { value: 'sv', label: 'Swedish' },
 ];
-const WHISPER_OPTIMIZATIONS: { value: WhisperOptimization; label: string; description: string }[] = [
-    { value: 'quantized', label: 'Quantized', description: 'Smaller download and lower RAM. Slightly less accurate.' },
-    { value: 'full', label: 'Full precision', description: 'Largest file. Best quality and best CoreML pairing on Mac.' },
-];
-
-const TIER_DESCRIPTIONS: Record<WhisperTier, string> = {
-    Tiny: 'Fastest · lowest accuracy · great for quick dictation on any hardware',
-    Base: 'Good balance of speed and accuracy · solid starting point',
-    Small: 'High accuracy · reasonable speed · best all-rounder',
-    Medium: 'Very high accuracy · slower · needs 8 GB RAM',
-    Large: 'Best possible accuracy · slowest · requires 10 GB+ RAM/VRAM',
-};
-
-const TIER_MODEL_IDS: Record<WhisperTier, string[]> = {
-    Tiny: ['whisper-tiny-en-q5_1', 'whisper-tiny-en', 'whisper-tiny-q5_1', 'whisper-tiny'],
-    Base: ['whisper-base-en-q5_1', 'whisper-base-en', 'whisper-base-q5_1', 'whisper-base'],
-    Small: ['whisper-small-en-q5_1', 'whisper-small-en', 'whisper-small-q5_1', 'whisper-small'],
-    Medium: ['whisper-medium-en-q5_0', 'whisper-medium-en', 'whisper-medium-q5_0', 'whisper-medium'],
-    Large: ['whisper-large-v3-turbo-q5_0', 'whisper-large-v3-turbo', 'whisper-large-v3-q5_0', 'whisper-large-v3'],
-};
-
-const WHISPER_MODEL_MATRIX: Record<WhisperTier, Partial<Record<WhisperLanguage, Record<WhisperOptimization, string>>>> = {
-    Tiny: {
-        english: { quantized: 'whisper-tiny-en-q5_1', full: 'whisper-tiny-en' },
-        multilingual: { quantized: 'whisper-tiny-q5_1', full: 'whisper-tiny' },
-    },
-    Base: {
-        english: { quantized: 'whisper-base-en-q5_1', full: 'whisper-base-en' },
-        multilingual: { quantized: 'whisper-base-q5_1', full: 'whisper-base' },
-    },
-    Small: {
-        english: { quantized: 'whisper-small-en-q5_1', full: 'whisper-small-en' },
-        multilingual: { quantized: 'whisper-small-q5_1', full: 'whisper-small' },
-    },
-    Medium: {
-        english: { quantized: 'whisper-medium-en-q5_0', full: 'whisper-medium-en' },
-        multilingual: { quantized: 'whisper-medium-q5_0', full: 'whisper-medium' },
-    },
-    Large: {
-        multilingual: { quantized: 'whisper-large-v3-turbo-q5_0', full: 'whisper-large-v3-turbo' },
-    },
-};
-
-const TIER_RECOMMENDED: Record<WhisperTier, string> = {
-    Tiny: 'whisper-tiny-en-q5_1',
-    Base: 'whisper-base-en-q5_1',
-    Small: 'whisper-small-en-q5_1',
-    Medium: 'whisper-medium-en-q5_0',
-    Large: 'whisper-large-v3-turbo-q5_0',
-};
-
-// On Apple Silicon, full-precision models pair with CoreML encoders for best performance.
-const TIER_RECOMMENDED_ANS: Record<WhisperTier, string> = {
-    Tiny: 'whisper-tiny-en',
-    Base: 'whisper-base-en',
-    Small: 'whisper-small-en',
-    Medium: 'whisper-medium-en',
-    Large: 'whisper-large-v3-turbo',
-};
-
-const TIER_COREML_IDS: Record<WhisperTier, string[]> = {
-    Tiny: ['coreml-tiny-encoder', 'coreml-tiny.en-encoder'],
-    Base: ['coreml-base-encoder', 'coreml-base.en-encoder'],
-    Small: ['coreml-small-encoder', 'coreml-small.en-encoder'],
-    Medium: ['coreml-medium-encoder', 'coreml-medium.en-encoder'],
-    Large: ['coreml-large-v3-encoder', 'coreml-large-v3-turbo-encoder'],
-};
-
 interface ModelsTabProps {
     models: DownloadableModel[];
     downloadProgress: Record<string, DownloadProgress>;
@@ -121,36 +39,29 @@ interface ModelsTabProps {
 }
 
 export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCancelDownload, scrollTarget, onScrollHandled, asrBackend = "gpu", computeDevice = "auto", onSelectComputeDevice, deviceSwitchBlocked = false, llmBackend, llmComputeDevice, onSelectLlmDevice, enableGrammarLM, transcriptionStyle }: ModelsTabProps) {
-    const [activeTier, setActiveTier] = useState<WhisperTier>('Small');
-    const [whisperLanguage, setWhisperLanguage] = useState<WhisperLanguage>('english');
-    const [whisperOptimization, setWhisperOptimization] = useState<WhisperOptimization>('quantized');
-    const [platform, setPlatform] = useState('');
     const [isAppleSilicon, setIsAppleSilicon] = useState(false);
-    const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
-    const [useCase, setUseCase] = useState<OnboardingUseCase>('quick_notes');
     const [autoUnloadTimeout, setAutoUnloadTimeout] = useState<number>(1800);
+    const [loadOnLaunch, setLoadOnLaunch] = useState(true);
     // Unset means detect (whisper.rs), so that is what the picker shows.
     const [spokenLanguage, setSpokenLanguage] = useState('auto');
-    const hydratedTierRef = useRef(false);
     const [pulseModelIds, setPulseModelIds] = useState<Set<string>>(new Set());
     const whisperGroupRef = useRef<HTMLDivElement>(null);
     const graniteGroupRef = useRef<HTMLDivElement>(null);
     const qwen3GroupRef = useRef<HTMLDivElement>(null);
+    const parakeetGroupRef = useRef<HTMLDivElement>(null);
+    const actionsGroupRef = useRef<HTMLDivElement>(null);
 
     useEffect(() => {
-        invoke<string>('get_platform').then(setPlatform).catch(() => { });
         invoke<boolean>('is_apple_silicon').then(setIsAppleSilicon).catch(() => { });
-        invoke<SystemInfo>('get_system_info').then(setSysInfo).catch(() => { });
-        Store.load('settings.json')
+        settingsStore()
             .then(async (store) => {
-                const savedUseCase = await store.get<OnboardingUseCase>('onboarding_use_case');
-                if (savedUseCase) setUseCase(savedUseCase);
                 const savedLanguage = await store.get<string>('whisper_language');
                 if (savedLanguage) setSpokenLanguage(savedLanguage);
                 const savedTimeout = await store.get<number>('auto_unload_timeout_secs');
                 if (savedTimeout !== null && savedTimeout !== undefined) {
                     setAutoUnloadTimeout(savedTimeout);
                 }
+                setLoadOnLaunch((await store.get<boolean>(LOAD_MODEL_ON_LAUNCH_KEY)) !== false);
             })
             .catch(() => { });
     }, []);
@@ -159,59 +70,66 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
         setAutoUnloadTimeout(seconds);
         try {
             await invoke('set_auto_unload_timeout', { seconds });
-            const store = await Store.load('settings.json');
+            const store = await settingsStore();
             await store.set('auto_unload_timeout_secs', seconds);
             await store.save();
         } catch (e) {
-            console.error('Failed to save auto-unload timeout:', e);
+            log.error('Failed to save auto-unload timeout:', e);
+        }
+    };
+
+    const handleLoadOnLaunch = async (enabled: boolean) => {
+        setLoadOnLaunch(enabled);
+        try {
+            const store = await settingsStore();
+            await store.set(LOAD_MODEL_ON_LAUNCH_KEY, enabled);
+            await store.save();
+        } catch (e) {
+            log.error('Failed to save the load-at-launch setting:', e);
         }
     };
 
     const handleSpokenLanguage = async (value: string) => {
         setSpokenLanguage(value);
         try {
-            const store = await Store.load('settings.json');
+            const store = await settingsStore();
             await store.set('whisper_language', value);
             await store.save();
         } catch (e) {
-            console.error('Failed to save spoken language:', e);
+            log.error('Failed to save spoken language:', e);
         }
     };
 
-    const isMac = platform === 'macos';
-    const rowProps = { downloadProgress, onDownload, onDelete, onCancelDownload };
+    // Each row links to its source repository; the backend registry is the one place repos live.
+    const [pageUrls, setPageUrls] = useState<Record<string, string>>({});
+    // Refetch only when the set of models changes, not on every new array.
+    const modelIdsKey = models.map(m => m.id).join('|');
+    useEffect(() => {
+        let alive = true;
+        invoke<Record<string, string>>('get_model_page_urls', { ids: modelIdsKey ? modelIdsKey.split('|') : [] })
+            .then(urls => { if (alive) setPageUrls(urls ?? {}); })
+            .catch(() => {});
+        return () => { alive = false; };
+    }, [modelIdsKey]);
+    const rowProps = { downloadProgress, onDownload, onDelete, onCancelDownload, pageUrls };
     /** ANE badge: Apple Silicon + full-precision Whisper model with bundled encoder. */
     const aneBadgeFor = (m: DownloadableModel) => isAppleSilicon && m.aneCapable === true;
-    const recommendation = useMemo(
-        () => computeModelRecommendation({ sysInfo, isAppleSilicon, useCase }),
-        [sysInfo, isAppleSilicon, useCase],
-    );
 
-    const graniteModels = models.filter(m => m.type === 'Granite');
-    const qwen3Models = models.filter(m => m.type === 'Qwen3');
-    const llmModels = models.filter(m => m.type === 'LLM');
+    // One build per model: the one for this kind of machine. Retired models
+    // appear only once downloaded, under "Older models", to be deleted.
+    const forThisMachine = (m: DownloadableModel) =>
+        !m.retired && !(m.appleSiliconOnly && !isAppleSilicon) && !(m.notAppleSilicon && isAppleSilicon);
+    const offered = models.filter(forThisMachine);
+    const olderModels = models.filter(m => m.retired && m.downloaded);
+    const graniteModels = offered.filter(m => m.type === 'Granite');
+    const qwen3Models = offered.filter(m => m.type === 'Qwen3');
+    const parakeetModels = offered.filter(m => m.type === 'Parakeet');
+    const whisperModel = offered.find(m => m.type === 'Whisper');
+    const whisperEncoder = offered.find(m => m.type === 'CoreML');
+    const llmModels = models.filter(m => m.type === 'LLM' && m.id !== 'nuextract3-4b-q4');
     // The two speaker models are one "Meeting speakers" download.
     const speakerBundle = meetingSpeakersModel(models);
     const speakerBundleProgress = meetingSpeakersProgress(models, downloadProgress);
-    const coremlModels = models.filter(m => m.type === 'CoreML');
-
-    useEffect(() => {
-        if (!WHISPER_MODEL_MATRIX[activeTier][whisperLanguage]) {
-            setWhisperLanguage('multilingual');
-        }
-    }, [activeTier, whisperLanguage]);
-
-    useEffect(() => {
-        if (hydratedTierRef.current) return;
-        const preferredTier =
-            recommendation.whisperTier ??
-            getWhisperTierFromModelId(recommendation.primaryModelId) ??
-            getWhisperTierFromModelId(recommendation.backupModelId);
-        if (preferredTier) {
-            setActiveTier(preferredTier);
-            hydratedTierRef.current = true;
-        }
-    }, [recommendation]);
 
     // Scroll to the target engine section and pulse the first downloadable model
     useEffect(() => {
@@ -222,22 +140,19 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
 
         if (scrollTarget === 'whisper') {
             groupRef = whisperGroupRef;
-            // Resolve the best tier from the recommendation so the right tab is active
-            const preferredTier: WhisperTier =
-                recommendation.whisperTier ??
-                getWhisperTierFromModelId(recommendation.primaryModelId) ??
-                getWhisperTierFromModelId(recommendation.backupModelId) ??
-                activeTier;
-            setActiveTier(preferredTier);
-            const recId = isAppleSilicon ? TIER_RECOMMENDED_ANS[preferredTier] : TIER_RECOMMENDED[preferredTier];
-            targetModelId = models.find(m => m.id === recId && !m.downloaded)?.id
-                ?? TIER_MODEL_IDS[preferredTier].map(id => models.find(m => m.id === id && !m.downloaded)).find(Boolean)?.id;
+            targetModelId = whisperModel && !whisperModel.downloaded ? whisperModel.id : undefined;
         } else if (scrollTarget === 'granite') {
             groupRef = graniteGroupRef;
             targetModelId = models.find(m => m.type === 'Granite' && !m.downloaded)?.id;
         } else if (scrollTarget === 'qwen3') {
             groupRef = qwen3GroupRef;
             targetModelId = models.find(m => m.type === 'Qwen3' && !m.downloaded)?.id;
+        } else if (scrollTarget === 'parakeet') {
+            groupRef = parakeetGroupRef;
+            targetModelId = models.find(m => m.type === 'Parakeet' && !m.downloaded)?.id;
+        } else if (scrollTarget === 'actions') {
+            groupRef = actionsGroupRef;
+            targetModelId = models.find(m => m.id === 'nuextract3-4b-q4' && !m.downloaded)?.id;
         } else {
             return;
         }
@@ -247,20 +162,30 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
             if (el) {
                 const container = el.closest('.settings-content') as HTMLElement | null;
                 if (container) {
-                    const start = container.scrollTop;
-                    const target = el.getBoundingClientRect().top
+                    // Sections above keep loading (download states, devices, model
+                    // links) and push the target down, so measure it every frame
+                    // and keep it in view while the tab settles. Any user scroll
+                    // or key press hands control back immediately.
+                    const liveTarget = () => Math.max(0, el.getBoundingClientRect().top
                         - container.getBoundingClientRect().top
                         + container.scrollTop
-                        - 16;
-                    const distance = target - start;
-                    const duration = 900;
+                        - 16);
+                    const start = container.scrollTop;
+                    const duration = 900, settle = 1500;
                     const t0 = performance.now();
+                    let cancelled = false;
+                    const cancel = () => { cancelled = true; };
+                    const events = ['wheel', 'touchstart', 'keydown', 'mousedown'] as const;
+                    events.forEach(name => container.addEventListener(name, cancel, { passive: true, once: true }));
                     const step = (now: number) => {
+                        if (cancelled || !container.isConnected) return;
                         const p = Math.min((now - t0) / duration, 1);
                         // ease-in-out cubic
                         const e = p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
-                        container.scrollTop = start + distance * e;
-                        if (p < 1) requestAnimationFrame(step);
+                        const target = liveTarget();
+                        container.scrollTop = p < 1 ? start + (target - start) * e : target;
+                        if (now - t0 < duration + settle) requestAnimationFrame(step);
+                        else events.forEach(name => container.removeEventListener(name, cancel));
                     };
                     requestAnimationFrame(step);
                 } else {
@@ -276,38 +201,10 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
         }, 300);
 
         return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [scrollTarget, recommendation]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- scrolls only when the target changes
+    }, [scrollTarget]);
 
-    const tierModels = (() => {
-        const list = TIER_MODEL_IDS[activeTier]
-            .map(id => models.find(m => m.id === id))
-            .filter((m): m is DownloadableModel => m !== undefined);
-        if (isAppleSilicon) {
-            // Put full-precision (CoreML-capable) models first so they're prominent.
-            list.sort((a, b) => {
-                const aQ = /-q\d/.test(a.id) ? 1 : 0;
-                const bQ = /-q\d/.test(b.id) ? 1 : 0;
-                return aQ - bQ;
-            });
-        }
-        return list;
-    })();
-
-    const tierCoremlModels = TIER_COREML_IDS[activeTier]
-        .map(id => coremlModels.find(m => m.id === id))
-        .filter((m): m is DownloadableModel => m !== undefined);
-    const selectedLanguage = WHISPER_MODEL_MATRIX[activeTier][whisperLanguage] ? whisperLanguage : 'multilingual';
-    const selectedWhisperModelId =
-        WHISPER_MODEL_MATRIX[activeTier][selectedLanguage]?.[whisperOptimization] ??
-        TIER_RECOMMENDED[activeTier];
-    const selectedWhisperModel =
-        models.find(m => m.id === selectedWhisperModelId) ??
-        tierModels[0];
-    const selectedCoremlModel = isMac && whisperOptimization === 'full'
-        ? tierCoremlModels.find(m => selectedLanguage === 'english' ? m.id.includes('-en-coreml') : !m.id.includes('-en-coreml')) ?? tierCoremlModels[0]
-        : undefined;
-    const availableLanguages = WHISPER_LANGUAGES.filter(({ value }) => WHISPER_MODEL_MATRIX[activeTier][value]);
+    const unloadsAfterEachUse = autoUnloadTimeout === 1;
 
     return (
         <div className="models-tab">
@@ -334,6 +231,37 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
                         </button>
                     ))}
                 </div>
+                {unloadsAfterEachUse && (
+                    <p className="setting-card-desc model-memory-warning" id="model-memory-each-use-note" data-testid="model-memory-each-use-note" role="note">
+                        Every dictation loads the model again while you talk, so short ones can wait a few seconds for their text (longer for large models such as Qwen3-ASR 1.7B). Choose 5 minutes or more to keep it ready between dictations.
+                    </p>
+                )}
+                <div className="model-memory-launch">
+                    <div className="model-memory-launch-text">
+                        <span className="setting-card-label">Load model when Taurscribe starts</span>
+                        <p className="setting-card-desc">
+                            {unloadsAfterEachUse
+                                ? 'Off while the model unloads after each use: it loads when you start recording.'
+                                : loadOnLaunch
+                                    ? 'Your first dictation starts right away, but the model uses memory from launch.'
+                                    : 'Saves memory until you first record; that first dictation waits a few seconds for the model.'}
+                        </p>
+                    </div>
+                    <label className="switch" htmlFor="model-load-on-launch-toggle">
+                        <input
+                            id="model-load-on-launch-toggle"
+                            data-testid="model-load-on-launch-toggle"
+                            role="switch"
+                            aria-checked={loadOnLaunch && !unloadsAfterEachUse}
+                            aria-label="Load model when Taurscribe starts"
+                            type="checkbox"
+                            checked={loadOnLaunch && !unloadsAfterEachUse}
+                            disabled={unloadsAfterEachUse}
+                            onChange={e => handleLoadOnLaunch(e.target.checked)}
+                        />
+                        <span className="slider round" />
+                    </label>
+                </div>
             </div>
 
             {onSelectComputeDevice && (
@@ -357,109 +285,27 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
                     <span className="model-group-sub model-group-sub--whisper">by OpenAI · multilingual · any hardware</span>
                 </div>
 
-                <div className="whisper-picker-card">
-                    <div className="whisper-picker-grid">
-                        <label className="whisper-picker-field">
-                            <span>Size</span>
-                            <select
-                                id="whisper-tier-select"
-                                data-testid="whisper-tier-select"
-                                aria-label="Whisper model tier"
-                                value={activeTier}
-                                onChange={(e) => setActiveTier(e.target.value as WhisperTier)}
-                            >
-                                {TIERS.map(tier => {
-                                    const hasDownloaded = TIER_MODEL_IDS[tier].some(
-                                        id => models.find(m => m.id === id)?.downloaded
-                                    );
-                                    return (
-                                        <option key={tier} value={tier}>
-                                            {tier}{hasDownloaded ? ' - installed' : ''}
-                                        </option>
-                                    );
-                                })}
-                            </select>
-                        </label>
-
-                        <label className="whisper-picker-field">
-                            <span>Language</span>
-                            <select
-                                id="whisper-language-select"
-                                data-testid="whisper-language-select"
-                                aria-label="Whisper model language"
-                                value={selectedLanguage}
-                                onChange={(e) => setWhisperLanguage(e.target.value as WhisperLanguage)}
-                            >
-                                {availableLanguages.map(({ value, label }) => (
-                                    <option key={value} value={value}>{label}</option>
-                                ))}
-                            </select>
-                        </label>
-
-                        <label className="whisper-picker-field">
-                            <span>
-                                Quantization
-                                <button
-                                    type="button"
-                                    id="whisper-quantization-help-btn"
-                                    data-testid="whisper-quantization-help-btn"
-                                    className="whisper-help-dot"
-                                    aria-label="Quantization explanation"
-                                    title="Quantization stores the model in fewer bits. It usually saves RAM, disk, and battery, with a small accuracy tradeoff."
-                                >
-                                    ?
-                                </button>
-                            </span>
-                            <select
-                                id="whisper-optimization-select"
-                                data-testid="whisper-optimization-select"
-                                aria-label="Whisper model quantization"
-                                value={whisperOptimization}
-                                onChange={(e) => setWhisperOptimization(e.target.value as WhisperOptimization)}
-                            >
-                                {WHISPER_OPTIMIZATIONS.map(({ value, label }) => (
-                                    <option key={value} value={value}>{label}</option>
-                                ))}
-                            </select>
-                        </label>
-                    </div>
-
-                    <div className="whisper-picker-summary">
-                        <p>{isMac ? TIER_DESCRIPTIONS[activeTier].replace('RAM/VRAM', 'RAM') : TIER_DESCRIPTIONS[activeTier]}</p>
-                        <p>
-                            {WHISPER_LANGUAGES.find(l => l.value === selectedLanguage)?.description}
-                            {' '}
-                            {WHISPER_OPTIMIZATIONS.find(o => o.value === whisperOptimization)?.description}
-                        </p>
-                    </div>
-
-                    {selectedWhisperModel && (
-                        <div className={`model-item-wrapper${pulseModelIds.has(selectedWhisperModel.id) ? ' model-item-wrapper--pulse' : ''}`}>
-                            <ModelRow model={selectedWhisperModel} {...rowProps} showAneBadge={aneBadgeFor(selectedWhisperModel)} />
-                            {aneBadgeFor(selectedWhisperModel) && !selectedWhisperModel.downloaded && (
-                                <p className="model-group-desc" data-testid="ane-bundle-note">
-                                    ⚡ Includes the Apple Neural Engine encoder — one click downloads
-                                    both files for up to 85x real-time transcription.
-                                </p>
-                            )}
-                        </div>
-                    )}
-
-                    {selectedCoremlModel && (
-                        <div className="whisper-coreml-match">
-                            <div className="coreml-inline-header">
-                                <h4 className="settings-section-subtitle">Matching CoreML Encoder</h4>
-                                <span className="model-group-badge">Apple Silicon</span>
-                            </div>
-                            <p className="model-group-desc">
-                                {selectedWhisperModel && aneBadgeFor(selectedWhisperModel) && selectedWhisperModel.downloaded
-                                    ? 'Already bundled with the Whisper download above — only needed if you installed the weights before ANE bundling.'
-                                    : 'Optional Apple Neural Engine encoder for this full-precision Whisper selection.'}
+                <p className="model-group-desc">The widest language coverage (about 100 languages). For English or the main European languages, Parakeet is faster.</p>
+                {whisperModel && (
+                    <div className={`model-item-wrapper${pulseModelIds.has(whisperModel.id) ? ' model-item-wrapper--pulse' : ''}`}>
+                        <ModelRow model={whisperModel} {...rowProps} showAneBadge={aneBadgeFor(whisperModel)} />
+                        {aneBadgeFor(whisperModel) && !whisperModel.downloaded && (
+                            <p className="model-group-desc" data-testid="ane-bundle-note">
+                                Includes the Apple Neural Engine encoder: one download gets both files.
                             </p>
-                            <ModelRow model={selectedCoremlModel} {...rowProps} />
+                        )}
+                    </div>
+                )}
+                {whisperEncoder && whisperModel?.downloaded && !whisperEncoder.downloaded && (
+                    <div className="whisper-coreml-match">
+                        <div className="coreml-inline-header">
+                            <h4 className="settings-section-subtitle">Neural Engine encoder</h4>
+                            <span className="model-group-badge">Apple Silicon</span>
                         </div>
-                    )}
-                </div>
+                        <p className="model-group-desc">Only needed if Whisper was downloaded before the encoder came bundled with it.</p>
+                        <ModelRow model={whisperEncoder} {...rowProps} />
+                    </div>
+                )}
 
                 <div className="setting-card" id="whisper-spoken-language" style={{ marginTop: '12px' }}>
                     <div className="setting-card-header">
@@ -485,7 +331,7 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
             <div className="model-group" id="models-group-granite" data-testid="models-group-granite" ref={graniteGroupRef}>
                 <div className="model-group-header">
                     <h3 className="settings-section-title">Granite Speech 5</h3>
-                    <span className="model-group-sub model-group-sub--granite">by IBM · English · unquantized F16</span>
+                    <span className="model-group-sub model-group-sub--granite">by IBM · English · fastest</span>
                 </div>
                 <div className="model-list">
                     {graniteModels.map(m => (
@@ -496,13 +342,30 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
                 </div>
             </div>
 
+            {/* ── Parakeet ───── */}
+            {parakeetModels.length > 0 && (
+            <div className="model-group" id="models-group-parakeet" data-testid="models-group-parakeet" ref={parakeetGroupRef}>
+                <div className="model-group-header">
+                    <h3 className="settings-section-title">Parakeet</h3>
+                    <span className="model-group-sub">by NVIDIA · 25 languages · punctuated · fast without a GPU</span>
+                </div>
+                <div className="model-list">
+                    {parakeetModels.map(m => (
+                        <div key={m.id} className={`model-item-wrapper${pulseModelIds.has(m.id) ? ' model-item-wrapper--pulse' : ''}`}>
+                            <ModelRow model={m} {...rowProps} />
+                        </div>
+                    ))}
+                </div>
+            </div>
+            )}
+
             {/* ── Qwen3-ASR ───── */}
             {qwen3Models.length > 0 && (
             <div className="model-group" id="models-group-qwen3" data-testid="models-group-qwen3" ref={qwen3GroupRef}>
                 <div className="model-group-header">
                     <h3 className="settings-section-title">Qwen3-ASR</h3>
                     <span className="model-group-badge model-group-badge--warn">Experimental</span>
-                    <span className="model-group-sub">by Qwen · multilingual · unquantized F16</span>
+                    <span className="model-group-sub">by Qwen · multilingual · most accurate</span>
                 </div>
                 <div className="model-list">
                     {qwen3Models.map(m => (
@@ -523,6 +386,14 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
                 <div className="model-list">
                     {llmModels.map(m => <ModelRow key={m.id} model={m} {...rowProps} />)}
                 </div>
+            </div>
+
+            <div ref={actionsGroupRef} className="model-group" id="models-group-actions" data-testid="models-group-actions">
+                <div className="model-group-header">
+                    <h3 className="settings-section-title">Meeting action items</h3>
+                    <span className="model-group-sub">local drafts · review before adding</span>
+                </div>
+                <div className="model-list">{models.filter(m => m.id === 'nuextract3-4b-q4').map(m => <ModelRow key={m.id} model={m} {...rowProps} />)}</div>
             </div>
 
             {/* ── Meeting speakers (separation + recognition) ──────── */}
@@ -569,6 +440,18 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
                     </div>
                 </div>
             </div>
+
+            {/* ── Retired models still on disk ── */}
+            {olderModels.length > 0 && (
+                <div className="model-group" id="models-group-older" data-testid="models-group-older">
+                    <div className="model-group-header">
+                        <h3 className="settings-section-title">Older models</h3>
+                        <span className="model-group-sub">no longer offered · still work · delete to free space</span>
+                    </div>
+                    <p className="model-group-desc">Replaced by the models above. They keep working until you delete them.</p>
+                    <div className="model-list">{olderModels.map(m => <ModelRow key={m.id} model={m} {...rowProps} />)}</div>
+                </div>
+            )}
 
         </div>
     );

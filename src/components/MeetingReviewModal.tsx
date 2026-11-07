@@ -1,11 +1,13 @@
+import { createPortal } from "react-dom";
 import { claimAudioPlayback } from "../utils/audioPlayback";
 import React, { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { MeetingDetailRecord, ActionItem } from "../types/meetings";
-import { IconX, IconCheck, IconPlay, IconStop, IconSparkles, IconUsers, IconListCheck, IconTag } from "./Icons";
+import { IconX, IconCheck, IconPlay, IconStop, IconUsers, IconListCheck, IconTag, IconVideo } from "./Icons";
 import { useSpeakerModelInstalled } from "../hooks/useSpeakerModelInstalled";
 import "./MeetingReviewModal.css";
+import { log } from "../utils/log";
 
 interface MeetingReviewModalProps {
     meetingId: number | null;
@@ -66,7 +68,7 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
                 }
                 setSpeakerNames(names);
             } catch (err) {
-                console.error("Failed to load meeting detail for review:", err);
+                log.error("Failed to load meeting detail for review:", err);
             }
         };
 
@@ -116,11 +118,11 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
             claimAudioPlayback(audio, () => { if (audioRef.current === audio) { audioRef.current = null; setPlayingSnippetSpeakerId(null); } });
             audio.play().catch((e) => {
                 if (audioRef.current !== audio) return;
-                console.error("Failed to play snippet audio:", e);
+                log.error("Failed to play snippet audio:", e);
                 stopAudio();
             });
         } catch (e) {
-            console.error("Failed to load snippet audio:", e);
+            log.error("Failed to load snippet audio:", e);
         }
     };
 
@@ -176,7 +178,7 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
             }
         } catch (err) {
             if (generation !== saveGenerationRef.current || meeting.id !== activeMeetingIdRef.current) return;
-            console.error("Failed to save reviewed meeting:", err);
+            log.error("Failed to save reviewed meeting:", err);
             setSaveError(`Could not save the meeting. Your edits are still here. ${String(err)}`);
         } finally {
             if (generation === saveGenerationRef.current) {
@@ -197,15 +199,15 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
         ).values()
     );
 
-    return (
+    const content = (
         <div className="meeting-review-overlay" onClick={dismiss}>
             <div className="meeting-review-modal" onClick={(e) => e.stopPropagation()}>
                 <div className="review-header">
                     <div style={{ flex: 1, minWidth: 0 }}>
                         <div className="review-badge-row">
                             <span className="review-platform-badge">
-                                <IconSparkles size={12} />
-                                {meeting.platform || "Call"} Complete
+                                <IconVideo size={12} />
+                                {meeting.platform || "Call"} saved
                             </span>
                             <span className="review-time-badge">
                                 {Math.round(meeting.duration_ms / 1000)}s call duration
@@ -362,4 +364,5 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
             </div>
         </div>
     );
+    return typeof document !== "undefined" && document.body ? createPortal(content, document.body) : content;
 };

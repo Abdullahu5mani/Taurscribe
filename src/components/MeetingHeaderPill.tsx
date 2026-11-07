@@ -195,7 +195,7 @@ export function MeetingHeaderPill({
               </span>
             ) : (
               <span className="meeting-tooltip__click-tip">
-                ⚡ Click this pill to start isolated Dual-Channel Recording
+                Click to record each side of the call on its own track
               </span>
             )}
           </div>

@@ -1,0 +1,100 @@
+.speaker-naming-overlay {
+    position: fixed;
+    inset: 0;
+    background: var(--modal-backdrop);
+    backdrop-filter: blur(var(--modal-blur));
+    -webkit-backdrop-filter: blur(var(--modal-blur));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: var(--z-modal);
+    padding: 12px;
+    animation: speakerNamingIn 0.15s ease-out;
+}
+
+@keyframes speakerNamingIn {
+    from { opacity: 0; transform: scale(0.98); }
+    to { opacity: 1; transform: scale(1); }
+}
+
+.speaker-naming-modal {
+    width: 520px;
+    max-width: 100%;
+    max-height: calc(100dvh - 24px);
+    overflow: auto;
+    background: var(--modal-bg);
+    border: 1px solid var(--modal-border);
+    border-radius: var(--radius-xl);
+    box-shadow: var(--modal-shadow);
+    padding: 18px 22px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.speaker-naming-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.speaker-naming-header h2 { margin: 0; font-size: 17px; font-weight: 600; }
+.speaker-naming-step { margin: 3px 0 0; font-size: 12.5px; color: var(--text-secondary); }
+.speaker-naming-close { background: none; border: 0; color: var(--text-secondary); font-size: 15px; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+.speaker-naming-close:hover { background: var(--bg-tertiary); color: var(--text-primary); }
+
+.speaker-naming-sample {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 6px 12px;
+    padding: 12px;
+    border-radius: 5px;
+    background: var(--bg-tertiary);
+}
+.speaker-naming-play {
+    width: 34px; height: 34px; border-radius: 50%;
+    border: 0; background: var(--brand); color: var(--white); cursor: pointer; font-size: 12px;
+}
+.speaker-naming-play:disabled { opacity: 0.4; cursor: not-allowed; }
+.speaker-naming-play--on { animation: speakerNamingPulse 1.2s ease-in-out infinite; }
+@keyframes speakerNamingPulse { 50% { opacity: 0.7; } }
+.speaker-naming-quote { display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.45; min-width: 0; }
+.speaker-naming-quote q { color: var(--text-primary); }
+.speaker-naming-link {
+    grid-column: 2; justify-self: start;
+    background: none; border: 0; padding: 0; color: var(--brand); font-size: 12.5px; cursor: pointer;
+}
+.speaker-naming-link:disabled { color: var(--text-muted); cursor: not-allowed; }
+
+.speaker-naming-label { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
+.speaker-naming-input-row { display: flex; gap: 8px; }
+.speaker-naming-input-row input {
+    flex: 1; min-width: 0; padding: 8px 10px; border-radius: 4px;
+    border: 1px solid var(--border-color, rgba(var(--ink-rgb), 0.12)); background: var(--bg-secondary); color: var(--text-primary); font-size: 14px;
+}
+.speaker-naming-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.speaker-naming-chip {
+    padding: 3px 10px; border-radius: 999px; font-size: 12px; cursor: pointer;
+    border: 1px solid var(--border-color, rgba(var(--ink-rgb), 0.12)); background: none; color: var(--text-secondary);
+}
+.speaker-naming-chip:hover { color: var(--text-primary); border-color: var(--brand); }
+.speaker-naming-group { display: flex; flex-direction: column; gap: 6px; }
+.speaker-naming-group-label { font-size: 11.5px; color: var(--text-muted); }
+/* Merging into someone already named: filled, so it reads as "this is them". */
+.speaker-naming-chip--merge { color: var(--text-primary); background: rgba(var(--ink-rgb), 0.06); border-color: rgba(var(--ink-rgb), 0.16); }
+.speaker-naming-chip--guess { border-style: dashed; }
+.speaker-naming-btn--background { color: var(--text-secondary); border-style: dashed; }
+
+.speaker-naming-footer { display: flex; align-items: center; gap: 8px; margin-top: 4px; padding-top: 12px; border-top: 1px solid rgba(var(--ink-rgb), 0.08); flex-wrap: wrap; }
+.speaker-naming-spacer { flex: 1; }
+.speaker-naming-btn {
+    padding: 7px 12px; border-radius: 4px; font-size: 13px; cursor: pointer;
+    border: 1px solid var(--border-color, rgba(var(--ink-rgb), 0.12)); background: none; color: var(--text-primary);
+}
+.speaker-naming-btn:hover:not(:disabled) { background: var(--bg-tertiary); }
+.speaker-naming-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.speaker-naming-btn--primary { background: var(--brand); border-color: var(--brand); color: var(--white); }
+.speaker-naming-btn--primary:hover:not(:disabled) { background: var(--brand); filter: brightness(1.08); }
+.speaker-naming-muted { color: var(--text-muted, var(--text-secondary)); font-size: 12px; }
+.speaker-naming-done { margin: 0; }
+.speaker-naming-error { margin: 0; color: var(--rose-soft); font-size: 12.5px; }
+
+@media (prefers-reduced-motion: reduce) {
+    .speaker-naming-overlay, .speaker-naming-play--on { animation: none; }
+}

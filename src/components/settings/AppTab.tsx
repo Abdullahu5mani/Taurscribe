@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Store } from '@tauri-apps/plugin-store';
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import { LlmAccessSection } from './LlmAccessSection';
 import { CliSection } from './CliSection';
+import { settingsStore } from "../../settings";
+import { applyAppearance, storedAppearance, type Appearance } from "../../theme";
+import { setMyName, useMyName } from "../../utils/myName";
 
 interface AppTabProps {
     closeBehavior: 'tray' | 'quit';
@@ -21,12 +23,16 @@ export function AppTab({
 
     const handleCloseBehavior = async (val: 'tray' | 'quit') => {
         setCloseBehavior(val);
-        const store = await Store.load('settings.json');
+        const store = await settingsStore();
         await store.set('close_behavior', val);
         await store.save();
         await invoke('set_close_behavior', { behavior: val });
     };
 
+    const savedName = useMyName();
+    const [nameDraft, setNameDraft] = useState<string | null>(null);
+    const [appearance, setAppearance] = useState<Appearance>(storedAppearance);
+    const chooseAppearance = (next: Appearance) => { setAppearance(next); applyAppearance(next); };
     const isMac = (navigator.platform ?? '').toLowerCase().includes('mac');
     const trayName = isMac ? 'menu bar icon' : 'tray icon';
     const [launchAtLogin, setLaunchAtLogin] = useState(false);
@@ -36,14 +42,14 @@ export function AppTab({
 
     useEffect(() => {
         isAutostartEnabled().then(setLaunchAtLogin).catch(() => {});
-        Store.load('settings.json').then(async (store) => {
+        settingsStore().then(async (store) => {
             setStartHidden((await store.get<boolean>('start_hidden')) === true);
             setShowTrayIcon((await store.get<boolean>('show_tray_icon')) !== false);
         }).catch(() => {});
     }, []);
 
     const saveSetting = async (key: string, val: boolean) => {
-        const store = await Store.load('settings.json');
+        const store = await settingsStore();
         await store.set(key, val);
         await store.save();
     };
@@ -104,8 +110,21 @@ export function AppTab({
     return (
         <div className="app-tab">
 
+            {/* ── You ───────────────────────────────────────────────── */}
+            <h3 className="settings-section-title">You</h3>
+            <div className="setting-card">
+                <div className="setting-card-header">
+                    <label className="setting-card-label" htmlFor="app-your-name">Your name</label>
+                </div>
+                <p className="setting-card-desc">Shown instead of “You” for your side of calls, your voice in in-person meetings, and action items for you.</p>
+                <input id="app-your-name" data-testid="app-your-name" className="setting-text-input" type="text" maxLength={60} placeholder="You"
+                    value={nameDraft ?? savedName} onChange={e => setNameDraft(e.target.value)}
+                    onBlur={() => { if (nameDraft !== null) { void setMyName(nameDraft); setNameDraft(null); } }}
+                    onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
+            </div>
+
             {/* ── Startup ─────────────────────────────────────────── */}
-            <h3 className="settings-section-title">Startup</h3>
+            <h3 className="settings-section-title" style={{ marginTop: '36px' }}>Startup</h3>
 
             {switchRow('app-launch-at-login-toggle', 'Launch at login',
                 '',
@@ -120,6 +139,23 @@ export function AppTab({
 
             {/* ── Window ──────────────────────────────────────────── */}
             <h3 className="settings-section-title" style={{ marginTop: '36px' }}>Window</h3>
+
+            <div className="setting-card">
+                <div className="setting-card-header">
+                    <span className="setting-card-label">Appearance</span>
+                </div>
+                <div id="appearance-options" data-testid="appearance-options" className="close-behavior-options" role="radiogroup" aria-label="Appearance">
+                    {([['system', 'Match system'], ['light', 'Light'], ['dark', 'Dark']] as const).map(([value, label]) => (
+                        <label key={value} className={`close-behavior-option${appearance === value ? ' close-behavior-option--active' : ''}`} htmlFor={`appearance-${value}`}>
+                            <input type="radio" id={`appearance-${value}`} data-testid={`appearance-${value}`} name="appearance" value={value}
+                                checked={appearance === value} onChange={() => chooseAppearance(value)} />
+                            <div className="close-behavior-option-content">
+                                <span className="close-behavior-option-title">{label}</span>
+                            </div>
+                        </label>
+                    ))}
+                </div>
+            </div>
 
             <div className="setting-card">
                 <div className="setting-card-header">

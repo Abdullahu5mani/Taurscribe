@@ -1,13 +1,13 @@
 .speaker-vault-overlay {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.75);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: var(--modal-backdrop);
+    backdrop-filter: blur(var(--modal-blur));
+    -webkit-backdrop-filter: blur(var(--modal-blur));
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 1000;
+    z-index: var(--z-modal);
     animation: vaultFadeIn 0.15s ease-out;
 }
 
@@ -20,12 +20,12 @@
     width: 580px;
     max-width: 90vw;
     max-height: 80vh;
-    background: #141416;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 14px;
+    background: var(--modal-bg);
+    border: 1px solid var(--modal-border);
+    border-radius: var(--radius-xl);
     display: flex;
     flex-direction: column;
-    box-shadow: 0 24px 48px rgba(0, 0, 0, 0.6);
+    box-shadow: var(--modal-shadow);
     overflow: hidden;
 }
 
@@ -34,7 +34,7 @@
     align-items: center;
     justify-content: space-between;
     padding: 18px 22px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    border-bottom: 1px solid rgba(var(--ink-rgb), 0.08);
 }
 
 .vault-title-wrap {
@@ -46,21 +46,21 @@
 .vault-title-wrap h2 {
     font-size: 16px;
     font-weight: 600;
-    color: #f3f4f6;
+    color: var(--text-primary);
     margin: 0;
     letter-spacing: -0.01em;
 }
 
 .vault-subtitle {
     font-size: 12px;
-    color: #9ca3af;
+    color: var(--text-secondary);
     margin: 2px 0 0 0;
 }
 
 .vault-close-btn {
     background: transparent;
     border: none;
-    color: #9ca3af;
+    color: var(--text-secondary);
     cursor: pointer;
     padding: 6px;
     border-radius: 6px;
@@ -71,8 +71,8 @@
 }
 
 .vault-close-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
-    color: #f3f4f6;
+    background: rgba(var(--ink-rgb), 0.08);
+    color: var(--text-primary);
 }
 
 .vault-body {
@@ -88,7 +88,7 @@
 .vault-empty {
     text-align: center;
     padding: 40px 10px;
-    color: #6b7280;
+    color: var(--text-muted);
     font-size: 13px;
     display: flex;
     flex-direction: column;
@@ -103,15 +103,15 @@
     align-items: center;
     justify-content: space-between;
     padding: 12px 14px;
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    border-radius: 10px;
+    background: rgba(var(--ink-rgb), 0.03);
+    border: 1px solid rgba(var(--ink-rgb), 0.06);
+    border-radius: 5px;
     transition: background 0.15s, border-color 0.15s;
 }
 
 .vault-item:hover {
-    background: rgba(255, 255, 255, 0.05);
-    border-color: rgba(255, 255, 255, 0.1);
+    background: rgba(var(--ink-rgb), 0.05);
+    border-color: rgba(var(--ink-rgb), 0.1);
 }
 
 .vault-item-left {
@@ -126,8 +126,8 @@
     width: 36px;
     height: 36px;
     border-radius: 50%;
-    background: linear-gradient(135deg, #3b82f6, #6366f1);
-    color: #fff;
+    background: linear-gradient(135deg, var(--brand), var(--accent-secondary));
+    color: var(--text-primary);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -152,16 +152,16 @@
 .vault-speaker-name {
     font-size: 14px;
     font-weight: 600;
-    color: #f3f4f6;
+    color: var(--text-primary);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
 
 .vault-rename-input {
-    background: rgba(0, 0, 0, 0.4);
-    border: 1px solid #3b82f6;
-    color: #fff;
+    background: rgba(var(--shade-rgb), calc(0.4 * var(--shade-k)));
+    border: 1px solid var(--brand);
+    color: var(--text-primary);
     font-size: 13px;
     padding: 3px 8px;
     border-radius: 6px;
@@ -172,7 +172,7 @@
 
 .vault-speaker-meta {
     font-size: 11px;
-    color: #9ca3af;
+    color: var(--text-secondary);
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -193,9 +193,9 @@
 }
 
 .vault-action-btn {
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    color: #d1d5db;
+    background: rgba(var(--ink-rgb), 0.05);
+    border: 1px solid rgba(var(--ink-rgb), 0.08);
+    color: var(--text-secondary);
     border-radius: 6px;
     padding: 6px 10px;
     font-size: 12px;
@@ -207,34 +207,34 @@
 }
 
 .vault-action-btn:hover {
-    background: rgba(255, 255, 255, 0.1);
-    color: #fff;
+    background: rgba(var(--ink-rgb), 0.1);
+    color: var(--text-primary);
 }
 
 .vault-action-btn.active {
-    background: rgba(59, 130, 246, 0.2);
-    border-color: #3b82f6;
-    color: #60a5fa;
+    background: rgba(var(--brand-rgb), 0.2);
+    border-color: var(--brand);
+    color: var(--brand);
 }
 
 .vault-action-btn.danger:hover {
-    background: rgba(239, 68, 68, 0.15);
-    border-color: rgba(239, 68, 68, 0.4);
-    color: #fca5a5;
+    background: rgba(var(--recording-rgb), 0.15);
+    border-color: rgba(var(--recording-rgb), 0.4);
+    color: var(--error-light);
 }
 
 .vault-footer {
     padding: 14px 22px;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    border-top: 1px solid rgba(var(--ink-rgb), 0.08);
     display: flex;
     justify-content: flex-end;
 }
 
 .vault-done-btn {
-    background: #2563eb;
-    color: #fff;
+    background: var(--brand);
+    color: var(--brand-ink);
     border: none;
-    border-radius: 8px;
+    border-radius: 4px;
     padding: 8px 18px;
     font-size: 13px;
     font-weight: 500;
@@ -243,7 +243,7 @@
 }
 
 .vault-done-btn:hover {
-    background: #1d4ed8;
+    background: color-mix(in oklab, var(--brand) 85%, white);
 }
 
 @media (max-width: 500px) {
@@ -312,17 +312,17 @@
 .vault-download-btn {
   margin-top: 14px;
   padding: 8px 14px;
-  border-radius: 8px;
-  border: 1px solid rgba(59, 130, 246, 0.45);
-  background: rgba(59, 130, 246, 0.15);
-  color: #93c5fd;
+  border-radius: 4px;
+  border: 1px solid rgba(var(--brand-rgb), 0.45);
+  background: rgba(var(--brand-rgb), 0.15);
+  color: var(--brand);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
 }
 
 .vault-download-btn:hover {
-  background: rgba(59, 130, 246, 0.25);
+  background: rgba(var(--brand-rgb), 0.25);
 }
 
 .vault-clip-missing {
@@ -334,15 +334,15 @@
   margin: 0;
   padding: 10px 22px;
   font-size: 12px;
-  color: #fca5a5;
-  border-top: 1px solid rgba(239, 68, 68, 0.2);
-  background: rgba(239, 68, 68, 0.06);
+  color: var(--error-light);
+  border-top: 1px solid rgba(var(--recording-rgb), 0.2);
+  background: rgba(var(--recording-rgb), 0.06);
 }
 
 .vault-action-btn.danger.active {
-  background: rgba(239, 68, 68, 0.15);
-  border-color: rgba(239, 68, 68, 0.5);
-  color: #fca5a5;
+  background: rgba(var(--recording-rgb), 0.15);
+  border-color: rgba(var(--recording-rgb), 0.5);
+  color: var(--error-light);
 }
 
 /* ── Voice bank: find more samples / a person's samples ── */
@@ -356,7 +356,7 @@
   text-underline-offset: 2px;
   cursor: pointer;
 }
-.vault-samples-link:hover { color: #e5e7eb; }
+.vault-samples-link:hover { color: var(--text-primary); }
 
 .voicebank-panel {
   display: flex;
@@ -364,31 +364,31 @@
   gap: 8px;
   margin: -4px 0 4px 48px;
   padding: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(var(--ink-rgb), 0.08);
+  border-radius: 5px;
+  background: rgba(var(--ink-rgb), 0.02);
 }
 .voicebank-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.voicebank-title { font-size: 13px; font-weight: 600; color: #e5e7eb; }
-.voicebank-hint, .voicebank-empty { margin: 0; font-size: 12px; line-height: 1.5; color: #9ca3af; }
-.voicebank-error { margin: 0; font-size: 12px; color: #fca5a5; }
+.voicebank-title { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.voicebank-hint, .voicebank-empty { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
+.voicebank-error { margin: 0; font-size: 12px; color: var(--error-light); }
 .voicebank-row {
   display: flex;
   align-items: flex-start;
   gap: 10px;
   padding: 8px 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  border-top: 1px solid rgba(var(--ink-rgb), 0.05);
 }
 .voicebank-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .voicebank-line { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
-.voicebank-meeting { font-size: 12.5px; color: #e5e7eb; font-weight: 500; }
-.voicebank-meta { font-size: 11px; color: #9ca3af; }
-.voicebank-preview { font-size: 12px; color: #d1d5db; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.voicebank-match { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #9ca3af; }
-.voicebank-match-track { width: 80px; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
-.voicebank-match-fill { display: block; height: 100%; background: #60a5fa; }
+.voicebank-meeting { font-size: 12.5px; color: var(--text-primary); font-weight: 500; }
+.voicebank-meta { font-size: 11px; color: var(--text-secondary); }
+.voicebank-preview { font-size: 12px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.voicebank-match { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary); }
+.voicebank-match-track { width: 80px; height: 4px; border-radius: 999px; background: rgba(var(--ink-rgb), 0.08); overflow: hidden; }
+.voicebank-match-fill { display: block; height: 100%; background: var(--brand); }
 .voicebank-actions { display: flex; gap: 6px; flex-shrink: 0; }
-.voicebank-add { border-color: rgba(52, 211, 153, 0.4); color: #6ee7b7; }
+.voicebank-add { border-color: rgba(var(--success-rgb), 0.4); color: var(--success-light); }
 .voicebank-more { align-self: flex-start; }
 .vault-action-btn:disabled { opacity: 0.45; cursor: default; }
 
@@ -397,11 +397,11 @@
 .speaker-vault-modal { width: 680px; max-width: 100%; max-height: calc(100dvh - 24px); min-height: 0; }
 .vault-header, .vault-footer { flex-shrink: 0; }
 .vault-body { min-height: 0; }
-.voicebank-panel { margin: 4px 0; padding: 14px; background: #191a1e; min-width: 0; }
+.voicebank-panel { margin: 4px 0; padding: 14px; background: var(--modal-raised); min-width: 0; }
 .voicebank-title, .voicebank-meeting { overflow-wrap: anywhere; }
 .voicebank-new-sample { display: flex; flex-wrap: wrap; gap: 8px; }
 .voicebank-hint { flex-basis: 100%; }
-.voicebank-candidate { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid #34373e; border-radius: 9px; background: #202126; width: 100%; box-sizing: border-box; font-size: 12px; color: #ddd; }
+.voicebank-candidate { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--ink-20); border-radius: 5px; background: var(--modal-raised); width: 100%; box-sizing: border-box; font-size: 12px; color: var(--text-primary); }
 .voicebank-candidate-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .voicebank-candidate-actions button { white-space: normal; text-align: left; }
 @media (max-width: 560px) {
@@ -411,11 +411,27 @@
   .vault-actions { flex-wrap: wrap; }
 }
 
-.speaker-preview-body p { margin: 0; color: #aeb3be; font-size: 13px; line-height: 1.5; }
-.speaker-preview-body small { color: #9ca3af; line-height: 1.5; }
-.speaker-preview-body a { color: #93c5fd; }
+.speaker-preview-body p { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+.speaker-preview-body small { color: var(--text-secondary); line-height: 1.5; }
+.speaker-preview-body a { color: var(--brand); }
 .speaker-preview-body > button { align-self: flex-start; }
-.speaker-preview-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid #34373e; border-radius: 9px; background: #202126; min-width: 0; }
-.speaker-preview-card strong { font-size: 12px; color: #e5e7eb; }
+.speaker-preview-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--ink-20); border-radius: 5px; background: var(--modal-raised); min-width: 0; }
+.speaker-preview-card strong { font-size: 12px; color: var(--text-primary); }
 .speaker-preview-card audio { display: block; width: 100%; max-width: 100%; }
 .speaker-preview-card button { align-self: flex-start; white-space: normal; text-align: left; }
+
+.speaker-vault-modal { min-width: 0; max-height: calc(100dvh - 24px); }
+.vault-title-wrap { min-width: 0; overflow-wrap: anywhere; }
+.vault-body { min-height: 0; }
+
+/* Each person keeps the colour Meetings gives speakers. */
+.vault-avatar { --tone: var(--brand); color: var(--tone); background: color-mix(in srgb, var(--tone) 14%, transparent); border: 1px solid color-mix(in srgb, var(--tone) 38%, transparent); }
+.vault-avatar[data-tone="1"] { --tone: var(--success); }
+.vault-avatar[data-tone="2"] { --tone: var(--whisper-color); }
+.vault-avatar[data-tone="3"] { --tone: #b18cf2; }
+.vault-avatar[data-tone="4"] { --tone: #f27ca8; }
+.vault-avatar[data-tone="5"] { --tone: #8fd16a; }
+.vault-more-btn { width: 30px; justify-content: center; padding-left: 0; padding-right: 0; letter-spacing: 1px; }
+/* Done is an ordinary closing button, like the rest of the app's dialogs. */
+.vault-done-btn { background: rgba(var(--ink-rgb), 0.08); color: var(--text-primary); border: 1px solid var(--border-color); }
+.vault-done-btn:hover { background: rgba(var(--ink-rgb), 0.12); }

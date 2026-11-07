@@ -1,0 +1,206 @@
+/* Mic screen: the dictation card on top, recent dictations below.
+   The card holds state + hint on the left and Record on the right, with one
+   status line under them (microphone · model · cleanup). */
+.dictation-card {
+  flex-shrink: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  gap: 10px 20px;
+  margin: 6px 0 16px;
+  padding: 18px 20px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: 7px;
+  background: var(--bg-secondary);
+  contain: none;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+.dictation-card { position: relative; transition: border-color 0.35s ease, background 0.35s ease, box-shadow 0.35s ease; }
+.dictation-card--live {
+  border-color: rgba(var(--recording-rgb, 239, 68, 68), 0.45);
+  background: rgba(var(--recording-rgb, 239, 68, 68), 0.04);
+  animation: dictation-breathe 2.4s ease-in-out infinite;
+}
+/* Listening: the red edge breathes, so the card reads as live at a glance. */
+@keyframes dictation-breathe {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(var(--recording-rgb, 239, 68, 68), 0); }
+  50% { box-shadow: 0 0 0 3px rgba(var(--recording-rgb, 239, 68, 68), 0.08), 0 0 18px rgba(var(--recording-rgb, 239, 68, 68), 0.10); }
+}
+/* Transcribing: amber edge with a light sweeping along the top. Drawn inside
+   the corners, since the card must not clip the engine picker below it. */
+.dictation-card--working {
+  border-color: rgba(var(--brand-rgb), 0.4);
+  background: rgba(var(--brand-rgb), 0.035);
+}
+.dictation-card--working::after {
+  content: ""; position: absolute; top: -1px; left: 14px; right: 14px; height: 2px; border-radius: 2px; pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, rgba(var(--brand-rgb), 0) 30%, rgba(var(--brand-rgb), 0.95) 50%, rgba(var(--brand-rgb), 0) 70%, transparent 100%);
+  background-size: 220% 100%;
+  animation: dictation-sweep 1.4s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+@keyframes dictation-sweep { from { background-position: 110% 0; } to { background-position: -110% 0; } }
+
+.dictation-status { grid-column: 1; grid-row: 1; min-width: 0; }
+.dictation-status-heading { display: flex; align-items: center; gap: 12px; height: 28px; min-width: 0; }
+.dictation-status h2 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.4px; line-height: 28px; white-space: nowrap; color: var(--text-primary); }
+.dictation-card--live .dictation-status h2 { color: var(--recording, var(--danger)); }
+.dictation-card--working .dictation-status h2 { color: var(--brand); }
+/* Each state's heading and hint ease in rather than snapping. */
+.dictation-heading, .dictation-shortcut { animation: dictation-enter 0.32s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.dictation-shortcut { animation-delay: 40ms; }
+@keyframes dictation-enter { from { opacity: 0; transform: translateY(5px); filter: blur(2px); } to { opacity: 1; transform: none; filter: none; } }
+.dictation-live { animation: dictation-grow 0.36s cubic-bezier(0.2, 0.8, 0.2, 1) both; transform-origin: left center; }
+@keyframes dictation-grow { from { opacity: 0; transform: scaleX(0.6); } to { opacity: 1; transform: none; } }
+/* Finished: a check draws itself, then fades. */
+.dictation-done { width: 20px; height: 20px; flex: none; fill: none; stroke: var(--success); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+  animation: dictation-done-fade 1.6s ease both; }
+.dictation-done circle { stroke-dasharray: 54; stroke-dashoffset: 54; animation: dictation-draw 0.45s ease-out forwards; opacity: 0.55; }
+.dictation-done path { stroke-dasharray: 14; stroke-dashoffset: 14; animation: dictation-draw 0.3s 0.3s ease-out forwards; }
+@keyframes dictation-draw { to { stroke-dashoffset: 0; } }
+@keyframes dictation-done-fade { 0% { opacity: 0; transform: scale(0.8); } 12% { opacity: 1; transform: none; } 75% { opacity: 1; } 100% { opacity: 0; } }
+.dictation-live { display: inline-flex; align-items: center; gap: 10px; min-width: 0; }
+.dictation-wave { display: flex; gap: 3px; align-items: center; height: 26px; color: var(--text-secondary); }
+.dictation-wave i { width: 3px; border-radius: 3px; background: currentColor; transition: height 50ms linear; }
+.dictation-wave--paused i { opacity: 0.4; }
+/* Transcribing: the bars keep their place and ripple slowly in amber. */
+.dictation-wave--working { color: var(--brand); }
+.dictation-wave--working i { height: 6px; animation: dictation-ripple 1.1s ease-in-out infinite; }
+@keyframes dictation-ripple { 0%, 100% { height: 4px; opacity: 0.45; } 50% { height: 16px; opacity: 1; } }
+.dictation-timer { color: var(--text-secondary); font: 13px var(--font-mono); font-variant-numeric: tabular-nums; }
+.dictation-pending {
+  display: inline-flex; align-items: center; gap: 6px; margin-left: auto; padding: 3px 9px;
+  border-radius: 999px; background: var(--bg-tertiary); color: var(--text-secondary); font-size: 11.5px; white-space: nowrap;
+}
+.dictation-pending-spin {
+  width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid currentColor; border-right-color: transparent;
+  animation: dictation-spin 0.9s linear infinite;
+}
+@keyframes dictation-spin { to { transform: rotate(360deg); } }
+.dictation-pending + .dictation-pending { margin-left: 6px; }
+/* Transcribed, only waiting for its turn to paste. */
+.dictation-pending-ready { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+
+.dictation-shortcut {
+  margin: 6px 0 0; min-height: 24px; font-size: 13px; line-height: 24px; color: var(--text-secondary);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dictation-shortcut kbd {
+  padding: 1px 6px; border: 1px solid var(--border-hover); border-bottom-width: 2px; border-radius: 5px;
+  font: 12px var(--font-sans); color: var(--text-primary); background: rgba(var(--ink-rgb), 0.03);
+}
+.dictation-key-plus { margin: 0 3px; color: var(--text-muted); }
+.dictation-hint-message { color: var(--text-primary); }
+
+.dictation-card .record-btn-wrap { grid-column: 2; grid-row: 1; align-self: center; }
+.dictation-card .record-btn { width: auto; min-width: 116px; height: 46px; padding: 0 20px; }
+
+/* Status line: plain text controls, not boxed chips. */
+.dictation-card .bottom-left {
+  grid-column: 1 / -1; grid-row: 2; width: 100%; max-width: none;
+  flex-direction: row; flex-wrap: wrap; align-items: center; gap: 2px 0;
+  padding-top: 10px; border-top: 1px solid var(--border-color);
+}
+.dictation-card .bottom-left-status-row { display: flex; align-items: center; gap: 0; }
+/* Scoped under .bottom-left: App.css styles these as filled chips at that depth. */
+.dictation-card .bottom-left .mic-selector-bar { padding: 0; gap: 6px; background: transparent; }
+.dictation-card .bottom-left .mic-selector-dropdown {
+  flex: none; max-width: 220px; padding: 3px 4px; border: 0; background: transparent;
+  color: var(--text-secondary); font-size: 12px; font-weight: 500; letter-spacing: 0; text-overflow: ellipsis;
+}
+.dictation-card .bottom-left .mic-selector-dropdown:hover { color: var(--text-primary); }
+.dictation-card .bottom-left .engine-chip {
+  flex: none; width: auto; padding: 3px 6px; border: 0; background: transparent;
+  color: var(--text-secondary); font-size: 12px; letter-spacing: 0;
+}
+.dictation-card .bottom-left .engine-chip:hover { color: var(--text-primary); background: rgba(var(--ink-rgb), 0.04); }
+.dictation-card .eng-chip-text { text-align: left; }
+/* Between "·" separators the caret read as one more dot; hover shows it's a control. */
+.dictation-card .eng-chip-caret { display: none; }
+.dictation-card .bottom-left > * + *::before, .dictation-cleanup::before {
+  content: "·"; margin: 0 8px; color: var(--text-muted);
+}
+.dictation-card .engine-chip::before { margin: 0 8px 0 0; }
+/* Cleanup on/off lives right in the card, so it never needs Quick settings or a wide window. */
+.dictation-cleanup {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  padding: 3px 6px; border: 0; border-radius: 6px; background: transparent;
+  font: inherit; font-size: 12px; font-weight: 500; color: var(--text-secondary); white-space: nowrap; cursor: pointer;
+}
+.dictation-cleanup:hover:not(:disabled) { color: var(--text-primary); background: rgba(var(--ink-rgb), 0.04); }
+.dictation-cleanup:disabled { cursor: default; opacity: 0.7; }
+.dictation-cleanup:focus-visible { outline: 2px solid var(--accent, var(--brand)); outline-offset: 1px; }
+.dictation-cleanup::before { margin: 0 2px 0 -4px; }
+/* The row's "·" sits inside the button box; pull it back over the padding like Cleanup's. */
+.dictation-card .bottom-left .speech-model-unload-btn::before { margin: 0 2px 0 -4px; }
+.dictation-cleanup-track {
+  position: relative; width: 22px; height: 12px; border-radius: 999px;
+  background: rgba(var(--ink-rgb), 0.14); transition: background 0.15s ease;
+}
+.dictation-cleanup-track i {
+  position: absolute; top: 2px; left: 2px; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--text-secondary); transition: transform 0.15s ease, background 0.15s ease;
+}
+.dictation-cleanup[aria-checked="true"] .dictation-cleanup-track { background: var(--success); }
+.dictation-cleanup[aria-checked="true"] .dictation-cleanup-track i { transform: translateX(10px); background: #0b0b0b; }
+.dictation-cleanup-style { color: var(--text-muted); font-weight: 400; }
+@media (prefers-reduced-motion: reduce) { .dictation-cleanup-track, .dictation-cleanup-track i { transition: none; } }
+.dictation-card .engine-picker {
+  top: calc(100% + 8px); bottom: auto; left: auto; right: 0; max-width: 100%;
+  max-height: max(100px, calc(100dvh - 330px)); overflow-y: auto; transform-origin: top right;
+}
+
+/* ── Recent dictations ─────────────────────────────────── */
+.feed-section-title { margin: 0 20px 2px; font-size: 13px; font-weight: 600; color: var(--text-secondary); }
+.feed-day-heading {
+  margin: 14px 20px 2px; color: var(--text-muted); font-size: 11px; font-weight: 600; text-transform: none; letter-spacing: 0;
+}
+.output-area--feed .feed-item {
+  display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; align-items: start; gap: 0 14px;
+  opacity: 1; padding: 11px 20px; border-bottom: 1px solid var(--border-color);
+}
+.output-area--feed .feed-item:hover { background: rgba(var(--ink-rgb), 0.02); }
+.feed-item .feed-timestamp { padding-top: 3px; font: 11.5px var(--font-sans); color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.output-area--feed .feed-item .feed-text { margin: 0; font: 15px/1.6 var(--font-display); color: var(--text-primary); overflow-wrap: anywhere; }
+.output-area--feed .feed-item .feed-text--code { font-family: var(--font-mono); font-size: 13px; }
+.feed-row-side { display: flex; align-items: center; gap: 8px; min-height: 24px; }
+.feed-row-side .feed-badge { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feed-row-actions { display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
+.feed-item:hover .feed-row-actions, .feed-item:focus-within .feed-row-actions { opacity: 1; }
+.feed-row-actions .feed-icon-btn { width: 26px; height: 26px; }
+@media (hover: none) { .feed-row-actions { opacity: 1; } }
+
+@media (max-width: 600px) {
+  .dictation-card { padding: 14px 14px 12px; gap: 8px 12px; }
+  .dictation-card .record-btn { min-width: 92px; padding: 0 14px; }
+  .dictation-status h2 { font-size: 18px; }
+  .dictation-shortcut { font-size: 12px; white-space: normal; }
+  .output-area--feed .feed-item { grid-template-columns: minmax(0, 1fr) auto; padding: 10px 14px; }
+  .feed-item .feed-timestamp { grid-column: 1; grid-row: 1; padding: 0 0 2px; }
+  .feed-item .feed-text { grid-column: 1 / -1; grid-row: 2; }
+  .feed-row-side { grid-column: 2; grid-row: 1; }
+  .feed-row-actions { opacity: 1; }
+}
+@media (max-height: 600px) {
+  .dictation-card { margin: 2px 0 8px; padding: 12px 14px 10px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dictation-wave i { transition: none; } .dictation-pending-spin { animation-duration: 2.4s; }
+  .dictation-card--live, .dictation-card--working::after, .dictation-heading, .dictation-shortcut, .dictation-live,
+  .dictation-wave--working i, .dictation-done, .dictation-done circle, .dictation-done path { animation: none; }
+  .dictation-done circle, .dictation-done path { stroke-dashoffset: 0; }
+  .dictation-wave--working i { height: 8px; }
+}
+
+.feed-load-older {
+  display: block;
+  margin: 10px auto 4px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--ink-05);
+  background: rgba(var(--ink-rgb), 0.04);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.feed-load-older:hover:not(:disabled) { background: rgba(var(--ink-rgb), 0.08); color: var(--text-primary); }
+.feed-load-older:disabled { opacity: 0.6; cursor: default; }

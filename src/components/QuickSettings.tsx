@@ -42,6 +42,9 @@ interface QuickSettingsProps {
     soundMuted: boolean;
     setSoundVolume: (val: number) => void;
     setSoundMuted: (val: boolean) => void;
+    /** Shown as a popover from the header's Quick settings button. */
+    open?: boolean;
+    onClose?: () => void;
 }
 
 
@@ -104,7 +107,15 @@ function QuickSettingsComponent({
     backendInfo, asrBackend, computeDevice = "auto", onToggleAsrBackend, asrBackendLoading,
     llmBackend, setLlmBackend,
     soundVolume, soundMuted, setSoundVolume, setSoundMuted,
+    open = false, onClose,
 }: QuickSettingsProps) {
+    // Escape closes the popover.
+    useEffect(() => {
+        if (!open || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+        const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose?.(); };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, [open, onClose]);
     // macOS fix: Detect platform to hide the GPU/CPU backend toggle which
     // is irrelevant on macOS (Apple Silicon uses Metal automatically).
     const [platform, setPlatform] = useState('');
@@ -134,9 +145,12 @@ function QuickSettingsComponent({
     }, [setSoundMuted, setSoundVolume, soundMuted]);
 
     return (
-        <aside className="quick-settings" aria-label="Quick Settings">
+        <>
+        {open && <div className="quick-settings-scrim" onClick={onClose} aria-hidden="true" />}
+        <aside className={`quick-settings${open ? " quick-settings--open" : ""}`} id="quick-settings" aria-label="Quick settings" aria-hidden={!open}>
             <div className="qs-header">
-                <span className="qs-title">Quick Settings</span>
+                <span className="qs-title">Quick settings</span>
+                <button type="button" className="qs-close" id="quick-settings-close" data-testid="quick-settings-close" aria-label="Close quick settings" onClick={onClose}>✕</button>
             </div>
 
             <div className="qs-body">
@@ -225,7 +239,7 @@ function QuickSettingsComponent({
                                 onClick={() => setLlmBackend("gpu")}
                                 aria-pressed={llmBackend === "gpu"}
                                 title="Run the grammar LLM on the GPU (fast, uses VRAM)"
-                            ><IconBolt size={11} style={{ color: '#facc15' }} /> GPU</button>
+                            ><IconBolt size={11} style={{ color: 'var(--warning-text)' }} /> GPU</button>
                             <button
                                 type="button"
                                 id="qs-llm-backend-cpu"
@@ -243,7 +257,7 @@ function QuickSettingsComponent({
                 {/* ── Speech engine hardware (hidden on macOS: always Metal) ── */}
                 {!isMac && (
                   <>
-                    <Section label="Speech engine" info="Where the speech-recognition engine (Whisper, Granite, Qwen3) runs. A GPU is much faster." />
+                    <Section label="Speech engine" info="Where the speech-recognition engine (Whisper, Granite, Parakeet, Qwen3) runs. A GPU is much faster." />
                     {showPicker ? (
                         <div className="qs-select-row">
                             <select
@@ -276,7 +290,7 @@ function QuickSettingsComponent({
                                 disabled={asrBackendLoading}
                                 aria-pressed={asrBackend === "gpu"}
                                 title={backendInfo || "Run the speech engine on the GPU (faster, uses VRAM)"}
-                            ><IconBolt size={11} style={{ color: '#facc15' }} /> GPU</button>
+                            ><IconBolt size={11} style={{ color: 'var(--warning-text)' }} /> GPU</button>
                             <button
                                 type="button"
                                 id="qs-asr-backend-cpu"
@@ -328,6 +342,7 @@ function QuickSettingsComponent({
                 </div>
             </div>
         </aside>
+        </>
     );
 }
 

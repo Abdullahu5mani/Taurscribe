@@ -1,0 +1,206 @@
+/* Files: one library list (this session + saved history) and the selected
+   file's transcript, laid out like Meetings. The view fills the output area
+   instead of scrolling the page: the list and the transcript scroll on their own. */
+.output-area--files { min-height: 0; overflow: hidden; }
+.output-area--files::before, .output-area--files::after { display: none; }
+.output-area--files [data-overlayscrollbars-viewport] { height: 100%; }
+.files-view-frame { height: 100%; min-height: 0; display: flex; flex-direction: column; }
+.files-library {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
+  padding: 4px 0 6px;
+  contain: layout paint;
+}
+
+.files-header { display: flex; align-items: center; gap: 16px; flex-shrink: 0; }
+.files-header-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; margin-right: auto; }
+.files-header-title h1 { margin: 0; font-size: 22px; line-height: 1.3; letter-spacing: -0.7px; font-weight: 600; color: var(--text-primary); }
+.files-header-title p { margin: 0; font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.files-header-busy { margin: 0; font-size: 12px; color: var(--text-secondary); }
+
+.files-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 30px; padding: 0 11px;
+  border: 1px solid var(--border-color); border-radius: 4px;
+  background: transparent; color: var(--text-secondary);
+  font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.files-btn:hover:not(:disabled) { background: var(--bg-tertiary); color: var(--text-primary); border-color: var(--border-hover); }
+.files-btn:disabled { opacity: 0.45; cursor: default; }
+.files-btn--primary { color: var(--text-primary); font-weight: 600; height: 36px; padding: 0 15px; }
+.files-btn--icon { width: 30px; padding: 0; justify-content: center; font-size: 15px; letter-spacing: 1px; }
+.files-btn--danger { color: var(--error-soft); border-color: rgba(248, 113, 113, 0.35); }
+.files-btn:focus-visible, .files-row-main:focus-visible, .files-link:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
+
+/* Empty: the whole area is the drop target. */
+.files-empty {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  border: 1px dashed var(--border-color); border-radius: 6px; padding: 40px 24px; text-align: center;
+}
+.files-empty .file-drop-hint { max-width: 380px; line-height: 1.5; }
+
+.files-shell {
+  flex: 1; min-height: 0;
+  display: grid; grid-template-columns: 290px minmax(0, 1fr);
+  border: 1px solid var(--border-color); border-radius: 5px; overflow: hidden;
+}
+
+/* ── List ─────────────────────────────────────────────── */
+.files-list { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border-color); }
+.files-search {
+  display: flex; align-items: center; gap: 8px; margin: 12px 12px 8px; height: 34px; padding: 0 10px;
+  border: 1px solid var(--border-color); border-radius: 4px; background: var(--bg-tertiary); color: var(--text-muted);
+}
+.files-search:focus-within { border-color: var(--border-hover); }
+.files-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; color: var(--text-primary); font: inherit; font-size: 13px; }
+.files-search input::-webkit-search-cancel-button { display: none; }
+
+/* Flush with the list below: the list starts where this box ends. */
+.files-progress { margin: 0 12px 6px; padding: 10px 12px; border-radius: 5px; background: var(--bg-tertiary); }
+/* The label keeps its line; the buttons drop below it when the list is narrow
+   instead of being clipped by the list's edge. */
+.files-progress-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.files-progress-actions { display: inline-flex; gap: 6px; margin-left: auto; flex-shrink: 0; }
+.files-progress-label { flex: 1 0 auto; margin-right: auto; font-size: 12.5px; font-weight: 600; color: var(--text-primary); white-space: nowrap; }
+.files-progress .file-queue-pause, .files-progress .file-queue-cancel-all { white-space: nowrap; font-size: 11px; letter-spacing: 0; padding: 3px 9px; }
+.files-progress-bar { height: 3px; margin-top: 8px; border-radius: 3px; background: rgba(var(--ink-rgb), 0.08); overflow: hidden; }
+.files-progress-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--text-secondary); transition: width 0.3s ease; }
+.files-progress-note { margin: 8px 0 0; font-size: 11.5px; line-height: 1.45; color: var(--text-secondary); }
+
+.files-list-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 12px; }
+/* Solid, so rows scrolling under a pinned heading never show through it. The
+   colour is the output area's wash over the app background, made opaque. */
+.files-group h3 {
+  position: sticky; top: 0; z-index: 1; margin: 0 -8px; padding: 10px 16px 6px;
+  font-size: 11px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--text-muted);
+  background: linear-gradient(rgba(var(--ink-rgb), 0.025), rgba(var(--ink-rgb), 0.025)), var(--bg-primary);
+  border-bottom: 1px solid transparent;
+}
+.files-list-scroll > .files-group:first-of-type h3 { padding-top: 6px; }
+.files-row { position: relative; display: flex; align-items: center; border-radius: 4px; transition: background 0.12s; }
+.files-row:hover { background: rgba(var(--ink-rgb), 0.03); }
+.files-row--selected { background: rgba(var(--ink-rgb), 0.06); }
+.files-row--selected::before { content: ""; position: absolute; left: 2px; top: 9px; bottom: 9px; width: 2px; border-radius: 2px; background: var(--text-primary); }
+.files-row-main {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px;
+  padding: 8px 10px 8px 12px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: 4px;
+}
+.files-row-icon { flex-shrink: 0; display: grid; place-items: center; width: 16px; color: var(--text-muted); }
+.files-row--selected .files-row-icon { color: var(--text-secondary); }
+.files-row-icon--error { color: var(--amber); }
+.files-row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.files-row-name { font-size: 13.5px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-row-sub { font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files-row-sub--warn { color: var(--amber); }
+.files-row-snippet { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.45; }
+.files-row-trailing { flex-shrink: 0; font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.files-row-trailing--warn { color: var(--amber); }
+.files-row-remove {
+  flex-shrink: 0; display: grid; place-items: center; width: 22px; height: 22px; margin-right: 6px;
+  border: 0; border-radius: 6px; background: none; color: var(--text-muted); cursor: pointer; opacity: 0; transition: opacity 0.12s;
+}
+.files-row:hover .files-row-remove, .files-row-remove:focus-visible { opacity: 1; }
+.files-row-remove:hover { color: var(--text-primary); background: rgba(var(--ink-rgb), 0.06); }
+@media (hover: none) { .files-row-remove { opacity: 0.7; } }
+.files-row-spinner {
+  width: 12px; height: 12px; border-radius: 50%;
+  border: 1.5px solid var(--text-secondary); border-right-color: transparent;
+  animation: files-spin 0.9s linear infinite;
+}
+@keyframes files-spin { to { transform: rotate(360deg); } }
+.files-row mark, .files-transcript mark { background: rgba(var(--brand-rgb), 0.3); color: inherit; border-radius: 3px; padding: 0 1px; }
+.files-list-empty { margin: 24px 8px; text-align: center; font-size: 12.5px; color: var(--text-muted); }
+.files-load-more {
+  display: block; width: calc(100% - 8px); margin: 10px 4px 0; padding: 8px;
+  border: 1px solid var(--border-color); border-radius: 4px; background: transparent; color: var(--text-secondary); font: inherit; font-size: 12.5px; cursor: pointer;
+}
+.files-load-more:hover:not(:disabled) { background: var(--bg-tertiary); color: var(--text-primary); }
+
+/* ── Detail ───────────────────────────────────────────── */
+/* The header, notices and steps stay put; a transcript scrolls in its own box
+   below them, so Rename, Copy and Export are in reach at any point in a long
+   transcript. The pane itself scrolls only if what sits above is very tall. */
+.files-detail { min-width: 0; min-height: 0; overflow-y: auto; padding: 22px 28px 0; display: flex; flex-direction: column; gap: 12px; }
+.files-detail > * { flex-shrink: 0; }
+.files-back { display: none; }
+.files-detail-head { display: flex; align-items: flex-start; gap: 16px; }
+.files-detail-title { flex: 1; min-width: 0; }
+.files-detail-title h2 { margin: 0; font-size: 22px; line-height: 1.3; letter-spacing: -0.02em; font-weight: 600; color: var(--text-primary); overflow-wrap: anywhere; }
+.files-detail-meta { display: flex; flex-wrap: wrap; margin: 6px 0 0; font-size: 12.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.files-detail-meta > span { white-space: nowrap; }
+.files-detail-meta > span + span::before { content: "·"; margin: 0 8px; color: var(--text-muted); }
+.files-detail-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.files-menu { position: relative; }
+.files-link {
+  align-self: flex-start; padding: 0; border: 0; background: none; color: var(--text-muted);
+  font: inherit; font-size: 12px; cursor: pointer;
+}
+.files-link:hover { color: var(--text-primary); }
+.files-detail-note { margin: 0; font-size: 12.5px; color: var(--text-secondary); }
+.files-detail-empty { margin: auto 0; text-align: center; font-size: 13px; color: var(--text-muted); }
+.files-detail-progress { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: 5px; background: var(--bg-tertiary); }
+.files-detail-phase { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.files-detail > .files-transcript {
+  flex: 1 1 0; min-height: 160px; overflow-y: auto; overscroll-behavior: contain;
+  margin: 0 -28px; padding: 14px 28px 32px; border-top: 1px solid var(--border-color);
+  font-size: 15px; line-height: 1.75; color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+  scrollbar-gutter: stable;
+}
+/* Long lines still wrap at a readable width inside the full-width scroll box. */
+.files-transcript-text { display: block; max-width: 72ch; }
+.files-library .file-history-metadata { margin: 0; }
+
+/* Dropping files anywhere on the panel. */
+.files-drop-overlay {
+  position: absolute; inset: 0; z-index: 10; display: grid; place-items: center;
+  border: 2px dashed var(--accent-primary); border-radius: 6px; background: rgba(var(--shade-rgb), calc(0.72 * var(--shade-k)));
+  font-size: 15px; font-weight: 600; color: var(--text-primary); pointer-events: none;
+}
+
+/* Narrow: list, then the selected file on its own. */
+@media (max-width: 860px) {
+  .files-shell { grid-template-columns: 1fr; }
+  .files-library--has-selection .files-list { display: none; }
+  .files-library:not(.files-library--has-selection) .files-detail { display: none; }
+  .files-list { border-right: 0; }
+  .files-back {
+    display: inline-flex; align-items: center; gap: 4px; align-self: flex-start; padding: 0; border: 0; background: none;
+    color: var(--text-secondary); font: inherit; font-size: 13px; cursor: pointer;
+  }
+  .files-detail { padding: 16px 18px 0; }
+  .files-detail > .files-transcript { margin: 0 -18px; padding: 12px 18px 24px; }
+  .files-detail-head { flex-direction: column; }
+  .files-header-busy { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .files-row-spinner { animation-duration: 2.4s; } }
+
+.files-detail-head { flex-wrap: wrap; }
+.files-detail-title { flex: 1 1 280px; }
+@media (max-width: 860px) { .files-detail-title { flex: none; width: 100%; } }
+
+/* Narrow and short windows: menus fit and scroll; long names and paths break. */
+.files-header { flex-wrap: wrap; }
+.files-header-title p, .files-transcript { overflow-wrap: anywhere; }
+.files-detail-actions { flex-wrap: wrap; }
+.files-detail-meta > span { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .file-history-metadata { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .file-history-metadata dd { margin: 0 0 8px; overflow-wrap: anywhere; }
+}
+
+/* Title: renamed in place from the ⋯ menu. */
+.file-library-title h2 { margin: 0; font-size: 22px; line-height: 1.3; letter-spacing: -0.02em; font-weight: 600; color: var(--text-primary); overflow-wrap: anywhere; }
+.file-library-original { margin: 2px 0 0; font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+.file-title-editor { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.file-title-editor input {
+  flex: 1 1 200px; min-width: 0; height: 36px; padding: 0 10px;
+  border: 1px solid var(--border-hover); border-radius: 4px; background: var(--bg-tertiary);
+  color: var(--text-primary); font: inherit; font-size: 17px; font-weight: 600;
+}
+.file-title-editor input:focus { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
+.file-title-editor .file-card-error { flex-basis: 100%; margin: 0; }

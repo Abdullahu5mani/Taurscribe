@@ -1,182 +1,114 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import "./Dictation.css";
+import { captureFeedAnchor, restoreFeedAnchor } from "../utils/feedScrollAnchor";
 import { invoke } from "@tauri-apps/api/core";
-import { IconCheck, IconCopy } from "./Icons";
-import { HOTKEY_CHANGED_EVENT, KEY_LABELS, loadHotkeyBinding, type HotkeyBinding } from "../utils/hotkey";
+import { listen } from "@tauri-apps/api/event";
+import { EVENTS } from "../events";
+import { DeviceChip } from "./DeviceChip";
+import { IconCheck, IconCopy, IconEdit, IconX } from "./Icons";
+import { Menu } from "./Menu";
 
-type TranscriptRecord = {
-    id: number;
-    created_at: string;
-    transcript: string;
-    engine: string;
-    duration_ms: number | null;
-    grammar_llm_used: boolean;
-    processing_time_ms: number | null;
-    audio_source: string | null;
-    kind?: "dictation" | "file";
-};
+import type { TranscriptRecord } from "../types/transcript";
+import { TranscriptReview } from "./TranscriptReview";
+import { log } from "../utils/log";
 
-/** Bars in the idle waveform; their heights follow a bell curve across the row. */
-const READY_WAVE_BARS = 61;
-const READY_WAVE = Array.from({ length: READY_WAVE_BARS }, (_, i) => {
-    const x = (i - (READY_WAVE_BARS - 1) / 2) / ((READY_WAVE_BARS - 1) / 2); // -1 … 1
-    return Math.exp(-2.4 * x * x);
-});
-
-/** Shown before the first dictation: a calm idle waveform and how to start. */
-function ReadyState() {
-    const [binding, setBinding] = useState<HotkeyBinding | null>(null);
-    useEffect(() => {
-        let alive = true;
-        const load = () => { loadHotkeyBinding().then((b) => { if (alive) setBinding(b); }); };
-        load();
-        window.addEventListener(HOTKEY_CHANGED_EVENT, load);
-        return () => { alive = false; window.removeEventListener(HOTKEY_CHANGED_EVENT, load); };
-    }, []);
-
-    return (
-        <div className="feed-empty" id="feed-empty-state" data-testid="feed-empty-state" role="status">
-            <div className="feed-empty-wave" aria-hidden="true">
-                {READY_WAVE.map((env, i) => (
-                    <span
-                        key={i}
-                        className="feed-empty-bar"
-                        style={{ '--env': env.toFixed(3), '--i': i } as React.CSSProperties}
-                    />
-                ))}
-            </div>
-            <p className="feed-empty-title">Ready when you are</p>
-            <p className="feed-empty-hint">
-                {binding ? (
-                    <>
-                        {binding.mode === "toggle" ? "Press" : "Hold"}{" "}
-                        {binding.keys.map((k, i) => (
-                            <span key={k}>
-                                {i > 0 && <span className="feed-empty-plus">+</span>}
-                                <kbd className="feed-empty-key">{KEY_LABELS[k] ?? k}</kbd>
-                            </span>
-                        ))}{" "}
-                        to dictate, or press REC
-                    </>
-                ) : (
-                    "Press REC to start dictating"
-                )}
-            </p>
-        </div>
-    );
-}
+const FEED_PAGE_SIZE = 50;
 
 const TRANSCRIPT_PREVIEW_CHARS = 1_200;
 
 interface TranscriptFeedProps {
     refreshKey: number;
-    isRecording: boolean;
-    isPaused: boolean;
-    isProcessingTranscript: boolean;
-    latestLatency: number | null;
+    onRemember?: (entry: { soundsLike: string; correct: string }) => Promise<{ vocabulary: string | null } | void>;
 }
 
-/** Animated odometer that counts from 0 to `target` over `duration` ms. */
-function LatencyOdometer({ target, duration = 400 }: { target: number; duration?: number }) {
-    const [display, setDisplay] = useState(0);
-    const rafRef = useRef<number | null>(null);
-
-    useEffect(() => {
-        const start = performance.now();
-        const tick = (now: number) => {
-            const elapsed = now - start;
-            const progress = Math.min(elapsed / duration, 1);
-            // ease-out quad
-            const eased = 1 - (1 - progress) * (1 - progress);
-            setDisplay(Math.round(eased * target));
-            if (progress < 1) {
-                rafRef.current = requestAnimationFrame(tick);
-            }
-        };
-        rafRef.current = requestAnimationFrame(tick);
-        return () => { if (rafRef.current) cancelAnimationFrame(rafRef.current); };
-    }, [target, duration]);
-
-    return <>{display} ms</>;
-}
-
-
-/** Show HH:MM:SS for today, or "Mon 12, 5:42 PM" otherwise. */
-const formatTimestamp = (iso: string) => {
-    try {
-        const d = new Date(iso);
-        if (Number.isNaN(d.getTime())) return iso;
-        const now = new Date();
-        const isToday = d.toDateString() === now.toDateString();
-        return isToday
-            ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
-            : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-    } catch {
-        return iso;
-    }
+/** "6:20 PM": rows sit under a day heading, so the time is enough. */
+const formatTime = (iso: string) => {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 };
+
+/** For screen readers, which hear a row without its day heading. */
+const formatTimestamp = (iso: string) => {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? iso : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+};
+
+export function dictationDay(iso: string, now = new Date()) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "Earlier";
+    if (date.toDateString() === now.toDateString()) return "Today";
+    const yesterday = new Date(now); yesterday.setDate(yesterday.getDate() - 1);
+    if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
+    return date.toLocaleDateString([], { month: "short", day: "numeric", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" });
+}
 
 const transcriptPreview = (text: string) => {
     if (text.length <= TRANSCRIPT_PREVIEW_CHARS) return text;
     return `${text.slice(0, TRANSCRIPT_PREVIEW_CHARS).trimEnd()}…`;
 };
 
-/** One transcript. Every row uses the same size (the newest a little larger),
- *  so resizing the window only re-wraps the text; nothing grows or shrinks. */
+/** Use readable prose, reserving monospace for command and code snippets. */
 function TranscriptText({ text }: { text: string }) {
-    const preview = useMemo(() => `"${transcriptPreview(text)}"`, [text]);
-    return <pre className="feed-text">{preview}</pre>;
+    const preview = useMemo(() => transcriptPreview(text), [text]);
+    const code = /^(?:git |npm |bun |pnpm |yarn |cargo |python3? |cd |sudo |curl |```)/.test(text.trim());
+    return <p className={`feed-text${code ? " feed-text--code" : ""}`}>{preview}</p>;
 }
 
 
 function TranscriptFeedComponent({
     refreshKey,
-    isRecording,
-    isPaused,
-    isProcessingTranscript,
-    latestLatency,
+    onRemember,
 }: TranscriptFeedProps) {
+    const [reviewId, setReviewId] = useState<number | null>(null);
     const [items, setItems] = useState<TranscriptRecord[]>([]);
-    const [animatingId, setAnimatingId] = useState<number | null>(null);
+    const feedRef = useRef<HTMLDivElement>(null);
+    const scrollAnchorRef = useRef<ReturnType<typeof captureFeedAnchor>>(null);
+    useLayoutEffect(() => {
+        restoreFeedAnchor(feedRef.current, scrollAnchorRef.current);
+        scrollAnchorRef.current = null;
+    }, [items]);
     const [copiedId, setCopiedId] = useState<number | null>(null);
+    // The dictation whose right-click menu is open, and where.
+    const [menu, setMenu] = useState<{ id: number; x: number; y: number } | null>(null);
     const [copyError, setCopyError] = useState<string | null>(null);
-    const prevTopIdRef = useRef<number | null>(null);
     const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const animTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const historyGenerationRef = useRef(0);
     const copyGenerationRef = useRef(0);
     const mountedRef = useRef(true);
     const deletedIdsRef = useRef(new Set<number>());
+    // How many dictations to show; "Load older" raises it, and reloads keep it.
+    const limitRef = useRef(FEED_PAGE_SIZE);
+    const [hasMore, setHasMore] = useState(false);
+    const [loadingMore, setLoadingMore] = useState(false);
 
     const loadHistory = useCallback(async () => {
         const request = ++historyGenerationRef.current;
         try {
             // Only mic recordings here; file transcriptions have their own panel.
-            // Filtered in the query so newer file rows can't push dictations out of the 50.
+            // Filtered in the query so newer file rows can't push dictations off the page.
+            const limit = limitRef.current;
             const response = await invoke<TranscriptRecord[]>("list_transcript_history", {
-                limit: 50,
+                limit,
                 offset: 0,
                 kind: "dictation",
             });
             if (!mountedRef.current || request !== historyGenerationRef.current) return;
             // A read can capture a row just before its successful deletion.
-            const rows = response.filter(row => !deletedIdsRef.current.has(row.id));
-            // Detect a newly added top item and trigger its enter animation.
-            const isNewItem = rows.length > 0 && rows[0].id !== prevTopIdRef.current;
-            if (isNewItem) {
-                const newId = rows[0].id;
-                if (animTimerRef.current) clearTimeout(animTimerRef.current);
-                setAnimatingId(newId);
-                animTimerRef.current = setTimeout(() => {
-                    setAnimatingId(null);
-                    animTimerRef.current = null;
-                }, 650);
-                prevTopIdRef.current = newId;
-            }
+            const rows = response.filter(row => row.kind === "dictation" && !deletedIdsRef.current.has(row.id));
+            scrollAnchorRef.current = captureFeedAnchor(feedRef.current);
             setItems(rows);
+            setHasMore(response.length >= limit);
         } catch (e) {
-            console.error("[TranscriptFeed] Failed to load history:", e);
+            log.error("[TranscriptFeed] Failed to load history:", e);
         }
     }, []);
+
+    const loadOlder = async () => {
+        limitRef.current += FEED_PAGE_SIZE;
+        setLoadingMore(true);
+        await loadHistory();
+        if (mountedRef.current) setLoadingMore(false);
+    };
 
 
     // Load on mount.
@@ -185,17 +117,26 @@ function TranscriptFeedComponent({
         void loadHistory();
         return () => {
             mountedRef.current = false;
+            // eslint-disable-next-line react-hooks/exhaustive-deps -- a counter bumped on cleanup so late async results are ignored
             ++historyGenerationRef.current;
+            // eslint-disable-next-line react-hooks/exhaustive-deps -- a counter bumped on cleanup so late async results are ignored
             ++copyGenerationRef.current;
             if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-            if (animTimerRef.current) clearTimeout(animTimerRef.current);
         };
+    }, [loadHistory]);
+
+    // Dictations added, changed or removed by the sync folder.
+    useEffect(() => {
+        const off = listen<{ changed_dictations?: boolean }>(EVENTS.meetingsSynced, (e) => {
+            if (e.payload.changed_dictations) void loadHistory();
+        });
+        return () => { off.then(f => f()); };
     }, [loadHistory]);
 
     // Reload whenever the parent signals a new save.
     useEffect(() => {
         if (refreshKey > 0) void loadHistory();
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- reloads only when the parent signals a save
     }, [refreshKey]);
 
     const onCopy = async (e: React.MouseEvent, id: number, text: string) => {
@@ -222,17 +163,13 @@ function TranscriptFeedComponent({
             deletedIdsRef.current.add(id);
             setItems(prev => prev.filter(item => item.id !== id));
         } catch (err) {
-            console.warn("[TranscriptFeed] Failed to delete row:", err);
+            log.warn("[TranscriptFeed] Failed to delete row:", err);
         }
     };
 
-    /* ── Live status row ── */
-    const showLive = isRecording || isProcessingTranscript;
-    const liveLabel = isRecording ? (isPaused ? "Paused" : "Listening") : "Processing";
-    const liveClass = isRecording && !isPaused ? "feed-live-row--recording" : "feed-live-row--processing";
-
     return (
         <div
+            ref={feedRef}
             className="transcript-feed"
             id="transcript-feed"
             data-testid="transcript-feed"
@@ -240,67 +177,50 @@ function TranscriptFeedComponent({
             aria-label="Transcript feed"
             aria-live="polite"
         >
+            {reviewId !== null && <TranscriptReview key={reviewId} id={reviewId} onClose={() => setReviewId(null)} onRemember={onRemember} onChanged={() => void loadHistory()} />}
             {copyError && <p id="feed-copy-error" data-testid="feed-copy-error" className="file-card-error" role="alert">{copyError}</p>}
-            {showLive && (
-                // Expands into place (like new transcripts) instead of pushing
-                // the list down in one frame.
-                <div className="feed-live-wrap">
-                <div
-                    className={`feed-live-row ${liveClass}`}
-                    id="feed-live-status"
-                    data-testid="feed-live-status"
-                    role="status"
-                    aria-live="assertive"
-                >
-                    <span className="feed-live-dot" />
-                    {isRecording && !isPaused && (
-                        <div className="feed-live-waveform" aria-hidden="true">
-                            {['a', 'b', 'c', 'd', 'e', 'f'].map((c) => (
-                                <span key={c} className={`feed-live-bar feed-live-bar--${c}`} />
-                            ))}
-                        </div>
-                    )}
-                    <span className="feed-live-label">{liveLabel}…</span>
-                </div>
-                </div>
-            )}
-
-            {items.length === 0 && !showLive && <ReadyState />}
+            {items.length > 0 && <h2 className="feed-section-title">Recent dictations</h2>}
+            {items.length === 0 && <div className="feed-empty" id="feed-empty-state" data-testid="feed-empty-state"><p className="feed-empty-title">Your words, saved here</p><p className="feed-empty-hint">Dictate a thought to start your history.</p></div>}
 
             {items.map((item, index) => {
-                const isNew = animatingId === item.id;
                 const isLatest = index === 0;
-                const displayLatency = item.processing_time_ms ?? (isLatest ? latestLatency : null);
-                const distance = Math.min(index, 3);
+                const day = dictationDay(item.created_at);
+                const startsDay = index === 0 || day !== dictationDay(items[index - 1].created_at);
                 return (
-                    // Outer wrapper: animates grid-template-rows 0fr→1fr (height: 0→auto)
-                    // so the item EXPANDS smoothly instead of jumping into place.
                     <div
                         key={item.id}
-                        className={`feed-item-wrapper${isNew ? " feed-item-wrapper--entering" : ""}`}
+                        className="feed-item-wrapper"
                     >
+                        {startsDay && <h3 className="feed-day-heading">{day}</h3>}
                         <div
-                            className={`feed-item${isLatest ? " feed-item--latest" : ""}${isNew ? " feed-item--entering feed-item--fading-in" : ""}`}
-                            data-distance={distance}
+                            className={`feed-item${isLatest ? " feed-item--latest" : ""}`}
                             id={`transcript-card-${item.id}`}
                             data-testid={`transcript-card-${item.id}`}
                             role="article"
                             aria-label={`Transcript recorded at ${formatTimestamp(item.created_at)}`}
+                            onContextMenu={e => { e.preventDefault(); setMenu({ id: item.id, x: e.clientX, y: e.clientY }); }}
                         >
-                            <div className="feed-item-header">
-                                <span className="feed-timestamp">{formatTimestamp(item.created_at)}</span>
-                                <div className="feed-badges">
-                                    {displayLatency !== null ? (
-                                        <span className="latency-badge">
-                                            {isNew ? <LatencyOdometer target={displayLatency} /> : <>{displayLatency} ms</>}
-                                        </span>
-                                    ) : null}
-                                    <span className={`feed-badge feed-badge-engine--${item.engine}`}>
-                                        {item.engine === "granite" ? "Granite" : item.engine === "qwen3" ? "Qwen3" : item.engine === "whisper" ? "Whisper" : item.engine}
-                                    </span>
-                                    {item.grammar_llm_used && (
-                                        <span className="feed-badge feed-badge-llm">LLM</span>
-                                    )}
+                            {/* The margin: when, with which engine, on which computer, in a ledger column. */}
+                            <div className="feed-margin">
+                                <time className="feed-timestamp" dateTime={item.created_at}>{formatTime(item.created_at)}</time>
+                                {item.engine && <span className="feed-meta" title="Recognition engine">{item.engine === "qwen3" ? "Qwen3" : item.engine === "granite" ? "Granite" : item.engine === "parakeet" ? "Parakeet" : item.engine === "whisper" ? "Whisper" : item.engine}</span>}
+                                {item.profile_name && <span className="feed-meta" title={`App profile: ${item.profile_name}`}>{item.profile_name}</span>}
+                                <DeviceChip origin={item.origin_device} className="feed-meta" plain />
+                            </div>
+                            <TranscriptText text={item.transcript} />
+                            <div className="feed-row-side">
+                                <div className="feed-row-actions">
+                                    <button
+                                        type="button"
+                                        id={`transcript-review-${item.id}`}
+                                        data-testid={`transcript-review-${item.id}`}
+                                        className="feed-icon-btn"
+                                        onClick={() => setReviewId(item.id)}
+                                        title="Review and edit"
+                                        aria-label="Review and edit transcript"
+                                    >
+                                        <IconEdit size={13} />
+                                    </button>
                                     <button
                                         type="button"
                                         id={`transcript-copy-${item.id}`}
@@ -310,11 +230,7 @@ function TranscriptFeedComponent({
                                         title={copiedId === item.id ? "Copied!" : "Copy to clipboard"}
                                         aria-label={copiedId === item.id ? "Copied transcript" : "Copy transcript to clipboard"}
                                     >
-                                        {copiedId === item.id ? (
-                                            <IconCheck size={12} />
-                                        ) : (
-                                            <IconCopy size={12} />
-                                        )}
+                                        {copiedId === item.id ? <IconCheck size={13} /> : <IconCopy size={13} />}
                                     </button>
                                     <button
                                         type="button"
@@ -325,15 +241,37 @@ function TranscriptFeedComponent({
                                         title="Delete this record"
                                         aria-label={`Delete transcript from ${formatTimestamp(item.created_at)}`}
                                     >
-                                        ×
+                                        <IconX size={12} />
                                     </button>
                                 </div>
                             </div>
-                            <TranscriptText text={item.transcript} />
                         </div>
                     </div>
                 );
             })}
+            {hasMore && items.length > 0 && (
+                <button type="button" className="feed-load-older" id="feed-load-older" data-testid="feed-load-older"
+                    disabled={loadingMore} onClick={() => void loadOlder()}>
+                    {loadingMore ? "Loading…" : "Load older dictations"}
+                </button>
+            )}
+            {(() => {
+                const item = menu ? items.find(row => row.id === menu.id) : undefined;
+                const original = item?.original_transcript?.trim();
+                return (
+                    <Menu anchorPoint={menu} open={!!item} onClose={() => setMenu(null)} label="Dictation actions">
+                        {item && <>
+                            <button id="transcript-feed-button-1" data-testid="transcript-feed-button-1" type="button" role="menuitem" onClick={e => { setMenu(null); void onCopy(e, item.id, item.transcript); }}>Copy</button>
+                            {original && original !== item.transcript.trim() && (
+                                <button id="transcript-feed-button-2" data-testid="transcript-feed-button-2" type="button" role="menuitem" onClick={e => { setMenu(null); void onCopy(e, item.id, original); }}>Copy original (before cleanup)</button>
+                            )}
+                            <button id="transcript-feed-button-3" data-testid="transcript-feed-button-3" type="button" role="menuitem" onClick={() => { setMenu(null); setReviewId(item.id); }}>Review and edit…</button>
+                            <div id="transcript-feed-div-4" data-testid="transcript-feed-div-4" className="app-menu-separator" role="separator" />
+                            <button id="transcript-feed-button-5" data-testid="transcript-feed-button-5" type="button" role="menuitem" className="app-menu-danger" onClick={e => { setMenu(null); void onDelete(e, item.id); }}>Delete</button>
+                        </>}
+                    </Menu>
+                );
+            })()}
         </div>
     );
 }

@@ -13,7 +13,7 @@
   flex-direction: column;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: 12px;
+  border-radius: 6px;
   border: 1px solid var(--border-color);
   background: var(--bg-tertiary);
   transition: border-color 0.2s ease;
@@ -48,7 +48,7 @@
   justify-content: center;
   width: 28px;
   height: 28px;
-  border-radius: 8px;
+  border-radius: 4px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
@@ -61,7 +61,7 @@
   align-items: center;
   gap: 6px;
   padding: 6px 12px;
-  border-radius: 8px;
+  border-radius: 4px;
   border: 1px solid var(--border-color);
   background: transparent;
   color: var(--text-primary);
@@ -73,7 +73,7 @@
 }
 .inperson-btn:hover:not(:disabled) { border-color: var(--border-hover); background: var(--bg-tertiary); }
 .inperson-btn:disabled { opacity: 0.45; cursor: default; }
-.inperson-btn--record { border-color: rgba(var(--recording-rgb, 239, 68, 68), 0.5); color: var(--recording, #ef4444); }
+.inperson-btn--record { border-color: rgba(var(--recording-rgb, 239, 68, 68), 0.5); color: var(--recording, var(--danger)); }
 .inperson-btn--stop { background: rgba(var(--recording-rgb, 239, 68, 68), 0.12); border-color: rgba(var(--recording-rgb, 239, 68, 68), 0.5); }
 
 .inperson-meter {
@@ -84,15 +84,14 @@
   color: var(--text-secondary);
   font-size: var(--font-xs);
 }
-.inperson-meter-track { height: 5px; border-radius: 999px; background: rgba(255, 255, 255, 0.07); overflow: hidden; }
+.inperson-meter-track { height: 5px; border-radius: 999px; background: rgba(var(--ink-rgb), 0.07); overflow: hidden; }
 .inperson-meter-fill {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--success, #34d399);
+  background: var(--success, var(--emerald));
   transition: width 0.08s linear;
 }
-.inperson-meter-fill--progress { background: var(--accent-primary); transition: width 0.1s linear; }
 .inperson-meter-hint { white-space: nowrap; }
 
 .inperson-feed {
@@ -107,20 +106,19 @@
 .inperson-placeholder { margin: 0; color: var(--text-muted); font-size: var(--font-sm); }
 .inperson-intro { margin: 0; color: var(--text-secondary); font-size: var(--font-sm); line-height: 1.55; }
 
-.inperson-saved { display: flex; align-items: center; gap: 8px; color: var(--success, #34d399); font-size: var(--font-sm); }
 
 .inperson-note {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  border-radius: 8px;
+  border-radius: 4px;
   font-size: var(--font-sm);
   line-height: 1.45;
   color: var(--text-secondary);
   border: 1px solid var(--border-color);
 }
-.inperson-note--warn { color: #ffdcaa; background: rgba(255, 184, 77, 0.08); border-color: rgba(255, 184, 77, 0.22); }
+.inperson-note--warn { color: var(--warning-text); background: rgba(255, 184, 77, 0.08); border-color: rgba(255, 184, 77, 0.22); }
 .inperson-note > span { flex: 1; }
 
 .inperson-link {
@@ -152,21 +150,35 @@
   flex-direction: column;
   gap: 12px;
   padding: 16px;
-  border-radius: 12px;
+  border-radius: 6px;
   border: 1px solid var(--border-color);
   background: var(--bg-tertiary);
 }
-.inperson-setup-title { margin: 0; font-size: 1.05rem; color: var(--text-primary); }
-.inperson-setup-desc { margin: 0; font-size: var(--font-sm); line-height: 1.55; color: var(--text-secondary); }
-.inperson-passage {
-  margin: 0;
-  padding: 12px 14px;
-  border-left: 3px solid var(--border-hover);
-  border-radius: 4px;
-  font-size: 1.02rem;
-  line-height: 1.65;
-  color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.02);
-}
-.inperson-passage--live { border-left-color: var(--recording, #ef4444); }
+/* The voice recorder sits inside this card, so it drops its own frame. */
+.inperson-setup .venroll { padding: 0; border: 0; background: none; }
 .inperson-setup-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* While recording, the live view takes the whole Meetings area: the saved
+   meetings below can wait, the transcript being made can't. */
+.meetings-panel:has(.inperson-stage--live) > :not(.inperson-panel):not(.meeting-workspace-header) { display: none; }
+.inperson-panel:has(.inperson-stage--live) { flex: 1; min-height: 0; }
+.inperson-stage--live { flex: 1; min-height: 0; padding: 16px 20px; }
+.inperson-stage--live .inperson-feed {
+  flex: 1; height: auto; min-height: 160px;
+  gap: 14px; padding: 6px 2px 12px;
+  mask-image: linear-gradient(transparent, var(--black) 28px);
+}
+.inperson-line { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 12px; max-width: 75ch; }
+.inperson-line-time {
+  padding-top: 3px; font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums;
+}
+.inperson-stage--live .inperson-line { font-size: 15px; line-height: 1.65; }
+.inperson-stage--live .inperson-line:last-child { color: var(--text-primary); }
+.inperson-stage--live .inperson-line:not(:last-child) { color: var(--text-secondary); }
+.meetings-panel:has(.inperson-stage--live) > .meeting-workspace-header { order: -1; }
+
+.inperson-actions { flex-wrap: wrap; }
+.inperson-title, .inperson-line > span { min-width: 0; overflow-wrap: anywhere; }
+.inperson-meter-hint { white-space: normal; }
+@media (max-height: 600px) { .inperson-stage--live .inperson-feed { min-height: 60px; } }

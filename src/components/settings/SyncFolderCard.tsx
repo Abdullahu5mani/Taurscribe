@@ -1,0 +1,208 @@
+import { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { open } from '@tauri-apps/plugin-dialog';
+import { EVENTS } from '../../events';
+import { updateSyncDevices, type SyncDevice } from '../../utils/syncDevices';
+import { SyncSetupPanel } from './SyncSetupPanel';
+
+/** What `get_meeting_sync` reports (meeting_sync.rs). */
+export interface SyncReport {
+    exported: number;
+    imported: number;
+    updated: number;
+    removed: number;
+    conflicts: number;
+    problems: string[];
+    dictations_sent?: number;
+    dictations_received?: number;
+    dictations_removed?: number;
+}
+export interface SyncStatus {
+    folder: string | null;
+    include_audio: boolean;
+    running: boolean;
+    last_sync: string | null;
+    last_error: string | null;
+    last_report: SyncReport | null;
+    device: string;
+    device_id?: string;
+    devices?: SyncDevice[];
+}
+
+/** "just now", "4 min ago", "2 h ago", then the date. */
+export function syncedAgo(iso: string, now = Date.now()): string {
+    const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
+    if (s < 45) return 'just now';
+    if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min ago`;
+    if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+    return new Date(iso).toLocaleDateString();
+}
+
+/** One line for what the last pass did, or null when it changed nothing. */
+export function reportLine(r: SyncReport | null): string | null {
+    if (!r) return null;
+    const parts = [
+        r.imported && `${r.imported} ${r.imported === 1 ? 'meeting' : 'meetings'} added here`,
+        r.dictations_received && `${r.dictations_received} ${r.dictations_received === 1 ? 'dictation' : 'dictations'} received`,
+        r.updated && `${r.updated} updated`,
+        r.exported && `${r.exported} ${r.exported === 1 ? 'meeting' : 'meetings'} sent`,
+        r.dictations_sent && `${r.dictations_sent} ${r.dictations_sent === 1 ? 'dictation' : 'dictations'} sent`,
+        (r.removed || r.dictations_removed) && `${(r.removed ?? 0) + (r.dictations_removed ?? 0)} removed`,
+        r.conflicts && `${r.conflicts} edited on two computers (both versions kept)`,
+    ].filter(Boolean);
+    return parts.length ? parts.join(' · ') : null;
+}
+
+/**
+ * Settings › Storage › "Sync across computers": the folder this computer
+ * shares its meetings through. A sync tool (Syncthing, Nextcloud, …) moves
+ * the folder between computers; Taurscribe reads and writes it.
+ */
+export function SyncFolderCard() {
+    const [status, setStatus] = useState<SyncStatus | null>(null);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [showProblems, setShowProblems] = useState(false);
+    const [, tick] = useState(0);
+    const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+    const show = (next: SyncStatus) => { setStatus(next); updateSyncDevices(next); };
+
+    useEffect(() => {
+        invoke<SyncStatus>('get_meeting_sync').then(show).catch(e => setError(String(e)));
+        const off = listen<SyncStatus>(EVENTS.meetingSyncStatus, e => show(e.payload));
+        // Keeps "synced 3 min ago" current.
+        const timer = setInterval(() => tick(n => n + 1), 30_000);
+        return () => { off.then(f => f()); clearInterval(timer); };
+    }, []);
+
+    const apply = async (folder: string | null, includeAudio: boolean) => {
+        setBusy(true);
+        setError('');
+        try {
+            show(await invoke<SyncStatus>('set_meeting_sync', { folder, includeAudio }));
+        } catch (e) {
+            setError(String(e));
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const choose = async () => {
+        const picked = await open({ directory: true, multiple: false, title: 'Choose a folder to sync meetings through' }).catch(() => null);
+        if (typeof picked === 'string') await apply(picked, status?.include_audio ?? true);
+    };
+
+    const rename = async () => {
+        if (!renaming) return;
+        const name = renaming.name.trim();
+        if (!name) { setError('Give the computer a name.'); return; }
+        setBusy(true);
+        setError('');
+        try {
+            show(await invoke<SyncStatus>('rename_sync_device', { id: renaming.id, name }));
+            setRenaming(null);
+        } catch (e) {
+            setError(String(e));
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const syncNow = async () => {
+        setError('');
+        setStatus(s => s && { ...s, running: true });
+        try {
+            show(await invoke<SyncStatus>('sync_meetings_now'));
+        } catch (e) {
+            setError(String(e));
+        }
+    };
+
+    if (!status) return null;
+    const on = !!status.folder;
+    const problems = status.last_report?.problems ?? [];
+    const chip = !on ? { text: 'Off', tone: '' }
+        : status.running ? { text: 'Syncing…', tone: '' }
+        : status.last_error ? { text: 'Can’t sync', tone: ' storage-chip--error' }
+        : status.last_sync ? { text: `Synced ${syncedAgo(status.last_sync)}`, tone: '' }
+        : { text: 'Waiting to sync', tone: '' };
+    const line = reportLine(status.last_report);
+
+    return (
+        <div className="setting-card storage-card sync-card" id="storage-sync" data-testid="storage-sync">
+            <div className="setting-card-header">
+                <span className="setting-card-label">Sync across computers</span>
+                <span className={`storage-chip${chip.tone}`} data-testid="sync-state" role="status">{chip.text}</span>
+            </div>
+            <p className="setting-card-desc">
+                Meetings and dictations are copied to a folder you choose, and the ones other computers put there show up here.
+                Keep that folder in sync with Syncthing, or with the Nextcloud, Dropbox or OneDrive app. Each computer keeps its own copy, so it all works offline.
+            </p>
+
+            {on ? (
+                <>
+                    <div className="storage-path-row">
+                        <code className="storage-path" title={status.folder!}>{`‎${status.folder}‎`}</code>
+                        <div className="storage-actions">
+                            <button id="sync-now" data-testid="sync-now" type="button" className="ghost-btn" onClick={() => void syncNow()} disabled={busy || status.running}>
+                                {status.running ? <><span className="storage-spinner" /> Syncing…</> : 'Sync now'}
+                            </button>
+                            <button id="sync-change" data-testid="sync-change" type="button" className="ghost-btn" onClick={() => void choose()} disabled={busy || status.running}>Change…</button>
+                            <button id="sync-stop" data-testid="sync-stop" type="button" className="ghost-btn" onClick={() => { void invoke('sync_setup_disable').catch(() => {}); void apply(null, status.include_audio); }} disabled={busy}>Stop syncing</button>
+                        </div>
+                    </div>
+                    <label className="sync-option" htmlFor="sync-include-audio">
+                        <span className="switch">
+                            <input id="sync-include-audio" data-testid="sync-include-audio" role="switch" type="checkbox" aria-checked={status.include_audio}
+                                checked={status.include_audio} disabled={busy} onChange={e => void apply(status.folder, e.target.checked)} />
+                            <span className="slider round" />
+                        </span>
+                        <span>
+                            <span className="sync-option-title">Include recordings</span>
+                            <span className="storage-hint">About 8 MB per hour of meeting. Off syncs transcripts and notes only; turn it off on every computer to keep recordings out of the folder.</span>
+                        </span>
+                    </label>
+                    {status.last_error && <p className="storage-warning storage-warning--error" role="alert" data-testid="sync-error">{status.last_error}</p>}
+                    {line && !status.last_error && <p className="storage-estimate" data-testid="sync-report">Last sync: {line}.</p>}
+                    {problems.length > 0 && (
+                        <div className="sync-problems" data-testid="sync-problems">
+                            <button type="button" className="sync-problems-toggle" id="sync-problems-toggle" data-testid="sync-problems-toggle" aria-expanded={showProblems} onClick={() => setShowProblems(v => !v)}>
+                                {problems.length === 1 ? '1 item in the folder was skipped' : `${problems.length} items in the folder were skipped`}
+                            </button>
+                            {showProblems && <ul>{problems.map(p => <li key={p}>{p}</li>)}</ul>}
+                        </div>
+                    )}
+                    <div className="sync-devices" data-testid="sync-devices">
+                        <span className="sync-option-title">Computers</span>
+                        <span className="storage-hint">Each meeting and dictation shows which of these made it. Renaming one changes it on every computer.</span>
+                        <ul>
+                            {(status.devices ?? []).map(d => (
+                                <li key={d.id} className="sync-device" data-testid={`sync-device-${d.id}`}>
+                                    {renaming?.id === d.id ? (
+                                        <form className="sync-device-rename" onSubmit={e => { e.preventDefault(); void rename(); }}>
+                                            <input id={`sync-device-name-${d.id}`} data-testid="sync-device-name" aria-label={`New name for ${d.name}`} autoFocus maxLength={60}
+                                                value={renaming.name} onChange={e => setRenaming({ id: d.id, name: e.target.value })} disabled={busy} />
+                                            <button type="submit" className="ghost-btn storage-primary" data-testid="sync-device-save" disabled={busy}>Save</button>
+                                            <button type="button" className="ghost-btn" data-testid="sync-device-cancel" onClick={() => setRenaming(null)} disabled={busy}>Cancel</button>
+                                        </form>
+                                    ) : (
+                                        <>
+                                            <span className="sync-device-name">{d.name}</span>
+                                            <span className="storage-hint">{d.platform === 'macos' ? 'Mac' : d.platform === 'windows' ? 'Windows' : d.platform === 'linux' ? 'Linux' : ''}{d.id === status.device_id ? ' · this computer' : ''}</span>
+                                            <button type="button" className="ghost-btn" data-testid={`sync-device-rename-${d.id}`} onClick={() => setRenaming({ id: d.id, name: d.name })} disabled={busy}>Rename</button>
+                                        </>
+                                    )}
+                                </li>
+                            ))}
+                        </ul>
+                    </div>
+                    <p className="storage-hint">Edited on two computers at once? The later sync wins, and the other version is saved in the folder’s <code>conflicts</code> folder.</p>
+                </>
+            ) : null}
+            <SyncSetupPanel syncOn={on} onChooseFolder={() => void choose()}
+                onEnabled={() => { invoke<SyncStatus>('get_meeting_sync').then(show).catch(() => {}); }} />
+            {error && <p className="storage-warning storage-warning--error" role="alert" data-testid="sync-set-error">{error}</p>}
+        </div>
+    );
+}
