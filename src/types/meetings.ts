@@ -3,6 +3,7 @@ export interface ActionItem {
     task: string;
     assignee: string;
     status: "todo" | "done" | "in_progress" | string;
+    evidence?: { model: string; turn_id: number; start_ms: number; quote: string; deadline: string | null; kind: string; needs_review: boolean; speaker?: string | null };
 }
 
 export interface DiarizedTurn {
@@ -33,6 +34,12 @@ export interface MeetingSummaryRecord {
     has_audio: boolean;
     /** Had a recording whose file is now gone; the transcript is still there. */
     audio_missing?: boolean;
+    /** With a search: when and by whom the words were first said, and the words around them. */
+    match_ms?: number;
+    match_text?: string;
+    match_speaker?: string;
+    /** The computer that recorded it (sync folder device id); null = this computer. */
+    origin_device?: string | null;
 }
 
 export interface SpeakerMergeRecord {
@@ -45,6 +52,7 @@ export interface SpeakerMergeRecord {
 }
 
 export interface MeetingDetailRecord {
+    word_timings?: { turn_id: number; words: import("../utils/meetingTimeline").TimedWord[] }[];
     turn_ids?: number[];
     transcription_model?: string | null;
     merges?: SpeakerMergeRecord[];
@@ -68,6 +76,8 @@ export interface MeetingDetailRecord {
     audio_missing?: boolean;
     /** Speaker clips whose files are gone (left out of `turns`). */
     clips_missing?: number;
+    /** The computer that recorded it (sync folder device id); null = this computer. */
+    origin_device?: string | null;
 }
 
 export interface SpeakerVaultRecord {

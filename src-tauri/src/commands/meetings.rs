@@ -1,9 +1,10 @@
 use crate::diarization::DiarizedTurn;
+use crate::error::{AppError, AppResult};
+use crate::lock::Recover as _;
 use crate::meeting_detector::{MeetingDetectionStatus, MeetingInfo};
-use crate::meeting_summary::{extract_summary_heuristics, ActionItem};
+use crate::meeting_summary::{extract_summary_metadata, ActionItem};
 use crate::state::AudioState;
 use chrono::Utc;
-use dirs::data_local_dir;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -12,23 +13,23 @@ use tauri::{AppHandle, Emitter, State};
 
 // ── Database Access & Tables ────────────────────────────────────────────────
 
-fn get_db_path() -> Result<PathBuf, String> {
-    let app_data = data_local_dir().ok_or("Could not find AppData directory")?;
-    let base = app_data.join("Taurscribe");
+fn get_db_path() -> AppResult<PathBuf> {
+    let base = crate::storage::app_data_root()?;
     if let Err(e) = std::fs::create_dir_all(&base) {
-        return Err(format!("Failed to create Taurscribe data directory: {}", e));
+        return Err(format!("Failed to create Taurscribe data directory: {}", e).into());
     }
     Ok(base.join("transcript_history.db"))
 }
 
-pub fn get_meetings_dir() -> Result<PathBuf, String> {
+pub fn get_meetings_dir() -> AppResult<PathBuf> {
     let dir = crate::storage::resolve_dir(crate::storage::Area::Recordings)?;
     let _ = std::fs::create_dir_all(dir.join("audio"));
     let _ = std::fs::create_dir_all(dir.join("snippets"));
     Ok(dir)
 }
 
-pub fn ensure_meetings_schema(conn: &Connection) -> Result<(), String> {
+pub fn ensure_meetings_schema(conn: &Connection) -> AppResult<()> {
+    super::library::ensure_bookmark_schema(conn)?;
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS meetings (
@@ -116,29 +117,43 @@ pub fn ensure_meetings_schema(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("Failed to initialize meetings schema: {}", e))?;
 
+    super::align::ensure_schema(conn)?;
     let _ = conn.execute("ALTER TABLE meetings ADD COLUMN transcription_model TEXT", []);
     // Incremental column migrations for existing databases
     let _ = conn.execute("ALTER TABLE meeting_turns ADD COLUMN candidate_snippets TEXT", []);
-    let _ = conn.execute("ALTER TABLE meeting_turns ADD COLUMN current_snippet_idx INTEGER DEFAULT 0", []);
+    let _ = conn.execute(
+        "ALTER TABLE meeting_turns ADD COLUMN current_snippet_idx INTEGER DEFAULT 0",
+        [],
+    );
     let _ = conn.execute("ALTER TABLE speaker_vault ADD COLUMN embedding_json TEXT", []);
     let _ = conn.execute("ALTER TABLE speaker_vault ADD COLUMN candidate_snippets TEXT", []);
     // Number of meetings a vault person appeared in (sample_count = voice clips averaged).
-    let _ = conn.execute("ALTER TABLE speaker_vault ADD COLUMN meeting_count INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute(
+        "ALTER TABLE speaker_vault ADD COLUMN meeting_count INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     // Recordings joined into this meeting (restarting the same call continues it).
     let _ = conn.execute("ALTER TABLE meetings ADD COLUMN parts INTEGER NOT NULL DEFAULT 1", []);
     let _ = conn.execute("ALTER TABLE meetings ADD COLUMN recording_sources TEXT", []);
+    // The computer that recorded it (sync folder device id); NULL = this computer.
+    let _ = conn.execute("ALTER TABLE meetings ADD COLUMN origin_device TEXT", []);
     // Older versions did not track review saves. Mark their existing meetings
     // reviewed, preserving metadata rather than risking loss of edits that cannot
     // be distinguished from generated notes. The column's default stays 0 so
     // meetings saved from now on start unreviewed; only the rows present when
     // the column is first added are marked.
-    if conn.execute("ALTER TABLE meetings ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0", []).is_ok() {
+    if conn
+        .execute(
+            "ALTER TABLE meetings ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .is_ok()
+    {
         conn.execute("UPDATE meetings SET reviewed = 1", [])
             .map_err(|e| format!("Failed to migrate meeting reviews: {}", e))?;
     }
 
     super::voice_bank::ensure_voice_bank_schema(conn)
-
 }
 
 // ── Speaker vault helpers ───────────────────────────────────────────────────
@@ -186,20 +201,28 @@ fn new_vault_id() -> String {
 }
 
 /// Adds one meeting's voice sample to an existing vault person.
-fn record_vault_appearance(conn: &Connection, vault_id: &str, snippet: Option<&str>, candidates_json: Option<&str>, meeting_id: Option<i64>, new_meeting: bool) -> Result<(), String> {
+fn record_vault_appearance(
+    conn: &Connection,
+    vault_id: &str,
+    snippet: Option<&str>,
+    candidates_json: Option<&str>,
+    meeting_id: Option<i64>,
+    new_meeting: bool,
+) -> AppResult<()> {
     let now = Utc::now().to_rfc3339();
-    let (emb_json, samples): (Option<String>, i64) = conn
-        .query_row(
-            "SELECT embedding_json, sample_count FROM speaker_vault WHERE id = ?1",
-            params![vault_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|e| e.to_string())?;
+    let (emb_json, samples): (Option<String>, i64) = conn.query_row(
+        "SELECT embedding_json, sample_count FROM speaker_vault WHERE id = ?1",
+        params![vault_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     let new_emb = snippet.and_then(embedding_from_wav);
     if let Some(new) = &new_emb {
         super::voice_bank::add_voiceprint(conn, vault_id, new, snippet, meeting_id)?;
     }
-    let (emb_json, samples) = match (new_emb, emb_json.and_then(|j| serde_json::from_str::<Vec<f32>>(&j).ok())) {
+    let (emb_json, samples) = match (
+        new_emb,
+        emb_json.and_then(|j| serde_json::from_str::<Vec<f32>>(&j).ok()),
+    ) {
         (Some(new), Some(cur)) => (Some(average_embedding(&cur, samples, &new)), samples + 1),
         (Some(new), None) => (Some(new), 1),
         (None, cur) => (cur, samples),
@@ -224,56 +247,46 @@ fn record_vault_appearance(conn: &Connection, vault_id: &str, snippet: Option<&s
             candidates_json,
             i64::from(new_meeting)
         ],
-    ).map_err(|e|e.to_string())?;
+    )?;
     Ok(())
 }
 
 pub fn load_vault_embeddings_internal(
     conn: &Connection,
-) -> Result<Vec<crate::speaker_embedding::VaultSpeakerEmbedding>, String> {
-    let mut stmt = conn
-        .prepare(
-            r#"
+) -> AppResult<Vec<crate::speaker_embedding::VaultSpeakerEmbedding>> {
+    let mut stmt = conn.prepare(
+        r#"
             SELECT id, name, embedding_json, snippet_path
             FROM speaker_vault
             WHERE embedding_json IS NOT NULL AND embedding_json != ''
             "#,
-        )
-        .map_err(|e| e.to_string())?;
+    )?;
 
-    let rows = stmt
-        .query_map([], |row| {
-            let id: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let emb_str: String = row.get(2)?;
-            let snippet_path: Option<String> = row.get(3)?;
-            let embedding: Vec<f32> = serde_json::from_str(&emb_str).unwrap_or_default();
-            Ok(crate::speaker_embedding::VaultSpeakerEmbedding {
-                speaker_id: id,
-                display_name: name,
-                embedding,
-                snippet_path,
-            })
+    let rows = stmt.query_map([], |row| {
+        let id: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let emb_str: String = row.get(2)?;
+        let snippet_path: Option<String> = row.get(3)?;
+        let embedding: Vec<f32> = serde_json::from_str(&emb_str).unwrap_or_default();
+        Ok(crate::speaker_embedding::VaultSpeakerEmbedding {
+            speaker_id: id,
+            display_name: name,
+            embedding,
+            snippet_path,
         })
-        .map_err(|e| e.to_string())?;
+    })?;
 
     let mut list = Vec::new();
-    for r in rows {
-        if let Ok(entry) = r {
-            if !entry.embedding.is_empty() {
-                list.push(entry);
-            }
+    for entry in rows.flatten() {
+        if !entry.embedding.is_empty() {
+            list.push(entry);
         }
     }
     Ok(list)
 }
 
-pub fn open_connection() -> Result<Connection, String> {
-    let path = get_db_path()?;
-    let conn = Connection::open(&path)
-        .map_err(|e| format!("Failed to open DB at {}: {}", path.display(), e))?;
-    ensure_meetings_schema(&conn)?;
-    Ok(conn)
+pub fn open_connection() -> AppResult<Connection> {
+    crate::db::open_app_db(&get_db_path()?).map_err(AppError::from)
 }
 
 /// Meetings saved before playback copies existed still point at their raw WAV
@@ -300,25 +313,172 @@ pub fn compress_legacy_meeting_audio(conn: &Connection) -> usize {
     converted
 }
 
+fn audio_is_referenced(conn: &Connection, path: &std::path::Path) -> AppResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meetings WHERE audio_path = ?1)",
+        params![path.to_string_lossy()],
+        |r| r.get(0),
+    )
+    .map_err(AppError::from)
+}
+
+/// An import first joins its recordings into one working WAV (about 1 GB an
+/// hour). When the import fails or is stopped nothing uses that copy, as the
+/// original files are untouched. Deletes it unless a meeting already points at
+/// it. Returns whether it was removed.
+pub(crate) fn remove_unused_import_audio(conn: &Connection, wav: &std::path::Path) -> bool {
+    if !wav.is_file() || audio_is_referenced(conn, wav).unwrap_or(true) {
+        return false;
+    }
+    std::fs::remove_file(wav).is_ok()
+}
+
+/// Working copies left by an import the app never got to clean up (a crash or
+/// force quit). Only `import_*.wav` files no meeting refers to, untouched for
+/// `min_age`, so a running import's copy is never taken. Returns bytes freed.
+pub fn remove_orphaned_import_audio(
+    conn: &Connection,
+    audio_dir: &std::path::Path,
+    min_age: std::time::Duration,
+) -> u64 {
+    let Ok(entries) = std::fs::read_dir(audio_dir) else {
+        return 0;
+    };
+    let mut freed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("import_") || !name.to_ascii_lowercase().ends_with(".wav") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let idle = meta.modified().ok().and_then(|m| m.elapsed().ok()).unwrap_or_default();
+        if idle < min_age {
+            continue;
+        }
+        if remove_unused_import_audio(conn, &path) {
+            freed += meta.len();
+        }
+    }
+    freed
+}
+
+/// Imports made before file-name dates were read were dated by import time.
+/// For meetings whose recordings carry no date at all, take the date from the
+/// file names (e.g. "70-2026-09-14-11-02-30.mp3"). Only fills missing dates:
+/// a meeting with any embedded or already-filled date is left alone.
+pub(crate) fn redate_meetings_from_file_names(conn: &Connection) -> usize {
+    let rows: Vec<(i64, String)> = match conn.prepare("SELECT id, recording_sources FROM meetings WHERE recording_sources IS NOT NULL AND recording_sources != '[]'")
+        .and_then(|mut stmt| stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>())
+    {
+        Ok(rows) => rows,
+        Err(_) => return 0,
+    };
+    let mut fixed = 0;
+    for (id, json) in rows {
+        let Ok(mut sources) = serde_json::from_str::<Vec<crate::recording_import::RecordingSource>>(&json) else {
+            continue;
+        };
+        if sources.is_empty() || sources.iter().any(|s| s.recorded_start.is_some()) {
+            continue;
+        }
+        let mut earliest: Option<chrono::DateTime<Utc>> = None;
+        for source in &mut sources {
+            let Some((date, how)) = crate::recording_import::filename_date(std::path::Path::new(&source.name)) else {
+                continue;
+            };
+            source.recorded_start = Some(date.to_rfc3339());
+            source.recorded_end = date
+                .checked_add_signed(chrono::Duration::milliseconds(source.duration_ms as i64))
+                .map(|d| d.to_rfc3339());
+            source.timestamp_source = Some(how);
+            earliest = Some(earliest.map_or(date, |e| e.min(date)));
+        }
+        let Some(earliest) = earliest else { continue };
+        let Ok(json) = serde_json::to_string(&sources) else {
+            continue;
+        };
+        if conn
+            .execute(
+                "UPDATE meetings SET created_at = ?1, recording_sources = ?2 WHERE id = ?3",
+                params![earliest.to_rfc3339(), json, id],
+            )
+            .unwrap_or(0)
+            == 1
+        {
+            fixed += 1;
+        }
+    }
+    fixed
+}
+
+/// Playback copies made before they were stereo play only on the centre
+/// channel of surround outputs (silent over Jump Desktop). Rewrites each one in
+/// place, so stored paths stay valid. A file that cannot be replaced now (open
+/// in a player on Windows) is retried on the next launch.
+/// Returns how many copies were upgraded, or `None` if any could not be
+/// checked (so the pass runs again next launch).
+pub fn upgrade_mono_meeting_playback(conn: &Connection) -> Option<usize> {
+    let paths: Vec<String> = conn
+        .prepare("SELECT audio_path FROM meetings WHERE lower(audio_path) LIKE '%.webm'")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| r.get(0))
+                .map(|it| it.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default();
+    let mut upgraded = 0;
+    let mut complete = true;
+    for path in paths {
+        let path = std::path::Path::new(&path);
+        if !path.is_file() {
+            continue;
+        }
+        match crate::meeting_audio::upgrade_mono_playback(path) {
+            Ok(true) => upgraded += 1,
+            Ok(false) => {}
+            Err(e) => {
+                complete = false;
+                log::warn!("[WARN] Could not make meeting playback stereo: {e}");
+            }
+        }
+    }
+    complete.then_some(upgraded)
+}
+
+/// Marker for one-time startup migrations, in the app's data folder: present
+/// once the migration has finished for every existing meeting.
+pub fn migration_done_marker(name: &str) -> Option<std::path::PathBuf> {
+    crate::storage::app_data_root()
+        .ok()
+        .map(|root| root.join("migrations").join(name))
+}
+
 /// Keep the WAV until the new path has been committed to SQLite. A failed
 /// conversion or DB update leaves the original meeting playable and retryable.
-pub fn convert_meeting_audio(conn: &Connection, id: i64, wav: &std::path::Path) -> Result<(), String> {
+pub fn convert_meeting_audio(conn: &Connection, id: i64, wav: &std::path::Path) -> AppResult<()> {
     // Startup migration can overlap a recording's completion. Each attempt
     // owns its output so losing the DB race can only delete its own file.
     let destination = wav.with_extension(format!("{:032x}.webm", rand::random::<u128>()));
     let webm = crate::meeting_audio::compress_for_playback_to(wav, &destination)?;
-    let updated = conn.execute(
-        "UPDATE meetings SET audio_path = ?1 WHERE id = ?2 AND audio_path = ?3",
-        params![webm.to_string_lossy(), id, wav.to_string_lossy()],
-    )
-    .map_err(|e| format!("Failed to update meeting audio path: {}", e))
-    .and_then(|changed| if changed == 1 { Ok(()) } else { Err("Meeting audio path changed before conversion".into()) });
+    let updated = conn
+        .execute(
+            "UPDATE meetings SET audio_path = ?1 WHERE id = ?2 AND audio_path = ?3",
+            params![webm.to_string_lossy(), id, wav.to_string_lossy()],
+        )
+        .map_err(|e| format!("Failed to update meeting audio path: {}", e))
+        .and_then(|changed| {
+            if changed == 1 {
+                Ok(())
+            } else {
+                Err("Meeting audio path changed before conversion".into())
+            }
+        });
     if let Err(error) = updated {
         let _ = std::fs::remove_file(&webm);
-        return Err(error);
+        return Err(error.into());
     }
     if let Err(e) = std::fs::remove_file(wav) {
-        eprintln!("[WARN] Could not remove old meeting WAV {}: {}", wav.display(), e);
+        log::warn!("[WARN] Could not remove old meeting WAV {}: {}", wav.display(), e);
     }
     Ok(())
 }
@@ -343,10 +503,42 @@ pub struct MeetingSummaryRecord {
     /// Had a recording whose file is now gone.
     #[serde(default)]
     pub audio_missing: bool,
+    /// With a search: where the words were first said, and the words around them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_speaker: Option<String>,
+    /// The computer that recorded it (sync folder device id); None = this computer.
+    #[serde(default)]
+    pub origin_device: Option<String>,
+}
+
+/// About 50 characters either side of the first case-insensitive match.
+fn match_excerpt(text: &str, needle: &str) -> String {
+    let lower = text.to_lowercase();
+    let needle = needle.to_lowercase();
+    let chars: Vec<char> = text.chars().collect();
+    let Some(byte) = lower.find(&needle) else {
+        return chars.iter().take(110).collect();
+    };
+    // Lower-casing can change length for a few letters; never index past the text.
+    let at = lower[..byte].chars().count().min(chars.len());
+    let start = at.saturating_sub(50);
+    let end = (at + needle.chars().count() + 50).min(chars.len());
+    format!(
+        "{}{}{}",
+        if start > 0 { "…" } else { "" },
+        chars[start..end].iter().collect::<String>().trim(),
+        if end < chars.len() { "…" } else { "" }
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingDetailRecord {
+    #[serde(default)]
+    pub word_timings: Vec<super::align::TurnWordTiming>,
     #[serde(default)]
     pub transcription_model: Option<String>,
     #[serde(default)]
@@ -378,6 +570,9 @@ pub struct MeetingDetailRecord {
     /// Speaker merges the user can undo, newest first.
     #[serde(default)]
     pub merges: Vec<SpeakerMergeRecord>,
+    /// The computer that recorded it (sync folder device id); None = this computer.
+    #[serde(default)]
+    pub origin_device: Option<String>,
 }
 
 /// One "these two speakers are the same person" merge in a meeting.
@@ -423,7 +618,10 @@ fn drop_missing_clips(snippet: &mut Option<String>, candidates: &mut Vec<String>
         *snippet = candidates.first().cloned();
     }
     if let Some(i) = idx {
-        *i = snippet.as_ref().and_then(|s| candidates.iter().position(|c| c == s)).unwrap_or(0);
+        *i = snippet
+            .as_ref()
+            .and_then(|s| candidates.iter().position(|c| c == s))
+            .unwrap_or(0);
     }
     let after = candidates.len() + snippet.iter().filter(|p| !candidates.contains(p)).count();
     before.saturating_sub(after)
@@ -431,7 +629,7 @@ fn drop_missing_clips(snippet: &mut Option<String>, candidates: &mut Vec<String>
 
 // ── Meeting Insertion & Turn Processing ────────────────────────────────────
 
-fn insert_turns(tx: &Connection, meeting_id: i64, turns: &[DiarizedTurn]) -> Result<(), String> {
+fn insert_turns(tx: &Connection, meeting_id: i64, turns: &[DiarizedTurn]) -> AppResult<()> {
     for t in turns {
         let cand_json = serde_json::to_string(&t.candidate_snippets).unwrap_or_default();
         tx.execute(
@@ -462,18 +660,34 @@ fn insert_turns(tx: &Connection, meeting_id: i64, turns: &[DiarizedTurn]) -> Res
 /// Vault: only callers the diarizer linked to an enrolled person (their turns
 /// carry that person's vault id) update the vault, once per meeting. People in
 /// `already_counted` were counted for this meeting before (a continued call).
-fn record_vault_appearances(tx: &Connection, meeting_id: i64, turns: &[DiarizedTurn], already_counted: &std::collections::HashSet<String>) -> Result<(), String> {
+fn record_vault_appearances(
+    tx: &Connection,
+    meeting_id: i64,
+    turns: &[DiarizedTurn],
+    already_counted: &std::collections::HashSet<String>,
+) -> AppResult<()> {
     let mut seen = std::collections::HashSet::new();
     for t in turns.iter().filter(|t| t.channel == 1 && speaker_model_installed()) {
         if already_counted.contains(&t.speaker_id) || !seen.insert(t.speaker_id.clone()) {
             continue;
         }
         let enrolled: bool = tx
-            .query_row("SELECT 1 FROM speaker_vault WHERE id = ?1", params![t.speaker_id], |_| Ok(true))
+            .query_row(
+                "SELECT 1 FROM speaker_vault WHERE id = ?1",
+                params![t.speaker_id],
+                |_| Ok(true),
+            )
             .unwrap_or(false);
         if enrolled {
             let cand_json = serde_json::to_string(&t.candidate_snippets).ok();
-            record_vault_appearance(tx, &t.speaker_id, t.snippet_path.as_deref(), cand_json.as_deref(), Some(meeting_id), true)?;
+            record_vault_appearance(
+                tx,
+                &t.speaker_id,
+                t.snippet_path.as_deref(),
+                cand_json.as_deref(),
+                Some(meeting_id),
+                true,
+            )?;
         }
     }
     Ok(())
@@ -490,9 +704,19 @@ pub fn stored_turns(conn: &Connection, meeting_id: i64) -> Vec<StoredTurn> {
     ) else {
         return Vec::new();
     };
-    stmt.query_map(params![meeting_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+    stmt.query_map(params![meeting_id], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+        ))
+    })
+    .map(|rows| rows.filter_map(Result::ok).collect())
+    .unwrap_or_default()
 }
 
 /// Replaces a meeting's recording with a longer one that continues it (the user
@@ -507,48 +731,53 @@ pub fn replace_meeting_content(
     audio_path: Option<&str>,
     transcript_raw: &str,
     turns: &[DiarizedTurn],
-) -> Result<(), String> {
+) -> AppResult<()> {
     let vault_audio = retained_vault_audio(conn)?;
     let old_turns = stored_turns(conn, meeting_id);
     let old_audio: Option<String> = conn
-        .query_row("SELECT audio_path FROM meetings WHERE id = ?1", params![meeting_id], |r| r.get(0))
+        .query_row(
+            "SELECT audio_path FROM meetings WHERE id = ?1",
+            params![meeting_id],
+            |r| r.get(0),
+        )
         .map_err(|e| format!("Meeting {meeting_id} not found: {e}"))?;
     let title: String = conn
-        .query_row("SELECT title FROM meetings WHERE id = ?1", params![meeting_id], |r| r.get(0))
+        .query_row("SELECT title FROM meetings WHERE id = ?1", params![meeting_id], |r| {
+            r.get(0)
+        })
         .unwrap_or_default();
 
-    let tx = conn.unchecked_transaction().map_err(|e| format!("Failed to begin meeting transaction: {}", e))?;
-    let mut summary_output = extract_summary_heuristics(turns, &title);
-    let (reviewed, previous_duration, category, summary, actions): (bool, i64, String, Option<String>, Option<String>) = tx
-        .query_row("SELECT reviewed, duration_ms, category, summary, action_items FROM meetings WHERE id = ?1", [meeting_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to begin meeting transaction: {}", e))?;
+    let mut summary_output = extract_summary_metadata(turns, &title);
+    let (reviewed, previous_duration, category, summary, actions): (bool, i64, String, Option<String>, Option<String>) =
+        tx.query_row(
+            "SELECT reviewed, duration_ms, category, summary, action_items FROM meetings WHERE id = ?1",
+            [meeting_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
         .map_err(|e| format!("Failed to read meeting review: {e}"))?;
+    // Preserve accepted/user-edited actions independently of summary review state.
+    summary_output.action_items = serde_json::from_str(actions.as_deref().unwrap_or("[]"))
+        .map_err(|e| format!("Invalid saved meeting action items: {e}"))?;
     if reviewed {
         summary_output.category = category;
         summary_output.summary = serde_json::from_str(summary.as_deref().unwrap_or("[]"))
             .map_err(|e| format!("Invalid saved meeting summary: {e}"))?;
-        summary_output.action_items = serde_json::from_str(actions.as_deref().unwrap_or("[]"))
-            .map_err(|e| format!("Invalid saved meeting action items: {e}"))?;
         // Only suggest notes from the appended recording. Re-extracting the old
         // speech would bring back deleted tasks or replace reviewed assignments.
-        let appended: Vec<_> = turns.iter().filter(|t| t.start_ms >= previous_duration.max(0) as u64).cloned().collect();
+        let appended: Vec<_> = turns
+            .iter()
+            .filter(|t| t.start_ms >= previous_duration.max(0) as u64)
+            .cloned()
+            .collect();
         if !appended.is_empty() {
-            let additions = extract_summary_heuristics(&appended, &title);
+            let additions = extract_summary_metadata(&appended, &title);
             for point in additions.summary {
                 if !summary_output.summary.contains(&point) {
                     summary_output.summary.push(point);
                 }
-            }
-            for mut action in additions.action_items {
-                if summary_output.action_items.iter().any(|old| old.task.trim().eq_ignore_ascii_case(action.task.trim()) && old.assignee == action.assignee) {
-                    continue;
-                }
-                loop {
-                    action.id = format!("continued_action_{:016x}", rand::random::<u64>());
-                    if !summary_output.action_items.iter().any(|old| old.id == action.id) { break; }
-                }
-                summary_output.action_items.push(action);
             }
         }
     }
@@ -576,9 +805,17 @@ pub fn replace_meeting_content(
     tx.execute("DELETE FROM meeting_turns WHERE meeting_id = ?1", params![meeting_id])
         .map_err(|e| format!("Failed to clear meeting turns: {}", e))?;
     // The old turns are gone, so their merges can no longer be undone.
-    tx.execute("DELETE FROM meeting_speaker_merges WHERE meeting_id = ?1", params![meeting_id])
-        .map_err(|e| format!("Failed to clear speaker merges: {}", e))?;
+    tx.execute(
+        "DELETE FROM meeting_speaker_merges WHERE meeting_id = ?1",
+        params![meeting_id],
+    )
+    .map_err(|e| format!("Failed to clear speaker merges: {}", e))?;
     insert_turns(&tx, meeting_id, turns)?;
+    super::meeting_actions::reanchor_actions(&tx, meeting_id, &mut summary_output.action_items)?;
+    tx.execute(
+        "UPDATE meetings SET action_items=?1 WHERE id=?2",
+        params![serde_json::to_string(&summary_output.action_items)?, meeting_id],
+    )?;
     let counted: std::collections::HashSet<String> = old_turns.iter().map(|t| t.0.clone()).collect();
     record_vault_appearances(&tx, meeting_id, turns, &counted)?;
     tx.commit().map_err(|e| format!("Failed to commit meeting: {}", e))?;
@@ -591,7 +828,10 @@ pub fn replace_meeting_content(
     keep.extend(vault_audio);
     protect_voice_companions(&mut keep);
     for (_, _, _, _, _, snip, cands) in &old_turns {
-        let mut paths: Vec<String> = cands.as_deref().and_then(|c| serde_json::from_str(c).ok()).unwrap_or_default();
+        let mut paths: Vec<String> = cands
+            .as_deref()
+            .and_then(|c| serde_json::from_str(c).ok())
+            .unwrap_or_default();
         paths.extend(snip.clone());
         for p in paths.into_iter().filter(|p| !keep.contains(p)) {
             remove_unused_speaker_clip(&p, &keep);
@@ -603,33 +843,52 @@ pub fn replace_meeting_content(
     Ok(())
 }
 
-pub fn insert_completed_meeting(
-    conn: &Connection,
-    title: &str,
-    platform: &str,
-    app_name: &str,
-    url: &str,
-    duration_ms: i64,
-    audio_path: Option<&str>,
-    transcript_raw: &str,
-    turns: &[DiarizedTurn],
-) -> Result<i64, String> {
-    insert_meeting_with_sources(conn, title, platform, app_name, url, duration_ms, audio_path, transcript_raw, turns, &[])
+/// A finished meeting to save. `title`, `platform` and `transcript_raw` are
+/// required in practice; the rest defaults to empty.
+#[derive(Default, Clone, Copy)]
+pub struct NewMeeting<'a> {
+    pub title: &'a str,
+    pub platform: &'a str,
+    pub app_name: &'a str,
+    pub url: &'a str,
+    pub duration_ms: i64,
+    pub audio_path: Option<&'a str>,
+    pub transcript_raw: &'a str,
+    pub turns: &'a [DiarizedTurn],
+    /// An import's original recordings, in timeline order.
+    pub sources: &'a [crate::recording_import::RecordingSource],
+    /// When the recording began, for a meeting without import sources.
+    /// Unset means now.
+    pub started_at: Option<chrono::DateTime<Utc>>,
 }
 
-pub(super) fn insert_meeting_with_sources(
-    conn: &Connection,
-    title: &str,
-    platform: &str,
-    app_name: &str,
-    url: &str,
-    duration_ms: i64,
-    audio_path: Option<&str>,
-    transcript_raw: &str,
-    turns: &[DiarizedTurn],
-    sources: &[crate::recording_import::RecordingSource],
-) -> Result<i64, String> {
-    let tx = conn.unchecked_transaction().map_err(|e| format!("Failed to begin meeting transaction: {}", e))?;
+/// When a recording began: the file was last written as it ended, so its
+/// modification time less its length. Now less its length if the time can't be read.
+pub fn recording_started(path: &std::path::Path, duration_ms: i64) -> chrono::DateTime<Utc> {
+    let ended: chrono::DateTime<Utc> = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(Into::into)
+        .unwrap_or_else(|_| Utc::now());
+    ended - chrono::Duration::milliseconds(duration_ms.max(0))
+}
+
+/// Saves the meeting, its turns and sources in one transaction; returns its id.
+pub fn insert_meeting(conn: &Connection, meeting: &NewMeeting) -> AppResult<i64> {
+    let NewMeeting {
+        title,
+        platform,
+        app_name,
+        url,
+        duration_ms,
+        audio_path,
+        transcript_raw,
+        turns,
+        sources,
+        started_at,
+    } = *meeting;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to begin meeting transaction: {}", e))?;
     // Random suffix: two meetings saved within the same millisecond must not collide.
     let session_id = format!(
         "call_{}_{}_{:06x}",
@@ -637,12 +896,18 @@ pub(super) fn insert_meeting_with_sources(
         std::process::id(),
         rand::random::<u32>() & 0xff_ffff
     );
-    let created_at = sources.iter().filter_map(|s| s.recorded_start.as_deref())
-        .filter_map(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).min()
-        .map(|d| d.with_timezone(&Utc).to_rfc3339()).unwrap_or_else(|| Utc::now().to_rfc3339());
+    let created_at = sources
+        .iter()
+        .filter_map(|s| s.recorded_start.as_deref())
+        .filter_map(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .min()
+        .map(|d| d.with_timezone(&Utc))
+        .or(started_at)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339();
 
     // Generate heuristics summary & action items
-    let summary_output = extract_summary_heuristics(turns, title);
+    let summary_output = extract_summary_metadata(turns, title);
     let summary_json = serde_json::to_string(&summary_output.summary).unwrap_or_default();
     let actions_json = serde_json::to_string(&summary_output.action_items).unwrap_or_default();
 
@@ -679,8 +944,11 @@ pub(super) fn insert_meeting_with_sources(
 
     let meeting_id = tx.last_insert_rowid();
     if !sources.is_empty() {
-        let json = serde_json::to_string(sources).map_err(|e| e.to_string())?;
-        tx.execute("UPDATE meetings SET recording_sources = ?1, parts = ?2 WHERE id = ?3", params![json, sources.len() as i64, meeting_id]).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(sources)?;
+        tx.execute(
+            "UPDATE meetings SET recording_sources = ?1, parts = ?2 WHERE id = ?3",
+            params![json, sources.len() as i64, meeting_id],
+        )?;
     }
 
     insert_turns(&tx, meeting_id, turns)?;
@@ -699,7 +967,7 @@ pub struct PlatformCount {
 // ── Tauri Commands ──────────────────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn get_meeting_platform_counts() -> Result<Vec<PlatformCount>, String> {
+pub async fn get_meeting_platform_counts() -> AppResult<Vec<PlatformCount>> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
         let mut stmt = conn
@@ -716,10 +984,8 @@ pub async fn get_meeting_platform_counts() -> Result<Vec<PlatformCount>, String>
             .map_err(|e| format!("Failed to execute query: {}", e))?;
 
         let mut counts = Vec::new();
-        for r in rows {
-            if let Ok(item) = r {
-                counts.push(item);
-            }
+        for item in rows.flatten() {
+            counts.push(item);
         }
         Ok(counts)
     })
@@ -734,24 +1000,26 @@ pub async fn list_meetings(
     platform: Option<String>,
     limit: Option<u32>,
     offset: Option<u32>,
-) -> Result<Vec<MeetingSummaryRecord>, String> {
-    tauri::async_runtime::spawn_blocking(move || list_meetings_in(&open_connection()?, search, category, platform, limit, offset))
-        .await
-        .map_err(|e| format!("Task failed: {}", e))?
+) -> AppResult<Vec<MeetingSummaryRecord>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        list_meetings_in(&open_connection()?, search, category, platform, limit, offset)
+    })
+    .await
+    .map_err(|e| format!("Task failed: {}", e))?
 }
 
-fn list_meetings_in(
+pub(crate) fn list_meetings_in(
     conn: &Connection,
     search: Option<String>,
     category: Option<String>,
     platform: Option<String>,
     limit: Option<u32>,
     offset: Option<u32>,
-) -> Result<Vec<MeetingSummaryRecord>, String> {
+) -> AppResult<Vec<MeetingSummaryRecord>> {
     let limit_val = limit.unwrap_or(50) as i64;
     let offset_val = offset.unwrap_or(0) as i64;
 
-    let mut query = "SELECT id, session_id, title, platform, app_name, url, created_at, duration_ms, category, speaker_count, transcript_raw, action_items, audio_path FROM meetings WHERE 1=1".to_string();
+    let mut query = "SELECT id, session_id, title, platform, app_name, url, created_at, duration_ms, category, speaker_count, substr(transcript_raw, 1, 141), action_items, audio_path, origin_device FROM meetings WHERE 1=1".to_string();
     let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
     if let Some(ref cat) = category {
@@ -772,14 +1040,17 @@ fn list_meetings_in(
         if !s.trim().is_empty() {
             query.push_str(" AND (title LIKE ? ESCAPE '\\' OR transcript_raw LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM meeting_tags WHERE meeting_tags.meeting_id = meetings.id AND tag LIKE ? ESCAPE '\\'))");
             // "100%" or "file_name" are text to find, not LIKE wildcards.
-            let pattern = format!("%{}%", s.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            let pattern = format!(
+                "%{}%",
+                s.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+            );
             param_values.push(Box::new(pattern.clone()));
             param_values.push(Box::new(pattern.clone()));
             param_values.push(Box::new(pattern));
         }
     }
 
-    query.push_str(" ORDER BY created_at DESC LIMIT ? OFFSET ?");
+    query.push_str(" ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?");
     param_values.push(Box::new(limit_val));
     param_values.push(Box::new(offset_val));
 
@@ -787,8 +1058,7 @@ fn list_meetings_in(
         .prepare(&query)
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
 
-    let params_refs: Vec<&dyn rusqlite::ToSql> =
-        param_values.iter().map(|b| b.as_ref()).collect();
+    let params_refs: Vec<&dyn rusqlite::ToSql> = param_values.iter().map(|b| b.as_ref()).collect();
 
     let rows = stmt
         .query_map(params_refs.as_slice(), |row| {
@@ -805,6 +1075,7 @@ fn list_meetings_in(
             let raw_text: String = row.get(10)?;
             let actions_raw: Option<String> = row.get(11)?;
             let audio_path: Option<String> = row.get(12)?;
+            let origin_device: Option<String> = row.get(13)?;
 
             let action_count = actions_raw
                 .and_then(|a| serde_json::from_str::<Vec<ActionItem>>(&a).ok())
@@ -836,14 +1107,32 @@ fn list_meetings_in(
                 action_item_count: action_count,
                 has_audio,
                 audio_missing,
+                origin_device,
+                match_ms: None,
+                match_text: None,
+                match_speaker: None,
             })
         })
         .map_err(|e| format!("Query failed: {}", e))?;
 
     let mut records = Vec::new();
-    for r in rows {
-        if let Ok(rec) = r {
-            records.push(rec);
+    for rec in rows.flatten() {
+        records.push(rec);
+    }
+
+    if let Some(needle) = search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let pattern = format!(
+            "%{}%",
+            needle.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+        );
+        if let Ok(mut first) = conn.prepare("SELECT start_ms, speaker_name, text FROM meeting_turns WHERE meeting_id = ?1 AND text LIKE ?2 ESCAPE '\\' ORDER BY start_ms, id LIMIT 1") {
+            for rec in &mut records {
+                if let Ok((ms, speaker, text)) = first.query_row(params![rec.id, pattern], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+                    rec.match_ms = Some(ms);
+                    rec.match_text = Some(match_excerpt(&text, needle));
+                    rec.match_speaker = Some(speaker);
+                }
+            }
         }
     }
 
@@ -851,16 +1140,19 @@ fn list_meetings_in(
 }
 
 #[tauri::command]
-pub async fn get_meeting_detail(meeting_id: i64) -> Result<MeetingDetailRecord, String> {
+pub async fn get_meeting_detail(meeting_id: i64) -> AppResult<MeetingDetailRecord> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
+        if let Err(error) = super::voice_bank::label_known_speakers_in(&conn, Some(meeting_id)) {
+            log::warn!("Could not refresh saved speaker identities: {error}");
+        }
 
         let mut stmt = conn
             .prepare(
                 r#"
                 SELECT id, session_id, title, platform, app_name, url, created_at,
                        duration_ms, audio_path, transcript_raw, summary, action_items,
-                       category, speaker_count
+                       category, speaker_count, transcription_model, recording_sources
                 FROM meetings WHERE id = ?1
                 "#,
             )
@@ -882,6 +1174,8 @@ pub async fn get_meeting_detail(meeting_id: i64) -> Result<MeetingDetailRecord, 
                 let actions_raw: Option<String> = row.get(11)?;
                 let category: String = row.get(12)?;
                 let speaker_count: i64 = row.get(13)?;
+                let transcription_model: Option<String> = row.get(14)?;
+                let recording_sources: Option<String> = row.get(15)?;
 
                 let summary = summary_raw
                     .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
@@ -905,6 +1199,8 @@ pub async fn get_meeting_detail(meeting_id: i64) -> Result<MeetingDetailRecord, 
                     action_items,
                     category,
                     speaker_count,
+                    transcription_model,
+                    recording_sources,
                 ))
             })
             .map_err(|e| format!("Meeting not found: {}", e))?;
@@ -923,43 +1219,56 @@ pub async fn get_meeting_detail(meeting_id: i64) -> Result<MeetingDetailRecord, 
         let turn_rows = turn_stmt
             .query_map(params![meeting_id], |row| {
                 let cand_str: Option<String> = row.get(7)?;
-                let cand_vec: Vec<String> = cand_str
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
+                let cand_vec: Vec<String> = cand_str.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
                 let cur_idx: i64 = row.get(8).unwrap_or(0);
 
-                Ok((row.get::<_, i64>(9)?, DiarizedTurn {
-                    speaker_id: row.get(0)?,
-                    speaker_name: row.get(1)?,
-                    start_ms: row.get::<_, i64>(2)? as u64,
-                    end_ms: row.get::<_, i64>(3)? as u64,
-                    channel: row.get::<_, i64>(4)? as u8,
-                    text: row.get(5)?,
-                    snippet_path: row.get(6)?,
-                    candidate_snippets: cand_vec,
-                    current_snippet_idx: cur_idx.max(0) as usize,
-                }))
+                Ok((
+                    row.get::<_, i64>(9)?,
+                    DiarizedTurn {
+                        speaker_id: row.get(0)?,
+                        speaker_name: row.get(1)?,
+                        start_ms: row.get::<_, i64>(2)? as u64,
+                        end_ms: row.get::<_, i64>(3)? as u64,
+                        channel: row.get::<_, i64>(4)? as u8,
+                        text: row.get(5)?,
+                        snippet_path: row.get(6)?,
+                        candidate_snippets: cand_vec,
+                        current_snippet_idx: cur_idx.max(0) as usize,
+                    },
+                ))
             })
             .map_err(|e| format!("Failed to read turns: {}", e))?;
 
         let mut turns = Vec::new();
         let mut turn_ids = Vec::new();
         let mut clips_missing = 0;
-        for t in turn_rows {
-            if let Ok((id, mut turn)) = t {
-                turn_ids.push(id);
-                clips_missing += drop_missing_clips(&mut turn.snippet_path, &mut turn.candidate_snippets, Some(&mut turn.current_snippet_idx));
-                turns.push(turn);
-            }
+        for (id, mut turn) in turn_rows.flatten() {
+            turn_ids.push(id);
+            clips_missing += drop_missing_clips(
+                &mut turn.snippet_path,
+                &mut turn.candidate_snippets,
+                Some(&mut turn.current_snippet_idx),
+            );
+            turns.push(turn);
         }
         let audio_missing = meeting.8.is_some() && !file_exists(&meeting.8);
         if audio_missing || clips_missing > 0 {
-            println!("[MEETINGS] Meeting #{}: audio missing={audio_missing}, {clips_missing} speaker clip(s) missing", meeting.0);
+            log::info!(
+                "[MEETINGS] Meeting #{}: audio missing={audio_missing}, {clips_missing} speaker clip(s) missing",
+                meeting.0
+            );
         }
 
+        let origin_device: Option<String> = conn
+            .query_row("SELECT origin_device FROM meetings WHERE id = ?1", [meeting_id], |r| {
+                r.get(0)
+            })
+            .unwrap_or(None);
         Ok(MeetingDetailRecord {
+            origin_device,
+            word_timings: super::align::load_timings(&conn, meeting_id, meeting.8.as_deref())?,
             turn_ids,
-            transcription_model: conn.query_row("SELECT transcription_model FROM meetings WHERE id=?1", [meeting_id], |r| r.get(0)).map_err(|e| e.to_string())?,
+            transcription_model: meeting.14,
             id: meeting.0,
             session_id: meeting.1,
             title: meeting.2,
@@ -975,8 +1284,10 @@ pub async fn get_meeting_detail(meeting_id: i64) -> Result<MeetingDetailRecord, 
             category: meeting.12,
             speaker_count: meeting.13,
             turns,
-            recording_sources: conn.query_row("SELECT recording_sources FROM meetings WHERE id = ?1", [meeting_id], |r| r.get::<_, Option<String>>(0))
-                .map_err(|e| e.to_string())?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+            recording_sources: meeting
+                .15
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default(),
             audio_missing,
             clips_missing,
             merges: speaker_merges(&conn, meeting_id)?,
@@ -993,7 +1304,7 @@ pub async fn update_meeting(
     category: String,
     summary: Vec<String>,
     action_items: Vec<ActionItem>,
-) -> Result<(), String> {
+) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
         let sum_json = serde_json::to_string(&summary).unwrap_or_default();
@@ -1023,17 +1334,20 @@ pub struct SpeakerRename {
 }
 
 #[tauri::command]
-pub async fn update_meeting_title(meeting_id: i64, title: String) -> Result<(), String> {
+pub async fn update_meeting_title(meeting_id: i64, title: String) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || update_meeting_title_in(&open_connection()?, meeting_id, &title))
-        .await.map_err(|e| e.to_string())?
+        .await?
 }
 
-fn update_meeting_title_in(conn: &Connection, meeting_id: i64, title: &str) -> Result<(), String> {
+fn update_meeting_title_in(conn: &Connection, meeting_id: i64, title: &str) -> AppResult<()> {
     let title = title.trim();
-    if title.is_empty() { return Err("Meeting title cannot be empty".into()); }
-    let changed = conn.execute("UPDATE meetings SET title=?1 WHERE id=?2", params![title, meeting_id])
-        .map_err(|e| e.to_string())?;
-    if changed != 1 { return Err("Meeting no longer exists".into()); }
+    if title.is_empty() {
+        return Err("Meeting title cannot be empty".into());
+    }
+    let changed = conn.execute("UPDATE meetings SET title=?1 WHERE id=?2", params![title, meeting_id])?;
+    if changed != 1 {
+        return Err("Meeting no longer exists".into());
+    }
     Ok(())
 }
 
@@ -1047,15 +1361,33 @@ pub async fn save_meeting_review(
     summary: Vec<String>,
     action_items: Vec<ActionItem>,
     speaker_renames: Vec<SpeakerRename>,
-) -> Result<(), String> {
+) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
         save_meeting_review_internal(
-            &conn, meeting_id, &title, &category, &summary, &action_items, &speaker_renames,
-        )
+            &conn,
+            meeting_id,
+            &title,
+            &category,
+            &summary,
+            &action_items,
+            &speaker_renames,
+        )?;
+        if !speaker_renames.is_empty() {
+            if let Err(error) = super::voice_bank::label_known_speakers_in(&conn, Some(meeting_id)) {
+                log::warn!("Could not refresh this meeting's speaker identities: {error}");
+            }
+        }
+        Ok::<_, String>(!speaker_renames.is_empty())
     })
     .await
     .map_err(|e| format!("Task failed: {}", e))?
+    .map(|renamed| {
+        if renamed {
+            super::voice_bank::relabel_all_meetings_in_background();
+        }
+    })
+    .map_err(AppError::from)
 }
 
 fn save_meeting_review_internal(
@@ -1066,10 +1398,10 @@ fn save_meeting_review_internal(
     summary: &[String],
     action_items: &[ActionItem],
     speaker_renames: &[SpeakerRename],
-) -> Result<(), String> {
-    let sum_json = serde_json::to_string(summary).map_err(|e| e.to_string())?;
-    let act_json = serde_json::to_string(action_items).map_err(|e| e.to_string())?;
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+) -> AppResult<()> {
+    let sum_json = serde_json::to_string(summary)?;
+    let act_json = serde_json::to_string(action_items)?;
+    let tx = conn.unchecked_transaction()?;
     for rename in speaker_renames {
         let name = rename.new_name.trim();
         if name.is_empty() {
@@ -1084,199 +1416,351 @@ fn save_meeting_review_internal(
     if changed == 0 {
         return Err("Meeting no longer exists".into());
     }
-    tx.commit().map_err(|e| format!("Failed to save meeting review: {}", e))
+    tx.commit()
+        .map_err(|e| format!("Failed to save meeting review: {}", e))
+        .map_err(AppError::from)
 }
 
+/// Moves a meeting imported from one recording to Files (for an import made in
+/// Meetings by mistake): its transcript becomes a Files entry for the original
+/// file, then the meeting and its copies are removed. The original recording is
+/// untouched. Recorded calls have no original outside the app, so they cannot move.
 #[tauri::command]
-pub async fn delete_meeting(meeting_id: i64) -> Result<(), String> {
+pub async fn move_meeting_to_files(meeting_id: i64) -> AppResult<i64> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
-        delete_meeting_internal(&conn, meeting_id)
+        move_meeting_to_files_internal(&conn, meeting_id)
     })
     .await
     .map_err(|e| format!("Task failed: {}", e))?
 }
 
+pub(crate) fn move_meeting_to_files_internal(conn: &Connection, meeting_id: i64) -> AppResult<i64> {
+    let (title, created_at, duration_ms, transcript, model, sources): (String, String, i64, String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT title, created_at, duration_ms, transcript_raw, transcription_model, recording_sources FROM meetings WHERE id = ?1",
+            params![meeting_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .map_err(|_| "Meeting no longer exists".to_string())?;
+    let sources: Vec<crate::recording_import::RecordingSource> = sources
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| format!("Invalid recording sources: {e}"))?
+        .unwrap_or_default();
+    let [source] = sources.as_slice() else {
+        return Err("Only a meeting imported from one recording can move to Files".into());
+    };
+    if !std::path::Path::new(&source.path).is_file() {
+        return Err(format!(
+            "The original recording is no longer at {}; the meeting was kept",
+            source.path
+        )
+        .into());
+    }
+    let engine = super::meeting_import::engine_for_model(model.as_deref(), crate::types::ASREngine::Whisper).id();
+    let file_id = super::history::save_file_transcript_from_meeting(
+        conn,
+        super::history::NewHistoryRow {
+            created_at: &created_at,
+            transcript: &transcript,
+            engine,
+            duration_ms: Some(duration_ms),
+            model_id: model.as_deref(),
+            source_path: Some(&source.path),
+            ..Default::default()
+        },
+        &title,
+    )?;
+    if let Err(error) = delete_meeting_internal(conn, meeting_id) {
+        let _ = conn.execute("DELETE FROM transcriptions WHERE id = ?1", params![file_id]);
+        return Err(format!("Could not remove the meeting: {error}. Nothing was moved.").into());
+    }
+    Ok(file_id)
+}
+
+#[tauri::command]
+pub async fn delete_meeting(meeting_id: i64) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = open_connection()?;
+        delete_meeting_internal(&conn, meeting_id)
+    })
+    .await
+    .map_err(|e| format!("Task failed: {}", e))??;
+    // Other computers remove it on their next pass.
+    crate::meeting_sync::request_sync();
+    Ok(())
+}
+
 /// Both primary previews and independently enrolled samples own their audio.
 /// Candidates can share a voice companion, so protect companions separately.
-fn retained_vault_audio(conn: &Connection) -> Result<std::collections::HashSet<String>, String> {
+fn retained_vault_audio(conn: &Connection) -> AppResult<std::collections::HashSet<String>> {
     let mut keep = std::collections::HashSet::new();
-    let mut stmt = conn.prepare("SELECT snippet_path, candidate_snippets FROM speaker_vault").map_err(|e| e.to_string())?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT snippet_path, candidate_snippets FROM speaker_vault")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
     for row in rows {
-        let (selected, candidates) = row.map_err(|e| e.to_string())?;
+        let (selected, candidates) = row?;
         keep.extend(selected);
         if let Some(json) = candidates {
-            keep.extend(serde_json::from_str::<Vec<String>>(&json).map_err(|e| format!("Invalid vault sample paths: {e}"))?);
+            keep.extend(
+                serde_json::from_str::<Vec<String>>(&json).map_err(|e| format!("Invalid vault sample paths: {e}"))?,
+            );
         }
     }
-    let mut stmt = conn.prepare("SELECT clip_path FROM speaker_voiceprints WHERE clip_path IS NOT NULL").map_err(|e| e.to_string())?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-    for row in rows { keep.insert(row.map_err(|e| e.to_string())?); }
+    let mut stmt = conn.prepare("SELECT clip_path FROM speaker_voiceprints WHERE clip_path IS NOT NULL")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        keep.insert(row?);
+    }
     protect_voice_companions(&mut keep);
     Ok(keep)
 }
 
 fn protect_voice_companions(paths: &mut std::collections::HashSet<String>) {
-    let companions: Vec<_> = paths.iter().map(|p| crate::diarization::voice_sample_path(p).to_string_lossy().into_owned()).collect();
+    let companions: Vec<_> = paths
+        .iter()
+        .map(|p| crate::diarization::voice_sample_path(p).to_string_lossy().into_owned())
+        .collect();
     paths.extend(companions);
 }
 
 fn remove_unused_speaker_clip(path: &str, keep: &std::collections::HashSet<String>) {
     let companion = crate::diarization::voice_sample_path(path);
-    if !keep.contains(companion.to_string_lossy().as_ref()) { let _ = std::fs::remove_file(companion); }
-    if !keep.contains(path) { let _ = std::fs::remove_file(path); }
+    if !keep.contains(companion.to_string_lossy().as_ref()) {
+        let _ = std::fs::remove_file(companion);
+    }
+    if !keep.contains(path) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
-fn delete_meeting_internal(conn: &Connection, meeting_id: i64) -> Result<(), String> {
-        // Collect paths first, but only remove files after the database rows
-        // are gone. Vault profiles may still use clips from this meeting.
-        let audio_path: Option<String> = conn
-            .query_row(
-                "SELECT audio_path FROM meetings WHERE id = ?1",
-                params![meeting_id],
-                |row| row.get(0),
-            )
-            .ok();
+pub(crate) fn delete_meeting_internal(conn: &Connection, meeting_id: i64) -> AppResult<()> {
+    // Collect paths first, but only remove files after the database rows
+    // are gone. Vault profiles may still use clips from this meeting.
+    let audio_path: Option<String> = conn
+        .query_row(
+            "SELECT audio_path FROM meetings WHERE id = ?1",
+            params![meeting_id],
+            |row| row.get(0),
+        )
+        .ok();
 
-        let mut stmt = conn
-            .prepare("SELECT snippet_path, candidate_snippets FROM meeting_turns WHERE meeting_id = ?1")
-            .map_err(|e| e.to_string())?;
-        let snippets = stmt.query_map(params![meeting_id], |row| {
-            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
-        }).map_err(|e| e.to_string())?;
-        let mut meeting_clips = std::collections::HashSet::new();
-        for row in snippets {
-            let (selected, candidates) = row.map_err(|e| e.to_string())?;
-            if let Some(path) = selected { meeting_clips.insert(path); }
-            if let Some(json) = candidates {
-                meeting_clips.extend(serde_json::from_str::<Vec<String>>(&json).unwrap_or_default());
-            }
+    let mut stmt = conn.prepare("SELECT snippet_path, candidate_snippets FROM meeting_turns WHERE meeting_id = ?1")?;
+    let snippets = stmt.query_map(params![meeting_id], |row| {
+        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut meeting_clips = std::collections::HashSet::new();
+    for row in snippets {
+        let (selected, candidates) = row?;
+        if let Some(path) = selected {
+            meeting_clips.insert(path);
         }
-        drop(stmt);
-
-        let vault_clips = retained_vault_audio(conn)?;
-
-        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM meeting_turns WHERE meeting_id = ?1", params![meeting_id])
-            .map_err(|e| format!("Failed to delete turns: {}", e))?;
-        tx.execute("DELETE FROM meeting_speaker_merges WHERE meeting_id = ?1", params![meeting_id])
-            .map_err(|e| format!("Failed to delete speaker merges: {}", e))?;
-        tx.execute("DELETE FROM meetings WHERE id = ?1", params![meeting_id])
-            .map_err(|e| format!("Failed to delete meeting: {}", e))?;
-        tx.commit().map_err(|e| format!("Failed to commit meeting deletion: {}", e))?;
-
-        if let Some(path) = audio_path { let _ = std::fs::remove_file(path); }
-        crate::meeting_continuation::forget_meeting(meeting_id);
-        for path in meeting_clips {
-            remove_unused_speaker_clip(&path, &vault_clips);
+        if let Some(json) = candidates {
+            meeting_clips.extend(serde_json::from_str::<Vec<String>>(&json).unwrap_or_default());
         }
+    }
+    drop(stmt);
+
+    let vault_clips = retained_vault_audio(conn)?;
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM meeting_word_timings WHERE turn_id IN (SELECT id FROM meeting_turns WHERE meeting_id=?1)",
+        [meeting_id],
+    )?;
+    tx.execute("DELETE FROM meeting_turns WHERE meeting_id = ?1", params![meeting_id])
+        .map_err(|e| format!("Failed to delete turns: {}", e))?;
+    tx.execute(
+        "DELETE FROM meeting_speaker_merges WHERE meeting_id = ?1",
+        params![meeting_id],
+    )
+    .map_err(|e| format!("Failed to delete speaker merges: {}", e))?;
+    tx.execute(
+        "DELETE FROM meeting_bookmarks WHERE meeting_id = ?1",
+        params![meeting_id],
+    )?;
+    tx.execute("DELETE FROM meetings WHERE id = ?1", params![meeting_id])
+        .map_err(|e| format!("Failed to delete meeting: {}", e))?;
+    tx.commit()
+        .map_err(|e| format!("Failed to commit meeting deletion: {}", e))?;
+
+    if let Some(path) = audio_path {
+        let _ = std::fs::remove_file(path);
+    }
+    crate::meeting_continuation::forget_meeting(meeting_id);
+    for path in meeting_clips {
+        remove_unused_speaker_clip(&path, &vault_clips);
+    }
 
     Ok(())
 }
 
 #[tauri::command]
-pub async fn rename_vault_speaker(speaker_id: String, new_name: String) -> Result<(), String> {
+pub async fn rename_vault_speaker(speaker_id: String, new_name: String) -> AppResult<()> {
     let name = new_name.trim().to_string();
-    if name.is_empty() { return Err("Speaker name cannot be empty".into()); }
+    if name.is_empty() {
+        return Err("Speaker name cannot be empty".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
         rename_vault_speaker_internal(&conn, &speaker_id, &name)
-    }).await.map_err(|e| format!("Task failed: {}", e))?
+    })
+    .await
+    .map_err(|e| format!("Task failed: {}", e))??;
+    super::voice_bank::relabel_all_meetings_in_background();
+    Ok(())
 }
 
-fn rename_vault_speaker_internal(conn: &Connection, speaker_id: &str, name: &str) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+fn rename_vault_speaker_internal(conn: &Connection, speaker_id: &str, name: &str) -> AppResult<()> {
+    let tx = conn.unchecked_transaction()?;
     rename_vault_speaker_in(&tx, speaker_id, name)?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(AppError::from)
 }
 
-fn rename_vault_speaker_in(conn: &Connection, speaker_id: &str, name: &str) -> Result<(), String> {
+fn rename_vault_speaker_in(conn: &Connection, speaker_id: &str, name: &str) -> AppResult<()> {
     // Two people with one name can't be told apart, and naming a caller links
     // them to the person with that name: refuse instead of making a twin.
-    let taken: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM speaker_vault WHERE lower(name) = lower(?1) AND id != ?2)",
-            params![name, speaker_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM speaker_vault WHERE lower(name) = lower(?1) AND id != ?2)",
+        params![name, speaker_id],
+        |r| r.get(0),
+    )?;
     if taken {
-        return Err(format!("Someone else in the Speaker Vault is already called \"{name}\". Choose a different name."));
+        return Err(format!(
+            "Someone else in the Speaker Vault is already called \"{name}\". Choose a different name."
+        )
+        .into());
     }
     // A rename is not an appearance: last_seen stays when they were last heard.
-    let changed = conn.execute("UPDATE speaker_vault SET name = ?1 WHERE id = ?2", params![name, speaker_id])
-        .map_err(|e| e.to_string())?;
-    if changed == 0 { return Err("Speaker not found in vault".into()); }
-    conn.execute("UPDATE meeting_turns SET speaker_name = ?1 WHERE speaker_id = ?2", params![name, speaker_id])
-        .map_err(|e| e.to_string())?;
+    let changed = conn.execute(
+        "UPDATE speaker_vault SET name = ?1 WHERE id = ?2",
+        params![name, speaker_id],
+    )?;
+    if changed == 0 {
+        return Err("Speaker not found in vault".into());
+    }
+    conn.execute(
+        "UPDATE meeting_turns SET speaker_name = ?1 WHERE speaker_id = ?2",
+        params![name, speaker_id],
+    )?;
     // Undo snapshots also own display names. Update them in this transaction
     // so undo cannot resurrect a globally renamed person's old name. Preserve
     // meeting-only aliases unless the user explicitly renames the vault person.
     let snapshots = {
-        let mut stmt = conn.prepare("SELECT id, turns_json FROM meeting_speaker_merges WHERE from_speaker_id = ?1")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([speaker_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        let mut stmt = conn.prepare("SELECT id, turns_json FROM meeting_speaker_merges WHERE from_speaker_id = ?1")?;
+        let rows = stmt.query_map([speaker_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
     };
     for (id, json) in snapshots {
-        let mut turns: Vec<MergedTurn> = serde_json::from_str(&json).map_err(|e| format!("Merge record is damaged: {e}"))?;
+        let mut turns: Vec<MergedTurn> =
+            serde_json::from_str(&json).map_err(|e| format!("Merge record is damaged: {e}"))?;
         for turn in &mut turns {
-            if turn.speaker_id == speaker_id { turn.speaker_name = name.to_string(); }
+            if turn.speaker_id == speaker_id {
+                turn.speaker_name = name.to_string();
+            }
         }
-        let json = serde_json::to_string(&turns).map_err(|e| e.to_string())?;
-        conn.execute("UPDATE meeting_speaker_merges SET turns_json = ?1 WHERE id = ?2", params![json, id])
-            .map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(&turns)?;
+        conn.execute(
+            "UPDATE meeting_speaker_merges SET turns_json = ?1 WHERE id = ?2",
+            params![json, id],
+        )?;
     }
-    conn.execute("UPDATE meeting_speaker_merges SET from_speaker_name = ?1 WHERE from_speaker_id = ?2", params![name, speaker_id])
-        .map_err(|e| e.to_string())?;
-    conn.execute("UPDATE meeting_speaker_merges SET into_speaker_name = ?1 WHERE into_speaker_id = ?2", params![name, speaker_id])
-        .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE meeting_speaker_merges SET from_speaker_name = ?1 WHERE from_speaker_id = ?2",
+        params![name, speaker_id],
+    )?;
+    conn.execute(
+        "UPDATE meeting_speaker_merges SET into_speaker_name = ?1 WHERE into_speaker_id = ?2",
+        params![name, speaker_id],
+    )?;
     Ok(())
 }
 
 /// Manual labels affect only the explicitly selected stored turns. They do not
 /// enroll voiceprints or rewrite any other meeting.
 #[tauri::command]
-pub async fn assign_meeting_turns(meeting_id: i64, turn_ids: Vec<i64>, speaker_id: Option<String>, new_name: Option<String>) -> Result<(), String> {
+pub async fn assign_meeting_turns(
+    meeting_id: i64,
+    turn_ids: Vec<i64>,
+    speaker_id: Option<String>,
+    new_name: Option<String>,
+) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
         assign_meeting_turns_internal(&conn, meeting_id, &turn_ids, speaker_id.as_deref(), new_name.as_deref())
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await?
 }
 
-fn assign_meeting_turns_internal(conn: &Connection, meeting_id: i64, turn_ids: &[i64], speaker_id: Option<&str>, new_name: Option<&str>) -> Result<(), String> {
-    if turn_ids.is_empty() { return Err("Choose a transcript passage".into()); }
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+fn assign_meeting_turns_internal(
+    conn: &Connection,
+    meeting_id: i64,
+    turn_ids: &[i64],
+    speaker_id: Option<&str>,
+    new_name: Option<&str>,
+) -> AppResult<()> {
+    if turn_ids.is_empty() {
+        return Err("Choose a transcript passage".into());
+    }
+    let tx = conn.unchecked_transaction()?;
     let (id, name): (String, String) = if let Some(id) = speaker_id {
-        tx.query_row("SELECT speaker_id, speaker_name FROM meeting_turns WHERE meeting_id=?1 AND speaker_id=?2 LIMIT 1", params![meeting_id, id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(|_| "That person is no longer in this meeting".to_string())?
+        tx.query_row(
+            "SELECT speaker_id, speaker_name FROM meeting_turns WHERE meeting_id=?1 AND speaker_id=?2 LIMIT 1",
+            params![meeting_id, id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| "That person is no longer in this meeting".to_string())?
     } else {
         let name = new_name.unwrap_or("").trim();
-        if name.is_empty() || name.len() > 200 { return Err("Enter a person’s name (up to 200 bytes)".into()); }
-        (format!("manual_{}_{:016x}", Utc::now().timestamp_millis(), rand::random::<u64>()), name.into())
+        if name.is_empty() || name.len() > 200 {
+            return Err("Enter a person’s name (up to 200 bytes)".into());
+        }
+        (
+            format!(
+                "manual_{}_{:016x}",
+                Utc::now().timestamp_millis(),
+                rand::random::<u64>()
+            ),
+            name.into(),
+        )
     };
     let mut affected = vec![id.clone()];
     for turn in turn_ids {
-        let previous: String = tx.query_row("SELECT speaker_id FROM meeting_turns WHERE meeting_id=?1 AND id=?2", params![meeting_id, turn], |r| r.get(0)).map_err(|_| "This transcript changed. Reopen it and select the passage again".to_string())?;
+        let previous: String = tx
+            .query_row(
+                "SELECT speaker_id FROM meeting_turns WHERE meeting_id=?1 AND id=?2",
+                params![meeting_id, turn],
+                |r| r.get(0),
+            )
+            .map_err(|_| "This transcript changed. Reopen it and select the passage again".to_string())?;
         affected.push(previous);
-        let changed = tx.execute("UPDATE meeting_turns SET speaker_id=?1, speaker_name=?2 WHERE meeting_id=?3 AND id=?4", params![id, name, meeting_id, turn]).map_err(|e| e.to_string())?;
-        if changed != 1 { return Err("This transcript changed. Reopen it and select the passage again".into()); }
+        let changed = tx.execute(
+            "UPDATE meeting_turns SET speaker_id=?1, speaker_name=?2 WHERE meeting_id=?3 AND id=?4",
+            params![id, name, meeting_id, turn],
+        )?;
+        if changed != 1 {
+            return Err("This transcript changed. Reopen it and select the passage again".into());
+        }
     }
     // Old group previews may contain either person. Regenerate from the corrected
     // turn ranges rather than offering mislabeled samples. Vault samples are kept.
     for speaker in affected {
-        tx.execute("UPDATE meeting_turns SET snippet_path=NULL, candidate_snippets=NULL, current_snippet_idx=0 WHERE meeting_id=?1 AND speaker_id=?2", params![meeting_id, speaker]).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE meeting_turns SET snippet_path=NULL, candidate_snippets=NULL, current_snippet_idx=0 WHERE meeting_id=?1 AND speaker_id=?2", params![meeting_id, speaker])?;
     }
     // Merge undo snapshots predate these corrections and must not overwrite them.
-    tx.execute("DELETE FROM meeting_speaker_merges WHERE meeting_id=?1", [meeting_id]).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM meeting_speaker_merges WHERE meeting_id=?1", [meeting_id])?;
     recount_speakers(&tx, meeting_id)?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(AppError::from)
 }
 
-pub(crate) fn save_transcription_model(conn: &Connection, meeting_id: i64, model: Option<&str>) -> Result<(), String> {
-    conn.execute("UPDATE meetings SET transcription_model=?1 WHERE id=?2", params![model, meeting_id]).map_err(|e| e.to_string())?;
+pub(crate) fn save_transcription_model(conn: &Connection, meeting_id: i64, model: Option<&str>) -> AppResult<()> {
+    conn.execute(
+        "UPDATE meetings SET transcription_model=?1 WHERE id=?2",
+        params![model, meeting_id],
+    )?;
     Ok(())
 }
 
@@ -1286,20 +1770,35 @@ pub async fn rename_speaker(
     speaker_id: String,
     new_name: String,
     update_vault: bool,
-) -> Result<(), String> {
+) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
-        rename_speaker_internal(&conn, meeting_id, &speaker_id, &new_name, update_vault)
+        rename_speaker_internal(&conn, meeting_id, &speaker_id, &new_name, update_vault)?;
+        if update_vault {
+            // This meeting now; every other meeting in the background. That pass
+            // analyses a clip per unnamed speaker in the whole library (hundreds
+            // after a big import), and the save looked ignored while it ran.
+            if let Err(error) = super::voice_bank::label_known_speakers_in(&conn, Some(meeting_id)) {
+                log::warn!("Could not refresh this meeting's speaker identities: {error}");
+            }
+        }
+        Ok::<_, String>(())
     })
     .await
-    .map_err(|e| format!("Task failed: {}", e))?
+    .map_err(|e| format!("Task failed: {}", e))??;
+    if update_vault {
+        super::voice_bank::relabel_all_meetings_in_background();
+    }
+    Ok(())
 }
 
 /// Renames a speaker in one meeting and, with `update_vault`, links them to a
 /// vault person:
+///
 ///   * already a vault person (voice matched)  -> renames that person
 ///   * a per-meeting caller, name already in vault -> links to that person
 ///   * a per-meeting caller, new name              -> enrolls a new person
+///
 /// The local user ("You", mic channel) is never enrolled as a voiceprint.
 pub(crate) fn rename_speaker_internal(
     conn: &Connection,
@@ -1307,28 +1806,36 @@ pub(crate) fn rename_speaker_internal(
     speaker_id: &str,
     new_name: &str,
     update_vault: bool,
-) -> Result<(), String> {
+) -> AppResult<()> {
     // Review saves already own a transaction; standalone renames need the same
     // all-or-nothing behavior for local turns, vault identity and linked turns.
     if conn.is_autocommit() {
-        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction()?;
         rename_speaker_internal(&tx, meeting_id, speaker_id, new_name, update_vault)?;
-        return tx.commit().map_err(|e| e.to_string());
+        return tx.commit().map_err(AppError::from);
     }
     let new_name = new_name.trim();
-    if new_name.is_empty() { return Err("Speaker name cannot be empty".into()); }
-    let changed = conn.execute(
-        "UPDATE meeting_turns SET speaker_name = ?1 WHERE meeting_id = ?2 AND speaker_id = ?3",
-        params![new_name, meeting_id, speaker_id],
-    )
-    .map_err(|e| format!("Failed to rename speaker: {}", e))?;
-    if changed == 0 { return Err("That speaker is no longer in this meeting".into()); }
+    if new_name.is_empty() {
+        return Err("Speaker name cannot be empty".into());
+    }
+    let changed = conn
+        .execute(
+            "UPDATE meeting_turns SET speaker_name = ?1 WHERE meeting_id = ?2 AND speaker_id = ?3",
+            params![new_name, meeting_id, speaker_id],
+        )
+        .map_err(|e| format!("Failed to rename speaker: {}", e))?;
+    if changed == 0 {
+        return Err("That speaker is no longer in this meeting".into());
+    }
 
     if !update_vault {
         return Ok(());
     }
-    let is_person: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM speaker_vault WHERE id=?1)", params![speaker_id], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+    let is_person: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM speaker_vault WHERE id=?1)",
+        params![speaker_id],
+        |r| r.get(0),
+    )?;
     if is_person {
         return rename_vault_speaker_in(conn, speaker_id, new_name);
     }
@@ -1350,7 +1857,9 @@ pub(crate) fn rename_speaker_internal(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .ok();
-    let Some((channel, snippet, candidates)) = info else { return Ok(()) };
+    let Some((channel, snippet, candidates)) = info else {
+        return Ok(());
+    };
     if channel == 0 {
         return Ok(()); // "You": not a caller voiceprint
     }
@@ -1366,9 +1875,19 @@ pub(crate) fn rename_speaker_internal(
         .ok();
     let person_id = match existing {
         Some(id) => {
-            let already_present: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM meeting_turns WHERE meeting_id=?1 AND speaker_id=?2)", params![meeting_id, id], |r| r.get(0))
-                .map_err(|e| e.to_string())?;
-            record_vault_appearance(conn, &id, snippet.as_deref(), candidates.as_deref(), Some(meeting_id), !already_present)?;
+            let already_present: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meeting_turns WHERE meeting_id=?1 AND speaker_id=?2)",
+                params![meeting_id, id],
+                |r| r.get(0),
+            )?;
+            record_vault_appearance(
+                conn,
+                &id,
+                snippet.as_deref(),
+                candidates.as_deref(),
+                Some(meeting_id),
+                !already_present,
+            )?;
             id
         }
         None => {
@@ -1420,35 +1939,31 @@ struct MergedTurn {
 }
 
 /// Merges the user can undo in a meeting, newest first.
-fn speaker_merges(conn: &Connection, meeting_id: i64) -> Result<Vec<SpeakerMergeRecord>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, from_speaker_id, from_speaker_name, into_speaker_id, into_speaker_name, created_at \
+fn speaker_merges(conn: &Connection, meeting_id: i64) -> AppResult<Vec<SpeakerMergeRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, from_speaker_id, from_speaker_name, into_speaker_id, into_speaker_name, created_at \
              FROM meeting_speaker_merges WHERE meeting_id = ?1 ORDER BY id DESC",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![meeting_id], |r| {
-            Ok(SpeakerMergeRecord {
-                id: r.get(0)?,
-                from_speaker_id: r.get(1)?,
-                from_speaker_name: r.get(2)?,
-                into_speaker_id: r.get(3)?,
-                into_speaker_name: r.get(4)?,
-                created_at: r.get(5)?,
-            })
+    )?;
+    let rows = stmt.query_map(params![meeting_id], |r| {
+        Ok(SpeakerMergeRecord {
+            id: r.get(0)?,
+            from_speaker_id: r.get(1)?,
+            from_speaker_name: r.get(2)?,
+            into_speaker_id: r.get(3)?,
+            into_speaker_name: r.get(4)?,
+            created_at: r.get(5)?,
         })
-        .map_err(|e| e.to_string())?;
-    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    })?;
+    rows.collect::<Result<_, _>>().map_err(AppError::from)
 }
 
-pub(crate) fn recount_speakers(conn: &Connection, meeting_id: i64) -> Result<(), String> {
+pub(crate) fn recount_speakers(conn: &Connection, meeting_id: i64) -> AppResult<()> {
     conn.execute(
         "UPDATE meetings SET speaker_count = (SELECT COUNT(DISTINCT speaker_id) FROM meeting_turns WHERE meeting_id = ?1 AND speaker_id != 'background') WHERE id = ?1",
         params![meeting_id],
     )
     .map(|_| ())
-    .map_err(|e| format!("Failed to recount speakers: {}", e))
+    .map_err(|e| format!("Failed to recount speakers: {}", e)).map_err(AppError::from)
 }
 
 #[tauri::command]
@@ -1456,7 +1971,7 @@ pub async fn merge_meeting_speakers(
     meeting_id: i64,
     from_speaker_id: String,
     into_speaker_id: String,
-) -> Result<SpeakerMergeRecord, String> {
+) -> AppResult<SpeakerMergeRecord> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
         merge_speakers_internal(&conn, meeting_id, &from_speaker_id, &into_speaker_id)
@@ -1471,48 +1986,48 @@ pub(crate) fn merge_speakers_internal(
     meeting_id: i64,
     from: &str,
     into: &str,
-) -> Result<SpeakerMergeRecord, String> {
+) -> AppResult<SpeakerMergeRecord> {
     if from == into {
         return Err("Pick two different speakers to merge".into());
     }
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = conn.unchecked_transaction()?;
     let target: (String, i64, Option<String>, Option<String>, i64) = if into == "background" {
         ("Background".into(), 1, None, None, 0)
-    } else { tx
+    } else {
+        tx
         .query_row(
             "SELECT speaker_name, channel, snippet_path, candidate_snippets, COALESCE(current_snippet_idx, 0) FROM meeting_turns \
              WHERE meeting_id = ?1 AND speaker_id = ?2 ORDER BY (snippet_path IS NULL), start_ms LIMIT 1",
             params![meeting_id, into],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .map_err(|_| "That speaker is no longer in this meeting".to_string())? };
+        .map_err(|_| "That speaker is no longer in this meeting".to_string())?
+    };
     let moved: Vec<MergedTurn> = {
         let mut stmt = tx
             .prepare(
                 "SELECT id, speaker_id, speaker_name, channel, snippet_path, candidate_snippets, COALESCE(current_snippet_idx, 0) \
                  FROM meeting_turns WHERE meeting_id = ?1 AND speaker_id = ?2 ORDER BY start_ms",
             )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![meeting_id, from], |r| {
-                Ok(MergedTurn {
-                    turn_id: r.get(0)?,
-                    speaker_id: r.get(1)?,
-                    speaker_name: r.get(2)?,
-                    channel: r.get(3)?,
-                    snippet_path: r.get(4)?,
-                    candidate_snippets: r.get(5)?,
-                    current_snippet_idx: r.get(6)?,
-                })
+            ?;
+        let rows = stmt.query_map(params![meeting_id, from], |r| {
+            Ok(MergedTurn {
+                turn_id: r.get(0)?,
+                speaker_id: r.get(1)?,
+                speaker_name: r.get(2)?,
+                channel: r.get(3)?,
+                snippet_path: r.get(4)?,
+                candidate_snippets: r.get(5)?,
+                current_snippet_idx: r.get(6)?,
             })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        })?;
+        rows.collect::<Result<_, _>>()?
     };
     let Some(first) = moved.first() else {
         return Err("That speaker is no longer in this meeting".into());
     };
     let from_name = first.speaker_name.clone();
-    let turns_json = serde_json::to_string(&moved).map_err(|e| e.to_string())?;
+    let turns_json = serde_json::to_string(&moved)?;
     let created_at = Utc::now().to_rfc3339();
 
     tx.execute(
@@ -1541,7 +2056,7 @@ pub(crate) fn merge_speakers_internal(
 }
 
 #[tauri::command]
-pub async fn undo_meeting_speaker_merge(meeting_id: i64, merge_id: i64) -> Result<(), String> {
+pub async fn undo_meeting_speaker_merge(meeting_id: i64, merge_id: i64) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
         undo_merge_internal(&conn, meeting_id, merge_id)
@@ -1551,22 +2066,23 @@ pub async fn undo_meeting_speaker_merge(meeting_id: i64, merge_id: i64) -> Resul
 }
 
 /// Puts the turns of the newest merge back as they were.
-pub(crate) fn undo_merge_internal(conn: &Connection, meeting_id: i64, merge_id: i64) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+pub(crate) fn undo_merge_internal(conn: &Connection, meeting_id: i64, merge_id: i64) -> AppResult<()> {
+    let tx = conn.unchecked_transaction()?;
     let newest: Option<(i64, String)> = tx
         .query_row(
             "SELECT id, turns_json FROM meeting_speaker_merges WHERE meeting_id = ?1 ORDER BY id DESC LIMIT 1",
             params![meeting_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional().map_err(|e| e.to_string())?;
+        .optional()?;
     let Some((newest_id, turns_json)) = newest else {
         return Err("Nothing to undo in this meeting".into());
     };
     if newest_id != merge_id {
         return Err("Undo the later merges first".into());
     }
-    let turns: Vec<MergedTurn> = serde_json::from_str(&turns_json).map_err(|e| format!("Merge record is damaged: {}", e))?;
+    let turns: Vec<MergedTurn> =
+        serde_json::from_str(&turns_json).map_err(|e| format!("Merge record is damaged: {}", e))?;
     for t in &turns {
         tx.execute(
             "UPDATE meeting_turns SET speaker_id = ?1, speaker_name = ?2, channel = ?3, snippet_path = ?4, candidate_snippets = ?5, current_snippet_idx = ?6 \
@@ -1578,52 +2094,47 @@ pub(crate) fn undo_merge_internal(conn: &Connection, meeting_id: i64, merge_id: 
     tx.execute("DELETE FROM meeting_speaker_merges WHERE id = ?1", params![merge_id])
         .map_err(|e| format!("Failed to undo merge: {}", e))?;
     recount_speakers(&tx, meeting_id)?;
-    tx.commit().map_err(|e| format!("Failed to undo merge: {}", e))
+    tx.commit()
+        .map_err(|e| format!("Failed to undo merge: {}", e))
+        .map_err(AppError::from)
 }
 
 #[tauri::command]
-pub async fn list_speaker_vault() -> Result<Vec<SpeakerVaultRecord>, String> {
+pub async fn list_speaker_vault() -> AppResult<Vec<SpeakerVaultRecord>> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
-        let mut stmt = conn
-            .prepare(
-                r#"
+        let mut stmt = conn.prepare(
+            r#"
                 SELECT id, name, created_at, sample_count, last_seen, snippet_path, candidate_snippets, meeting_count
                 FROM speaker_vault ORDER BY last_seen DESC
                 "#,
-            )
-            .map_err(|e| e.to_string())?;
+        )?;
 
-        let rows = stmt
-            .query_map([], |row| {
-                let cand_str: Option<String> = row.get(6)?;
-                let candidate_snippets: Vec<String> = cand_str
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
+        let rows = stmt.query_map([], |row| {
+            let cand_str: Option<String> = row.get(6)?;
+            let candidate_snippets: Vec<String> =
+                cand_str.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
 
-                let mut snippet_path: Option<String> = row.get(5)?;
-                let mut candidate_snippets = candidate_snippets;
-                let had_clip = snippet_path.is_some() || !candidate_snippets.is_empty();
-                drop_missing_clips(&mut snippet_path, &mut candidate_snippets, None);
-                Ok(SpeakerVaultRecord {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    created_at: row.get(2)?,
-                    sample_count: row.get(3)?,
-                    last_seen: row.get(4)?,
-                    clip_missing: had_clip && snippet_path.is_none(),
-                    snippet_path,
-                    candidate_snippets,
-                    meeting_count: row.get(7)?,
-                })
+            let mut snippet_path: Option<String> = row.get(5)?;
+            let mut candidate_snippets = candidate_snippets;
+            let had_clip = snippet_path.is_some() || !candidate_snippets.is_empty();
+            drop_missing_clips(&mut snippet_path, &mut candidate_snippets, None);
+            Ok(SpeakerVaultRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                sample_count: row.get(3)?,
+                last_seen: row.get(4)?,
+                clip_missing: had_clip && snippet_path.is_none(),
+                snippet_path,
+                candidate_snippets,
+                meeting_count: row.get(7)?,
             })
-            .map_err(|e| e.to_string())?;
+        })?;
 
         let mut results = Vec::new();
-        for r in rows {
-            if let Ok(rec) = r {
-                results.push(rec);
-            }
+        for rec in rows.flatten() {
+            results.push(rec);
         }
         Ok(results)
     })
@@ -1632,7 +2143,7 @@ pub async fn list_speaker_vault() -> Result<Vec<SpeakerVaultRecord>, String> {
 }
 
 #[tauri::command]
-pub async fn delete_speaker_from_vault(speaker_id: String) -> Result<(), String> {
+pub async fn delete_speaker_from_vault(speaker_id: String) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
         conn.execute("DELETE FROM speaker_vault WHERE id = ?1", params![speaker_id])
@@ -1645,60 +2156,59 @@ pub async fn delete_speaker_from_vault(speaker_id: String) -> Result<(), String>
 }
 
 #[tauri::command]
-pub async fn cycle_speaker_turn_snippet(
-    meeting_id: i64,
-    speaker_id: String,
-) -> Result<(String, usize), String> {
+pub async fn cycle_speaker_turn_snippet(meeting_id: i64, speaker_id: String) -> AppResult<(String, usize)> {
     tauri::async_runtime::spawn_blocking(move || {
-        let conn = open_connection()?;
-
-        // Get candidate snippets and current idx for this speaker in this meeting
-        let mut stmt = conn
-            .prepare(
-                r#"
-                SELECT candidate_snippets, current_snippet_idx
-                FROM meeting_turns
-                WHERE meeting_id = ?1 AND speaker_id = ?2 AND candidate_snippets IS NOT NULL AND candidate_snippets != ''
-                LIMIT 1
-                "#,
-            )
-            .map_err(|e| e.to_string())?;
-
-        let (cand_str, cur_idx): (String, i64) = stmt
-            .query_row(params![meeting_id, speaker_id], |row| {
-                Ok((row.get(0)?, row.get(1).unwrap_or(0)))
-            })
-            .map_err(|e| format!("No candidate snippets found for speaker: {}", e))?;
-
-        let candidates: Vec<String> = serde_json::from_str(&cand_str)
-            .map_err(|e| format!("Failed to parse candidate snippets: {}", e))?;
-
-        let current = candidates.get(cur_idx.max(0) as usize).map(String::as_str);
-        let (next_path, next_idx) = next_existing_snippet(&candidates, current)
-            .ok_or_else(|| "No other voice samples are available for this speaker".to_string())?;
-
-        // Update all turns for this speaker in this meeting
-        conn.execute(
-            r#"
-            UPDATE meeting_turns
-            SET snippet_path = ?1, current_snippet_idx = ?2
-            WHERE meeting_id = ?3 AND speaker_id = ?4
-            "#,
-            params![next_path, next_idx as i64, meeting_id, speaker_id],
-        )
-        .map_err(|e| format!("Failed to update meeting turns: {}", e))?;
-
-        // The chosen clip only changes what is shown/played for this person; the
-        // voiceprint stays the average of all their samples.
-        let _ = conn.execute(
-            "UPDATE speaker_vault SET snippet_path = ?1 WHERE id = ?2",
-            params![next_path, speaker_id],
-        );
-
-        Ok((next_path, next_idx))
+        cycle_speaker_turn_snippet_in(&open_connection()?, meeting_id, &speaker_id)
     })
     .await
     .map_err(|e| format!("Task failed: {}", e))?
+}
+
+/// Shows the speaker's next voice sample (whose file still exists) on all
+/// their turns in the meeting, and in the Speaker Vault.
+fn cycle_speaker_turn_snippet_in(conn: &Connection, meeting_id: i64, speaker_id: &str) -> AppResult<(String, usize)> {
+    // Get candidate snippets and current idx for this speaker in this meeting
+    let mut stmt = conn.prepare(
+        r#"
+            SELECT candidate_snippets, current_snippet_idx
+            FROM meeting_turns
+            WHERE meeting_id = ?1 AND speaker_id = ?2 AND candidate_snippets IS NOT NULL AND candidate_snippets != ''
+            LIMIT 1
+            "#,
+    )?;
+
+    let (cand_str, cur_idx): (String, i64) = stmt
+        .query_row(params![meeting_id, speaker_id], |row| {
+            Ok((row.get(0)?, row.get(1).unwrap_or(0)))
+        })
+        .map_err(|e| format!("No candidate snippets found for speaker: {}", e))?;
+
+    let candidates: Vec<String> =
+        serde_json::from_str(&cand_str).map_err(|e| format!("Failed to parse candidate snippets: {}", e))?;
+
+    let current = candidates.get(cur_idx.max(0) as usize).map(String::as_str);
+    let (next_path, next_idx) = next_existing_snippet(&candidates, current)
+        .ok_or_else(|| "No other voice samples are available for this speaker".to_string())?;
+
+    // Update all turns for this speaker in this meeting
+    conn.execute(
+        r#"
+        UPDATE meeting_turns
+        SET snippet_path = ?1, current_snippet_idx = ?2
+        WHERE meeting_id = ?3 AND speaker_id = ?4
+        "#,
+        params![next_path, next_idx as i64, meeting_id, speaker_id],
+    )
+    .map_err(|e| format!("Failed to update meeting turns: {}", e))?;
+
+    // The chosen clip only changes what is shown/played for this person; the
+    // voiceprint stays the average of all their samples.
+    let _ = conn.execute(
+        "UPDATE speaker_vault SET snippet_path = ?1 WHERE id = ?2",
+        params![next_path, speaker_id],
+    );
+
+    Ok((next_path, next_idx))
 }
 
 /// The next voice sample after `current` in `candidates` whose file still
@@ -1715,7 +2225,7 @@ fn next_existing_snippet(candidates: &[String], current: Option<&str>) -> Option
 }
 
 /// Shows the next stored voice sample for a Speaker Vault person.
-fn cycle_vault_snippet_in(conn: &Connection, speaker_id: &str) -> Result<(String, usize), String> {
+fn cycle_vault_snippet_in(conn: &Connection, speaker_id: &str) -> AppResult<(String, usize)> {
     let (cand_str, cur_snippet): (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT candidate_snippets, snippet_path FROM speaker_vault WHERE id = ?1",
@@ -1724,9 +2234,7 @@ fn cycle_vault_snippet_in(conn: &Connection, speaker_id: &str) -> Result<(String
         )
         .map_err(|e| format!("Speaker not found in vault: {}", e))?;
 
-    let candidates: Vec<String> = cand_str
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let candidates: Vec<String> = cand_str.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let (next_path, next_idx) = next_existing_snippet(&candidates, cur_snippet.as_deref())
         .ok_or_else(|| "No other voice samples are available for this person".to_string())?;
 
@@ -1740,17 +2248,14 @@ fn cycle_vault_snippet_in(conn: &Connection, speaker_id: &str) -> Result<(String
 }
 
 #[tauri::command]
-pub async fn cycle_vault_speaker_snippet(
-    speaker_id: String,
-) -> Result<(String, usize), String> {
+pub async fn cycle_vault_speaker_snippet(speaker_id: String) -> AppResult<(String, usize)> {
     tauri::async_runtime::spawn_blocking(move || cycle_vault_snippet_in(&open_connection()?, &speaker_id))
         .await
         .map_err(|e| format!("Task failed: {}", e))?
 }
 
-
 #[tauri::command]
-pub async fn export_meeting_notes(meeting_id: i64, format: String) -> Result<String, String> {
+pub async fn export_meeting_notes(meeting_id: i64, format: String) -> AppResult<String> {
     let detail = get_meeting_detail(meeting_id).await?;
     render_meeting_notes(&detail, &format)
 }
@@ -1758,14 +2263,16 @@ pub async fn export_meeting_notes(meeting_id: i64, format: String) -> Result<Str
 /// Writes a meeting's notes to `path`, the file chosen in the Save dialog.
 /// (The webview cannot download a generated file itself on macOS.)
 #[tauri::command]
-pub async fn save_meeting_notes(meeting_id: i64, format: String, path: String) -> Result<(), String> {
+pub async fn save_meeting_notes(meeting_id: i64, format: String, path: String) -> AppResult<()> {
     let detail = get_meeting_detail(meeting_id).await?;
     let notes = render_meeting_notes(&detail, &format)?;
     write_notes(Path::new(&path), &notes)
 }
 
-fn write_notes(path: &Path, notes: &str) -> Result<(), String> {
-    std::fs::write(path, notes).map_err(|e| format!("Couldn't write {}: {}", path.display(), e))
+fn write_notes(path: &Path, notes: &str) -> AppResult<()> {
+    std::fs::write(path, notes)
+        .map_err(|e| format!("Couldn't write {}: {}", path.display(), e))
+        .map_err(AppError::from)
 }
 
 /// " (@name)" for an action item's assignee, nothing when it has none.
@@ -1778,19 +2285,27 @@ fn assignee_suffix(assignee: &str, markdown: bool) -> String {
 }
 
 /// A meeting's notes as JSON, plain text or Markdown (the default).
-fn render_meeting_notes(detail: &MeetingDetailRecord, format: &str) -> Result<String, String> {
+fn render_meeting_notes(detail: &MeetingDetailRecord, format: &str) -> AppResult<String> {
     let stamp = |ms: u64| format!("{:02}:{:02}", ms / 60000, (ms % 60000) / 1000);
     match format.to_lowercase().as_str() {
-        "json" => serde_json::to_string_pretty(detail).map_err(|e| e.to_string()),
+        "json" => serde_json::to_string_pretty(detail).map_err(AppError::from),
         "txt" | "text" => {
-            let mut out = format!("TITLE: {}\nCATEGORY: {}\nDATE: {}\n\n", detail.title, detail.category, detail.created_at);
+            let mut out = format!(
+                "TITLE: {}\nCATEGORY: {}\nDATE: {}\n\n",
+                detail.title, detail.category, detail.created_at
+            );
             out.push_str("SUMMARY:\n");
             for s in &detail.summary {
                 out.push_str(&format!("• {}\n", s));
             }
             out.push_str("\nACTION ITEMS:\n");
             for a in &detail.action_items {
-                out.push_str(&format!("[{}] {}{}\n", if a.status == "done" { "X" } else { " " }, a.task, assignee_suffix(&a.assignee, false)));
+                out.push_str(&format!(
+                    "[{}] {}{}\n",
+                    if a.status == "done" { "X" } else { " " },
+                    a.task,
+                    assignee_suffix(&a.assignee, false)
+                ));
             }
             out.push_str("\nTRANSCRIPT:\n");
             for t in &detail.turns {
@@ -1799,14 +2314,22 @@ fn render_meeting_notes(detail: &MeetingDetailRecord, format: &str) -> Result<St
             Ok(out)
         }
         _ => {
-            let mut md = format!("# {}\n\n**Category**: `{}` • **Date**: {}\n\n", detail.title, detail.category, detail.created_at);
+            let mut md = format!(
+                "# {}\n\n**Category**: `{}` • **Date**: {}\n\n",
+                detail.title, detail.category, detail.created_at
+            );
             md.push_str("## 📋 Executive Summary\n\n");
             for s in &detail.summary {
                 md.push_str(&format!("- {}\n", s));
             }
             md.push_str("\n## ✅ Action Items\n\n");
             for a in &detail.action_items {
-                md.push_str(&format!("- [{}] **{}**{}\n", if a.status == "done" { "x" } else { " " }, a.task, assignee_suffix(&a.assignee, true)));
+                md.push_str(&format!(
+                    "- [{}] **{}**{}\n",
+                    if a.status == "done" { "x" } else { " " },
+                    a.task,
+                    assignee_suffix(&a.assignee, true)
+                ));
             }
             md.push_str("\n## 🎙️ Diarized Transcript\n\n");
             for t in &detail.turns {
@@ -1820,72 +2343,56 @@ fn render_meeting_notes(detail: &MeetingDetailRecord, format: &str) -> Result<St
 // ── Meeting Detector Wrapper Commands ───────────────────────────────────────
 
 #[tauri::command]
-pub async fn scan_active_meetings(
-    state: State<'_, AudioState>,
-) -> Result<Vec<MeetingInfo>, String> {
+pub async fn scan_active_meetings(state: State<'_, AudioState>) -> AppResult<Vec<MeetingInfo>> {
     // Scanning blocks (browser accessibility walk, osascript): keep it off the
     // async runtime's workers.
     let detector = state.meeting_detector.clone();
     tauri::async_runtime::spawn_blocking(move || detector.scan())
         .await
         .map_err(|e| format!("scan_active_meetings task failed: {e}"))
+        .map_err(AppError::from)
 }
 
 #[tauri::command]
-pub async fn get_meeting_detection_status(
-    state: State<'_, AudioState>,
-) -> Result<MeetingDetectionStatus, String> {
+pub async fn get_meeting_detection_status(state: State<'_, AudioState>) -> AppResult<MeetingDetectionStatus> {
     Ok(state.meeting_detector.get_status())
 }
 
 #[tauri::command]
-pub async fn start_meeting_detection(
-    app: AppHandle,
-    state: State<'_, AudioState>,
-) -> Result<(), String> {
-    state.meeting_detector.start_watching(app)
+pub async fn start_meeting_detection(app: AppHandle, state: State<'_, AudioState>) -> AppResult<()> {
+    state.meeting_detector.start_watching(app).map_err(AppError::from)
 }
 
 #[tauri::command]
-pub async fn stop_meeting_detection(state: State<'_, AudioState>) -> Result<(), String> {
+pub async fn stop_meeting_detection(state: State<'_, AudioState>) -> AppResult<()> {
     state.meeting_detector.stop_watching();
     Ok(())
 }
 
 #[tauri::command]
-pub async fn set_audio_source_mode(
-    mode: String,
-    state: State<'_, AudioState>,
-) -> Result<(), String> {
-    let mode_str = match mode.to_lowercase().as_str() {
-        "dual_channel" | "dual" | "system" => "dual_channel",
-        _ => "mic",
-    };
-    *state.audio_source_mode.lock().unwrap() = mode_str.to_string();
-    println!("[INFO] Audio source mode set to: {}", mode_str);
+pub async fn set_audio_source_mode(mode: String, state: State<'_, AudioState>) -> AppResult<()> {
+    let source = crate::types::CallAudioSource::parse(&mode);
+    *state.audio_source_mode.lock_or_recover() = source;
+    log::info!("[INFO] Audio source mode set to: {}", source.as_str());
     Ok(())
 }
 
 #[tauri::command]
-pub async fn get_audio_source_mode(state: State<'_, AudioState>) -> Result<String, String> {
-    Ok(state.audio_source_mode.lock().unwrap().clone())
+pub async fn get_audio_source_mode(state: State<'_, AudioState>) -> AppResult<String> {
+    Ok(state.audio_source_mode.lock_or_recover().as_str().to_string())
 }
 
 #[tauri::command]
-pub async fn set_auto_record_meetings(
-    enabled: bool,
-    app: AppHandle,
-    state: State<'_, AudioState>,
-) -> Result<(), String> {
+pub async fn set_auto_record_meetings(enabled: bool, app: AppHandle, state: State<'_, AudioState>) -> AppResult<()> {
     if state.auto_record_meetings.swap(enabled, Ordering::SeqCst) != enabled {
-        let _ = app.emit("auto-record-meetings-changed", enabled);
+        let _ = app.emit(crate::events::AUTO_RECORD_MEETINGS_CHANGED, enabled);
     }
-    println!("[INFO] Auto-record meetings set to: {}", enabled);
+    log::info!("[INFO] Auto-record meetings set to: {}", enabled);
     Ok(())
 }
 
 #[tauri::command]
-pub async fn get_auto_record_meetings(state: State<'_, AudioState>) -> Result<bool, String> {
+pub async fn get_auto_record_meetings(state: State<'_, AudioState>) -> AppResult<bool> {
     Ok(state.auto_record_meetings.load(Ordering::SeqCst))
 }
 
@@ -1914,890 +2421,77 @@ pub fn set_speaker_match_threshold(value: f32) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn imported_meeting_saves_source_timeline_and_capture_date_in_one_transaction() {
-        let conn = Connection::open_in_memory().unwrap(); ensure_meetings_schema(&conn).unwrap();
-        let source = crate::recording_import::RecordingSource {
-            path: "/original/part.wav".into(), name: "part.wav".into(), duration_ms: 1000,
-            recorded_start: Some("2026-10-08T12:00:00Z".into()), recorded_end: Some("2026-10-08T12:00:01Z".into()),
-            timestamp_source: Some("Embedded recording timestamp".into()), file_created_at: None, file_modified_at: None, offset_ms: 0,
-        };
-        let id = insert_meeting_with_sources(&conn, "Imported", "Imported recording", "Taurscribe", "", 1000, None, "Speech", &[], &[source]).unwrap();
-        let (created, json, parts): (String, String, i64) = conn.query_row("SELECT created_at, recording_sources, parts FROM meetings WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
-        assert_eq!(created, "2026-10-08T12:00:00+00:00"); assert_eq!(parts, 1);
-        let sources: Vec<crate::recording_import::RecordingSource> = serde_json::from_str(&json).unwrap();
-        assert_eq!(sources[0].name, "part.wav"); assert_eq!(sources[0].offset_ms, 0);
-    }
-
-    #[test]
-    fn test_legacy_wav_meetings_are_compressed() {
-        let _serial = crate::meeting_audio::COMPRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("taurscribe_legacy_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let wav = dir.join("meeting_legacy.wav");
-        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
-        let mut w = hound::WavWriter::create(&wav, spec).unwrap();
-        for i in 0..48_000 * 3 {
-            let t = i as f32 / 48_000.0;
-            w.write_sample(0.1 * (t * 200.0 * 6.283).sin()).unwrap();
-            w.write_sample(0.05 * (t * 300.0 * 6.283).sin()).unwrap();
-        }
-        w.finalize().unwrap();
-
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let id = insert_completed_meeting(&conn, "Old", "meet", "Chrome", "", 3000, Some(&wav.to_string_lossy()), "hi", &[]).unwrap();
-
-        assert_eq!(compress_legacy_meeting_audio(&conn), 1);
-        let path: String = conn.query_row("SELECT audio_path FROM meetings WHERE id = ?1", params![id], |r| r.get(0)).unwrap();
-        assert!(path.ends_with(".webm") && std::path::Path::new(&path).exists(), "{}", path);
-        assert!(!wav.exists());
-        assert_eq!(compress_legacy_meeting_audio(&conn), 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn missing_clips_are_dropped_and_counted() {
-        let dir = std::env::temp_dir().join(format!("ts_clips_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let kept = dir.join("b.wav");
-        std::fs::write(&kept, b"x").unwrap();
-        let gone = dir.join("a.wav").to_string_lossy().to_string();
-        let kept = kept.to_string_lossy().to_string();
-        let mut snip = Some(gone.clone());
-        let mut cands = vec![gone, kept.clone()];
-        let mut idx = 0;
-        assert_eq!(drop_missing_clips(&mut snip, &mut cands, Some(&mut idx)), 1);
-        assert_eq!(snip.as_deref(), Some(kept.as_str()));
-        assert_eq!((cands.len(), idx), (1, 0));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn failed_audio_path_update_keeps_original_wav() {
-        let dir = std::env::temp_dir().join(format!("taurscribe_conversion_failure_{}", rand::random::<u64>()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let wav = dir.join("meeting.wav");
-        let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
-        let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
-        for _ in 0..4_800 { writer.write_sample(0.1f32).unwrap(); }
-        writer.finalize().unwrap();
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let id = insert_completed_meeting(&conn, "Old", "meet", "Chrome", "", 100, Some(&wav.to_string_lossy()), "hi", &[]).unwrap();
-        conn.execute_batch("CREATE TRIGGER reject_audio_update BEFORE UPDATE OF audio_path ON meetings BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
-
-        assert!(convert_meeting_audio(&conn, id, &wav).is_err());
-        let saved: String = conn.query_row("SELECT audio_path FROM meetings WHERE id = ?1", params![id], |row| row.get(0)).unwrap();
-        assert_eq!(saved, wav.to_string_lossy());
-        assert!(wav.exists());
-        assert!(!wav.with_extension("webm").exists());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "failed conversion leaked output");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn stale_audio_conversion_preserves_committed_playback() {
-        let _serial = crate::meeting_audio::COMPRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("taurscribe_stale_conversion_{}", rand::random::<u64>()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let wav = dir.join("meeting.wav");
-        let spec = hound::WavSpec { channels: 1, sample_rate: 48_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
-        let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
-        for _ in 0..4_800 { writer.write_sample(0.1f32).unwrap(); }
-        writer.finalize().unwrap();
-        let webm = crate::meeting_audio::compress_for_playback(&wav).unwrap();
-        let original = std::fs::read(&webm).unwrap();
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let id = insert_completed_meeting(&conn, "Saved", "meet", "Chrome", "", 100, Some(&webm.to_string_lossy()), "hi", &[]).unwrap();
-
-        // A background worker still holds the old WAV path after another
-        // worker committed its playback copy. The stale CAS must not delete it.
-        assert!(convert_meeting_audio(&conn, id, &wav).is_err());
-        assert_eq!(std::fs::read(&webm).expect("committed playback was deleted"), original);
-        assert!(wav.exists());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "stale output leaked");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn failed_turn_insert_rolls_back_meeting() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        conn.execute_batch("CREATE TRIGGER reject_second_turn BEFORE INSERT ON meeting_turns WHEN NEW.text = 'reject' BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
-        let mut turns = vec![turn("speaker_you", "You", 0, 0), turn("speaker_remote_1", "Alice", 1, 3000)];
-        turns[1].text = "reject".into();
-        assert!(insert_completed_meeting(&conn, "Test", "meet", "Chrome", "", 5000, None, "speech", &turns).is_err());
-        let meetings: i64 = conn.query_row("SELECT count(*) FROM meetings", [], |row| row.get(0)).unwrap();
-        let saved_turns: i64 = conn.query_row("SELECT count(*) FROM meeting_turns", [], |row| row.get(0)).unwrap();
-        assert_eq!((meetings, saved_turns), (0, 0));
-    }
-
-    #[test]
-    fn failed_review_update_rolls_back_speaker_rename() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let id = meeting_with(&conn, &[turn("speaker_you", "You", 0, 0)]);
-        conn.execute_batch("CREATE TRIGGER reject_review BEFORE UPDATE ON meetings BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
-
-        let renames = vec![SpeakerRename {
-            speaker_id: "speaker_you".into(),
-            new_name: "Abdullah".into(),
-        }];
-        assert!(save_meeting_review_internal(
-            &conn, id, "Changed", "General", &[], &[], &renames,
-        ).is_err());
-
-        let name: String = conn.query_row(
-            "SELECT speaker_name FROM meeting_turns WHERE meeting_id = ?1",
-            params![id], |row| row.get(0),
-        ).unwrap();
-        assert_eq!(name, "You");
-    }
-
-    #[test]
-    fn test_meetings_db_schema_and_crud() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-
-        let turns = vec![
-            DiarizedTurn {
-                speaker_id: "speaker_you".to_string(),
-                speaker_name: "You".to_string(),
-                start_ms: 0,
-                end_ms: 3000,
-                channel: 0,
-                text: "Hello everyone, welcome to the weekly team sync.".to_string(),
-                snippet_path: None,
-                candidate_snippets: Vec::new(),
-                current_snippet_idx: 0,
-            },
-            DiarizedTurn {
-                speaker_id: "speaker_remote_1".to_string(),
-                speaker_name: "Alice".to_string(),
-                start_ms: 3500,
-                end_ms: 8000,
-                channel: 1,
-                text: "I will deploy the new meeting catalog to production.".to_string(),
-                snippet_path: Some("/tmp/snippet_test.wav".to_string()),
-                candidate_snippets: vec!["/tmp/snippet_test.wav".to_string()],
-                current_snippet_idx: 0,
-            },
-        ];
-
-        let meeting_id = insert_completed_meeting(
-            &conn,
-            "Team Standup",
-            "meet",
-            "Google Chrome",
-            "https://meet.google.com/test",
-            8000,
-            Some("/tmp/meeting_test.wav"),
-            "Hello everyone, welcome to the weekly team sync. I will deploy the new meeting catalog to production.",
-            &turns,
-        )
-        .unwrap();
-
-        assert!(meeting_id > 0);
-
-        // Verify turns were inserted
-        let mut stmt = conn
-            .prepare("SELECT count(*) FROM meeting_turns WHERE meeting_id = ?1")
-            .unwrap();
-        let turn_count: i64 = stmt.query_row(params![meeting_id], |r| r.get(0)).unwrap();
-        assert_eq!(turn_count, 2);
-
-        // An unnamed caller's per-meeting label must not become a vault person.
-        let vault_count: i64 = conn.query_row("SELECT count(*) FROM speaker_vault", [], |r| r.get(0)).unwrap();
-        assert_eq!(vault_count, 0);
-    }
-
-    fn turn(speaker_id: &str, name: &str, channel: u8, start_ms: u64) -> DiarizedTurn {
-        DiarizedTurn {
-            speaker_id: speaker_id.to_string(),
-            speaker_name: name.to_string(),
-            start_ms,
-            end_ms: start_ms + 2000,
-            channel,
-            text: format!("{} speaking", name),
-            snippet_path: None,
-            candidate_snippets: Vec::new(),
-            current_snippet_idx: 0,
-        }
-    }
-
-    fn meeting_with(conn: &Connection, turns: &[DiarizedTurn]) -> i64 {
-        insert_completed_meeting(conn, "Sync", "meet", "Google Chrome", "", 6000, None, "text", turns).unwrap()
-    }
-
-    #[test]
-    fn continuation_preserves_review_and_adds_only_new_suggestions() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let mut old = turn("speaker_you", "You", 0, 0);
-        old.text = "I will send the proposal tomorrow.".into();
-        let id = meeting_with(&conn, &[old.clone()]);
-        let actions = vec![ActionItem { id: "action_1".into(), task: "Send proposal".into(), assignee: "Alice".into(), status: "done".into() }];
-        save_meeting_review_internal(&conn, id, "Approved title", "Planning", &["Approved summary".into()], &actions, &[]).unwrap();
-        let mut new = turn("speaker_you", "You", 0, 7000);
-        new.text = "I will review the design tomorrow.".into();
-        replace_meeting_content(&conn, id, 10000, None, "Continued speech", &[old, new]).unwrap();
-        let (title, category, summary, saved_actions): (String, String, String, String) = conn.query_row(
-            "SELECT title, category, summary, action_items FROM meetings WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        ).unwrap();
-        assert_eq!(title, "Approved title");
-        assert_eq!(category, "Planning");
-        let summary: Vec<String> = serde_json::from_str(&summary).unwrap();
-        assert_eq!(summary[0], "Approved summary");
-        assert_eq!(summary.len(), 2);
-        let saved: Vec<ActionItem> = serde_json::from_str(&saved_actions).unwrap();
-        assert_eq!(saved.len(), 2);
-        assert_eq!(saved[0], actions[0]);
-        assert_ne!(saved[0].id, saved[1].id);
-        assert!(saved[1].task.contains("review the design"));
-    }
-
-    #[test]
-    fn unreviewed_continuation_updates_generated_notes() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let old = turn("speaker_you", "You", 0, 0);
-        let id = meeting_with(&conn, &[old.clone()]);
-        let mut new = turn("speaker_you", "You", 0, 7000);
-        new.text = "I will fix the backend bug tomorrow.".into();
-        replace_meeting_content(&conn, id, 10000, None, "Continued speech", &[old, new]).unwrap();
-        let (category, reviewed): (String, bool) = conn.query_row("SELECT category, reviewed FROM meetings WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!(category, "Engineering");
-        assert!(!reviewed);
-    }
-
-    fn content_state(conn: &Connection, id: i64) -> (i64, i64, Option<String>, String, String, String, String, String, bool) {
-        conn.query_row(
-            "SELECT duration_ms, parts, audio_path, transcript_raw, title, summary, action_items, category, reviewed FROM meetings WHERE id=?1",
-            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
-        ).unwrap()
-    }
-
-    #[test]
-    fn failed_continuation_turn_insert_preserves_entire_meeting_and_audio() {
-        let dir = std::env::temp_dir().join(format!("ts_continue_failure_{:016x}", rand::random::<u64>()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let paths: Vec<_> = ["old.webm", "old_clip.wav", "new.webm", "new_clip.wav"]
-            .iter().map(|name| dir.join(name)).collect();
-        for path in &paths { std::fs::write(path, b"retained audio").unwrap(); }
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let mut old = turn("speaker_you", "You", 0, 0);
-        old.snippet_path = Some(paths[1].to_string_lossy().into_owned());
-        let id = insert_completed_meeting(&conn, "Reviewed", "meet", "Chrome", "", 6000,
-            Some(&paths[0].to_string_lossy()), "Original speech", &[old.clone()]).unwrap();
-        save_meeting_review_internal(&conn, id, "Approved", "Planning", &["Approved note".into()], &[], &[]).unwrap();
-        let before = content_state(&conn, id);
-        let before_turns = stored_turns(&conn, id);
-        let mut new = turn("speaker_remote_1", "Guest", 1, 6000);
-        new.text = "reject".into();
-        new.snippet_path = Some(paths[3].to_string_lossy().into_owned());
-        conn.execute_batch("CREATE TRIGGER reject_continuation BEFORE INSERT ON meeting_turns WHEN NEW.text='reject' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
-
-        assert!(replace_meeting_content(&conn, id, 10000, Some(&paths[2].to_string_lossy()), "New speech", &[old, new]).is_err());
-        assert_eq!(content_state(&conn, id), before);
-        assert_eq!(stored_turns(&conn, id), before_turns);
-        for path in &paths { assert_eq!(std::fs::read(path).unwrap(), b"retained audio"); }
-        // Retrying after the failure must work on the same connection.
-        conn.execute_batch("DROP TRIGGER reject_continuation;").unwrap();
-        replace_meeting_content(&conn, id, 10000, Some(&paths[2].to_string_lossy()), "Retried speech", &[]).unwrap();
-        assert!(!paths[0].exists());
-        assert!(!paths[1].exists());
-        assert!(paths[2].exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn invalid_review_json_blocks_continuation_without_erasing_saved_work() {
-        for column in ["summary", "action_items"] {
-            let conn = Connection::open_in_memory().unwrap();
-            ensure_meetings_schema(&conn).unwrap();
-            let old = turn("speaker_you", "You", 0, 0);
-            let id = meeting_with(&conn, &[old.clone()]);
-            conn.execute(&format!("UPDATE meetings SET reviewed=1, {column}='invalid JSON' WHERE id=?1"), [id]).unwrap();
-            let before = content_state(&conn, id);
-            let before_turns = stored_turns(&conn, id);
-            assert!(replace_meeting_content(&conn, id, 10000, None, "New speech", &[old]).is_err());
-            assert_eq!(content_state(&conn, id), before, "{column}");
-            assert_eq!(stored_turns(&conn, id), before_turns);
-        }
-    }
-
-    #[test]
-    fn continuation_keeps_deleted_tasks_deleted_and_includes_exact_boundary() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let mut old = turn("speaker_you", "You", 0, 0);
-        old.text = "I will send the proposal tomorrow.".into();
-        let id = meeting_with(&conn, &[old.clone()]);
-        save_meeting_review_internal(&conn, id, "Approved", "Planning", &[], &[], &[]).unwrap();
-        let mut new = turn("speaker_you", "You", 0, 6000);
-        new.text = "I will review the design tomorrow.".into();
-        replace_meeting_content(&conn, id, 10000, None, "Continued speech", &[old.clone(), new.clone()]).unwrap();
-        let actions: Vec<ActionItem> = serde_json::from_str(&content_state(&conn, id).6).unwrap();
-        assert_eq!(actions.len(), 1);
-        assert!(actions[0].task.contains("review the design"));
-        // A subsequent part with no new task must preserve the exact action,
-        // including its stable ID, instead of resurrecting the deleted proposal.
-        replace_meeting_content(&conn, id, 14000, None, "Continued speech", &[old, new]).unwrap();
-        let after: Vec<ActionItem> = serde_json::from_str(&content_state(&conn, id).6).unwrap();
-        assert_eq!(after, actions);
-    }
-
-    #[test]
-    fn meetings_saved_after_the_migration_start_unreviewed() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        // A database from before the column existed, already holding a meeting.
-        let legacy = meeting_with(&conn, &[turn("speaker_you", "You", 0, 0)]);
-        conn.execute_batch("ALTER TABLE meetings DROP COLUMN reviewed;").unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        ensure_meetings_schema(&conn).unwrap(); // later launches must not re-mark rows
-        let new = meeting_with(&conn, &[turn("speaker_you", "You", 0, 0)]);
-        let reviewed = |id: i64| -> bool {
-            conn.query_row("SELECT reviewed FROM meetings WHERE id=?1", [id], |r| r.get(0)).unwrap()
-        };
-        assert!(reviewed(legacy), "meetings from before the column existed keep their notes");
-        assert!(!reviewed(new), "new meetings are not reviewed until the user saves a review");
-    }
-
-    #[test]
-    fn legacy_meeting_reviews_are_preserved_by_migration() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let id = meeting_with(&conn, &[turn("speaker_you", "You", 0, 0)]);
-        conn.execute_batch("ALTER TABLE meetings DROP COLUMN reviewed;").unwrap();
-        conn.execute("UPDATE meetings SET summary='[\"Legacy approved summary\"]', category='Planning', action_items='[]' WHERE id=?1", [id]).unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        replace_meeting_content(&conn, id, 10000, None, "Continued speech", &[turn("speaker_you", "You", 0, 0)]).unwrap();
-        let (summary, category): (String, String) = conn.query_row("SELECT summary,category FROM meetings WHERE id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
-        assert_eq!(summary, "[\"Legacy approved summary\"]");
-        assert_eq!(category, "Planning");
-    }
-
-    fn speakers_of(conn: &Connection, m: i64) -> Vec<(String, String, i64)> {
-        let mut stmt = conn.prepare("SELECT speaker_id, speaker_name, channel FROM meeting_turns WHERE meeting_id = ?1 ORDER BY start_ms").unwrap();
-        stmt.query_map([m], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
-    }
-
-    fn speaker_count_of(conn: &Connection, m: i64) -> i64 {
-        conn.query_row("SELECT speaker_count FROM meetings WHERE id = ?1", [m], |r| r.get(0)).unwrap()
-    }
-
-    #[test]
-    fn merging_speakers_moves_turns_and_undo_restores_them() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let mut a = turn("speaker_remote_1", "Speaker 1", 1, 0);
-        a.snippet_path = Some("/clips/one.wav".into());
-        let mut b = turn("speaker_remote_3", "Speaker 3", 1, 5000);
-        b.snippet_path = Some("/clips/three.wav".into());
-        let m = meeting_with(&conn, &[turn("speaker_you", "You", 0, 0), a, turn("speaker_remote_2", "Speaker 2", 1, 2500), b]);
-        let before = speakers_of(&conn, m);
-        assert_eq!(speaker_count_of(&conn, m), 4);
-
-        let merge = merge_speakers_internal(&conn, m, "speaker_remote_3", "speaker_remote_1").unwrap();
-        assert_eq!((merge.from_speaker_name.as_str(), merge.into_speaker_name.as_str()), ("Speaker 3", "Speaker 1"));
-        let after = speakers_of(&conn, m);
-        assert_eq!(after[3], ("speaker_remote_1".into(), "Speaker 1".into(), 1));
-        assert_eq!(speaker_count_of(&conn, m), 3);
-        let clip: Option<String> = conn.query_row("SELECT snippet_path FROM meeting_turns WHERE meeting_id = ?1 AND start_ms = 5000", [m], |r| r.get(0)).unwrap();
-        assert_eq!(clip.as_deref(), Some("/clips/one.wav"));
-
-        undo_merge_internal(&conn, m, merge.id).unwrap();
-        assert_eq!(speakers_of(&conn, m), before);
-        assert_eq!(speaker_count_of(&conn, m), 4);
-        let clip: Option<String> = conn.query_row("SELECT snippet_path FROM meeting_turns WHERE meeting_id = ?1 AND start_ms = 5000", [m], |r| r.get(0)).unwrap();
-        assert_eq!(clip.as_deref(), Some("/clips/three.wav"));
-        assert!(speaker_merges(&conn, m).unwrap().is_empty());
-    }
-
-    #[test]
-    fn merges_are_undone_newest_first() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let m = meeting_with(&conn, &[turn("speaker_remote_1", "Speaker 1", 1, 0), turn("speaker_remote_2", "Speaker 2", 1, 2500), turn("speaker_remote_3", "Speaker 3", 1, 5000)]);
-        let before = speakers_of(&conn, m);
-        let first = merge_speakers_internal(&conn, m, "speaker_remote_2", "speaker_remote_1").unwrap();
-        let second = merge_speakers_internal(&conn, m, "speaker_remote_3", "speaker_remote_1").unwrap();
-        assert_eq!(speaker_count_of(&conn, m), 1);
-        assert_eq!(speaker_merges(&conn, m).unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), [second.id, first.id]);
-
-        assert!(undo_merge_internal(&conn, m, first.id).is_err());
-        undo_merge_internal(&conn, m, second.id).unwrap();
-        undo_merge_internal(&conn, m, first.id).unwrap();
-        assert_eq!(speakers_of(&conn, m), before);
-        assert!(undo_merge_internal(&conn, m, first.id).is_err());
-    }
-
-    #[test]
-    fn merge_undo_preserves_a_vault_rename_made_after_the_merge() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        conn.execute("INSERT INTO speaker_vault (id,name,created_at,last_seen) VALUES ('person_alice','Alice','2026-10-19','2026-10-19')", []).unwrap();
-        let m = meeting_with(&conn, &[
-            turn("person_alice", "Alice", 1, 0),
-            turn("speaker_remote_2", "Speaker 2", 1, 2500),
-        ]);
-        let merge = merge_speakers_internal(&conn, m, "person_alice", "speaker_remote_2").unwrap();
-        // Alice no longer has a visible turn here, but the undo snapshot still references her.
-        rename_vault_speaker_internal(&conn, "person_alice", "Alicia").unwrap();
-        assert_eq!(speaker_merges(&conn, m).unwrap()[0].from_speaker_name, "Alicia");
-        undo_merge_internal(&conn, m, merge.id).unwrap();
-        assert_eq!(speakers_of(&conn, m)[0].1, "Alicia");
-    }
-
-    #[test]
-    fn undo_merge_failure_rolls_back_restored_turns_and_keeps_the_undo_record() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let m = meeting_with(&conn, &[turn("a", "A", 1, 0), turn("b", "B", 1, 2500)]);
-        let merge = merge_speakers_internal(&conn, m, "a", "b").unwrap();
-        let before = speakers_of(&conn, m);
-        conn.execute_batch("CREATE TRIGGER reject_undo BEFORE DELETE ON meeting_speaker_merges BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
-        assert!(undo_merge_internal(&conn, m, merge.id).is_err());
-        assert_eq!(speakers_of(&conn, m), before);
-        assert_eq!(speaker_merges(&conn, m).unwrap().len(), 1);
-        assert_eq!(speaker_count_of(&conn, m), 1);
-    }
-
-    #[test]
-    fn merge_undo_keeps_a_meeting_only_alias_until_an_explicit_global_rename() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        conn.execute("INSERT INTO speaker_vault (id,name,created_at,last_seen) VALUES ('person_alice','Alice','2026-10-19','2026-10-19')", []).unwrap();
-        let m = meeting_with(&conn, &[turn("person_alice", "Alice", 1, 0), turn("b", "B", 1, 2500)]);
-        rename_speaker_internal(&conn, m, "person_alice", "Presenter", false).unwrap();
-        let merge = merge_speakers_internal(&conn, m, "person_alice", "b").unwrap();
-        assert_eq!(speaker_merges(&conn, m).unwrap()[0].from_speaker_name, "Presenter");
-        undo_merge_internal(&conn, m, merge.id).unwrap();
-        assert_eq!(speakers_of(&conn, m)[0].1, "Presenter");
-        let merge = merge_speakers_internal(&conn, m, "person_alice", "b").unwrap();
-        rename_vault_speaker_internal(&conn, "person_alice", "Alicia").unwrap();
-        undo_merge_internal(&conn, m, merge.id).unwrap();
-        assert_eq!(speakers_of(&conn, m)[0].1, "Alicia");
-    }
-
-    #[test]
-    fn a_vault_rename_cannot_create_a_namesake_and_does_not_count_as_seen() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        conn.execute("INSERT INTO speaker_vault (id,name,created_at,last_seen) VALUES ('person_alice','Alice','2026-10-01','2026-10-01'),('person_bob','Bob','2026-10-01','2026-10-02')", []).unwrap();
-        assert!(rename_vault_speaker_internal(&conn, "person_bob", "alice").is_err());
-        let name: String = conn.query_row("SELECT name FROM speaker_vault WHERE id='person_bob'", [], |r| r.get(0)).unwrap();
-        assert_eq!(name, "Bob");
-        // A different spelling of one's own name is fine, and is not an appearance.
-        rename_vault_speaker_internal(&conn, "person_alice", "ALICE").unwrap();
-        let (name, seen): (String, String) = conn.query_row("SELECT name, last_seen FROM speaker_vault WHERE id='person_alice'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!((name.as_str(), seen.as_str()), ("ALICE", "2026-10-01"));
-    }
-
-    #[test]
-    fn failed_undo_snapshot_rename_rolls_back_the_vault_and_visible_names() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        conn.execute("INSERT INTO speaker_vault (id,name,created_at,last_seen) VALUES ('person_alice','Alice','2026-10-19','2026-10-19')", []).unwrap();
-        let m = meeting_with(&conn, &[turn("person_alice", "Alice", 1, 0), turn("b", "B", 1, 2500)]);
-        let other = meeting_with(&conn, &[turn("person_alice", "Alice", 1, 0)]);
-        let merge = merge_speakers_internal(&conn, m, "person_alice", "b").unwrap();
-        conn.execute_batch("CREATE TRIGGER reject_snapshot BEFORE UPDATE ON meeting_speaker_merges BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
-        assert!(rename_vault_speaker_internal(&conn, "person_alice", "Alicia").is_err());
-        assert_eq!(vault_rows(&conn)[0].1, "Alice");
-        assert_eq!(speakers_of(&conn, other)[0].1, "Alice");
-        undo_merge_internal(&conn, m, merge.id).unwrap();
-        assert_eq!(speakers_of(&conn, m)[0].1, "Alice");
-    }
-
-    #[test]
-    fn merging_a_speaker_into_itself_or_a_missing_one_fails() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let m = meeting_with(&conn, &[turn("speaker_remote_1", "Speaker 1", 1, 0)]);
-        assert!(merge_speakers_internal(&conn, m, "speaker_remote_1", "speaker_remote_1").is_err());
-        assert!(merge_speakers_internal(&conn, m, "speaker_remote_9", "speaker_remote_1").is_err());
-        assert!(merge_speakers_internal(&conn, m, "speaker_remote_1", "speaker_remote_9").is_err());
-        assert!(speaker_merges(&conn, m).unwrap().is_empty());
-    }
-
-    #[test]
-    fn deleting_a_meeting_removes_its_merges() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let m = meeting_with(&conn, &[turn("speaker_remote_1", "Speaker 1", 1, 0), turn("speaker_remote_2", "Speaker 2", 1, 2500)]);
-        merge_speakers_internal(&conn, m, "speaker_remote_2", "speaker_remote_1").unwrap();
-        delete_meeting_internal(&conn, m).unwrap();
-        let left: i64 = conn.query_row("SELECT COUNT(*) FROM meeting_speaker_merges", [], |r| r.get(0)).unwrap();
-        assert_eq!(left, 0);
-    }
-
-    fn vault_rows(conn: &Connection) -> Vec<(String, String, i64)> {
-        let mut stmt = conn.prepare("SELECT id, name, meeting_count FROM speaker_vault ORDER BY created_at").unwrap();
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    }
-
-    #[test]
-    fn naming_a_caller_enrolls_a_person_and_links_the_meeting() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let m = meeting_with(&conn, &[turn("speaker_you", "You", 0, 0), turn("speaker_remote_1", "Remote Participant", 1, 2500)]);
-
-        rename_speaker_internal(&conn, m, "speaker_remote_1", "Alice", true).unwrap();
-
-        let vault = vault_rows(&conn);
-        assert_eq!(vault.len(), 1);
-        assert!(vault[0].0.starts_with("person_"), "vault ids are permanent, not per-meeting labels");
-        assert_eq!((vault[0].1.as_str(), vault[0].2), ("Alice", 1));
-        let linked: String = conn
-            .query_row("SELECT speaker_id FROM meeting_turns WHERE meeting_id = ?1 AND channel = 1", params![m], |r| r.get(0))
-            .unwrap();
-        assert_eq!(linked, vault[0].0);
-    }
-
-    #[test]
-    fn same_name_in_another_meeting_links_to_the_same_person() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let a = meeting_with(&conn, &[turn("speaker_remote_1", "Remote Participant", 1, 0)]);
-        let b = meeting_with(&conn, &[turn("speaker_remote_1", "Remote Participant", 1, 0)]);
-        rename_speaker_internal(&conn, a, "speaker_remote_1", "Alice", true).unwrap();
-        rename_speaker_internal(&conn, b, "speaker_remote_1", "alice", true).unwrap();
-
-        let vault = vault_rows(&conn);
-        assert_eq!(vault.len(), 1, "no duplicate person for the same name");
-        assert_eq!(vault[0].2, 2);
-    }
-
-    #[test]
-    fn different_callers_with_the_same_per_meeting_label_stay_separate() {
-        // Every meeting labels its first caller speaker_remote_1; that label must
-        // never merge different people.
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let a = meeting_with(&conn, &[turn("speaker_remote_1", "Remote Participant", 1, 0)]);
-        let b = meeting_with(&conn, &[turn("speaker_remote_1", "Remote Participant", 1, 0)]);
-        rename_speaker_internal(&conn, a, "speaker_remote_1", "Alice", true).unwrap();
-        rename_speaker_internal(&conn, b, "speaker_remote_1", "Bob", true).unwrap();
-
-        let names: Vec<String> = vault_rows(&conn).into_iter().map(|v| v.1).collect();
-        assert_eq!(names, vec!["Alice".to_string(), "Bob".to_string()]);
-    }
-
-    #[test]
-    fn a_recognized_person_counts_once_per_meeting() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let a = meeting_with(&conn, &[turn("speaker_remote_1", "Remote Participant", 1, 0)]);
-        rename_speaker_internal(&conn, a, "speaker_remote_1", "Alice", true).unwrap();
-        let alice = vault_rows(&conn)[0].0.clone();
-
-        // Next meeting: the diarizer recognized Alice in three turns.
-        meeting_with(&conn, &[turn(&alice, "Alice", 1, 0), turn(&alice, "Alice", 1, 3000), turn(&alice, "Alice", 1, 6000)]);
-        assert_eq!(vault_rows(&conn)[0].2, 2);
-    }
-
-    #[test]
-    fn title_only_save_preserves_notes_actions_category_and_review_state() {
-        let conn=Connection::open_in_memory().unwrap();ensure_meetings_schema(&conn).unwrap();
-        let id=meeting_with(&conn,&[turn("you","You",0,0)]);
-        conn.execute("UPDATE meetings SET summary='[\"New notes\"]',action_items='[\"New tasks\"]',category='Planning',reviewed=0 WHERE id=?1",[id]).unwrap();
-        update_meeting_title_in(&conn,id,"  Correct title  ").unwrap();
-        let saved:(String,String,String,String,bool)=conn.query_row("SELECT title,summary,action_items,category,reviewed FROM meetings WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
-        assert_eq!(saved,("Correct title".into(),"[\"New notes\"]".into(),"[\"New tasks\"]".into(),"Planning".into(),false));
-        assert!(update_meeting_title_in(&conn,id,"  ").is_err());
-        assert!(update_meeting_title_in(&conn,id+100,"Missing").is_err());
-    }
-
-    #[test]
-    fn meeting_rename_updates_all_linked_turns_and_rolls_back_any_failure() {
-        let conn=Connection::open_in_memory().unwrap();ensure_meetings_schema(&conn).unwrap();
-        let first=meeting_with(&conn,&[turn("remote","Speaker 1",1,0)]);
-        rename_speaker_internal(&conn,first,"remote","Alice",true).unwrap();
-        let person=vault_rows(&conn)[0].0.clone();
-        let second=meeting_with(&conn,&[turn(&person,"Alice",1,0)]);
-        rename_speaker_internal(&conn,first,&person,"Alicia",true).unwrap();
-        assert_eq!(speakers_of(&conn,first)[0].1,"Alicia");assert_eq!(speakers_of(&conn,second)[0].1,"Alicia");
-        assert_eq!(vault_rows(&conn)[0].1,"Alicia");
-        conn.execute_batch("CREATE TRIGGER reject_person_name BEFORE UPDATE OF name ON speaker_vault BEGIN SELECT RAISE(ABORT,'blocked'); END;").unwrap();
-        assert!(rename_speaker_internal(&conn,first,&person,"Lost name",true).is_err());
-        assert_eq!(speakers_of(&conn,first)[0].1,"Alicia");assert_eq!(vault_rows(&conn)[0].1,"Alicia");
-        conn.execute_batch("DROP TRIGGER reject_person_name;").unwrap();
-        conn.execute_batch(&format!("CREATE TRIGGER reject_linked_name BEFORE UPDATE OF speaker_name ON meeting_turns WHEN NEW.meeting_id={second} BEGIN SELECT RAISE(ABORT,'blocked'); END;")).unwrap();
-        assert!(rename_speaker_internal(&conn,first,&person,"Other lost name",true).is_err());
-        assert_eq!(speakers_of(&conn,first)[0].1,"Alicia");assert_eq!(speakers_of(&conn,second)[0].1,"Alicia");assert_eq!(vault_rows(&conn)[0].1,"Alicia");
-    }
-
-    #[test]
-    fn linking_two_groups_to_one_person_recounts_speakers_without_counting_the_meeting_twice() {
-        let conn=Connection::open_in_memory().unwrap();ensure_meetings_schema(&conn).unwrap();
-        let id=meeting_with(&conn,&[turn("one","Speaker 1",1,0),turn("two","Speaker 2",1,3000)]);
-        rename_speaker_internal(&conn,id,"one","Alice",true).unwrap();
-        rename_speaker_internal(&conn,id,"two","Alice",true).unwrap();
-        assert_eq!(speaker_count_of(&conn,id),1);
-        assert_eq!(vault_rows(&conn).len(),1);assert_eq!(vault_rows(&conn)[0].2,1);
-        assert_eq!(speakers_of(&conn,id)[0].0,speakers_of(&conn,id)[1].0);
-    }
-
-    #[test]
-    fn vault_rename_updates_all_linked_meetings() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let meeting_id = meeting_with(&conn, &[turn("speaker_remote_1", "Remote Participant", 1, 0)]);
-        rename_speaker_internal(&conn, meeting_id, "speaker_remote_1", "Alice", true).unwrap();
-        let person_id = vault_rows(&conn)[0].0.clone();
-        meeting_with(&conn, &[turn(&person_id, "Alice", 1, 0)]);
-
-        rename_vault_speaker_internal(&conn, &person_id, "Alicia").unwrap();
-        assert_eq!(vault_rows(&conn)[0].1, "Alicia");
-        let old_names: i64 = conn.query_row("SELECT count(*) FROM meeting_turns WHERE speaker_id = ?1 AND speaker_name != 'Alicia'", params![person_id], |row| row.get(0)).unwrap();
-        assert_eq!(old_names, 0);
-    }
-
-    #[test]
-    fn deleting_meeting_keeps_vault_referenced_clip() {
-        let dir = std::env::temp_dir().join(format!("taurscribe_vault_clip_{}", rand::random::<u64>()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let kept = dir.join("kept.wav");
-        let removed = dir.join("removed.wav");
-        std::fs::write(&kept, b"clip").unwrap();
-        std::fs::write(&removed, b"clip").unwrap();
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let mut speaker = turn("speaker_remote_1", "Alice", 1, 0);
-        speaker.snippet_path = Some(kept.to_string_lossy().to_string());
-        speaker.candidate_snippets = vec![kept.to_string_lossy().to_string(), removed.to_string_lossy().to_string()];
-        let meeting_id = meeting_with(&conn, &[speaker]);
-        conn.execute("INSERT INTO speaker_vault (id, name, created_at, last_seen, snippet_path) VALUES ('person_1', 'Alice', '', '', ?1)", params![kept.to_string_lossy()]).unwrap();
-
-        delete_meeting_internal(&conn, meeting_id).unwrap();
-        assert!(kept.exists());
-        assert!(!removed.exists());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn the_local_user_is_never_enrolled() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        let m = meeting_with(&conn, &[turn("speaker_you", "You", 0, 0)]);
-        rename_speaker_internal(&conn, m, "speaker_you", "Abdullah", true).unwrap();
-        assert!(vault_rows(&conn).is_empty());
-    }
-
-    #[test]
-    fn voiceprints_are_averaged_not_overwritten() {
-        let a = vec![1.0f32, 0.0];
-        let b = vec![0.0f32, 1.0];
-        let mean = average_embedding(&a, 1, &b);
-        assert!((mean[0] - mean[1]).abs() < 1e-6, "one old + one new sample weigh equally");
-        let mean3 = average_embedding(&a, 3, &b);
-        assert!(mean3[0] > mean3[1], "three earlier samples outweigh one new one");
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod vault_and_export_tests {
-    use super::*;
-    use crate::meeting_summary::ActionItem;
+mod vault_and_export_tests;
 
-    fn scratch(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ts_vault_{label}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn vault_with(conn: &Connection, current: Option<&str>, candidates: &[&str]) {
-        conn.execute(
-            "INSERT INTO speaker_vault (id, name, created_at, last_seen, snippet_path, candidate_snippets) VALUES ('p1', 'Alice', '', '', ?1, ?2)",
-            params![current, serde_json::to_string(candidates).unwrap()],
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn cycling_a_vault_sample_moves_to_the_next_clip_and_wraps() {
-        let dir = scratch("cycle");
-        let clips: Vec<String> = (0..3).map(|i| {
-            let p = dir.join(format!("c{i}.wav"));
-            std::fs::write(&p, b"RIFF").unwrap();
-            p.to_string_lossy().into_owned()
-        }).collect();
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        vault_with(&conn, Some(&clips[0]), &clips.iter().map(String::as_str).collect::<Vec<_>>());
-
-        assert_eq!(cycle_vault_snippet_in(&conn, "p1").unwrap(), (clips[1].clone(), 1));
-        assert_eq!(cycle_vault_snippet_in(&conn, "p1").unwrap(), (clips[2].clone(), 2));
-        assert_eq!(cycle_vault_snippet_in(&conn, "p1").unwrap(), (clips[0].clone(), 0), "wraps around");
-        let saved: String = conn.query_row("SELECT snippet_path FROM speaker_vault WHERE id='p1'", [], |r| r.get(0)).unwrap();
-        assert_eq!(saved, clips[0], "the choice is saved");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn deleted_clips_are_skipped_and_a_lone_clip_says_there_is_nothing_else() {
-        let dir = scratch("skip");
-        let keep = dir.join("keep.wav");
-        let other = dir.join("other.wav");
-        std::fs::write(&keep, b"RIFF").unwrap();
-        std::fs::write(&other, b"RIFF").unwrap();
-        let gone = dir.join("deleted.wav");
-        let (keep, other, gone) = (keep.to_string_lossy().into_owned(), other.to_string_lossy().into_owned(), gone.to_string_lossy().into_owned());
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        vault_with(&conn, Some(&keep), &[&keep, &gone, &other]);
-        assert_eq!(cycle_vault_snippet_in(&conn, "p1").unwrap().0, other, "the deleted clip is skipped");
-
-        std::fs::remove_file(&keep).unwrap();
-        assert!(cycle_vault_snippet_in(&conn, "p1").unwrap_err().contains("No other voice samples"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cycling_with_no_samples_or_an_unknown_person_is_an_error_not_a_panic() {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        assert!(cycle_vault_snippet_in(&conn, "nobody").unwrap_err().contains("not found"));
-        vault_with(&conn, None, &[]);
-        assert!(cycle_vault_snippet_in(&conn, "p1").is_err());
-        conn.execute("UPDATE speaker_vault SET candidate_snippets = 'not json' WHERE id = 'p1'", []).unwrap();
-        assert!(cycle_vault_snippet_in(&conn, "p1").is_err());
-    }
-
-    #[test]
-    fn the_current_clip_missing_from_the_list_starts_at_the_first_existing_one() {
-        let dir = scratch("first");
-        let a = dir.join("a.wav");
-        std::fs::write(&a, b"RIFF").unwrap();
-        let a = a.to_string_lossy().into_owned();
-        assert_eq!(next_existing_snippet(&[a.clone()], Some("/elsewhere/old.wav")), Some((a.clone(), 0)));
-        assert_eq!(next_existing_snippet(&[a.clone()], None), Some((a, 0)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn sample_meeting() -> MeetingDetailRecord {
-        let turn = |name: &str, start_ms: u64, text: &str| crate::diarization::DiarizedTurn {
-            speaker_id: name.to_lowercase(), speaker_name: name.into(), start_ms, end_ms: start_ms + 1000,
-            channel: 0, text: text.into(), snippet_path: None, candidate_snippets: Vec::new(), current_snippet_idx: 0,
-        };
-        MeetingDetailRecord {
-            turn_ids: vec![], transcription_model: None,
-            id: 7, session_id: "s".into(), title: "Budget review".into(), platform: "In person".into(),
-            app_name: "".into(), url: "".into(), created_at: "2026-10-07T12:00:00Z".into(), duration_ms: 3_725_000,
-            audio_path: None, transcript_raw: "".into(), summary: vec!["Budget approved".into()],
-            action_items: vec![
-                ActionItem { id: "a1".into(), task: "Send numbers".into(), assignee: "Sam".into(), status: "done".into() },
-                ActionItem { id: "a2".into(), task: "Book room".into(), assignee: "  ".into(), status: "todo".into() },
-            ],
-            category: "Planning".into(), speaker_count: 2,
-            turns: vec![turn("You", 5_000, "Let's start."), turn("Sam", 3_723_000, "Done, an hour later.")],
-            audio_missing: false, clips_missing: 0, recording_sources: vec![], merges: vec![],
-        }
-    }
-
-    #[test]
-    fn notes_export_as_text_markdown_and_json() {
-        let m = sample_meeting();
-        let text = render_meeting_notes(&m, "TXT").unwrap();
-        assert!(text.starts_with("TITLE: Budget review\nCATEGORY: Planning\n"));
-        assert!(text.contains("[X] Send numbers (@Sam)\n"));
-        assert!(text.contains("[ ] Book room\n"), "no empty (@) for an unassigned item: {text}");
-        assert!(text.contains("[00:05] You: Let's start.\n"));
-        assert!(text.contains("[62:03] Sam: Done, an hour later.\n"));
-
-        let md = render_meeting_notes(&m, "markdown").unwrap();
-        assert!(md.starts_with("# Budget review\n"));
-        assert!(md.contains("- [x] **Send numbers** — *Assignee: @Sam*\n"));
-        assert!(md.contains("- [ ] **Book room**\n"));
-        assert!(md.contains("**00:05 You**: Let's start."));
-        assert_eq!(render_meeting_notes(&m, "anything-else").unwrap(), md, "Markdown is the default");
-
-        let json: serde_json::Value = serde_json::from_str(&render_meeting_notes(&m, "json").unwrap()).unwrap();
-        assert_eq!(json["title"], "Budget review");
-        assert_eq!(json["turns"].as_array().unwrap().len(), 2);
-        assert_eq!(json["action_items"][1]["status"], "todo");
-    }
-
-    #[test]
-    fn notes_are_written_to_the_chosen_file_and_a_bad_folder_is_reported() {
-        let dir = scratch("notes");
-        let file = dir.join("Budget_review_transcript.md");
-        write_notes(&file, "# Budget review\n").unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Budget review\n");
-        let err = write_notes(&dir.join("missing-folder").join("x.md"), "x").unwrap_err();
-        assert!(err.starts_with("Couldn't write"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_empty_meeting_still_exports() {
-        let mut m = sample_meeting();
-        m.summary.clear();
-        m.action_items.clear();
-        m.turns.clear();
-        for format in ["txt", "md", "json"] {
-            assert!(!render_meeting_notes(&m, format).unwrap().is_empty(), "{format}");
-        }
-    }
-}
-
-pub(crate) fn turn_revision(conn: &Connection, meeting_id: i64) -> Result<String, String> {
-    let mut stmt = conn.prepare("SELECT id,speaker_id,speaker_name,start_ms,end_ms,channel,text,snippet_path,candidate_snippets,COALESCE(current_snippet_idx,0) FROM meeting_turns WHERE meeting_id=?1 ORDER BY id").map_err(|e| e.to_string())?;
-    let rows = stmt.query_map(params![meeting_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,i64>(9)?))).map_err(|e|e.to_string())?;
-    serde_json::to_string(&rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?).map_err(|e|e.to_string())
+pub(crate) fn turn_revision(conn: &Connection, meeting_id: i64) -> AppResult<String> {
+    let mut stmt = conn.prepare("SELECT id,speaker_id,speaker_name,start_ms,end_ms,channel,text,snippet_path,candidate_snippets,COALESCE(current_snippet_idx,0) FROM meeting_turns WHERE meeting_id=?1 ORDER BY id")?;
+    let rows = stmt.query_map(params![meeting_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, i64>(9)?,
+        ))
+    })?;
+    serde_json::to_string(&rows.collect::<Result<Vec<_>, _>>()?).map_err(AppError::from)
 }
 
 /// Commit re-separation only after all decoding succeeded. Existing manual
 /// merges are obsolete once turns are replaced; vault identities stay untouched.
-pub(crate) fn replace_separated_turns(conn: &Connection, meeting_id: i64, turns: &[DiarizedTurn], expected_revision: &str) -> Result<(), String> {
-    if turns.is_empty() || turns.iter().all(|t| t.text.trim().is_empty()) { return Err("No speech was recovered; existing transcript is unchanged".into()); }
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    if turn_revision(&tx,meeting_id)? != expected_revision { return Err("The meeting was edited during processing; existing changes were kept. Try re-separating again.".into()); }
-    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM meetings WHERE id=?1)",params![meeting_id],|r|r.get(0)).map_err(|e|e.to_string())?;
-    if !exists { return Err("Meeting was deleted during processing".into()); }
-    tx.execute("DELETE FROM meeting_turns WHERE meeting_id=?1", params![meeting_id]).map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM meeting_speaker_merges WHERE meeting_id=?1", params![meeting_id]).map_err(|e| e.to_string())?;
+pub(crate) fn replace_separated_turns(
+    conn: &Connection,
+    meeting_id: i64,
+    turns: &[DiarizedTurn],
+    expected_revision: &str,
+) -> AppResult<()> {
+    if turns.is_empty() || turns.iter().all(|t| t.text.trim().is_empty()) {
+        return Err("No speech was recovered; existing transcript is unchanged".into());
+    }
+    let tx = conn.unchecked_transaction()?;
+    if turn_revision(&tx, meeting_id)? != expected_revision {
+        return Err(
+            "The meeting was edited during processing; existing changes were kept. Try re-separating again.".into(),
+        );
+    }
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meetings WHERE id=?1)",
+        params![meeting_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err("Meeting was deleted during processing".into());
+    }
+    tx.execute("DELETE FROM meeting_turns WHERE meeting_id=?1", params![meeting_id])?;
+    tx.execute(
+        "DELETE FROM meeting_speaker_merges WHERE meeting_id=?1",
+        params![meeting_id],
+    )?;
     insert_turns(&tx, meeting_id, turns)?;
-    let transcript = turns.iter().map(|t| t.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
-    tx.execute("UPDATE meetings SET transcript_raw=?2 WHERE id=?1", params![meeting_id,transcript]).map_err(|e| e.to_string())?;
-    recount_speakers(&tx,meeting_id)?;
-    tx.commit().map_err(|e| e.to_string())
+    let transcript = turns
+        .iter()
+        .map(|t| t.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    tx.execute(
+        "UPDATE meetings SET transcript_raw=?2 WHERE id=?1",
+        params![meeting_id, transcript],
+    )?;
+    recount_speakers(&tx, meeting_id)?;
+    tx.commit().map_err(AppError::from)
 }
 
 #[cfg(test)]
-mod reseparation_tests {
-    use super::*;
-    #[test]
-    fn reprocessing_preserves_concurrent_edits_and_rolls_back_failed_writes() {
-        let conn=Connection::open_in_memory().unwrap();ensure_meetings_schema(&conn).unwrap();
-        conn.execute("INSERT INTO meetings(id,session_id,title,platform,app_name,url,created_at,duration_ms,transcript_raw,category,summary) VALUES(1,'m','Meeting','meet','','','',10000,'Original','Planning',?1)",[r#"["Keep notes"]"#]).unwrap();
-        let t=DiarizedTurn {speaker_id:"a".into(),speaker_name:"Dana".into(),start_ms:0,end_ms:10000,channel:1,text:"Original".into(),snippet_path:None,candidate_snippets:vec![],current_snippet_idx:0};
-        insert_turns(&conn,1,&[t.clone()]).unwrap();let original=turn_revision(&conn,1).unwrap();
-        conn.execute("UPDATE meeting_turns SET speaker_name='Edited' WHERE meeting_id=1",[]).unwrap();
-        let new=DiarizedTurn{text:"New".into(),..t};
-        assert!(replace_separated_turns(&conn,1,&[new.clone()],&original).unwrap_err().contains("edited"));
-        let edited=turn_revision(&conn,1).unwrap();
-        assert!(replace_separated_turns(&conn,1,&[],&edited).is_err());
-        conn.execute_batch("CREATE TRIGGER reject_turn BEFORE INSERT ON meeting_turns BEGIN SELECT RAISE(ABORT,'blocked'); END;").unwrap();
-        assert!(replace_separated_turns(&conn,1,&[new.clone()],&edited).is_err());assert_eq!(turn_revision(&conn,1).unwrap(),edited);
-        conn.execute_batch("DROP TRIGGER reject_turn;").unwrap();
-        replace_separated_turns(&conn,1,&[new],&edited).unwrap();
-        let (raw,notes):(String,String)=conn.query_row("SELECT transcript_raw,summary FROM meetings WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-        assert_eq!(raw,"New");assert_eq!(notes,r#"["Keep notes"]"#);
-    }
-}
+mod reseparation_tests;
 
 #[derive(Debug, Serialize)]
 pub struct DuplicateMeetingGroup {
@@ -2814,278 +2508,176 @@ pub struct MeetingDuplicateReport {
 /// Read-only: identical stored recordings are certain; matching substantial
 /// transcripts are only candidates (different encodings or repeated content).
 #[tauri::command]
-pub async fn check_duplicate_meetings() -> Result<MeetingDuplicateReport, String> {
+pub async fn check_duplicate_meetings() -> AppResult<MeetingDuplicateReport> {
     tauri::async_runtime::spawn_blocking(|| duplicate_meetings_in(&open_connection()?))
-        .await.map_err(|e| format!("Duplicate check failed: {e}"))?
+        .await
+        .map_err(|e| format!("Duplicate check failed: {e}"))?
 }
 
-fn duplicate_meetings_in(conn: &Connection) -> Result<MeetingDuplicateReport, String> {
+fn duplicate_meetings_in(conn: &Connection) -> AppResult<MeetingDuplicateReport> {
     use sha2::{Digest, Sha256};
     use std::{collections::BTreeMap, io::Read};
     let records = {
-        let mut statement = conn.prepare("SELECT id, audio_path, transcript_raw, duration_ms FROM meetings ORDER BY id").map_err(|e| e.to_string())?;
-        let rows = statement.query_map([], |row| Ok((row.get::<_,i64>(0)?, row.get::<_,Option<String>>(1)?, row.get::<_,String>(2)?, row.get::<_,i64>(3)?))).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?
+        let mut statement =
+            conn.prepare("SELECT id, audio_path, transcript_raw, duration_ms FROM meetings ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
     };
     let mut audio_groups = BTreeMap::<String, Vec<i64>>::new();
-    let mut text_groups = BTreeMap::<String, Vec<(i64,i64)>>::new();
+    let mut text_groups = BTreeMap::<String, Vec<(i64, i64)>>::new();
     let mut unavailable_audio = 0;
     for (id, path, transcript, duration) in &records {
         if let Some(path) = path {
             let hash = (|| -> std::io::Result<String> {
                 let mut file = std::fs::File::open(path)?;
                 let before = file.metadata()?;
-                let mut hash = Sha256::new(); let mut buffer = [0u8; 64*1024];
-                loop { let n=file.read(&mut buffer)?; if n==0 {break;} hash.update(&buffer[..n]); }
-                let after=file.metadata()?;
-                if before.len()!=after.len() || before.modified()?!=after.modified()? || after.len()==0 {
+                let mut hash = Sha256::new();
+                let mut buffer = [0u8; 64 * 1024];
+                loop {
+                    let n = file.read(&mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buffer[..n]);
+                }
+                let after = file.metadata()?;
+                if before.len() != after.len() || before.modified()? != after.modified()? || after.len() == 0 {
                     return Err(std::io::Error::other("Recording changed or is empty"));
                 }
                 Ok(format!("{:x}", hash.finalize()))
             })();
-            match hash { Ok(key) => audio_groups.entry(key).or_default().push(*id), Err(_) => unavailable_audio+=1 }
-        } else { unavailable_audio+=1; }
-        let normalized = transcript.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            match hash {
+                Ok(key) => audio_groups.entry(key).or_default().push(*id),
+                Err(_) => unavailable_audio += 1,
+            }
+        } else {
+            unavailable_audio += 1;
+        }
+        let normalized = transcript
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         if normalized.chars().count() >= 80 {
-            text_groups.entry(format!("{:x}",Sha256::digest(normalized.as_bytes()))).or_default().push((*id,*duration));
+            text_groups
+                .entry(format!("{:x}", Sha256::digest(normalized.as_bytes())))
+                .or_default()
+                .push((*id, *duration));
         }
     }
-    let mut groups: Vec<_> = audio_groups.into_values().filter(|ids| ids.len()>1)
-        .map(|meeting_ids| DuplicateMeetingGroup { kind:"identical_recording".into(), meeting_ids }).collect();
+    let mut groups: Vec<_> = audio_groups
+        .into_values()
+        .filter(|ids| ids.len() > 1)
+        .map(|meeting_ids| DuplicateMeetingGroup {
+            kind: "identical_recording".into(),
+            meeting_ids,
+        })
+        .collect();
     for candidates in text_groups.into_values() {
         // Require duration agreement as well as text; exact audio groups already
         // cover the strongest match and should not be shown twice.
-        let mut remaining=candidates;
-        while let Some((id,duration))=remaining.pop() {
-            let mut ids=vec![id];
-            remaining.retain(|(other,time)| {
-                if (time-duration).abs() <= (duration.abs()/100).max(1000) {ids.push(*other);false} else {true}
+        let mut remaining = candidates;
+        while let Some((id, duration)) = remaining.pop() {
+            let mut ids = vec![id];
+            remaining.retain(|(other, time)| {
+                if (time - duration).abs() <= (duration.abs() / 100).max(1000) {
+                    ids.push(*other);
+                    false
+                } else {
+                    true
+                }
             });
-            if ids.len()>1 && !groups.iter().any(|group| ids.iter().all(|id| group.meeting_ids.contains(id))) {
-                ids.sort_unstable(); groups.push(DuplicateMeetingGroup{kind:"matching_transcript".into(),meeting_ids:ids});
+            if ids.len() > 1
+                && !groups
+                    .iter()
+                    .any(|group| ids.iter().all(|id| group.meeting_ids.contains(id)))
+            {
+                ids.sort_unstable();
+                groups.push(DuplicateMeetingGroup {
+                    kind: "matching_transcript".into(),
+                    meeting_ids: ids,
+                });
             }
         }
     }
-    Ok(MeetingDuplicateReport {groups,checked_meetings:records.len(),unavailable_audio})
+    Ok(MeetingDuplicateReport {
+        groups,
+        checked_meetings: records.len(),
+        unavailable_audio,
+    })
 }
 
 #[cfg(test)]
-mod duplicate_check_tests {
-    use super::*;
-    #[test]
-    fn duplicates_require_audio_or_substantial_matching_text_and_do_not_mutate_history() {
-        let conn=Connection::open_in_memory().unwrap(); ensure_meetings_schema(&conn).unwrap();
-        let dir=std::env::temp_dir().join(format!("taurscribe-dupe-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let a=dir.join("a.wav"); let b=dir.join("b.wav");
-        std::fs::write(&a,b"identical fixture recording").unwrap(); std::fs::write(&b,b"identical fixture recording").unwrap();
-        let long="substantial meeting text with specific agenda items and decisions rather than a common hello repeated";
-        for (id,path,text,duration) in [(1,Some(a),"hello",5000),(2,Some(b),"different text",5000),(3,None,long,20000),(4,None,long,20100),(5,None,long,40000),(6,None,"hello",5000)] {
-            conn.execute("INSERT INTO meetings(id,session_id,title,platform,app_name,url,created_at,duration_ms,audio_path,transcript_raw,category) VALUES (?1,?2,'same title','test','test','','now',?3,?4,?5,'')",
-                params![id,format!("fixture-{id}"),duration,path.map(|p|p.to_string_lossy().into_owned()),text]).unwrap();
-        }
-        let report=duplicate_meetings_in(&conn).unwrap();
-        assert_eq!(report.checked_meetings,6); assert_eq!(report.unavailable_audio,4);
-        assert_eq!(report.groups.len(),2);
-        assert!(report.groups.iter().any(|g|g.kind=="identical_recording"&&g.meeting_ids==vec![1,2]));
-        assert!(report.groups.iter().any(|g|g.kind=="matching_transcript"&&g.meeting_ids==vec![3,4]));
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM meetings",[],|r|r.get::<_,i64>(0)).unwrap(),6);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
-
+mod duplicate_check_tests;
 
 #[tauri::command]
-pub async fn get_meeting_tags(meeting_id: i64) -> Result<Vec<String>, String> {
+pub async fn get_meeting_tags(meeting_id: i64) -> AppResult<Vec<String>> {
     tauri::async_runtime::spawn_blocking(move || {
-        let conn=open_connection()?;
-        let mut statement=conn.prepare("SELECT tag FROM meeting_tags WHERE meeting_id=?1 ORDER BY tag COLLATE NOCASE").map_err(|e|e.to_string())?;
-        let rows=statement.query_map([meeting_id],|row|row.get::<_,String>(0)).map_err(|e|e.to_string())?;
-        rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
-    }).await.map_err(|e|e.to_string())?
+        let conn = open_connection()?;
+        let mut statement =
+            conn.prepare("SELECT tag FROM meeting_tags WHERE meeting_id=?1 ORDER BY tag COLLATE NOCASE")?;
+        let rows = statement.query_map([meeting_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    })
+    .await?
 }
 
-fn save_tags_in(conn: &Connection, meeting_id: i64, tags: Vec<String>) -> Result<Vec<String>, String> {
-    let mut normalized=Vec::new();let mut seen=std::collections::HashSet::new();
+fn save_tags_in(conn: &Connection, meeting_id: i64, tags: Vec<String>) -> AppResult<Vec<String>> {
+    let mut normalized = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for tag in tags {
-        let tag=tag.split_whitespace().collect::<Vec<_>>().join(" ");
-        if tag.is_empty(){continue;}
-        if tag.chars().count()>40 || tag.contains(',') || tag.chars().any(char::is_control) {return Err("Tags must be at most 40 characters, without commas or control characters".into());}
-        if seen.insert(tag.to_lowercase()){normalized.push(tag);}
+        let tag = tag.split_whitespace().collect::<Vec<_>>().join(" ");
+        if tag.is_empty() {
+            continue;
+        }
+        if tag.chars().count() > 40 || tag.contains(',') || tag.chars().any(char::is_control) {
+            return Err("Tags must be at most 40 characters, without commas or control characters".into());
+        }
+        if seen.insert(tag.to_lowercase()) {
+            normalized.push(tag);
+        }
     }
-    if normalized.len()>10 {return Err("Use at most 10 tags per meeting".into());}
-    let tx=conn.unchecked_transaction().map_err(|e|e.to_string())?;
-    let exists=tx.query_row("SELECT COUNT(*) FROM meetings WHERE id=?1",[meeting_id],|row|row.get::<_,i64>(0)).map_err(|e|e.to_string())?;
-    if exists==0{return Err("Meeting no longer exists".into());}
-    tx.execute("DELETE FROM meeting_tags WHERE meeting_id=?1",[meeting_id]).map_err(|e|e.to_string())?;
-    for tag in &normalized {tx.execute("INSERT INTO meeting_tags(meeting_id,tag) VALUES (?1,?2)",params![meeting_id,tag]).map_err(|e|e.to_string())?;}
-    tx.commit().map_err(|e|e.to_string())?;
+    if normalized.len() > 10 {
+        return Err("Use at most 10 tags per meeting".into());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let exists = tx.query_row("SELECT COUNT(*) FROM meetings WHERE id=?1", [meeting_id], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    if exists == 0 {
+        return Err("Meeting no longer exists".into());
+    }
+    tx.execute("DELETE FROM meeting_tags WHERE meeting_id=?1", [meeting_id])?;
+    for tag in &normalized {
+        tx.execute(
+            "INSERT INTO meeting_tags(meeting_id,tag) VALUES (?1,?2)",
+            params![meeting_id, tag],
+        )?;
+    }
+    tx.commit()?;
     Ok(normalized)
 }
 
 #[tauri::command]
-pub async fn set_meeting_tags(meeting_id: i64, tags: Vec<String>) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || save_tags_in(&open_connection()?,meeting_id,tags)).await.map_err(|e|e.to_string())?
+pub async fn set_meeting_tags(meeting_id: i64, tags: Vec<String>) -> AppResult<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || save_tags_in(&open_connection()?, meeting_id, tags)).await?
 }
 
 #[cfg(test)]
-mod history_persistence_tests {
-    use super::*;
-    #[test]
-    fn tags_background_and_undo_survive_reopening_without_losing_transcript(){
-        let root=std::env::temp_dir().join(format!("ts-history-persistence-{:016x}",rand::random::<u64>()));
-        std::fs::create_dir_all(&root).unwrap();let db=root.join("history.db");
-        let conn=Connection::open(&db).unwrap();ensure_meetings_schema(&conn).unwrap();
-        let turns=vec![DiarizedTurn {speaker_id:"guest".into(),speaker_name:"Guest".into(),start_ms:0,end_ms:5000,channel:1,
-            text:"Retained meeting transcript".into(),snippet_path:None,candidate_snippets:vec![],current_snippet_idx:0}];
-        let id=insert_completed_meeting(&conn,"History fixture","test","test","",5000,None,"Retained meeting transcript",&turns).unwrap();
-        assert_eq!(save_tags_in(&conn,id,vec!["  Project A ".into(),"project a".into(),"Review".into()]).unwrap(),vec!["Project A","Review"]);
-        assert!(save_tags_in(&conn,id,vec!["x".repeat(41)]).is_err());
-        let merged=merge_speakers_internal(&conn,id,"guest","background").unwrap();drop(conn);
-        let conn=Connection::open(&db).unwrap();ensure_meetings_schema(&conn).unwrap();
-        assert_eq!(conn.query_row("SELECT speaker_count FROM meetings WHERE id=?1",[id],|row|row.get::<_,i64>(0)).unwrap(),0);
-        assert_eq!(conn.query_row("SELECT transcript_raw FROM meetings WHERE id=?1",[id],|row|row.get::<_,String>(0)).unwrap(),"Retained meeting transcript");
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM meeting_tags WHERE meeting_id=?1",[id],|row|row.get::<_,i64>(0)).unwrap(),2);
-        undo_merge_internal(&conn,id,merged.id).unwrap();
-        assert_eq!(conn.query_row("SELECT speaker_id FROM meeting_turns WHERE meeting_id=?1",[id],|row|row.get::<_,String>(0)).unwrap(),"guest");
-        drop(conn);std::fs::remove_dir_all(root).unwrap();
-    }
-}
+mod history_persistence_tests;
 
 #[cfg(test)]
-mod meeting_list_tests {
-    use super::*;
-    fn fixture(titles: &[&str]) -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        for (id, title) in titles.iter().enumerate() {
-            conn.execute("INSERT INTO meetings (id,session_id,title,platform,app_name,url,created_at,duration_ms,transcript_raw,category,speaker_count) VALUES (?1,'s'||?1,?2,'zoom','','','2026-10-01T10:00:00+00:00',1000,'','General',1)", params![id as i64 + 1, title]).unwrap();
-        }
-        conn
-    }
-    fn found(conn: &Connection, search: &str) -> Vec<String> {
-        list_meetings_in(conn, Some(search.into()), None, None, None, None).unwrap().into_iter().map(|m| m.title).collect()
-    }
-    #[test]
-    fn search_text_is_matched_literally() {
-        let conn = fixture(&["Hit 100% of target", "1000 signups", "file_list review", "Budget sync"]);
-        assert_eq!(found(&conn, "100%"), ["Hit 100% of target"]);
-        assert_eq!(found(&conn, "_"), ["file_list review"]);
-        assert_eq!(found(&conn, "budget"), ["Budget sync"]);
-        save_tags_in(&conn, 4, vec!["Q4_plan".into()]).unwrap();
-        assert_eq!(found(&conn, "q4_"), ["Budget sync"]);
-    }
-}
+mod meeting_list_tests;
 
 #[cfg(test)]
-mod manual_passage_tests {
-    use super::*;
-    fn fixture() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        ensure_meetings_schema(&conn).unwrap();
-        for meeting in [1, 2] {
-            conn.execute("INSERT INTO meetings (id,session_id,title,platform,app_name,url,created_at,duration_ms,transcript_raw,category,speaker_count) VALUES (?1,'s'||?1,'Title','','','','',10000,'Original','General',1)", [meeting]).unwrap();
-            for start in [0, 5000] {
-                conn.execute("INSERT INTO meeting_turns (meeting_id,speaker_id,speaker_name,start_ms,end_ms,channel,text) VALUES (?1,'speaker_1','Speaker 1',?2,?3,1,'Original words')", params![meeting,start,start+4000]).unwrap();
-            }
-        }
-        conn
-    }
-    #[test]
-    fn manual_passage_assignments_split_and_reuse_people_without_changing_other_meetings() {
-        let conn = fixture();
-        assign_meeting_turns_internal(&conn,1,&[1],None,Some("Alice")).unwrap();
-        let alice: String = conn.query_row("SELECT speaker_id FROM meeting_turns WHERE id=1",[],|r|r.get(0)).unwrap();
-        assert_eq!(conn.query_row("SELECT speaker_count FROM meetings WHERE id=1",[],|r|r.get::<_,i64>(0)).unwrap(),2);
-        assert_eq!(conn.query_row("SELECT speaker_name FROM meeting_turns WHERE id=2",[],|r|r.get::<_,String>(0)).unwrap(),"Speaker 1");
-        assign_meeting_turns_internal(&conn,1,&[2],Some(&alice),None).unwrap();
-        assert_eq!(conn.query_row("SELECT speaker_count FROM meetings WHERE id=1",[],|r|r.get::<_,i64>(0)).unwrap(),1);
-        assert_eq!(conn.query_row("SELECT speaker_name FROM meeting_turns WHERE id=3",[],|r|r.get::<_,String>(0)).unwrap(),"Speaker 1");
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM speaker_vault",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-    }
-    #[test]
-    fn stale_or_foreign_turns_roll_back_the_whole_assignment() {
-        let conn = fixture();
-        assert!(assign_meeting_turns_internal(&conn,1,&[1,3],None,Some("Alice")).is_err());
-        assert_eq!(conn.query_row("SELECT speaker_name FROM meeting_turns WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"Speaker 1");
-        assert!(assign_meeting_turns_internal(&conn,1,&[1],Some("missing"),None).is_err());
-        assert!(assign_meeting_turns_internal(&conn,1,&[],None,Some("Alice")).is_err());
-        assert!(assign_meeting_turns_internal(&conn,1,&[1],None,Some(" ")).is_err());
-    }
-    #[test]
-    fn transcription_model_is_saved_without_guessing_for_old_meetings() {
-        let conn=fixture();
-        assert_eq!(conn.query_row("SELECT transcription_model FROM meetings WHERE id=1",[],|r|r.get::<_,Option<String>>(0)).unwrap(),None);
-        save_transcription_model(&conn,1,Some("granite-speech-5-nc")).unwrap();
-        assert_eq!(conn.query_row("SELECT transcription_model FROM meetings WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"granite-speech-5-nc");
-    }
-}
+mod manual_passage_tests;
 
 #[cfg(test)]
-mod audit_retention_tests {
-    use super::*;
-    fn fixture() -> (Connection, PathBuf, String, String) {
-        let root = std::env::temp_dir().join(format!("taurscribe-retention-{:016x}",rand::random::<u64>()));
-        std::fs::create_dir_all(&root).unwrap();
-        let kept = root.join("speaker.wav").to_string_lossy().into_owned();
-        let candidate = root.join("speaker_cand_1.wav").to_string_lossy().into_owned();
-        for path in [PathBuf::from(&kept),PathBuf::from(&candidate),crate::diarization::voice_sample_path(&kept)] {std::fs::write(path,b"retained audio").unwrap();}
-        let conn=Connection::open_in_memory().unwrap();ensure_meetings_schema(&conn).unwrap();
-        conn.execute("INSERT INTO meetings(id,session_id,title,platform,app_name,url,created_at,duration_ms,transcript_raw,category) VALUES(1,'audit','Meeting','','','','',12000,'words','General')",[]).unwrap();
-        conn.execute("INSERT INTO meeting_turns(meeting_id,speaker_id,speaker_name,start_ms,end_ms,channel,text,snippet_path,candidate_snippets) VALUES(1,'alice','Alice',0,6000,1,'words',?1,?2)",params![kept,serde_json::to_string(&vec![&kept,&candidate]).unwrap()]).unwrap();
-        conn.execute("INSERT INTO speaker_vault(id,name,created_at,last_seen) VALUES('alice','Alice','','')",[]).unwrap();
-        (conn,root,kept,candidate)
-    }
-    #[test]
-    fn meeting_deletion_keeps_secondary_enrolled_audio_and_shared_voice_companion() {
-        let (conn,root,kept,candidate)=fixture();
-        conn.execute("INSERT INTO speaker_voiceprints(person_id,embedding_json,clip_path,created_at) VALUES('alice','[1]',?1,'')",[&kept]).unwrap();
-        delete_meeting_internal(&conn,1).unwrap();
-        assert!(Path::new(&kept).exists());
-        assert!(crate::diarization::voice_sample_path(&kept).exists());
-        assert!(!Path::new(&candidate).exists());
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM speaker_voiceprints",[],|r|r.get::<_,i64>(0)).unwrap(),1);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn primary_vault_clip_keeps_its_voice_when_an_unenrolled_candidate_is_deleted() {
-        let (conn,root,kept,candidate)=fixture();
-        conn.execute("UPDATE speaker_vault SET snippet_path=?1",[&kept]).unwrap();
-        delete_meeting_internal(&conn,1).unwrap();
-        assert!(crate::diarization::voice_sample_path(&kept).exists());
-        assert!(!Path::new(&candidate).exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn continued_meeting_preserves_independently_enrolled_samples() {
-        let (conn,root,kept,candidate)=fixture();
-        conn.execute("INSERT INTO speaker_voiceprints(person_id,embedding_json,clip_path,created_at) VALUES('alice','[1]',?1,'')",[&kept]).unwrap();
-        replace_meeting_content(&conn,1,16000,None,"new words",&[]).unwrap();
-        assert!(Path::new(&kept).exists());
-        assert!(crate::diarization::voice_sample_path(&kept).exists());
-        assert!(!Path::new(&candidate).exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn manual_assignment_previews_use_corrected_audio_ranges() {
-        let conn=Connection::open_in_memory().unwrap();ensure_meetings_schema(&conn).unwrap();
-        let root=std::env::temp_dir().join(format!("taurscribe-corrected-preview-{:016x}",rand::random::<u64>()));std::fs::create_dir_all(&root).unwrap();
-        let audio=root.join("recording.wav");
-        let mut writer=hound::WavWriter::create(&audio,hound::WavSpec{channels:1,sample_rate:16000,bits_per_sample:32,sample_format:hound::SampleFormat::Float}).unwrap();
-        for i in 0..16000*12 {writer.write_sample(if i<16000*6 {0.2_f32}else{-0.2_f32}).unwrap();}writer.finalize().unwrap();
-        conn.execute("INSERT INTO meetings(id,session_id,title,platform,app_name,url,created_at,duration_ms,audio_path,transcript_raw,category) VALUES(1,'preview','Meeting','','','','',12000,?1,'words','General')",[audio.to_string_lossy().as_ref()]).unwrap();
-        for start in [0,6000] {conn.execute("INSERT INTO meeting_turns(meeting_id,speaker_id,speaker_name,start_ms,end_ms,channel,text,snippet_path) VALUES(1,'guest','Guest',?1,?2,1,'words','/old/group.wav')",params![start,start+6000]).unwrap();}
-        assign_meeting_turns_internal(&conn,1,&[1],None,Some("Alice")).unwrap();
-        let alice:String=conn.query_row("SELECT speaker_id FROM meeting_turns WHERE id=1",[],|r|r.get(0)).unwrap();
-        for (speaker,expected) in [(&*alice,0.2_f32),("guest",-0.2_f32)] {
-            let preview=super::super::voice_bank::generate_meeting_sample_in(&conn,1,speaker,&root.join("voicebank"),&[]).unwrap();
-            let (samples,rate)=crate::audio_decode::decode_audio_mono_f32(Path::new(&preview)).unwrap();
-            assert_eq!(rate,16000);assert_eq!(samples.len(),16000*6);
-            assert!(samples.iter().all(|x|(*x-expected).abs()<0.00001),"preview contains another speaker's interval");
-        }
-        conn.execute("UPDATE meeting_turns SET end_ms=start_ms+2000 WHERE meeting_id=1",[]).unwrap();
-        let short=super::super::voice_bank::generate_meeting_sample_in(&conn,1,&alice,&root.join("voicebank"),&[]).unwrap();
-        assert_eq!(hound::WavReader::open(short).unwrap().duration(),16000*2,"a short corrected passage is still playable");
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
+mod audit_retention_tests;
