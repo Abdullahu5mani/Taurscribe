@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { IconX } from './Icons';
@@ -6,18 +7,30 @@ import './SettingsModal.css';
 import './SettingsSheet.css';
 import { ModelsTab } from './settings/ModelsTab';
 import { RecordingTab } from './settings/RecordingTab';
+import { AppProfilesSection } from './settings/AppProfilesSection';
+import type { useAppProfiles } from '../hooks/useAppProfiles';
 import { PostProcessingTab } from './settings/PostProcessingTab';
 import { TextTab } from './settings/TextTab';
 import { AppTab } from './settings/AppTab';
 import { MeetingsTab } from './settings/MeetingsTab';
+import type { SpeechModelChoice } from '../utils/meetingModel';
 import { AboutTab } from './settings/AboutTab';
 import { StorageTab } from './settings/StorageTab';
+import { SyncTab } from './settings/SyncTab';
 import { SPEAKER_MODEL_ID, DIARIZATION_MODEL_ID, type DownloadableModel, type DownloadProgress } from './settings/types';
 import type { DictEntry, SnippetEntry } from '../hooks/usePersonalization';
+import { log } from "../utils/log";
 
 interface SettingsModalProps {
+    appProfiles?: ReturnType<typeof useAppProfiles>;
     isOpen: boolean;
     onClose: () => void;
+    /** Downloaded speech models a meeting can be transcribed with. */
+    meetingSpeechModels?: SpeechModelChoice[];
+    activeSpeechModelId?: string | null;
+    /** Opens first-run setup again (Settings → About). */
+    onRunSetup?: () => void;
+    runSetupBlockedReason?: string;
     initialTab?: Tab;
     onModelDownloaded?: () => void;
     enableGrammarLM: boolean;
@@ -44,9 +57,12 @@ interface SettingsModalProps {
     setSoundVolume: (v: number) => void;
     setSoundMuted: (m: boolean) => void;
     dictionary: DictEntry[];
+    dictionaryLoadError?: string | null;
+    onRetryDictionaryLoad?: () => void;
     addDictEntry: (entry: Omit<DictEntry, "id">) => void;
     updateDictEntry: (id: string, updates: Partial<Omit<DictEntry, "id">>) => void;
     removeDictEntry: (id: string) => void;
+    forgetLearned?: (id: string) => void;
     snippets: SnippetEntry[];
     addSnippet: (entry: Omit<SnippetEntry, "id">) => void;
     updateSnippet: (id: string, updates: Partial<Omit<SnippetEntry, "id">>) => void;
@@ -69,7 +85,7 @@ interface SettingsModalProps {
     setCloseBehavior: (val: 'tray' | 'quit') => void;
 }
 
-type Tab = 'models' | 'storage' | 'recording' | 'meetings' | 'grammar' | 'text' | 'app' | 'about';
+type Tab = 'models' | 'storage' | 'sync' | 'recording' | 'meetings' | 'grammar' | 'text' | 'app' | 'about';
 
 /** Sidebar order and wording. Tab ids stay stable (deep links, tests). */
 const TABS: { id: Tab; label: string; blurb: string; icon: React.ReactNode }[] = [
@@ -83,6 +99,8 @@ const TABS: { id: Tab; label: string; blurb: string; icon: React.ReactNode }[] =
       icon: <><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z" /><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" /></> },
     { id: 'storage', label: 'Storage', blurb: 'Where models and recordings are kept, and how fast that drive is.',
       icon: <><ellipse cx="12" cy="6" rx="8" ry="3" /><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6" /><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" /></> },
+    { id: 'sync', label: 'Sync', blurb: 'Your meetings and dictations on every computer: set up syncing, pair computers and name them.',
+      icon: <><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8" /><path d="M4 4v4h4" /><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16" /><path d="M20 20v-4h-4" /></> },
     { id: 'grammar', label: 'Writing', blurb: 'Grammar clean-up and transcription style.',
       icon: <><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z" /><path d="M13.5 6.5l4 4" /></> },
     { id: 'text', label: 'Dictionary', blurb: 'Replacements, snippets and custom words.',
@@ -95,7 +113,8 @@ const TABS: { id: Tab; label: string; blurb: string; icon: React.ReactNode }[] =
 const CLOSE_MS = 180;
 
 export function SettingsModal({
-    isOpen, onClose, initialTab,
+    appProfiles,
+    isOpen, onClose, initialTab, meetingSpeechModels = [], activeSpeechModelId, onRunSetup, runSetupBlockedReason,
     enableGrammarLM, setEnableGrammarLM, llmStatus,
     enableDenoise, setEnableDenoise,
     muteBackgroundAudio, setMuteBackgroundAudio,
@@ -104,7 +123,7 @@ export function SettingsModal({
     llmBackend, setLlmBackend,
     asrBackend, computeDevice, onSelectComputeDevice, deviceSwitchBlocked, llmComputeDevice, onSelectLlmDevice,
     soundVolume, soundMuted, setSoundVolume, setSoundMuted,
-    dictionary, addDictEntry, updateDictEntry, removeDictEntry,
+    dictionary, dictionaryLoadError, onRetryDictionaryLoad, addDictEntry, updateDictEntry, removeDictEntry, forgetLearned,
     snippets, addSnippet, updateSnippet, removeSnippet,
     customVocabulary, contextBiasEnabled,
     addVocabWord, removeVocabWord, addVocabPreset, clearVocab, setContextBiasEnabled,
@@ -112,7 +131,8 @@ export function SettingsModal({
     scrollTarget, onScrollHandled,
     closeBehavior, setCloseBehavior,
 }: SettingsModalProps) {
-    const [activeTab, setActiveTab] = useState<Tab>('models');
+    // Mounted already open (it is loaded on first use), start on the requested tab.
+    const [activeTab, setActiveTab] = useState<Tab>(isOpen ? initialTab ?? 'models' : 'models');
     // Stay rendered for the close animation after isOpen turns false.
     const [mounted, setMounted] = useState(isOpen);
     useEffect(() => {
@@ -174,7 +194,7 @@ export function SettingsModal({
     useEffect(() => {
         if (!isOpen) return;
 
-        invoke('set_hotkey_suppressed', { suppressed: true }).catch(console.error);
+        invoke('set_hotkey_suppressed', { suppressed: true }).catch(log.error);
 
         // Save current focus so we can restore it on close
         previousFocusRef.current = document.activeElement as HTMLElement;
@@ -187,9 +207,9 @@ export function SettingsModal({
         document.addEventListener('keydown', handleKeyDown);
         return () => {
             document.removeEventListener('keydown', handleKeyDown);
-            invoke('set_hotkey_suppressed', { suppressed: false }).catch(console.error);
+            invoke('set_hotkey_suppressed', { suppressed: false }).catch(log.error);
             // Restore focus when modal closes
-            previousFocusRef.current?.focus();
+            previousFocusRef.current?.focus({ preventScroll: true });
         };
     }, [isOpen, handleKeyDown]);
 
@@ -233,11 +253,13 @@ export function SettingsModal({
                         speakerModelDownloaded={settingsModels.some(m => m.id === SPEAKER_MODEL_ID && m.downloaded)}
                         diarizationModelDownloaded={settingsModels.some(m => m.id === DIARIZATION_MODEL_ID && m.downloaded)}
                         onOpenModels={() => switchTab('models')}
+                        speechModels={meetingSpeechModels}
+                        activeModelId={activeSpeechModelId}
                     />
                 );
             case 'grammar':
                 return (
-                    <PostProcessingTab
+                    <><PostProcessingTab
                         enableGrammarLM={enableGrammarLM}
                         setEnableGrammarLM={setEnableGrammarLM}
                         llmStatus={llmStatus}
@@ -245,15 +267,18 @@ export function SettingsModal({
                         setLlmBackend={setLlmBackend}
                         transcriptionStyle={transcriptionStyle}
                         setTranscriptionStyle={setTranscriptionStyle}
-                    />
+                    />{appProfiles && <AppProfilesSection model={appProfiles} />}</>
                 );
             case 'text':
                 return (
                     <TextTab
                         dictionary={dictionary}
+                        loadError={dictionaryLoadError}
+                        onRetryLoad={onRetryDictionaryLoad}
                         addDictEntry={addDictEntry}
                         updateDictEntry={updateDictEntry}
                         removeDictEntry={removeDictEntry}
+                        forgetLearned={forgetLearned}
                         snippets={snippets}
                         addSnippet={addSnippet}
                         updateSnippet={updateSnippet}
@@ -280,8 +305,10 @@ export function SettingsModal({
                 );
             case 'storage':
                 return <StorageTab />;
+            case 'sync':
+                return <SyncTab />;
             case 'about':
-                return <AboutTab />;
+                return <AboutTab onRunSetup={onRunSetup} runSetupBlockedReason={runSetupBlockedReason} />;
         }
     };
 
@@ -301,7 +328,7 @@ export function SettingsModal({
         return () => ro.disconnect();
     }, [isOpen, activeTab]);
 
-    return (
+    const content = (
         <div
             id="settings-modal-overlay"
             data-testid="settings-modal-overlay"
@@ -401,4 +428,5 @@ export function SettingsModal({
             )}
         </div>
     );
+    return typeof document !== "undefined" && document.body ? createPortal(content, document.body) : content;
 }

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
+import { EVENTS } from "../../events";
 
 type Area = 'models' | 'recordings';
 
@@ -95,51 +96,66 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
     const [pending, setPending] = useState<{ path: string; speed: Speed | null } | null>(null);
     const [moving, setMoving] = useState<{ done: number; total: number } | null>(null);
     const [error, setError] = useState<string | null>(null);
+    const measurementRequest = useRef(0);
+    useEffect(() => () => { ++measurementRequest.current; }, []);
+    const cancelMeasurement = () => {
+        ++measurementRequest.current;
+        setMeasuring(false);
+    };
 
     useEffect(() => {
-        const un = listen<{ area: Area; done_bytes: number; total_bytes: number }>('storage-move-progress', (e) => {
+        const un = listen<{ area: Area; done_bytes: number; total_bytes: number }>(EVENTS.storageMoveProgress, (e) => {
             if (e.payload.area === area) setMoving({ done: e.payload.done_bytes, total: e.payload.total_bytes });
         });
         return () => { un.then((f) => f()); };
     }, [area]);
 
     const measure = async () => {
+        const request = ++measurementRequest.current;
         setMeasuring(true);
         setError(null);
         try {
             const s = await invoke<Speed>('measure_storage_speed', { area, path: null });
+            if (request !== measurementRequest.current) return;
             setSpeed(s);
             // Compare against the built-in drive when the folder lives elsewhere.
             if (info.is_other_drive || info.is_custom) {
-                setBaseline(await invoke<Speed>('measure_storage_speed', { area, path: info.default_path }).catch(() => null));
+                const result = await invoke<Speed>('measure_storage_speed', { area, path: info.default_path }).catch(() => null);
+                if (request === measurementRequest.current) setBaseline(result);
             } else {
                 setBaseline(null);
             }
         } catch (e) {
-            setError(String(e));
+            if (request === measurementRequest.current) setError(String(e));
         } finally {
-            setMeasuring(false);
+            if (request === measurementRequest.current) setMeasuring(false);
         }
     };
 
     const choose = async () => {
+        const request = ++measurementRequest.current;
         setError(null);
         const picked = await open({ directory: true, multiple: false, title: `Choose a folder for ${COPY[area].title.toLowerCase()}` }).catch(() => null);
+        if (request !== measurementRequest.current) return;
         if (!picked || typeof picked !== 'string') return;
         setPending({ path: picked, speed: null });
         setMeasuring(true);
         try {
             const s = await invoke<Speed>('measure_storage_speed', { area, path: picked });
+            if (request !== measurementRequest.current) return;
             setPending({ path: picked, speed: s });
         } catch (e) {
-            setPending(null);
-            setError(String(e));
+            if (request === measurementRequest.current) {
+                setPending(null);
+                setError(String(e));
+            }
         } finally {
-            setMeasuring(false);
+            if (request === measurementRequest.current) setMeasuring(false);
         }
     };
 
     const apply = async (path: string | null, moveFiles: boolean) => {
+        cancelMeasurement();
         setError(null);
         setMoving(moveFiles ? { done: 0, total: info.used_bytes } : null);
         try {
@@ -177,7 +193,7 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
                     <button id={`storage-change-${area}`} type="button" className="ghost-btn" data-testid={`storage-change-${area}`} onClick={choose} disabled={!!moving || measuring}>Change…</button>
                     <button id={`storage-open-${area}`} type="button" className="ghost-btn" data-testid={`storage-open-${area}`} onClick={() => invoke('open_storage_location', { area }).catch((e) => setError(String(e)))} disabled={!info.available}>Open</button>
                     {info.is_custom && (
-                        <button id={`storage-reset-${area}`} type="button" className="ghost-btn" data-testid={`storage-reset-${area}`} onClick={() => setPending({ path: info.default_path, speed: null })} disabled={!!moving}>
+                        <button id={`storage-reset-${area}`} type="button" className="ghost-btn" data-testid={`storage-reset-${area}`} onClick={() => { cancelMeasurement(); setPending({ path: info.default_path, speed: null }); }} disabled={!!moving}>
                             Use default
                         </button>
                     )}
@@ -226,7 +242,7 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
                         >
                             {info.used_bytes > 0 ? 'Switch without moving' : 'Use this folder'}
                         </button>
-                        <button id={`storage-cancel-${area}`} data-testid={`storage-cancel-${area}`} type="button" className="ghost-btn" onClick={() => setPending(null)} disabled={!!moving}>Cancel</button>
+                        <button id={`storage-cancel-${area}`} data-testid={`storage-cancel-${area}`} type="button" className="ghost-btn" onClick={() => { cancelMeasurement(); setPending(null); }} disabled={!!moving}>Cancel</button>
                     </div>
                 </div>
             )}
