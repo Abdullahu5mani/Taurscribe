@@ -5,10 +5,15 @@
  * make with plausible data, so they render.
  */
 import { lazy, Suspense, useState } from "react";
+// The colour, radius and stacking tokens every component stylesheet uses.
+import "../App.css";
+import "../components/TitleBar.css";
 import { SettingsModal } from "../components/SettingsModal";
 import { SetupWizard } from "../components/SetupWizard";
 import { MODELS } from "../components/settings/types";
 import { DEMO_DEVICES, DEMO_SPEEDS } from "./deviceFixtures";
+// Last, as in App.tsx: the paper-and-ink layer sits over every component style.
+import "../identity.css";
 
 const FAKE: Record<string, unknown> = {
   benchmark_compute_devices: { ok: true, data: DEMO_SPEEDS },
@@ -58,6 +63,16 @@ function installFakeTauri() {
 
 
 const OverlayGallery = lazy(() => import("./OverlayGallery"));
+const SpeakerNamingPreview = lazy(() => import("../components/SpeakerNamingDialog").then(({ SpeakerNamingDialog }) => ({
+  default: () => <SpeakerNamingDialog meetingId={1} audioUrl={null} knownNames={["Priya", "Sam"]}
+    speakers={[{ speaker_id: "s2", name: "Speaker 2" }, { speaker_id: "s3", name: "Speaker 3" }]}
+    turns={[
+      { speaker_id: "s2", speaker_name: "Speaker 2", start_ms: 5000, end_ms: 9500, text: "Let's ship the beta on Friday, right after the design review." },
+      { speaker_id: "s2", speaker_name: "Speaker 2", start_ms: 20000, end_ms: 23000, text: "Sounds good to me." },
+      { speaker_id: "s3", speaker_name: "Speaker 3", start_ms: 30000, end_ms: 34000, text: "I can take the docs." },
+    ]}
+    onRename={async () => {}} onBackground={async () => {}} onClose={() => {}} />,
+})));
 const OverlaySequence = lazy(() => import("./OverlayGallery").then((m) => ({ default: m.OverlaySequence })));
 const DemoApp = lazy(() => import("./demoBackend").then(({ installDemoBackend }) => {
   installDemoBackend();
@@ -68,11 +83,12 @@ export function Preview({ view }: { view: string }) {
   const [open, setOpen] = useState(true);
   const [asrBackend, setAsrBackend] = useState<"gpu" | "cpu">("gpu");
   const [computeDevice, setComputeDevice] = useState("auto");
-  if (view === "app") return <Suspense fallback={null}><DemoApp /></Suspense>;
+  if (view.split("?")[0] === "app") return <Suspense fallback={null}><DemoApp /></Suspense>;
   installFakeTauri();
   const noop = () => {};
   if (view === "overlay/sequence") return <Suspense fallback={null}><OverlaySequence /></Suspense>;
   if (view === "overlay") return <Suspense fallback={null}><OverlayGallery /></Suspense>;
+  if (view === "speaker-naming") return <Suspense fallback={null}><SpeakerNamingPreview /></Suspense>;
   if (view === "wizard") {
     return (
       <SetupWizard

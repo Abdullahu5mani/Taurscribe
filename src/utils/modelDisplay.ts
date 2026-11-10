@@ -14,7 +14,7 @@ export function formatSize(sizeMb: number): string {
  *   ggml-medium-q8_0.bin → "Medium (Fast)"
  */
 export function beautifyModelName(rawName: string): string {
-  let name = rawName
+  const name = rawName
     .replace("Nemotron (Streaming)", "Nemotron Streaming")
     .replace("nemotron streaming", "Nemotron Streaming")
     .replace("ggml-", "")
@@ -76,4 +76,19 @@ export function formatModelDisplay(modelId: string | null | undefined): string |
             return s.charAt(0).toUpperCase() + s.slice(1);
         })
         .join(' ');
+}
+
+/**
+ * The family name a model is shown by outside Settings: "Granite",
+ * "Parakeet", "Whisper", "Qwen3". The full name goes in a tooltip.
+ */
+export function engineShortName(modelId: string | null | undefined): string | null {
+    if (!modelId) return null;
+    const id = modelId.toLowerCase();
+    if (id.startsWith("granite")) return "Granite";
+    if (id.startsWith("parakeet") || id.includes("nemotron") || id.includes("tdt") || id.includes("ctc")) return "Parakeet";
+    if (id.startsWith("qwen")) return "Qwen3";
+    if (id.startsWith("whisper") || id.startsWith("ggml") || id.startsWith("distil")) return "Whisper";
+    if (id.startsWith("cohere")) return "Cohere";
+    return null;
 }

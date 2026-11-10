@@ -1,0 +1,197 @@
+/* ════════════════════════════════════════════════════════════════════════
+   Taurscribe's look: a document and a pen, not a dashboard.
+   Loaded after every component stylesheet (App.tsx imports it last), so a
+   few rules here set the identity without rewriting each component:
+   serif for what you read, ruled lines instead of nested cards, metadata as
+   quiet margin notes, one primary action per screen, corners like paper.
+   ════════════════════════════════════════════════════════════════════════ */
+:root {
+  --font-text: 'IBM Plex Serif', Georgia, 'Times New Roman', serif;
+  /* Nothing below ~11 px: tiny labels were the most template-like thing left. */
+  --font-xs: 0.72rem;
+  --rule: rgba(var(--ink-rgb), 0.1);
+  --margin-rule: rgba(var(--brand-rgb), 0.38);
+  /* Speakers: an ink family, not stock green and purple. */
+  --tone-1: #2f4a6b; --tone-2: #55683a; --tone-3: #a8741a; --tone-4: #7a4a62; --tone-5: #5d6b73;
+}
+:root:not([data-theme="light"]) {
+  --tone-1: #8fa9c9; --tone-2: #a3b884; --tone-3: #d8a650; --tone-4: #c58aa6; --tone-5: #9eadb5;
+}
+
+/* ── 1. What you read is set like text ─────────────────────────────────── */
+html .output-area--feed .feed-item .feed-text,
+html .meetings-panel--workspace .turn-text,
+html .meeting-summary-list li,
+html .live-transcript-list span,
+html .venroll-passage {
+  font-family: var(--font-text);
+}
+html .output-area--feed .feed-item .feed-text { font-size: 15.5px; line-height: 1.6; }
+html .output-area--feed .feed-item .feed-text--code { font-family: var(--font-mono); font-size: 13px; }
+html .meetings-panel--workspace .turn-text { font-size: 15.5px; line-height: 1.65; }
+html .meeting-workspace-title h1,
+html .files-header-title h1,
+html .dictation-status .dictation-heading,
+html #settings-modal-title,
+html .meetings-panel--workspace .detail-title-input {
+  font-family: var(--font-text);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+html .meeting-workspace-title h1, html .files-header-title h1 { font-size: 24px; }
+html .dictation-status .dictation-heading { font-size: 22px; }
+html #settings-modal-title { font-size: 22px; }
+html .meetings-panel--workspace .detail-title-input { font-size: 24px; }
+
+/* ── 2. Settings: rows on the page, not slabs ──────────────────────────── */
+html .settings-sheet .setting-card {
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--rule) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 14px 0 !important;
+}
+html .settings-sheet .setting-card:hover { background: transparent !important; }
+html .settings-sheet .setting-card + .setting-card { margin-top: 0 !important; }
+html .settings-sheet .settings-section-title { font-size: 13px; font-weight: 600; margin-bottom: 2px; }
+html .settings-sheet .close-behavior-options { gap: 0; }
+html .settings-sheet .close-behavior-option,
+html .settings-sheet .close-behavior-option--active,
+html .settings-sheet .close-behavior-option:hover {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  padding: 6px 0 !important;
+}
+html .settings-sheet .close-behavior-option input[type="radio"] { accent-color: var(--brand); }
+html .settings-sheet .close-behavior-option--active .close-behavior-option-title { color: var(--text-primary); }
+
+/* ── 3. Dictations: a ledger with notes in the margin ──────────────────── */
+html .output-area--feed .feed-item { grid-template-columns: 116px minmax(0, 1fr) auto; }
+.feed-margin {
+  display: flex; flex-direction: column; gap: 1px; min-width: 0; padding-top: 4px;
+  font: 11px/1.45 var(--font-mono); color: var(--text-muted);
+}
+.feed-margin .feed-timestamp { padding: 0; font: inherit; color: var(--text-secondary); }
+.feed-margin .feed-meta {
+  max-width: none; padding: 0; border: 0; background: none; font: inherit; color: var(--text-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.feed-margin .device-chip:not(.device-chip--here) { color: var(--text-secondary); }
+@media (max-width: 600px) {
+  html .output-area--feed .feed-item { grid-template-columns: minmax(0, 1fr) auto; }
+  .feed-margin { grid-column: 1; grid-row: 1; flex-direction: row; gap: 10px; padding: 0 0 2px; }
+}
+
+/* ── 4. Meetings: a ruled page, not cards in a card ────────────────────── */
+html .meetings-panel--workspace .meeting-catalog-layout {
+  border: 0 !important; border-radius: 0 !important; background: transparent !important; box-shadow: none !important;
+}
+html .meetings-panel--workspace .meeting-library { background: transparent; border-right: 1px solid var(--rule); }
+html .meetings-panel--workspace .meeting-list-card,
+html .meetings-panel--workspace .meeting-list-card:hover { border-radius: 0; }
+html .meetings-panel--workspace .meeting-list-card.selected {
+  background: transparent; border-color: transparent; box-shadow: none;
+}
+html .meetings-panel--workspace .meeting-list-card.selected::before { background: var(--brand); }
+/* The legal-pad margin: a thin vermilion rule beside the words. */
+html .meetings-panel--workspace .turn-text { border-left: 1px solid var(--margin-rule); padding-left: 14px; }
+html .meetings-panel--workspace [data-tone="1"] { --tone: var(--tone-1); }
+html .meetings-panel--workspace [data-tone="2"] { --tone: var(--tone-2); }
+html .meetings-panel--workspace [data-tone="3"] { --tone: var(--tone-3); }
+html .meetings-panel--workspace [data-tone="4"] { --tone: var(--tone-4); }
+html .meetings-panel--workspace [data-tone="5"] { --tone: var(--tone-5); }
+html .vault-avatar[data-tone="1"] { --tone: var(--tone-1); }
+html .vault-avatar[data-tone="2"] { --tone: var(--tone-2); }
+html .vault-avatar[data-tone="3"] { --tone: var(--tone-3); }
+html .vault-avatar[data-tone="4"] { --tone: var(--tone-4); }
+html .vault-avatar[data-tone="5"] { --tone: var(--tone-5); }
+
+/* ── 7. One primary action per screen ──────────────────────────────────── */
+html .dictation-card .record-btn:not(.recording) {
+  height: 40px; background: var(--text-primary); color: var(--bg-primary); border-color: transparent;
+}
+html .dictation-card .record-btn:not(.recording):hover:not(:disabled) { background: var(--text-primary); filter: none; opacity: 0.9; }
+html .dictation-card .record-btn.recording { background: var(--brand); color: var(--brand-ink); border-color: transparent; }
+html .meeting-workspace-actions .meeting-vault-btn {
+  background: transparent; border-color: transparent; box-shadow: none; color: var(--text-secondary);
+}
+html .meeting-workspace-actions .meeting-vault-btn:hover:not(:disabled) { color: var(--text-primary); background: rgba(var(--ink-rgb), 0.05); }
+html .meeting-workspace-actions .meeting-record-in-person-btn { background: var(--text-primary); color: var(--bg-primary); }
+html .meeting-workspace-actions .meeting-record-in-person-btn:hover:not(:disabled) { background: var(--text-primary); color: var(--bg-primary); opacity: 0.9; }
+
+/* ── 6. Quick settings: a popover from the header, not a column ────────── */
+html .quick-settings {
+  position: fixed; top: calc(var(--titlebar-mac, 36px) + 42px); right: 14px; z-index: 60;
+  width: 300px !important; max-height: min(72vh, 640px); overflow-y: auto;
+  background: var(--bg-elevated); border: 1px solid var(--border-color); border-radius: 8px;
+  box-shadow: 0 16px 40px -16px rgba(var(--shade-rgb), 0.45);
+  opacity: 0; transform: translateY(-4px); pointer-events: none; visibility: hidden;
+  transition: opacity 0.14s ease, transform 0.14s ease, visibility 0s linear 0.14s;
+}
+html .quick-settings.quick-settings--open {
+  opacity: 1; transform: none; pointer-events: auto; visibility: visible;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+html .quick-settings .qs-header { background: var(--bg-elevated); }
+.quick-settings-scrim { position: fixed; inset: 0; z-index: 59; }
+.qs-close { border: 0; background: none; color: var(--text-muted); font-size: 12px; cursor: pointer; padding: 4px; border-radius: 4px; }
+.qs-close:hover { color: var(--text-primary); background: rgba(var(--ink-rgb), 0.06); }
+@media (prefers-reduced-motion: reduce) { html .quick-settings { transition: none; } }
+
+/* ── Light theme: notices on paper with a rule, not stock tints ────────── */
+html .settings-sheet .sync-request,
+html .settings-hotkey-paused {
+  background: transparent; border: 0; border-left: 2px solid var(--brand); border-radius: 0; padding-left: 10px;
+}
+html .settings-hotkey-paused { border-left-color: var(--warning-text); color: var(--text-secondary); }
+
+/* ── The Mic page: one sheet, ruled, no boxes ──────────────────────────── */
+html .output-area--feed { background: transparent; border-radius: 0; border-top: 1px solid var(--rule); }
+html .dictation-card { border: 0; border-bottom: 1px solid var(--rule); border-radius: 0; background: transparent; box-shadow: none; }
+html .feed-section-title { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+html .quick-settings .qs-title { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+html .quick-settings .qs-section-label { font-size: 12px; font-weight: 500; color: var(--text-secondary); opacity: 1; }
+html .meetings-panel--workspace { --studio-library-bg: var(--bg-primary); }
+html .meetings-panel--workspace .meeting-date-header { background: var(--bg-primary); font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+
+/* Choice lists (which GPU, which model): rows with a rule, the choice in vermilion. */
+html .settings-sheet .device-row,
+html .settings-sheet .device-row:hover,
+html .settings-sheet .device-row--active {
+  background: transparent !important; border: 0 !important; border-bottom: 1px solid var(--rule) !important;
+  border-radius: 0 !important; box-shadow: none !important;
+}
+html .settings-sheet .device-row--active .device-radio { border-color: var(--brand); background: radial-gradient(var(--brand) 0 3.5px, transparent 4px); }
+html .settings-sheet .setting-text-input { max-width: 320px; background: var(--bg-raised); }
+/* Settings' main buttons are ink like every other primary; vermilion stays for recording and selection. */
+html .settings-sheet .ghost-btn.storage-primary,
+html .settings-sheet .ghost-btn.storage-primary:hover { background: var(--text-primary); border-color: var(--text-primary); color: var(--bg-primary); }
+
+/* ── Engines are metadata, not categories: no engine hues anywhere. ─────── */
+html .feed-badge-engine--whisper, html .feed-badge-engine--granite, html .feed-badge-engine--parakeet, html .file-meta-badge--engine, html .eng-chip-backend--cuda, html .eng-chip-backend--directml, html .eng-chip-backend--gpu-pref, html .eng-chip-backend--cpu, html .eng-chip-backend--cpu-pref {
+  color: var(--text-muted);
+  border-color: var(--border-color);
+  background: transparent;
+}
+html .eng-chip-backend { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; }
+html .model-group-sub--whisper, html .model-group-sub--granite { color: var(--text-muted); }
+html .whisper-help-dot { border-color: var(--border-hover); background: transparent; color: var(--text-secondary); }
+/* Only something in progress gets a dot, and it's amber. */
+html .eng-status-dot--loading, html .eng-status-dot--processing { background: var(--warning); box-shadow: none; }
+
+/* Settings › Models: the engine and size are mono metadata; at most one
+   outlined tag (Beta, Experimental, Apple Silicon) per model. */
+html .model-tag, html .model-tag--llm, html .model-tag--granite, html .model-tag--whisper, html .model-tag--default {
+  padding: 0; border: 0; border-radius: 0; background: transparent;
+  color: var(--text-muted); font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px; font-weight: 400; text-transform: none; letter-spacing: 0;
+}
+html .model-meta { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; color: var(--text-muted); }
+html .model-meta-ane { color: var(--text-muted); }
+html .model-group-badge, html .model-group-badge--warn, html .model-hardware-badge {
+  padding: 1px 6px; border: 1px solid var(--border-hover); border-radius: 3px; background: transparent;
+  color: var(--text-secondary); font-size: 11px; font-weight: 500; text-transform: none; letter-spacing: 0; box-shadow: none;
+}

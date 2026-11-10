@@ -1,3 +1,5 @@
+import { createPortal } from "react-dom";
+import { popoverPosition } from "../utils/popoverPosition";
 import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { useDismissOnOutside } from "../hooks/useDismissOnOutside";
 import type { ASREngine } from "../hooks/useEngineSwitch";
@@ -18,15 +20,20 @@ interface EnginePickerProps {
   currentGraniteModel: string | null;
   qwen3Models: Qwen3ModelInfo[];
   currentQwen3Model: string | null;
+  parakeetModels?: Qwen3ModelInfo[];
+  currentParakeetModel?: string | null;
   downloadProgress: Record<string, DownloadProgress>;
   isWhisperDownloading: boolean;
   isGraniteDownloading: boolean;
   isQwen3Downloading: boolean;
+  isParakeetDownloading?: boolean;
   disabled: boolean;
   onSelectWhisperModel: (id: string) => void;
   onSelectGraniteModel: (id: string) => void;
   onSelectQwen3Model: (id: string) => void;
+  onSelectParakeetModel?: (id: string) => void;
   onUnload: () => void;
+  unloadDisabled?: boolean;
   onOpenDownloads: (engine: ASREngine) => void;
   onClose: () => void;
   autoUnloadTimeout?: number;
@@ -34,12 +41,13 @@ interface EnginePickerProps {
 }
 
 const ENGINE_META: Record<ASREngine, { label: string; color: string; blurb: string }> = {
-  whisper: { label: "Whisper", color: "var(--whisper-color)", blurb: "Any language, any computer" },
-  granite: { label: "Granite", color: "var(--granite-color)", blurb: "Fastest for English" },
-  qwen3: { label: "Qwen3-ASR", color: "#a78bfa", blurb: "Most accurate, punctuated" },
+  whisper: { label: "Whisper", color: "rgb(var(--ink-rgb))", blurb: "Any language, any computer" },
+  granite: { label: "Granite", color: "rgb(var(--ink-rgb))", blurb: "Fastest for English" },
+  parakeet: { label: "Parakeet", color: "rgb(var(--ink-rgb))", blurb: "Fast, punctuated, 25 languages" },
+  qwen3: { label: "Qwen3-ASR", color: "rgb(var(--ink-rgb))", blurb: "Most accurate, punctuated" },
 };
 
-const ENGINES: ASREngine[] = ["whisper", "granite", "qwen3"];
+const ENGINES: ASREngine[] = ["whisper", "granite", "parakeet", "qwen3"];
 
 /** Matches the exit animation in EnginePicker.css. */
 const CLOSE_MS = 140;
@@ -53,9 +61,10 @@ export function EnginePicker(props: EnginePickerProps) {
   const {
     activeEngine, loadedEngine, loadedModelId, loadingTargetEngine,
     models, currentModel, graniteModels, currentGraniteModel, qwen3Models, currentQwen3Model,
-    isWhisperDownloading, isGraniteDownloading, isQwen3Downloading,
+    parakeetModels = [], currentParakeetModel = null,
+    isWhisperDownloading, isGraniteDownloading, isQwen3Downloading, isParakeetDownloading = false,
     disabled,
-    onSelectWhisperModel, onSelectGraniteModel, onSelectQwen3Model,
+    onSelectWhisperModel, onSelectGraniteModel, onSelectQwen3Model, onSelectParakeetModel,
     onUnload, onOpenDownloads, onClose,
     autoUnloadTimeout, onUpdateAutoUnloadTimeout,
   } = props;
@@ -64,6 +73,7 @@ export function EnginePicker(props: EnginePickerProps) {
   const [direction, setDirection] = useState<"forward" | "back">("forward");
   const [closing, setClosing] = useState(false);
   const [height, setHeight] = useState<number | null>(null);
+  const [position, setPosition] = useState<ReturnType<typeof popoverPosition> | null>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
 
@@ -108,14 +118,30 @@ export function EnginePicker(props: EnginePickerProps) {
     return () => ro.disconnect();
   }, [drilled]);
 
+  useLayoutEffect(() => {
+    if (!dialogRef.current || !viewRef.current) return;
+    const place = () => {
+      const anchor = document.getElementById("engine-chip-button");
+      if (!anchor || !viewRef.current) return;
+      setPosition(popoverPosition(anchor.getBoundingClientRect(), height ?? viewRef.current.offsetHeight,
+        { width: window.innerWidth, height: window.innerHeight }));
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => { window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true); };
+  }, [height, drilled]);
+
   const view = drilled ? (() => {
     const meta = ENGINE_META[drilled];
     const rows = drilled === "whisper"
       ? models.map(m => ({ id: m.id, name: beautifyModelName(m.display_name), size: formatSize(m.size_mb), selected: m.id === currentModel }))
       : drilled === "granite"
         ? graniteModels.map(m => ({ id: m.id, name: beautifyModelName(m.display_name), size: formatSize(m.size_mb), selected: m.id === (currentGraniteModel ?? graniteModels[0]?.id) }))
-        : qwen3Models.map(m => ({ id: m.id, name: m.display_name, size: formatSize(m.size_mb), selected: m.id === (currentQwen3Model ?? qwen3Models[0]?.id) }));
-    const isDownloading = drilled === "whisper" ? isWhisperDownloading : drilled === "granite" ? isGraniteDownloading : isQwen3Downloading;
+        : drilled === "parakeet"
+          ? parakeetModels.map(m => ({ id: m.id, name: m.display_name, size: formatSize(m.size_mb), selected: m.id === (currentParakeetModel ?? parakeetModels[0]?.id) }))
+          : qwen3Models.map(m => ({ id: m.id, name: m.display_name, size: formatSize(m.size_mb), selected: m.id === (currentQwen3Model ?? qwen3Models[0]?.id) }));
+    const isDownloading = { whisper: isWhisperDownloading, granite: isGraniteDownloading, qwen3: isQwen3Downloading, parakeet: isParakeetDownloading }[drilled];
     const isLoadingThis = loadingTargetEngine === drilled;
 
     return (
@@ -154,6 +180,7 @@ export function EnginePicker(props: EnginePickerProps) {
               onClick={() => {
                 if (drilled === "whisper") onSelectWhisperModel(r.id);
                 else if (drilled === "granite") onSelectGraniteModel(r.id);
+                else if (drilled === "parakeet") onSelectParakeetModel?.(r.id);
                 else onSelectQwen3Model(r.id);
                 close();
               }}
@@ -194,7 +221,7 @@ export function EnginePicker(props: EnginePickerProps) {
                 </div>
               </div>
             )}
-            <button type="button" id="ep-unload-btn" data-testid="ep-unload-btn" className="ep-unload" onClick={() => { onUnload(); close(); }} aria-label="Unload model and free VRAM">
+            <button type="button" id="ep-unload-btn" data-testid="ep-unload-btn" className="ep-unload" disabled={disabled || props.unloadDisabled} onClick={() => { if (disabled || props.unloadDisabled) return; onUnload(); close(); }} aria-label="Unload speech models and free memory">
               Unload now and free memory
             </button>
           </div>
@@ -236,7 +263,7 @@ export function EnginePicker(props: EnginePickerProps) {
     </>
   );
 
-  return (
+  const content = (
     <>
       <div className="engine-picker-backdrop" id="engine-picker-backdrop" data-testid="engine-picker-backdrop" onClick={close} aria-hidden="true" />
       <div
@@ -247,7 +274,9 @@ export function EnginePicker(props: EnginePickerProps) {
         role="dialog"
         aria-label="Engine picker"
         aria-modal="true"
-        style={height != null ? { height } : undefined}
+        style={position ? { position: "fixed", top: position.top, left: position.left, bottom: "auto", width: position.width,
+          height: position.height, maxHeight: position.maxHeight, overflowY: "auto", transformOrigin: position.opensBelow ? "top right" : "bottom right" }
+          : height != null ? { height } : undefined}
       >
         <div key={drilled ?? "engines"} ref={viewRef} className={`ep-view ep-view--${direction}`}>
           {view}
@@ -255,4 +284,5 @@ export function EnginePicker(props: EnginePickerProps) {
       </div>
     </>
   );
+  return typeof document !== "undefined" && document.body ? createPortal(content, document.body) : content;
 }

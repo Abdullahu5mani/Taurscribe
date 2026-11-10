@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { TitleBar } from './TitleBar';
 import { Logo } from './Logo';
 import {
@@ -9,18 +10,33 @@ import {
   type GpuReport,
   hardwareVerdict,
 } from '../modelRecommendations';
-import type { DownloadableModel, DownloadProgress } from './settings/types';
+import {
+  DIARIZATION_MODEL_ID, MEETING_KEYS, SPEAKER_MODEL_ID,
+  type DownloadableModel, type DownloadProgress,
+} from './settings/types';
 import type { MeetingPermissions } from '../utils/meetingPermissions';
+import {
+  DEFAULT_BINDING, HOTKEY_CHANGED_EVENT, KEY_LABELS, loadHotkeyBinding,
+  type HotkeyBinding, type RecordingMode,
+} from '../utils/hotkey';
 import './SetupWizard.css';
+import { VoiceEnrollment } from './VoiceEnrollment';
+import { requestMicrophoneAccess } from '../utils/microphonePermission';
+import { settingsStore } from "../settings";
 
-/** What finishing the wizard hands the app. `modelId`: the recommended model,
- *  already downloaded, to start on. */
+/** What Taurscribe will be used for; chosen on the first step. */
+export type SetupUse = 'dictation' | 'meetings' | 'files' | 'coding' | 'languages';
+
+/** What finishing the wizard hands the app. `modelId`: the recommended
+ *  speech model, already downloaded, to start on. */
 export interface SetupResult {
   openSettings: boolean;
   useCase: OnboardingUseCase;
   modelId?: string;
+  uses?: SetupUse[];
+  /** Turn FlowScribe on once its download finishes (it may still be running). */
+  enableFlowScribe?: boolean;
 }
-
 
 interface Props {
   onComplete: (result: SetupResult) => void;
@@ -34,71 +50,94 @@ interface Props {
   setEnableOverlay: (val: boolean) => void;
   muteBackgroundAudio: boolean;
   setMuteBackgroundAudio: (val: boolean) => void;
+  transcriptionStyle?: string;
+  setTranscriptionStyle?: (val: string) => void;
+  /** FlowScribe is already on (setup opened again from Settings). */
+  flowScribeOn?: boolean;
+  /** The downloaded speech model in use, when setup is opened again from
+   *  Settings: it can be kept instead of downloading the recommended one. */
+  currentModel?: { id: string; name: string };
 }
 
-// Step entry tracks which step and which direction it entered from
-interface StepEntry {
-  idx: number;
-  enterDir: 'left' | 'right';
-  key: number;
-}
+export const FLOWSCRIBE_MODEL_ID = 'flowscribe-qwen3.5-0.8b-v3';
+export const ACTION_ITEMS_MODEL_ID = 'nuextract3-4b-q4';
 
-type SetupEngineId = 'whisper' | 'granite' | 'qwen3';
-
-const ENGINE_CAROUSEL_SLIDES: Array<{
-  id: SetupEngineId;
-  title: string;
-  subtitle: string;
-  goodAt: string[];
-  usage: string[];
-}> = [
-  {
-    id: 'whisper',
-    title: 'Whisper',
-    subtitle: 'The all-rounder: 99 languages, runs on any computer.',
-    goodAt: [
-      'Mixed or non-English audio, accents and code-switching.',
-      'Older or low-memory machines (small quantized versions).',
-      'Macs: the encoder runs on the Neural Engine for speed.',
-    ],
-    usage: [
-      'Base or Small for daily dictation; Large V3 Turbo for hard audio.',
-      'Pick the English-only version if you only speak English.',
-      'Quantized versions download faster and use less memory.',
-    ],
-  },
-  {
-    id: 'granite',
-    title: 'Granite Speech 5',
-    subtitle: 'The fastest English model: a 30-second note in a blink.',
-    goodAt: [
-      'English dictation where speed matters most.',
-      'Quick notes, messages and coding flow.',
-      'Laptops without a strong GPU (fast even on the CPU).',
-    ],
-    usage: [
-      'Writes plain lowercase text; turn on FlowScribe for punctuation and capitals.',
-      'English only; use Whisper or Qwen3 for other languages.',
-      'IBM weights for non-commercial use.',
-    ],
-  },
-  {
-    id: 'qwen3',
-    title: 'Qwen3-ASR',
-    subtitle: 'The most accurate: punctuation and casing built in.',
-    goodAt: [
-      'Meetings, interviews and files where every word counts.',
-      'Multilingual audio and difficult recordings.',
-      'Finished text straight away, no clean-up pass needed.',
-    ],
-    usage: [
-      '1.7B needs about 5 GB of memory; choose 0.6B on smaller machines.',
-      'Best with a GPU (Metal, CUDA or Vulkan); slower on CPU only.',
-      'For quick English notes, Granite is lighter.',
-    ],
-  },
+/** `note`: what the choice changes, shown in the margin like the app's metadata. */
+const USES: Array<{ id: SetupUse; title: string; body: string; note: string; icon: React.ReactNode }> = [
+  { id: 'dictation', title: 'Dictation', body: 'Type with your voice in any app.', note: 'hotkey, writing style',
+    icon: <><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></> },
+  { id: 'meetings', title: 'Meetings', body: 'Record calls, tell speakers apart, get notes and action items.', note: 'speaker ID, notes',
+    icon: <path d="M3 7h11a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H3zM16 11l5-3v8l-5-3" /> },
+  { id: 'files', title: 'Audio files', body: 'Transcribe recordings and voice memos you already have.', note: 'import',
+    icon: <path d="M6 3h8l4 4v14H6zM14 3v4h4M9 13h6M9 17h6" /> },
+  { id: 'coding', title: 'Coding', body: 'Technical terms, names and casing that matter.', note: 'vocabulary, casing',
+    icon: <path d="M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14" /> },
+  { id: 'languages', title: 'Several languages', body: 'You speak more than English or switch between languages.', note: 'multilingual model',
+    icon: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c2.5 3 2.5 15 0 18M12 3c-2.5 3-2.5 15 0 18" /></> },
 ];
 
+const STYLES: Array<{ id: string; title: string; body: string }> = [
+  { id: 'Verbatim', title: 'Verbatim', body: 'Every word kept. Only punctuation, casing and numbers.' },
+  { id: 'Clean', title: 'Clean', body: 'Fillers, repeats and corrections removed. Your wording kept.' },
+  { id: 'Formatted', title: 'Formatted', body: 'Clean, plus the layout of the app you type into.' },
+];
+
+const ACTIVE_DOWNLOAD = ['starting', 'downloading', 'copying', 'extracting', 'verifying', 'finalizing', 'cancelling'];
+
+/** The single use case the model recommendation is tuned for. */
+export function primaryUseCase(uses: SetupUse[]): OnboardingUseCase {
+  if (uses.includes('languages')) return 'multilingual';
+  if (uses.includes('coding')) return 'coding';
+  if (uses.includes('meetings') && !uses.includes('dictation')) return 'meetings';
+  return 'quick_notes';
+}
+
+/** Overall progress of one model's download, or null when none is running. */
+export function downloadState(progress: DownloadProgress | undefined): { pct: number; label: string } | null {
+  if (!progress || !ACTIVE_DOWNLOAD.includes(progress.status)) return null;
+  const files = Math.max(1, progress.total_files ?? 1);
+  const file = Math.min(Math.max(1, progress.current_file ?? 1), files);
+  const filePct = progress.total > 0 ? Math.min(1, progress.bytes / progress.total) : 0;
+  const pct = Math.round(((file - 1 + filePct) / files) * 100);
+  const words: Record<string, string> = {
+    starting: 'Starting…', verifying: 'Verifying…', copying: 'Copying…', extracting: 'Extracting…',
+    finalizing: 'Finishing…', cancelling: 'Cancelling…',
+  };
+  return { pct, label: words[progress.status] ?? `${pct}%` };
+}
+
+const keyLabel = (code: string) => KEY_LABELS[code] ?? code;
+const comboOf = (binding: HotkeyBinding) => binding.keys.map(keyLabel).join(' + ');
+
+async function persist(key: string, value: unknown) {
+  const store = await settingsStore();
+  await store.set(key, value);
+  await store.save();
+}
+
+const Icon = ({ children, size = 20 }: { children: React.ReactNode; size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{children}</svg>
+);
+const Check = () => <Icon size={12}><path d="M5 12.5l4.5 4.5L19 7" /></Icon>;
+
+function Switch({ id, label, on, onChange, disabled }: { id: string; label: string; on: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+  return (
+    <button type="button" id={id} data-testid={id} role="switch" aria-label={label} aria-checked={on} disabled={disabled}
+      className={`wz-switch${on ? ' wz-switch--on' : ''}`} onClick={() => onChange(!on)}>
+      <span className="wz-switch-thumb" />
+    </button>
+  );
+}
+
+type StepId = 'uses' | 'setup' | 'permissions' | 'dictation' | 'meetings' | 'try';
+const STEP_TITLES: Record<StepId, { title: string; hint: string }> = {
+  uses: { title: 'What it’s for', hint: 'Shapes the rest of setup' },
+  setup: { title: 'Models & storage', hint: 'Downloads start here' },
+  permissions: { title: 'Permissions', hint: 'Microphone, hotkey, typing' },
+  dictation: { title: 'Dictation', hint: 'Hotkey and writing style' },
+  meetings: { title: 'Meetings', hint: 'Detection and speakers' },
+  try: { title: 'Try it', hint: 'Dictate your first words' },
+};
 
 export function SetupWizard({
   onComplete,
@@ -112,1267 +151,756 @@ export function SetupWizard({
   setEnableOverlay,
   muteBackgroundAudio,
   setMuteBackgroundAudio,
+  transcriptionStyle = 'Clean',
+  setTranscriptionStyle = () => {},
+  flowScribeOn = false,
+  currentModel,
 }: Props) {
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
+  const [gpuReport, setGpuReport] = useState<GpuReport | null>(null);
   const [platform, setPlatform] = useState<string>('');
   const [isAppleSilicon, setIsAppleSilicon] = useState(false);
-  const useCase: OnboardingUseCase = 'quick_notes';
-  const [current, setCurrent] = useState<StepEntry>({ idx: 0, enterDir: 'right', key: 0 });
-  const [exiting, setExiting] = useState<{ idx: number; exitDir: 'left' | 'right'; key: number } | null>(null);
-  const transitioning = useRef(false);
+  const [uses, setUses] = useState<SetupUse[]>(['dictation']);
+  const [flowScribe, setFlowScribe] = useState(flowScribeOn);
+  const [keepCurrent, setKeepCurrent] = useState(true);
+  const [index, setIndex] = useState(0);
+  const [visited, setVisited] = useState(0);
+  const [forward, setForward] = useState(true);
+  const [restartNeeded, setRestartNeeded] = useState(false);
+  const isMac = platform === 'macos';
+  const meetings = uses.includes('meetings');
+  const useCase = primaryUseCase(uses);
   const recommendation = computeModelRecommendation({ sysInfo, isAppleSilicon, useCase });
-  const totalSteps = platform === 'macos' ? 9 : 8;
+  const offerKeep = !!currentModel && currentModel.id !== recommendation.primaryModelId;
+  const keeping = offerKeep && keepCurrent;
+  const modelId = keeping ? currentModel!.id : recommendation.primaryModelId;
+  const modelLabel = keeping ? currentModel!.name : recommendation.primaryLabel;
+
+  const steps: StepId[] = ['uses', 'setup', ...(isMac ? ['permissions' as const] : []), 'dictation', ...(meetings ? ['meetings' as const] : []), 'try'];
+  const step = steps[Math.min(index, steps.length - 1)];
 
   useEffect(() => {
     invoke<SystemInfo>('get_system_info')
       .then(setSysInfo)
-      .catch(() => setSysInfo({
-        cpu_name: 'Unknown',
-        cpu_cores: 0,
-        ram_total_gb: 0,
-        gpu_name: 'Unknown',
-        cuda_available: false,
-        vram_gb: null,
-        backend_hint: 'CPU',
-      }));
+      .catch(() => setSysInfo({ cpu_name: 'Unknown', cpu_cores: 0, ram_total_gb: 0, gpu_name: 'Unknown', cuda_available: false, vram_gb: null, backend_hint: 'CPU' }));
+    invoke<GpuReport>('get_gpu_report').then(setGpuReport).catch(() => setGpuReport(null));
     invoke<string>('get_platform').then(setPlatform).catch(() => {});
     invoke<boolean>('is_apple_silicon').then(setIsAppleSilicon).catch(() => {});
   }, []);
 
   const goTo = useCallback((target: number) => {
-    if (transitioning.current) return;
-    transitioning.current = true;
+    const clamped = Math.max(0, Math.min(target, steps.length - 1));
+    setForward(clamped > index);
+    setIndex(clamped);
+    setVisited(v => Math.max(v, clamped));
+  }, [steps.length, index]);
+  const next = useCallback(() => goTo(index + 1), [goTo, index]);
+  const back = useCallback(() => goTo(index - 1), [goTo, index]);
 
-    const forward = target > current.idx;
-    setExiting({ idx: current.idx, exitDir: forward ? 'left' : 'right', key: current.key });
-    setCurrent({ idx: target, enterDir: forward ? 'right' : 'left', key: current.key + 1 });
+  const model = (id: string) => settingsModels.find(m => m.id === id);
+  const downloaded = (id: string) => model(id)?.downloaded === true;
+  const download = (id: string) => {
+    if (downloaded(id) || downloadState(downloadProgress[id])) return;
+    handleDownload(id, model(id)?.name ?? id);
+  };
+  const ready = downloaded(modelId);
+  const finish = (openSettings: boolean) => onComplete({
+    openSettings,
+    useCase,
+    // The model already in use needs no switch.
+    modelId: ready && modelId !== currentModel?.id ? modelId : undefined,
+    uses,
+    enableFlowScribe: flowScribe,
+  });
 
-    setTimeout(() => {
-      setExiting(null);
-      transitioning.current = false;
-    }, 400);
-  }, [current]);
+  // New macOS permissions apply after a relaunch, which would start setup over:
+  // save it as finished first.
+  const finishAndRestart = async () => {
+    await persist('setup_complete', true).catch(() => {});
+    await persist('onboarding_use_case', useCase).catch(() => {});
+    if (flowScribe && downloaded(FLOWSCRIBE_MODEL_ID)) await persist('enable_grammar_lm', true).catch(() => {});
+    else if (!flowScribe && flowScribeOn) await persist('enable_grammar_lm', false).catch(() => {});
+    finish(false);
+    await invoke('relaunch_app').catch(() => {});
+  };
 
-  const next = useCallback(() => goTo(current.idx + 1), [goTo, current.idx]);
-  const back = useCallback(() => goTo(current.idx - 1), [goTo, current.idx]);
+  // Downloads this setup started, for the progress strip at the bottom.
+  const active = [modelId, DIARIZATION_MODEL_ID, SPEAKER_MODEL_ID, FLOWSCRIBE_MODEL_ID, ACTION_ITEMS_MODEL_ID]
+    .filter((id, i, all) => all.indexOf(id) === i)
+    .map(id => ({ id, name: model(id)?.name ?? id, state: downloadState(downloadProgress[id]) }))
+    .filter((d): d is { id: string; name: string; state: { pct: number; label: string } } => d.state !== null);
 
-  const renderStep = (idx: number) => {
-    switch (idx) {
-      case 0: return <StepWelcome onNext={next} />;
-      case 1: return <StepHardware sysInfo={sysInfo} platform={platform} onNext={next} onBack={back} totalSteps={totalSteps} />;
-      case 2: return (
-        <StepEngines
-          onNext={next}
-          onBack={back}
-          totalSteps={totalSteps}
-        />
+  const renderStep = () => {
+    switch (step) {
+      case 'uses': return <StepUses uses={uses} setUses={setUses} onNext={next} />;
+      case 'setup': return (
+        <StepSetup sysInfo={sysInfo} gpuReport={gpuReport} isMac={isMac} recommendation={recommendation}
+          primary={{ id: modelId, label: modelLabel }} currentModel={offerKeep ? currentModel : undefined}
+          keepCurrent={keepCurrent} setKeepCurrent={setKeepCurrent}
+          meetings={meetings} model={model} downloaded={downloaded} download={download}
+          downloadProgress={downloadProgress} onNext={next} onBack={back} />
       );
-      case 3: return <StepFeatures onNext={next} onBack={back} totalSteps={totalSteps} platform={platform} />;
-      case 4: return <StepFlowScribe onNext={next} onBack={back} totalSteps={totalSteps} />;
-      case 5: return <StepHotkey onNext={next} onBack={back} platform={platform} totalSteps={totalSteps} />;
-      case 6: return (
-        <StepRecordingSettings
-          onNext={next}
-          onBack={back}
-          totalSteps={totalSteps}
-          enableDenoise={enableDenoise}
-          setEnableDenoise={setEnableDenoise}
-          enableOverlay={enableOverlay}
-          setEnableOverlay={setEnableOverlay}
-          muteBackgroundAudio={muteBackgroundAudio}
-          setMuteBackgroundAudio={setMuteBackgroundAudio}
-        />
+      case 'permissions': return <StepPermissions meetings={meetings} arrivedForward={forward} onRestartNeeded={() => setRestartNeeded(true)} onNext={next} onBack={back} />;
+      case 'dictation': return (
+        <StepDictation transcriptionStyle={transcriptionStyle} setTranscriptionStyle={setTranscriptionStyle}
+          flowScribe={flowScribe} setFlowScribe={(on) => { setFlowScribe(on); if (on) download(FLOWSCRIBE_MODEL_ID); }}
+          flowScribeModel={model(FLOWSCRIBE_MODEL_ID)}
+          enableDenoise={enableDenoise} setEnableDenoise={setEnableDenoise}
+          enableOverlay={enableOverlay} setEnableOverlay={setEnableOverlay}
+          muteBackgroundAudio={muteBackgroundAudio} setMuteBackgroundAudio={setMuteBackgroundAudio}
+          onNext={next} onBack={back} />
       );
-      case 7:
-        // Skip permissions step on non-macOS platforms
-        if (platform !== 'macos') {
-          return <StepReady onComplete={onComplete} platform={platform} recommendation={recommendation} useCase={useCase} handleDownload={handleDownload} handleCancelDownload={handleCancelDownload} downloadProgress={downloadProgress} settingsModels={settingsModels} />;
-        }
-        return <StepPermissions onNext={next} onBack={back} platform={platform} totalSteps={totalSteps} />;
-      case 8: return <StepReady onComplete={onComplete} platform={platform} recommendation={recommendation} useCase={useCase} handleDownload={handleDownload} handleCancelDownload={handleCancelDownload} downloadProgress={downloadProgress} settingsModels={settingsModels} />;
-      default: return null;
+      case 'meetings': return (
+        <StepMeetings speakerModel={downloaded(SPEAKER_MODEL_ID) ? undefined : { progress: downloadState(downloadProgress[SPEAKER_MODEL_ID]), onDownload: () => { download(DIARIZATION_MODEL_ID); download(SPEAKER_MODEL_ID); } }} actionItems={downloaded(ACTION_ITEMS_MODEL_ID) || !!downloadState(downloadProgress[ACTION_ITEMS_MODEL_ID])}
+          actionModel={model(ACTION_ITEMS_MODEL_ID)} onActionItems={() => download(ACTION_ITEMS_MODEL_ID)}
+          onCancelActionItems={() => handleCancelDownload(ACTION_ITEMS_MODEL_ID)}
+          onNext={next} onBack={back} />
+      );
+      case 'try': return (
+        <StepTry ready={ready} modelLabel={modelLabel} uses={uses}
+          progress={downloadState(downloadProgress[modelId])} modelSize={model(modelId)?.size}
+          onDownload={() => download(modelId)} onCancel={() => handleCancelDownload(modelId)}
+          restartNeeded={restartNeeded} downloading={active.length > 0} onRestart={finishAndRestart}
+          onLaunch={() => finish(false)} onSkip={() => finish(true)} onBack={back} />
+      );
     }
   };
 
   return (
     <div className="setup-overlay">
       <TitleBar />
-      <div className="setup-dots">
-        {Array.from({ length: totalSteps }).map((_, i) => (
-          <div
-            key={i}
-            className={`setup-dot ${i === current.idx ? 'active' : i < current.idx ? 'passed' : ''}`}
-          />
-        ))}
-      </div>
-
-      <div className="setup-stage">
-        {exiting && (
-          <div
-            key={`exit-${exiting.key}`}
-            className={`setup-step setup-step--exit-${exiting.exitDir}`}
-          >
-            {renderStep(exiting.idx)}
+      <div className="wz-shell">
+        <aside className="wz-rail" aria-label="Setup steps">
+          <div className="wz-brand">
+            <Logo size={28} />
+            <span>Taurscribe</span>
           </div>
-        )}
-        <div
-          key={`enter-${current.key}`}
-          className={`setup-step setup-step--enter-${current.enterDir}`}
-        >
-          {renderStep(current.idx)}
-        </div>
+          <ol className="wz-steps" data-testid="wizard-steps">
+            {steps.map((id, i) => {
+              const state = i === index ? 'current' : i < index ? 'done' : i <= visited ? 'seen' : 'todo';
+              return (
+                <li key={id}>
+                  <button type="button" id={`wizard-rail-${id}`} data-testid={`wizard-rail-${id}`}
+                    className={`wz-step wz-step--${state}`} disabled={i > visited} aria-current={i === index ? 'step' : undefined}
+                    onClick={() => goTo(i)}>
+                    <span className="wz-step-mark">{state === 'done' ? <Check /> : i + 1}</span>
+                    <span className="wz-step-text">
+                      <span className="wz-step-title">{STEP_TITLES[id].title}</span>
+                      <span className="wz-step-hint">{STEP_TITLES[id].hint}</span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+          <p className="wz-rail-foot">Everything runs on this computer. Audio and transcripts stay here.</p>
+        </aside>
+
+        <main className="wz-main">
+          <div key={step} className="wz-panel" data-testid={`wizard-step-${step}`}>
+            {renderStep()}
+          </div>
+          {active.length > 0 && step !== 'try' && (
+            <div className="wz-downloads" data-testid="wizard-downloads" role="status">
+              {active.map(d => (
+                <div className="wz-download" key={d.id}>
+                  <span className="wz-download-name">{d.name}</span>
+                  <span className="wz-download-bar"><span style={{ width: `${d.state.pct}%` }} /></span>
+                  <span className="wz-download-pct">{d.state.label}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </main>
       </div>
     </div>
   );
 }
 
+function Nav({ id, onBack, onNext, nextLabel = 'Continue', nextDisabled }: { id: string; onBack?: () => void; onNext: () => void; nextLabel?: string; nextDisabled?: boolean }) {
+  return (
+    <div className="wz-nav">
+      {onBack
+        ? <button type="button" id={`wizard-${id}-back-btn`} data-testid={`wizard-${id}-back-btn`} className="wz-btn wz-btn--ghost" onClick={onBack}>Back</button>
+        : <span />}
+      <button type="button" id={`wizard-${id}-next-btn`} data-testid={`wizard-${id}-next-btn`} className="wz-btn wz-btn--primary"
+        onClick={onNext} disabled={nextDisabled}>{nextLabel}</button>
+    </div>
+  );
+}
+
+/** A step's title. `eyebrow` is no longer shown: the step rail says where you are. */
+function Head({ title, sub }: { eyebrow?: string; title: string; sub?: string }) {
+  return (
+    <header className="wz-head">
+      <h1 className="wz-title">{title}</h1>
+      {sub && <p className="wz-sub">{sub}</p>}
+    </header>
+  );
+}
+
 // ─────────────────────────────────────────────────────────────────
-// STEP 0 — WELCOME
+// 1 — WHAT IT'S FOR
 // ─────────────────────────────────────────────────────────────────
-function StepWelcome({ onNext }: { onNext: () => void }) {
+function StepUses({ uses, setUses, onNext }: { uses: SetupUse[]; setUses: React.Dispatch<React.SetStateAction<SetupUse[]>>; onNext: () => void }) {
+  const toggle = (id: SetupUse) => setUses(prev => prev.includes(id) ? prev.filter(u => u !== id) : [...prev, id]);
   return (
     <>
-      <div className="welcome-mark">
-        <span className="welcome-mark-glow" aria-hidden="true" />
-        <Logo size={88} animate />
+      <Head eyebrow="Welcome to Taurscribe" title="What will you use it for?"
+        sub="Pick any that apply. This decides which models to download; you can change it later." />
+      <div className="wz-uses" role="group" aria-label="What you will use Taurscribe for">
+        {USES.map(u => {
+          const on = uses.includes(u.id);
+          return (
+            <button key={u.id} type="button" id={`wizard-use-${u.id}`} data-testid={`wizard-use-${u.id}`}
+              role="checkbox" aria-checked={on} className={`wz-use${on ? ' wz-use--on' : ''}`} onClick={() => toggle(u.id)}>
+              <span className="wz-use-box" aria-hidden="true">{on && <Check />}</span>
+              <span className="wz-use-copy">
+                <span className="wz-use-title">{u.title}</span>
+                <span className="wz-use-body">{u.body}</span>
+              </span>
+              <span className="wz-use-note">{u.note}</span>
+            </button>
+          );
+        })}
       </div>
-      <h1 className="welcome-logo">Taurscribe</h1>
-      <p className="welcome-tagline">Private speech-to-text that runs on your computer</p>
-
-      <ul className="welcome-features">
-        {[
-          'Works offline: your audio never leaves this machine',
-          'Dictate into any app with one hotkey',
-          'Records meetings and tells the speakers apart',
-        ].map((text) => (
-          <li className="welcome-feature" key={text}>
-            <svg className="welcome-feature-check" width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M2.5 7.5l3 3 6-7" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            {text}
-          </li>
-        ))}
-      </ul>
-
-      <div className="setup-nav">
-        <button
-          type="button"
-          id="wizard-welcome-begin-btn"
-          data-testid="wizard-welcome-begin-btn"
-          className="setup-btn setup-btn--primary"
-          onClick={onNext}
-          aria-label="Begin setup"
-        >
-          Get started →
-        </button>
-      </div>
+      <Nav id="uses" onNext={onNext} nextDisabled={uses.length === 0} nextLabel={uses.length === 0 ? 'Pick at least one' : 'Continue'} />
     </>
   );
 }
 
 // ─────────────────────────────────────────────────────────────────
-// STEP 1 — HARDWARE
+// 2 — MODELS & STORAGE
 // ─────────────────────────────────────────────────────────────────
-function StepHardware({
-  sysInfo,
-  platform,
-  onNext,
-  onBack,
-  totalSteps,
-}: {
+interface ModelsArea { path: string; is_other_drive: boolean; available: boolean; used_bytes: number; free_bytes: number | null; drive_name: string | null }
+
+function formatGb(bytes: number | null) {
+  if (bytes == null) return '';
+  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(0)} GB free` : `${Math.round(bytes / 1e6)} MB free`;
+}
+
+function StepSetup({ sysInfo, gpuReport, isMac, recommendation, primary, currentModel, keepCurrent, setKeepCurrent, meetings, model, downloaded, download, downloadProgress, onNext, onBack }: {
   sysInfo: SystemInfo | null;
-  platform: string;
+  gpuReport: GpuReport | null;
+  isMac: boolean;
+  recommendation: ReturnType<typeof computeModelRecommendation>;
+  /** The speech model setup ends on: the recommended one, or the kept one. */
+  primary: { id: string; label: string };
+  /** Offered as an alternative to the recommendation, when set. */
+  currentModel?: { id: string; name: string };
+  keepCurrent: boolean;
+  setKeepCurrent: (keep: boolean) => void;
+  meetings: boolean;
+  model: (id: string) => DownloadableModel | undefined;
+  downloaded: (id: string) => boolean;
+  download: (id: string) => void;
+  downloadProgress: Record<string, DownloadProgress>;
   onNext: () => void;
   onBack: () => void;
-  totalSteps: number;
 }) {
-  const loading = sysInfo === null;
-  const [gpuReport, setGpuReport] = useState<GpuReport | null>(null);
+  const [speakers, setSpeakers] = useState(true);
+  const [area, setArea] = useState<ModelsArea | null>(null);
+  const [storageError, setStorageError] = useState('');
+  const [moving, setMoving] = useState(false);
   useEffect(() => {
-    invoke<GpuReport>('get_gpu_report').then(setGpuReport).catch(() => setGpuReport(null));
+    invoke<ModelsArea[]>('get_storage_locations')
+      .then(list => setArea((list as Array<ModelsArea & { area: string }>).find(a => a.area === 'models') ?? null))
+      .catch(() => setArea(null));
   }, []);
-  // macOS fix: On Apple Silicon, memory is unified (shared between CPU and GPU).
-  // Show "Unified Memory" instead of a separate VRAM row.
-  const isMac = platform === 'macos';
-  const ramOk = (sysInfo?.ram_total_gb ?? 0) >= 8;
-  const hasGpu = sysInfo?.gpu_name && sysInfo.gpu_name !== 'Unknown';
+
+  const changeFolder = async () => {
+    setStorageError('');
+    const picked = await openDialog({ directory: true, multiple: false, title: 'Choose a folder for models' }).catch(() => null);
+    if (!picked || typeof picked !== 'string') return;
+    setMoving(true);
+    try {
+      setArea(await invoke<ModelsArea>('set_storage_location', { area: 'models', path: picked, moveFiles: (area?.used_bytes ?? 0) > 0 }));
+    } catch (e) { setStorageError(String(e)); }
+    finally { setMoving(false); }
+  };
 
   const verdict = hardwareVerdict(sysInfo, gpuReport, isMac);
+  const items = [
+    { id: primary.id, label: primary.label, required: true,
+      why: currentModel && keepCurrent ? 'The model you use now.' : recommendation.primaryReasoning[0] ?? recommendation.summary },
+    ...(meetings ? [{ id: DIARIZATION_MODEL_ID, label: 'Speaker models', why: 'Tell up to 8 people apart and recognise them in later meetings.', required: false, also: SPEAKER_MODEL_ID }] : []),
+  ];
+  const sizeOf = (id: string, also?: string) => {
+    const sizes = [model(id)?.size, also ? model(also)?.size : undefined].filter(Boolean);
+    return sizes.join(' + ');
+  };
+  const start = () => {
+    download(primary.id);
+    if (meetings && speakers) { download(DIARIZATION_MODEL_ID); download(SPEAKER_MODEL_ID); }
+    onNext();
+  };
+  const allDone = downloaded(primary.id) && (!meetings || !speakers || (downloaded(DIARIZATION_MODEL_ID) && downloaded(SPEAKER_MODEL_ID)));
 
   return (
     <>
-      <p className="setup-eyebrow">Step 2 of {totalSteps}</p>
-      <h2 className="setup-heading">Your hardware</h2>
-      <p className="setup-sub">Checking your hardware for AI readiness.</p>
-
-      <div className="hw-scan-bar" style={{ display: loading ? undefined : 'none' }} />
-
-      {!loading && (
-        <div className="hw-grid">
-          <div className="hw-row">
-            <span className="hw-label">CPU</span>
-            <span className="hw-value">{sysInfo!.cpu_name}{sysInfo!.cpu_cores > 0 ? ` · ${sysInfo!.cpu_cores} threads` : ''}</span>
-            <span className="hw-status hw-status--ok" />
-          </div>
-          <div className="hw-row">
-            <span className="hw-label">RAM</span>
-            <span className="hw-value">{sysInfo!.ram_total_gb.toFixed(1)} GB</span>
-            <span className={`hw-status ${ramOk ? 'hw-status--ok' : 'hw-status--warn'}`} />
-          </div>
-          <div className="hw-row">
-            <span className="hw-label">GPU</span>
-            <span className="hw-value">{hasGpu ? sysInfo!.gpu_name : 'Not detected'}</span>
-            <span className={`hw-status ${hasGpu ? 'hw-status--ok' : 'hw-status--warn'}`} />
-          </div>
-          {/* macOS fix: Apple Silicon has unified memory shared between CPU
-              and GPU, so show a single "Unified" row instead of separate VRAM. */}
-          {isMac ? (
-            <div className="hw-row">
-              <span className="hw-label">Memory</span>
-              <span className="hw-value">{sysInfo!.ram_total_gb.toFixed(1)} GB Unified</span>
-              <span className="hw-status hw-status--ok" />
-            </div>
-          ) : sysInfo!.vram_gb !== null ? (
-            <div className="hw-row">
-              <span className="hw-label">VRAM</span>
-              <span className="hw-value">{sysInfo!.vram_gb!.toFixed(1)} GB</span>
-              <span className="hw-status hw-status--ok" />
-            </div>
-          ) : null}
-          <div className="hw-row">
-            <span className="hw-label">AI</span>
-            <span className="hw-value">{sysInfo!.backend_hint}</span>
-            <span className={`hw-status ${sysInfo!.cuda_available ? 'hw-status--ok' : 'hw-status--warn'}`} />
-          </div>
-        </div>
-      )}
-
-      {verdict && (
-        <p className="hw-verdict">
-          {verdict.title && <><strong className={verdict.warn ? 'amber' : undefined}>{verdict.title}</strong>{' '}</>}
-          {verdict.text}
-        </p>
-      )}
-
-      <div className="setup-nav setup-nav--spread">
-        <button
-          type="button"
-          id="wizard-hardware-back-btn"
-          data-testid="wizard-hardware-back-btn"
-          className="setup-btn setup-btn--ghost"
-          onClick={onBack}
-          aria-label="Back to welcome step"
-        >← Back</button>
-        <button
-          type="button"
-          id="wizard-hardware-next-btn"
-          data-testid="wizard-hardware-next-btn"
-          className="setup-btn setup-btn--primary"
-          onClick={onNext}
-          disabled={loading}
-          aria-label="Continue to engines step"
-        >
-          Continue →
-        </button>
-      </div>
-    </>
-  );
-}
-
-// ─────────────────────────────────────────────────────────────────
-// STEP 2 — ENGINES
-// ─────────────────────────────────────────────────────────────────
-function StepEngines({
-  onNext,
-  onBack,
-  totalSteps,
-}: {
-  onNext: () => void;
-  onBack: () => void;
-  totalSteps: number;
-}) {
-  const [activeSlide, setActiveSlide] = useState(0);
-  const [navDirection, setNavDirection] = useState<'next' | 'prev'>('next');
-  const [visitedSlides, setVisitedSlides] = useState<boolean[]>(() =>
-    ENGINE_CAROUSEL_SLIDES.map((_, index) => index === 0),
-  );
-  const slide = ENGINE_CAROUSEL_SLIDES[activeSlide];
-  const viewedCount = visitedSlides.filter(Boolean).length;
-  const hasViewedAllSlides = viewedCount === ENGINE_CAROUSEL_SLIDES.length;
-
-  useEffect(() => {
-    setVisitedSlides((prev) => {
-      if (prev[activeSlide]) {
-        return prev;
-      }
-      const nextVisited = [...prev];
-      nextVisited[activeSlide] = true;
-      return nextVisited;
-    });
-  }, [activeSlide]);
-
-  const goToSlide = (index: number, direction: 'next' | 'prev') => {
-    setNavDirection(direction);
-    setActiveSlide(index);
-  };
-
-  const goPrev = () => {
-    const target = activeSlide === 0 ? ENGINE_CAROUSEL_SLIDES.length - 1 : activeSlide - 1;
-    goToSlide(target, 'prev');
-  };
-
-  const goNext = () => {
-    const target = (activeSlide + 1) % ENGINE_CAROUSEL_SLIDES.length;
-    goToSlide(target, 'next');
-  };
-
-  return (
-    <>
-      <p className="setup-eyebrow">Step 3 of {totalSteps}</p>
-      <h2 className="setup-heading">Meet the engines</h2>
-      <p className="setup-sub">Swipe through each engine to learn where it shines and when to use it. Continue unlocks after all cards are viewed.</p>
-
-      <div className="setup-engine-carousel" aria-live="polite">
-        <div className={`setup-engine-carousel-card setup-engine-carousel-card--${slide.id}`}>
-          <div className={`setup-engine-carousel-bg setup-engine-carousel-bg--whisper${slide.id === 'whisper' ? ' is-active' : ''}`} />
-          <div className={`setup-engine-carousel-bg setup-engine-carousel-bg--granite${slide.id === 'granite' ? ' is-active' : ''}`} />
-          <div className={`setup-engine-carousel-bg setup-engine-carousel-bg--qwen3${slide.id === 'qwen3' ? ' is-active' : ''}`} />
-
-          <div key={`${slide.id}-${activeSlide}`} className={`setup-engine-carousel-content setup-engine-carousel-content--${navDirection}`}>
-            <div className="setup-engine-carousel-topline">
-              <span className={`setup-engine-chip setup-engine-chip--${slide.id}`}>{slide.title}</span>
-              <span className="setup-engine-slide-index">{activeSlide + 1} / {ENGINE_CAROUSEL_SLIDES.length}</span>
-            </div>
-            <p className="setup-engine-carousel-subtitle">{slide.subtitle}</p>
-
-            <div className="setup-engine-carousel-grid">
-              <div className="setup-engine-carousel-column">
-                <p className="setup-engine-column-title">Good at</p>
-                <ul className="setup-engine-list">
-                  {slide.goodAt.map((item) => (
-                    <li key={item}>{item}</li>
-                  ))}
-                </ul>
-              </div>
-              <div className="setup-engine-carousel-column">
-                <p className="setup-engine-column-title">How to use</p>
-                <ul className="setup-engine-list">
-                  {slide.usage.map((item) => (
-                    <li key={item}>{item}</li>
-                  ))}
-                </ul>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="setup-engine-carousel-controls">
-          <button
-            type="button"
-            id="wizard-engine-prev-btn"
-            data-testid="wizard-engine-prev-btn"
-            className="setup-engine-carousel-btn"
-            onClick={goPrev}
-            aria-label="Previous engine slide"
-          >
-            ← Prev
-          </button>
-          <div
-            id="wizard-engine-carousel-dots"
-            data-testid="wizard-engine-carousel-dots"
-            className="setup-engine-carousel-dots"
-            role="tablist"
-            aria-label="Engine slides"
-          >
-            {ENGINE_CAROUSEL_SLIDES.map((engine, index) => (
-              <button
-                key={engine.id}
-                type="button"
-                id={`wizard-engine-dot-${engine.id}`}
-                data-testid={`wizard-engine-dot-${engine.id}`}
-                role="tab"
-                aria-selected={index === activeSlide}
-                aria-label={`Engine slide: ${engine.title}`}
-                className={`setup-engine-carousel-dot${index === activeSlide ? ' setup-engine-carousel-dot--active' : ''}`}
-                onClick={() => goToSlide(index, index >= activeSlide ? 'next' : 'prev')}
-                title={engine.title}
-              />
-            ))}
-          </div>
-          <button
-            type="button"
-            id="wizard-engine-next-btn"
-            data-testid="wizard-engine-next-btn"
-            className="setup-engine-carousel-btn"
-            onClick={goNext}
-            aria-label="Next engine slide"
-          >
-            Next →
-          </button>
-        </div>
-      </div>
-
-      <p className="engines-note">
-        {hasViewedAllSlides
-          ? 'All engines reviewed. You can continue.'
-          : `Review every engine card to continue (${viewedCount}/${ENGINE_CAROUSEL_SLIDES.length}).`}
-      </p>
-
-      <div className="setup-nav setup-nav--spread">
-        <button
-          type="button"
-          id="wizard-engines-back-btn"
-          data-testid="wizard-engines-back-btn"
-          className="setup-btn setup-btn--ghost"
-          onClick={onBack}
-          aria-label="Back to hardware step"
-        >← Back</button>
-        <button
-          type="button"
-          id="wizard-engines-next-btn"
-          data-testid="wizard-engines-next-btn"
-          className="setup-btn setup-btn--primary"
-          onClick={onNext}
-          disabled={!hasViewedAllSlides}
-          aria-label="Continue to features step"
-        >Continue →</button>
-      </div>
-    </>
-  );
-}
-
-// ─────────────────────────────────────────────────────────────────
-// STEP 3 — WHAT IT DOES
-// ─────────────────────────────────────────────────────────────────
-const FEATURE_CARDS: Array<{ id: string; title: string; body: string; icon: React.ReactNode }> = [
-  {
-    id: 'meetings',
-    title: 'Meetings, no bot',
-    body: 'Spots Zoom, Meet, Teams, Slack and Discord calls and records you and the call on separate channels. Nothing joins the call.',
-    icon: <path d="M3 7h11a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H3zM16 11l5-3v8l-5-3" />,
-  },
-  {
-    id: 'speakers',
-    title: 'Who said what',
-    body: 'Separates up to 8 people on a call and remembers the ones you name, so they are recognised in later meetings.',
-    icon: <><circle cx="8" cy="8" r="3" /><circle cx="17" cy="9" r="2.5" /><path d="M2.5 19c.8-3 3-4.5 5.5-4.5s4.7 1.5 5.5 4.5M14 18.5c.5-2 1.8-3 3.5-3s3 1 3.5 3" /></>,
-  },
-  {
-    id: 'files',
-    title: 'Audio files',
-    body: 'Drop recordings in the Files tab and pick the model for each one. Transcripts are saved alongside your dictations.',
-    icon: <path d="M6 3h8l4 4v14H6zM14 3v4h4M9 13h6M9 17h6" />,
-  },
-  {
-    id: 'tray',
-    title: 'Always at a glance',
-    body: 'The menu-bar icon shows what Taurscribe is doing: recording, processing, a detected call, with details on hover.',
-    icon: <><rect x="3" y="4" width="18" height="4" rx="1.5" /><circle cx="17" cy="6" r="0.9" fill="currentColor" /><path d="M7 12h10M7 16h6" /></>,
-  },
-  {
-    id: 'llm',
-    title: 'Ask your AI',
-    body: 'Optionally let Claude, ChatGPT or Cursor search your transcripts (read-only). Off until you turn it on.',
-    icon: <path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8zM18 15l.9 2.1L21 18l-2.1.9L18 21l-.9-2.1L15 18l2.1-.9z" />,
-  },
-  {
-    id: 'private',
-    title: 'Stays on this computer',
-    body: 'Every model runs locally. Audio and transcripts never leave your machine unless you choose to share them.',
-    icon: <path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6zM9 12l2 2 4-4" />,
-  },
-];
-
-function StepFeatures({ onNext, onBack, totalSteps, platform }: { onNext: () => void; onBack: () => void; totalSteps: number; platform: string }) {
-  const trayWord = platform === 'macos' ? 'menu-bar' : 'tray';
-  return (
-    <>
-      <p className="setup-eyebrow">Step 4 of {totalSteps}</p>
-      <h2 className="setup-heading">More than dictation</h2>
-      <p className="setup-sub">Everything below works out of the box and runs entirely on your computer.</p>
-
-      <div className="setup-feature-grid">
-        {FEATURE_CARDS.map((f, i) => (
-          <div className={`setup-feature-card setup-feature-card--${f.id}`} key={f.id} style={{ animationDelay: `${80 + i * 55}ms` }}>
-            <svg className="setup-feature-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              {f.icon}
-            </svg>
-            <div>
-              <div className="setup-feature-title">{f.title}</div>
-              <p className="setup-feature-body">{f.id === 'tray' ? f.body.replace('menu-bar', trayWord) : f.body}</p>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      <div className="setup-nav setup-nav--spread">
-        <button
-          type="button"
-          id="wizard-features-back-btn"
-          data-testid="wizard-features-back-btn"
-          className="setup-btn setup-btn--ghost"
-          onClick={onBack}
-          aria-label="Back to engines step"
-        >← Back</button>
-        <button
-          type="button"
-          id="wizard-features-next-btn"
-          data-testid="wizard-features-next-btn"
-          className="setup-btn setup-btn--primary"
-          onClick={onNext}
-          aria-label="Continue to FlowScribe step"
-        >Continue →</button>
-      </div>
-    </>
-  );
-}
-
-// ─────────────────────────────────────────────────────────────────
-// STEP 4 — FLOWSCRIBE LLM
-// ─────────────────────────────────────────────────────────────────
-function StepFlowScribe({
-  onNext,
-  onBack,
-  totalSteps,
-}: {
-  onNext: () => void;
-  onBack: () => void;
-  totalSteps: number;
-}) {
-  return (
-    <>
-      <p className="setup-eyebrow">Step 5 of {totalSteps}</p>
-      <h2 className="setup-heading">FlowScribe V3 <span className="setup-beta">Beta</span></h2>
-      <p className="setup-sub">FlowScribe is a small on-device model that turns your raw transcript into what you meant: fillers and corrections removed, numbers and emails written properly.</p>
-
-      <div className="fs-processor-rack" aria-label="Example of FlowScribe cleaning a transcript">
-        <div className="fs-rack-headers">
-          <div className="fs-rack-brand">TAURSCRIBE DSP // FLOWSCRIBE V3 0.8B</div>
-          <div className="fs-rack-status">
-            <span className="fs-rack-led fs-rack-led--active"></span> ONLINE
-          </div>
-        </div>
-
-        <div className="fs-rack-io">
-          <div className="fs-rack-panel fs-rack-input">
-            <div className="fs-panel-label">CH 01 / RAW ASR</div>
-            <div className="fs-panel-screen">
-              &gt; um hey team can we ship this on thursday no wait friday i think we should test the the payment edge cases first
-            </div>
-          </div>
-
-          <div className="fs-rack-center">
-            <div className="fs-process-steps">
-              <div className="fs-p-step">FILLERS</div>
-              <div className="fs-p-step">CORRECTIONS</div>
-              <div className="fs-p-step">PUNCTUATION</div>
-            </div>
-            <div className="fs-process-arrows" aria-hidden="true">
-              <span className="fs-process-chevron" />
-              <span className="fs-process-chevron" />
-              <span className="fs-process-chevron" />
-            </div>
-          </div>
-
-          <div className="fs-rack-panel fs-rack-output">
-            <div className="fs-panel-label">CH 02 / POLISHED</div>
-            <div className="fs-panel-screen">
-              &gt; Hey team, can we ship this Friday? I think we should test payment edge cases first.
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div className="fs-rack-specs">
-        <div className="fs-spec-item">
-          <span className="fs-spec-num">01</span>
-          <div className="fs-spec-content">
-            <span className="fs-spec-title">100% LOCAL</span>
-            <span className="fs-spec-desc">Runs entirely on-device. Zero cloud telemetry.</span>
-          </div>
-        </div>
-        <div className="fs-spec-item">
-          <span className="fs-spec-num">02</span>
-          <div className="fs-spec-content">
-            <span className="fs-spec-title">COGNITIVE PASS</span>
-            <span className="fs-spec-desc">Fixes structural errors the ASR misses.</span>
-          </div>
-        </div>
-        <div className="fs-spec-item">
-          <span className="fs-spec-num">03</span>
-          <div className="fs-spec-content">
-            <span className="fs-spec-title">OPTIONAL</span>
-            <span className="fs-spec-desc">Can be fully bypassed in Quick Settings.</span>
-          </div>
-        </div>
-      </div>
-
-      <div className="setup-nav setup-nav--spread">
-        <button
-          type="button"
-          id="wizard-flowscribe-back-btn"
-          data-testid="wizard-flowscribe-back-btn"
-          className="setup-btn setup-btn--ghost"
-          onClick={onBack}
-          aria-label="Back to features step"
-        >← Back</button>
-        <button
-          type="button"
-          id="wizard-flowscribe-next-btn"
-          data-testid="wizard-flowscribe-next-btn"
-          className="setup-btn setup-btn--primary"
-          onClick={onNext}
-          aria-label="Continue to hotkey step"
-        >Continue →</button>
-      </div>
-    </>
-  );
-}
-
-// ─────────────────────────────────────────────────────────────────
-// STEP 4 — HOTKEY
-// ─────────────────────────────────────────────────────────────────
-function StepHotkey({ onNext, onBack, platform, totalSteps }: { onNext: () => void; onBack: () => void; platform: string; totalSteps: number }) {
-  // macOS default: Ctrl + Option (Cmd is intercepted by the OS)
-  // Windows/Linux default: Ctrl + Win/Super
-  const isMac = platform === 'macos';
-  const modifierLabel = isMac ? 'Option' : 'Win';
-  const comboLabel = `Ctrl + ${modifierLabel}`;
-
-  return (
-    <>
-      <p className="setup-eyebrow">Step 6 of {totalSteps}</p>
-      <h2 className="setup-heading">One hotkey</h2>
-      <p className="setup-sub">Use Taurscribe from anywhere, without switching windows.</p>
-
-      <div className="hotkey-keys">
-        <div className="hotkey-key">Ctrl</div>
-        <div className="hotkey-plus">+</div>
-        <div className="hotkey-key">{modifierLabel}</div>
-      </div>
-
-      <div className="hotkey-steps">
-        {[
-          'Focus any text field in any app',
-          `Press ${comboLabel} to start recording`,
-          'Speak naturally',
-          `Press ${comboLabel} again to stop`,
-          'Text appears at your cursor instantly',
-        ].map((text, i) => (
-          <div className="hotkey-step" key={i}>
-            <span className="hotkey-step-num">0{i + 1}</span>
-            <span className="hotkey-step-text">{text}</span>
-          </div>
-        ))}
-      </div>
-
-      <p className="hotkey-privacy">No internet · No cloud · No tracking</p>
-
-      <div className="setup-nav setup-nav--spread">
-        <button
-          type="button"
-          id="wizard-hotkey-back-btn"
-          data-testid="wizard-hotkey-back-btn"
-          className="setup-btn setup-btn--ghost"
-          onClick={onBack}
-          aria-label="Back to FlowScribe step"
-        >← Back</button>
-        <button
-          type="button"
-          id="wizard-hotkey-next-btn"
-          data-testid="wizard-hotkey-next-btn"
-          className="setup-btn setup-btn--primary"
-          onClick={onNext}
-          aria-label="Continue to recording settings step"
-        >Continue →</button>
-      </div>
-    </>
-  );
-}
-
-// ─────────────────────────────────────────────────────────────────
-// STEP 5 — RECORDING SETTINGS
-// ─────────────────────────────────────────────────────────────────
-function StepRecordingSettings({
-  onNext,
-  onBack,
-  totalSteps,
-  enableDenoise,
-  setEnableDenoise,
-  enableOverlay,
-  setEnableOverlay,
-  muteBackgroundAudio,
-  setMuteBackgroundAudio,
-}: {
-  onNext: () => void;
-  onBack: () => void;
-  totalSteps: number;
-  enableDenoise: boolean;
-  setEnableDenoise: (val: boolean) => void;
-  enableOverlay: boolean;
-  setEnableOverlay: (val: boolean) => void;
-  muteBackgroundAudio: boolean;
-  setMuteBackgroundAudio: (val: boolean) => void;
-}) {
-  return (
-    <>
-      <p className="setup-eyebrow">Step 7 of {totalSteps}</p>
-      <h2 className="setup-heading">Recording settings</h2>
-      <p className="setup-sub">Set your default behavior now. You can change these anytime in Settings.</p>
-
-      <div className="setup-recording-settings-grid">
-        <div className="setup-recording-setting-row">
-          <div className="setup-recording-setting-copy">
-            <p className="setup-recording-setting-title">Denoise</p>
-            <p className="setup-recording-setting-desc">Reduces background noise before transcription.</p>
-          </div>
-          <button
-            type="button"
-            id="wizard-toggle-denoise"
-            data-testid="wizard-toggle-denoise"
-            role="switch"
-            className={`setup-recording-toggle ${enableDenoise ? 'setup-recording-toggle--on' : ''}`}
-            aria-label="Toggle denoise"
-            aria-checked={enableDenoise}
-            onClick={() => setEnableDenoise(!enableDenoise)}
-          >
-            <span className="setup-recording-toggle-thumb" />
-          </button>
-        </div>
-
-        <div className="setup-recording-setting-row">
-          <div className="setup-recording-setting-copy">
-            <p className="setup-recording-setting-title">Recording overlay</p>
-            <p className="setup-recording-setting-desc">Shows a small capsule with a live waveform and timer while you dictate.</p>
-          </div>
-          <button
-            type="button"
-            id="wizard-toggle-overlay"
-            data-testid="wizard-toggle-overlay"
-            role="switch"
-            className={`setup-recording-toggle ${enableOverlay ? 'setup-recording-toggle--on' : ''}`}
-            aria-label="Toggle live overlay"
-            aria-checked={enableOverlay}
-            onClick={() => setEnableOverlay(!enableOverlay)}
-          >
-            <span className="setup-recording-toggle-thumb" />
-          </button>
-        </div>
-
-        <div className="setup-recording-setting-row">
-          <div className="setup-recording-setting-copy">
-            <p className="setup-recording-setting-title">Mute background audio</p>
-            <p className="setup-recording-setting-desc">Mutes system playback while recording to reduce bleed-in.</p>
-          </div>
-          <button
-            type="button"
-            id="wizard-toggle-mute-bg"
-            data-testid="wizard-toggle-mute-bg"
-            role="switch"
-            className={`setup-recording-toggle ${muteBackgroundAudio ? 'setup-recording-toggle--on' : ''}`}
-            aria-label="Toggle mute background audio"
-            aria-checked={muteBackgroundAudio}
-            onClick={() => setMuteBackgroundAudio(!muteBackgroundAudio)}
-          >
-            <span className="setup-recording-toggle-thumb" />
-          </button>
-        </div>
-      </div>
-
-      <div className="setup-nav setup-nav--spread">
-        <button
-          type="button"
-          id="wizard-recording-back-btn"
-          data-testid="wizard-recording-back-btn"
-          className="setup-btn setup-btn--ghost"
-          onClick={onBack}
-          aria-label="Back to hotkey step"
-        >← Back</button>
-        <button
-          type="button"
-          id="wizard-recording-next-btn"
-          data-testid="wizard-recording-next-btn"
-          className="setup-btn setup-btn--primary"
-          onClick={onNext}
-          aria-label="Continue to permissions step"
-        >Continue →</button>
-      </div>
-    </>
-  );
-}
-
-// ─────────────────────────────────────────────────────────────────
-// STEP 6 — PERMISSIONS
-// ─────────────────────────────────────────────────────────────────
-function StepPermissions({
-  onNext,
-  onBack,
-  platform,
-  totalSteps,
-}: {
-  onNext: () => void;
-  onBack: () => void;
-  platform: string;
-  totalSteps: number;
-}) {
-  const isMac = platform === 'macos';
-
-  const [micStatus, setMicStatus] = useState<string>('checking');
-  const [audioStatus, setAudioStatus] = useState<string>('checking');
-  const [audioRequesting, setAudioRequesting] = useState(false);
-  const [accGranted, setAccGranted] = useState<boolean | null>(null);
-  const [inputGranted, setInputGranted] = useState<boolean | null>(null);
-  const [restartNeeded, setRestartNeeded] = useState(false);
-  const [micRequesting, setMicRequesting] = useState(false);
-  const [initialCheckDone, setInitialCheckDone] = useState(false);
-  const initialAccRef = useRef<boolean | null>(null);
-  const initialInputRef = useRef<boolean | null>(null);
-
-  const checkStatuses = useCallback(async () => {
-    try {
-      const mic = await invoke<string>('check_microphone_permission');
-      setMicStatus(mic);
-    } catch { setMicStatus('undetermined'); }
-    try {
-      const permissions = await invoke<MeetingPermissions>('check_meeting_permissions');
-      setAudioStatus(permissions.system_audio);
-    } catch { setAudioStatus('error'); }
-    try {
-      const acc = await invoke<boolean>('check_accessibility_permission');
-      setAccGranted(acc);
-      if (initialAccRef.current === false && acc === true) {
-        setRestartNeeded(true);
-      }
-    } catch { setAccGranted(false); }
-    try {
-      const input = await invoke<boolean>('check_input_monitoring_permission');
-      setInputGranted(input);
-      if (initialInputRef.current === false && input === true) {
-        setRestartNeeded(true);
-      }
-    } catch { setInputGranted(false); }
-    setInitialCheckDone(true);
-  }, []);
-
-  useEffect(() => {
-    if (!isMac) return;
-    invoke<boolean>('check_accessibility_permission')
-      .then(v => { initialAccRef.current = v; })
-      .catch(() => { initialAccRef.current = false; });
-    invoke<boolean>('check_input_monitoring_permission')
-      .then(v => { initialInputRef.current = v; })
-      .catch(() => { initialInputRef.current = false; });
-    checkStatuses();
-    const timer = setInterval(checkStatuses, 1500);
-    return () => clearInterval(timer);
-  }, [isMac, checkStatuses]);
-
-  const micOk = micStatus === 'granted';
-  const accOk = accGranted === true;
-  const inputOk = inputGranted === true;
-  const audioOk = audioStatus === 'granted' || audioStatus === 'not_required';
-  const allGranted = micOk && audioOk && accOk && inputOk;
-
-  // Auto-advance once the initial status check confirms everything is already granted.
-  // This avoids showing the permissions step at all on repeat launches.
-  useEffect(() => {
-    if (initialCheckDone && allGranted) {
-      onNext();
-    }
-  }, [initialCheckDone, allGranted, onNext]);
-
-  const requestAudio = async () => {
-    setAudioRequesting(true);
-    try {
-      if (audioStatus === 'denied') await invoke('open_system_audio_settings');
-      else await invoke('request_system_audio_permission');
-    } catch { setAudioStatus('error'); }
-    setAudioRequesting(false);
-    await checkStatuses();
-  };
-
-  const requestMic = async () => {
-    setMicRequesting(true);
-    try { await invoke('request_microphone_permission'); } catch {}
-    setMicRequesting(false);
-    checkStatuses();
-  };
-
-  const requestAccessibility = async () => {
-    try {
-      const granted = await invoke<boolean>('request_accessibility_permission');
-      if (!granted) {
-        await invoke('open_accessibility_settings');
-      }
-    } catch {}
-    checkStatuses();
-  };
-
-  const requestInputMonitoring = async () => {
-    try {
-      const granted = await invoke<boolean>('request_input_monitoring_permission');
-      if (!granted) {
-        await invoke('open_input_monitoring_settings');
-      }
-    } catch {}
-    checkStatuses();
-  };
-
-  const openMicrophone = async () => {
-    try { await invoke('open_microphone_settings'); } catch {}
-  };
-
-  const relaunchApp = async () => {
-    try { await invoke('relaunch_app'); } catch {}
-  };
-
-  // While the first check is in flight, render nothing to avoid a flash of
-  // the permissions UI before auto-advancing.
-  if (!initialCheckDone) return null;
-
-  return (
-    <>
-      <p className="setup-eyebrow">Step 8 of {totalSteps}</p>
-      <h2 className="setup-heading">Permissions</h2>
-      <p className="setup-sub">Permissions for your microphone, meeting audio, hotkeys, and typing text into other apps.</p>
-
-      <div className="perm-list">
-        {/* ── Microphone ─────────────────────────────── */}
-        <div className={`perm-row${micOk ? ' perm-row--granted' : ''}`}>
-          <div className="perm-icon">
-            {micOk
-              ? <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
-              : <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><line x1="12" y1="19" x2="12" y2="23" /><line x1="8" y1="23" x2="16" y2="23" /></svg>
-            }
-          </div>
-          <div className="perm-info">
-            <div className="perm-name">Microphone</div>
-            <div className="perm-desc">Record audio for transcription</div>
-          </div>
-          <div className="perm-action">
-            {micOk
-              ? <span id="wizard-perm-mic-ok" data-testid="wizard-perm-mic-ok" className="perm-badge perm-badge--ok" role="status">Granted</span>
-              : micStatus === 'restricted'
-                ? <span id="wizard-perm-mic-restricted" data-testid="wizard-perm-mic-restricted" className="perm-badge perm-badge--denied" role="status">Restricted by policy</span>
-                : micStatus === 'denied'
-                  ? <button
-                      type="button"
-                      id="wizard-perm-mic-settings-btn"
-                      data-testid="wizard-perm-mic-settings-btn"
-                      className="setup-btn setup-btn--primary perm-btn"
-                      onClick={openMicrophone}
-                      aria-label="Open Microphone Settings"
-                    >
-                      Open Settings
-                    </button>
-                  : <button
-                      type="button"
-                      id="wizard-perm-mic-grant-btn"
-                      data-testid="wizard-perm-mic-grant-btn"
-                      className="setup-btn setup-btn--primary perm-btn"
-                      onClick={requestMic}
-                      disabled={micRequesting}
-                      aria-label="Grant Microphone Access"
-                    >
-                      {micRequesting ? 'Requesting…' : 'Grant Access'}
-                    </button>
-            }
-          </div>
-        </div>
-
-        <div className={`perm-row${audioOk ? ' perm-row--granted' : ''}`}>
-          <div className="perm-icon" aria-hidden="true">♪</div>
-          <div className="perm-info">
-            <div className="perm-name">System Audio Recording</div>
-            <div className="perm-desc">Record other participants in browser and app meetings.
-              {audioStatus === 'denied' && ' Enable Taurscribe in Screen & System Audio Recording, then quit and reopen it.'}
-              {audioStatus === 'unsupported' && ' Requires macOS 14.2 or later.'}
-              {audioStatus === 'error' && ' Could not check access. Retry before recording a meeting.'}
-            </div>
-          </div>
-          <div className="perm-action">
-            {audioOk ? <span id="wizard-perm-audio-ok" data-testid="wizard-perm-audio-ok" className="perm-badge perm-badge--ok" role="status">Granted</span>
-              : audioStatus === 'unsupported' ? <span id="wizard-perm-audio-denied" data-testid="wizard-perm-audio-denied" className="perm-badge perm-badge--denied" role="status">Update macOS</span>
-              : <button id="wizard-perm-audio-grant-btn" data-testid="wizard-perm-audio-grant-btn" type="button" className="setup-btn setup-btn--primary perm-btn"
-                  onClick={requestAudio} disabled={audioRequesting}
-                  aria-label={audioStatus === 'denied' ? 'Open System Audio Recording Settings' : 'Grant System Audio Recording Access'}>
-                  {audioRequesting ? 'Requesting…' : audioStatus === 'denied' ? 'Open Settings' : 'Grant Access'}
-                </button>}
-          </div>
-        </div>
-
-        {/* ── Accessibility / Input Monitoring ────────── */}
-        <div className={`perm-row${accOk ? ' perm-row--granted' : ''}`}>
-          <div className="perm-icon">
-            {accOk
-              ? <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
-              : <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" /></svg>
-            }
-          </div>
-          <div className="perm-info">
-            <div className="perm-name">Accessibility</div>
-            <div className="perm-desc">Required to type transcribed text back into other apps</div>
-          </div>
-          <div className="perm-action">
-            {accOk
-              ? <span id="wizard-perm-acc-ok" data-testid="wizard-perm-acc-ok" className="perm-badge perm-badge--ok" role="status">Granted</span>
-              : <button
-                  type="button"
-                  id="wizard-perm-accessibility-grant-btn"
-                  data-testid="wizard-perm-accessibility-grant-btn"
-                  className="setup-btn setup-btn--primary perm-btn"
-                  onClick={requestAccessibility}
-                  aria-label="Grant Accessibility Access"
-                >
-                  Grant Access
-                </button>
-            }
-          </div>
-        </div>
-
-        <div className={`perm-row${inputOk ? ' perm-row--granted' : ''}`}>
-          <div className="perm-icon">
-            {inputOk
-              ? <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12" /></svg>
-              : <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14" /><path d="M12 5v14" /><circle cx="12" cy="12" r="10" /></svg>
-            }
-          </div>
-          <div className="perm-info">
-            <div className="perm-name">Input Monitoring</div>
-            <div className="perm-desc">Required for the global hotkey to work in all apps</div>
-          </div>
-          <div className="perm-action">
-            {inputOk
-              ? <span id="wizard-perm-input-ok" data-testid="wizard-perm-input-ok" className="perm-badge perm-badge--ok" role="status">Granted</span>
-              : <button
-                  type="button"
-                  id="wizard-perm-input-grant-btn"
-                  data-testid="wizard-perm-input-grant-btn"
-                  className="setup-btn setup-btn--primary perm-btn"
-                  onClick={requestInputMonitoring}
-                  aria-label="Grant Input Monitoring Access"
-                >
-                  Grant Access
-                </button>
-            }
-          </div>
-        </div>
-      </div>
-
-      {restartNeeded && (
-        <div
-          id="wizard-perm-restart-notice"
-          data-testid="wizard-perm-restart-notice"
-          className="perm-restart-notice"
-          role="alert"
-        >
-          <strong>Restart required.</strong> Permissions changed — restart so the hotkey and text insertion activate.
-          <button
-            type="button"
-            id="wizard-perm-restart-btn"
-            data-testid="wizard-perm-restart-btn"
-            className="setup-btn setup-btn--primary perm-restart-btn"
-            onClick={relaunchApp}
-            aria-label="Restart Application Now"
-          >
-            Restart Now
-          </button>
-        </div>
-      )}
-
-      <div className="setup-nav setup-nav--spread">
-        <button
-          type="button"
-          id="wizard-perm-back-btn"
-          data-testid="wizard-perm-back-btn"
-          className="setup-btn setup-btn--ghost"
-          onClick={onBack}
-          aria-label="Back to previous step"
-        >← Back</button>
-        <button
-          type="button"
-          id="wizard-perm-next-btn"
-          data-testid="wizard-perm-next-btn"
-          className="setup-btn setup-btn--primary"
-          onClick={onNext}
-          aria-label={allGranted ? 'Continue to next step' : 'Skip permissions for now'}
-        >
-          {allGranted ? 'Continue →' : 'Skip for now →'}
-        </button>
-      </div>
-    </>
-  );
-}
-
-// ─────────────────────────────────────────────────────────────────
-// FINAL — READY
-// ─────────────────────────────────────────────────────────────────
-function StepReady({
-  onComplete,
-  platform,
-  recommendation,
-  useCase,
-  handleDownload,
-  handleCancelDownload,
-  downloadProgress,
-  settingsModels,
-}: {
-  onComplete: (result: SetupResult) => void;
-  platform: string;
-  recommendation: ReturnType<typeof computeModelRecommendation>;
-  useCase: OnboardingUseCase;
-  handleDownload: (id: string, name: string) => void;
-  handleCancelDownload: (id: string) => void;
-  downloadProgress: Record<string, DownloadProgress>;
-  settingsModels: DownloadableModel[];
-}) {
-  const isMac = platform === 'macos';
-  const comboLabel = isMac ? 'Ctrl + Option' : 'Ctrl + Win';
-
-  const modelId = recommendation.primaryModelId;
-  const modelEntry = settingsModels.find(m => m.id === modelId);
-  const alreadyDownloaded = modelEntry?.downloaded === true;
-
-  const progress = downloadProgress[modelId];
-  const activeStatuses = ['starting', 'downloading', 'copying', 'extracting', 'verifying', 'finalizing', 'cancelling'];
-  const isDownloading = !!progress && activeStatuses.includes(progress.status);
-
-  const totalFiles = Math.max(1, progress?.total_files ?? 1);
-  const currentFile = Math.min(Math.max(1, progress?.current_file ?? 1), totalFiles);
-  const isMultiFileDownload = isDownloading && totalFiles > 1;
-
-  const perFileProgressPct = isDownloading && progress.total > 0
-    ? Math.min(100, Math.round((progress.bytes / progress.total) * 100))
-    : 0;
-
-  // For multi-file bundles (like Nemotron), show monotonic overall progress
-  // so the bar does not appear to jump backwards at file boundaries.
-  const progressPct = isMultiFileDownload
-    ? Math.min(100, Math.round((((currentFile - 1) + (perFileProgressPct / 100)) / totalFiles) * 100))
-    : perFileProgressPct;
-
-  const progressLabel =
-    progress?.status === 'verifying' ? 'Verifying…' :
-    progress?.status === 'copying' ? 'Copying…' :
-    progress?.status === 'extracting' ? 'Extracting…' :
-    progress?.status === 'finalizing' ? 'Finalizing…' :
-    progress?.status === 'starting' ? 'Starting…' :
-    progress?.status === 'cancelling' ? 'Cancelling…' :
-    `${progressPct}%`;
-
-  const canLaunch = alreadyDownloaded;
-
-  return (
-    <>
-      <p className="setup-eyebrow">All done</p>
-      <h2 className="setup-heading">You're all set</h2>
-
-      <ul className="ready-checks">
-        {[
-          'Hardware detected and configured',
-          `Starting profile tuned for ${recommendation.useCaseLabel.toLowerCase()}`,
-          `Recommended engine: ${recommendation.primaryEngineLabel}`,
-          `Global hotkey active: ${comboLabel}`,
-          'Pastes directly into any app',
-          'Meetings detected automatically, speakers separated',
-        ].map((text, i) => (
-          <li className="ready-check" key={i}>
-            <span className="ready-check-icon">
-              <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
-                <polyline points="1.5,5 4,7.5 8.5,2.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </span>
-            {text}
-          </li>
-        ))}
-      </ul>
-
-      {/* ── Inline model download ───────────────────────────────── */}
-      <div className="ready-download-card">
-        {alreadyDownloaded ? (
-          <div className="ready-download-done">
-            <svg width="13" height="13" viewBox="0 0 13 13" fill="none">
-              <polyline points="1.5,6.5 5,10 11.5,3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            <span>{recommendation.primaryLabel} — ready</span>
-          </div>
-        ) : isDownloading ? (
+      <Head eyebrow="Models & storage" title="What we'll download"
+        sub="Everything runs on this computer, so the models download once. They keep downloading while you finish setup." />
+
+      <div className="wz-hw" data-testid="wizard-hardware">
+        {sysInfo === null ? <span className="wz-hw-loading">Checking this computer…</span> : (
           <>
-            <div className="ready-download-header">
-              <span className="ready-download-name">{recommendation.primaryLabel}</span>
-              <span className="ready-download-pct">{progressLabel}</span>
-            </div>
-            {isMultiFileDownload && (
-              <div
-                id="wizard-ready-bundle-indicator"
-                data-testid="wizard-ready-bundle-indicator"
-                className="ready-download-bundle-indicator"
-                role="status"
-              >
-                <span>Bundle files</span>
-                <span>File {currentFile} / {totalFiles}</span>
-              </div>
-            )}
-            <div className="ready-download-bar">
-              <div
-                className="ready-download-bar-fill"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
-            <button
-              type="button"
-              id="wizard-ready-cancel-download-btn"
-              data-testid="wizard-ready-cancel-download-btn"
-              className="ready-download-cancel"
-              onClick={() => handleCancelDownload(modelId)}
-              aria-label="Cancel model download"
-            >
-              Cancel
-            </button>
-          </>
-        ) : (
-          <>
-            <p className="ready-download-prompt">
-              Download your recommended model to start recording immediately.
-            </p>
-            <button
-              type="button"
-              id="wizard-ready-download-model-btn"
-              data-testid="wizard-ready-download-model-btn"
-              className="setup-btn setup-btn--primary setup-btn--full"
-              onClick={() => handleDownload(modelId, recommendation.primaryLabel)}
-              aria-label={`Download ${recommendation.primaryLabel}`}
-            >
-              Download {recommendation.primaryLabel}
-              {modelEntry?.size ? <span className="ready-download-size"> · {modelEntry.size}</span> : null}
-            </button>
+            {/* One line of facts, like the app's margin notes. */}
+            <span className="wz-hw-line">{[
+              sysInfo.cpu_name,
+              `${sysInfo.ram_total_gb.toFixed(0)} GB`,
+              sysInfo.gpu_name && sysInfo.gpu_name !== 'Unknown' && sysInfo.gpu_name !== sysInfo.cpu_name
+                ? `${sysInfo.gpu_name}${!isMac && sysInfo.vram_gb ? ` ${sysInfo.vram_gb.toFixed(0)} GB` : ''}` : null,
+              sysInfo.backend_hint,
+            ].filter(Boolean).join(' · ')}</span>
           </>
         )}
       </div>
+      {verdict && <p className={`wz-note${verdict.warn ? ' wz-note--warn' : ''}`}>{verdict.title && <strong>{verdict.title} </strong>}{verdict.text}</p>}
 
-      <div className="setup-nav--ready">
-        <button
-          type="button"
-          id="wizard-ready-launch-btn"
-          data-testid="wizard-ready-launch-btn"
-          className="setup-btn setup-btn--primary setup-btn--full"
-          disabled={!canLaunch}
-          style={!canLaunch ? { opacity: 0.35, cursor: 'not-allowed' } : undefined}
-          onClick={() => canLaunch && onComplete({ openSettings: false, useCase, modelId })}
-          aria-label="Launch Taurscribe Application"
-        >
-          Launch App →
-        </button>
-        <button
-          type="button"
-          id="wizard-ready-skip-btn"
-          data-testid="wizard-ready-skip-btn"
-          className="ready-skip-btn"
-          onClick={() => onComplete({ openSettings: true, useCase, modelId: alreadyDownloaded ? modelId : undefined })}
-          aria-label={alreadyDownloaded ? 'Open Models tab instead' : 'Skip and set up models manually'}
-        >
-          {alreadyDownloaded ? 'Open Models tab instead' : 'Skip — set up models manually'}
-        </button>
+      {currentModel && (
+        <div className="wz-styles wz-styles--two" role="radiogroup" aria-label="Speech model">
+          <button type="button" role="radio" id="wizard-keep-current-model" data-testid="wizard-keep-current-model"
+            aria-checked={keepCurrent} className={`wz-style${keepCurrent ? ' wz-style--on' : ''}`} onClick={() => setKeepCurrent(true)}>
+            <span className="wz-style-title">Keep {currentModel.name}</span>
+            <span className="wz-style-body">The model you use now. Nothing to download.</span>
+          </button>
+          <button type="button" role="radio" id="wizard-use-recommended-model" data-testid="wizard-use-recommended-model"
+            aria-checked={!keepCurrent} className={`wz-style${keepCurrent ? '' : ' wz-style--on'}`} onClick={() => setKeepCurrent(false)}>
+            <span className="wz-style-title">Switch to {recommendation.primaryLabel}</span>
+            <span className="wz-style-body">Recommended for this computer.{model(recommendation.primaryModelId)?.downloaded ? ' Downloaded.' : model(recommendation.primaryModelId)?.size ? ` ${model(recommendation.primaryModelId)?.size} download.` : ''}</span>
+          </button>
+        </div>
+      )}
+
+      <div className="wz-card">
+        {items.map(item => {
+          const isDone = downloaded(item.id) && (!item.also || downloaded(item.also));
+          const state = downloadState(downloadProgress[item.id]) ?? (item.also ? downloadState(downloadProgress[item.also]) : null);
+          return (
+            <div className="wz-row" key={item.id} data-testid={`wizard-model-${item.id}`}>
+              <div className="wz-row-copy">
+                <span className="wz-row-title">{item.label}{!item.required && <span className="wz-tag">Recommended</span>}</span>
+                <span className="wz-row-desc">{item.why}</span>
+              </div>
+              <span className="wz-row-meta">{isDone ? <span className="wz-ok"><Check /> Ready</span> : state ? state.label : sizeOf(item.id, item.also)}</span>
+              {!item.required && !isDone && !state && <Switch id="wizard-toggle-speaker-models" label="Download speaker models" on={speakers} onChange={setSpeakers} />}
+            </div>
+          );
+        })}
+        <div className="wz-row" data-testid="wizard-storage">
+          <div className="wz-row-copy">
+            <span className="wz-row-title">Where models are saved</span>
+            <span className="wz-row-desc wz-path" title={area?.path}>
+              {area ? `${area.path}${area.free_bytes != null ? ` · ${formatGb(area.free_bytes)}` : ''}` : 'Default app folder'}
+            </span>
+            {storageError && <span className="wz-row-error" role="alert">{storageError}</span>}
+          </div>
+          <button type="button" id="wizard-storage-change-btn" data-testid="wizard-storage-change-btn" className="wz-btn wz-btn--small" onClick={changeFolder} disabled={moving}>
+            {moving ? 'Moving…' : 'Change…'}
+          </button>
+        </div>
+      </div>
+      <p className="wz-hint">Short on space? Pick a folder on another drive before downloading.</p>
+
+      <Nav id="setup" onBack={onBack} onNext={start} nextLabel={allDone ? 'Continue' : 'Download and continue'} />
+    </>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────
+// 3 — PERMISSIONS (macOS)
+// ─────────────────────────────────────────────────────────────────
+function StepPermissions({ meetings, arrivedForward, onRestartNeeded, onNext, onBack }: {
+  meetings: boolean; arrivedForward: boolean; onRestartNeeded: () => void; onNext: () => void; onBack: () => void;
+}) {
+  const [micStatus, setMicStatus] = useState<string>('checking');
+  const [audioStatus, setAudioStatus] = useState<string>('checking');
+  const [accGranted, setAccGranted] = useState<boolean | null>(null);
+  const [inputGranted, setInputGranted] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [restartNeeded, setRestartNeeded] = useState(false);
+  const [checked, setChecked] = useState(false);
+  const initial = useRef<{ acc: boolean | null; input: boolean | null }>({ acc: null, input: null });
+  const version = useRef(0);
+
+  const check = useCallback(async () => {
+    const ticket = ++version.current;
+    const live = () => ticket === version.current;
+    try { const mic = await invoke<string>('check_microphone_permission'); if (live()) setMicStatus(mic); } catch { if (live()) setMicStatus('error'); }
+    try { const p = await invoke<MeetingPermissions>('check_meeting_permissions'); if (live()) setAudioStatus(p.system_audio); } catch { if (live()) setAudioStatus('error'); }
+    try {
+      const acc = await invoke<boolean>('check_accessibility_permission');
+      if (!live()) return;
+      if (initial.current.acc === null) initial.current.acc = acc;
+      else if (initial.current.acc === false && acc) setRestartNeeded(true);
+      setAccGranted(acc);
+    } catch { if (live()) setAccGranted(false); }
+    try {
+      const input = await invoke<boolean>('check_input_monitoring_permission');
+      if (!live()) return;
+      if (initial.current.input === null) initial.current.input = input;
+      else if (initial.current.input === false && input) setRestartNeeded(true);
+      setInputGranted(input);
+    } catch { if (live()) setInputGranted(false); }
+    if (live()) setChecked(true);
+  }, []);
+
+  useEffect(() => {
+    void check();
+    const timer = setInterval(check, 1500);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- a counter bumped on cleanup so late async results are ignored
+    return () => { version.current++; clearInterval(timer); };
+  }, [check]);
+
+  const micOk = micStatus === 'granted';
+  const audioOk = !meetings || audioStatus === 'granted' || audioStatus === 'not_required';
+  const accOk = accGranted === true;
+  const inputOk = inputGranted === true;
+  const allGranted = micOk && audioOk && accOk && inputOk;
+
+  // Already granted when setup moves forward onto this step: nothing to do here.
+  const skipped = useRef(false);
+  useEffect(() => {
+    if (checked && allGranted && arrivedForward && !skipped.current && !restartNeeded) { skipped.current = true; onNext(); }
+  }, [checked, allGranted, arrivedForward, restartNeeded, onNext]);
+  useEffect(() => { if (restartNeeded) onRestartNeeded(); }, [restartNeeded, onRestartNeeded]);
+
+  const run = async (kind: string, action: () => Promise<unknown>) => {
+    setBusy(kind);
+    version.current++;
+    try { await action(); } catch { /* the next check shows the state */ }
+    finally { setBusy(null); void check(); }
+  };
+  const requestMic = () => run('mic', async () => {
+    if (micStatus === 'denied' || micStatus === 'error') await invoke('open_microphone_settings');
+    else setMicStatus(await requestMicrophoneAccess());
+  });
+  const requestAudio = () => run('audio', () => invoke(audioStatus === 'denied' ? 'open_system_audio_settings' : 'request_system_audio_permission'));
+  const requestAccessibility = () => run('acc', async () => { if (!(await invoke<boolean>('request_accessibility_permission'))) await invoke('open_accessibility_settings'); });
+  const requestInput = () => run('input', async () => { if (!(await invoke<boolean>('request_input_monitoring_permission'))) await invoke('open_input_monitoring_settings'); });
+
+  if (!checked) return null;
+
+  const row = (id: string, ok: boolean, title: string, desc: string, action: React.ReactNode) => (
+    <div className={`wz-row wz-perm${ok ? ' wz-perm--ok' : ''}`} key={id} data-testid={`wizard-perm-${id}`}>
+      <span className="wz-perm-mark" aria-hidden="true">{ok ? <Check /> : null}</span>
+      <div className="wz-row-copy">
+        <span className="wz-row-title">{title}</span>
+        <span className="wz-row-desc">{desc}</span>
+      </div>
+      {ok ? <span id={`wizard-perm-${id}-ok`} data-testid={`wizard-perm-${id}-ok`} className="wz-ok" role="status"><Check /> Allowed</span> : action}
+    </div>
+  );
+  const grant = (id: string, label: string, onClick: () => void, disabled = false) => (
+    <button type="button" id={`wizard-perm-${id}-grant-btn`} data-testid={`wizard-perm-${id}-grant-btn`} className="wz-btn wz-btn--small wz-btn--primary"
+      onClick={onClick} disabled={disabled || busy !== null}>{busy === id ? 'Asking…' : label}</button>
+  );
+
+  return (
+    <>
+      <Head eyebrow="Permissions" title="Let Taurscribe hear and type"
+        sub="macOS asks once for each. Taurscribe only listens while you record." />
+      <div className="wz-card">
+        {row('mic', micOk, 'Microphone', micStatus === 'restricted' ? 'Restricted by a device policy.' : micStatus === 'denied' ? 'Switched off in System Settings.' : 'Records your voice.',
+          micStatus === 'restricted'
+            ? <span id="wizard-perm-mic-restricted" data-testid="wizard-perm-mic-restricted" className="wz-bad" role="status">Restricted</span>
+            : grant('mic', micStatus === 'denied' || micStatus === 'error' ? 'Open Settings' : 'Allow', requestMic))}
+        {meetings && row('audio', audioOk, 'Call audio',
+          audioStatus === 'unsupported' ? 'Needs macOS 14.2 or later.' : audioStatus === 'denied' ? 'Turn Taurscribe on in Screen & System Audio Recording, then reopen it.' : 'Records the other people on a call.',
+          audioStatus === 'unsupported'
+            ? <span id="wizard-perm-audio-unsupported" data-testid="wizard-perm-audio-unsupported" className="wz-bad" role="status">Update macOS</span>
+            : grant('audio', audioStatus === 'denied' ? 'Open Settings' : 'Allow', requestAudio))}
+        {row('input', inputOk, 'Input Monitoring', 'Lets the hotkey work in every app.', grant('input', 'Allow', requestInput))}
+        {row('acc', accOk, 'Accessibility', 'Types your words into the app you are using.', grant('accessibility', 'Allow', requestAccessibility))}
+      </div>
+      {restartNeeded && (
+        <div className="wz-note wz-note--warn" id="wizard-perm-restart-notice" data-testid="wizard-perm-restart-notice" role="alert">
+          <strong>Restart needed.</strong> The hotkey and typing start working after Taurscribe reopens. Finish setup first; the last step restarts it for you.
+        </div>
+      )}
+      <Nav id="perm" onBack={onBack} onNext={onNext} nextLabel={allGranted ? 'Continue' : 'Skip for now'} />
+    </>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────
+// 4 — DICTATION
+// ─────────────────────────────────────────────────────────────────
+function StepDictation(props: {
+  transcriptionStyle: string; setTranscriptionStyle: (v: string) => void;
+  flowScribe: boolean; setFlowScribe: (v: boolean) => void; flowScribeModel?: DownloadableModel;
+  enableDenoise: boolean; setEnableDenoise: (v: boolean) => void;
+  enableOverlay: boolean; setEnableOverlay: (v: boolean) => void;
+  muteBackgroundAudio: boolean; setMuteBackgroundAudio: (v: boolean) => void;
+  onNext: () => void; onBack: () => void;
+}) {
+  const [binding, setBinding] = useState<HotkeyBinding>(DEFAULT_BINDING);
+  const [capturing, setCapturing] = useState(false);
+  const [pending, setPending] = useState<string[]>([]);
+  const [error, setError] = useState('');
+  const [more, setMore] = useState(false);
+  const held = useRef<string[]>([]);
+
+  useEffect(() => { loadHotkeyBinding().then(setBinding).catch(() => {}); }, []);
+
+  const save = async (next: HotkeyBinding) => {
+    setError('');
+    try {
+      await invoke('set_hotkey', { binding: next });
+      await persist('hotkey_binding', next);
+      setBinding(next);
+      if (typeof window.dispatchEvent === 'function') window.dispatchEvent(new Event(HOTKEY_CHANGED_EVENT));
+    } catch (e) { setError(String(e)); }
+  };
+
+  useEffect(() => {
+    if (!capturing || typeof window.addEventListener !== 'function') return;
+    invoke('set_hotkey_suppressed', { suppressed: true }).catch(() => {});
+    const down = (e: KeyboardEvent) => {
+      e.preventDefault(); e.stopPropagation();
+      if (!(e.code in KEY_LABELS) || held.current.includes(e.code) || held.current.length >= 2) return;
+      held.current = [...held.current, e.code];
+      setPending(held.current);
+    };
+    const up = (e: KeyboardEvent) => {
+      e.preventDefault();
+      if (held.current.length === 2) {
+        const keys = held.current;
+        held.current = [];
+        setCapturing(false);
+        void save({ keys, mode: binding.mode });
+      } else {
+        held.current = held.current.filter(k => k !== e.code);
+        setPending(held.current);
+      }
+    };
+    window.addEventListener('keydown', down, true);
+    window.addEventListener('keyup', up, true);
+    return () => {
+      window.removeEventListener('keydown', down, true);
+      window.removeEventListener('keyup', up, true);
+      invoke('set_hotkey_suppressed', { suppressed: false }).catch(() => {});
+    };
+  }, [capturing, binding.mode]);
+
+  const keys = capturing ? pending : binding.keys;
+  const fsSize = props.flowScribeModel?.size;
+  const fsReady = props.flowScribeModel?.downloaded === true;
+
+  return (
+    <>
+      <Head eyebrow="Dictation" title="Your hotkey and writing style" sub="Dictate into any app without switching windows." />
+
+      <div className="wz-card">
+        <div className="wz-row">
+          <div className="wz-row-copy">
+            <span className="wz-row-title">Hotkey</span>
+            <span className="wz-row-desc">{capturing ? 'Press two keys together…' : 'Two keys pressed together.'}</span>
+            {error && <span className="wz-row-error" role="alert">{error}</span>}
+          </div>
+          <div className="wz-keys" data-testid="wizard-hotkey-keys" aria-live="polite">
+            {keys.length ? keys.map(k => <kbd key={k} className="wz-key">{keyLabel(k)}</kbd>) : <span className="wz-key wz-key--empty">…</span>}
+          </div>
+          <button type="button" id="wizard-hotkey-change-btn" data-testid="wizard-hotkey-change-btn" className="wz-btn wz-btn--small"
+            onClick={() => { held.current = []; setPending([]); setCapturing(c => !c); }}>
+            {capturing ? 'Cancel' : 'Change'}
+          </button>
+        </div>
+        <div className="wz-row">
+          <div className="wz-row-copy">
+            <span className="wz-row-title">How it records</span>
+            <span className="wz-row-desc">{binding.mode === 'hold' ? 'Hold the keys while you speak, let go to finish.' : 'Press once to start, again to finish.'}</span>
+          </div>
+          <div className="wz-seg" role="radiogroup" aria-label="How the hotkey records">
+            {(['hold', 'toggle'] as RecordingMode[]).map(mode => (
+              <button key={mode} type="button" role="radio" id={`wizard-hotkey-mode-${mode}`} data-testid={`wizard-hotkey-mode-${mode}`}
+                aria-checked={binding.mode === mode} className={binding.mode === mode ? 'is-on' : ''}
+                onClick={() => binding.mode !== mode && void save({ ...binding, mode })}>
+                {mode === 'hold' ? 'Hold to talk' : 'Press to start/stop'}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <h2 className="wz-section">Writing style</h2>
+      <div className="wz-card wz-card--flow">
+        <div className="wz-row">
+          <div className="wz-row-copy">
+            <span className="wz-row-title">Polish with FlowScribe <span className="wz-tag">Beta</span></span>
+            <span className="wz-row-desc">
+              A small on-device model that turns “um ship it thursday no wait friday” into “Ship it Friday.”
+              {fsReady ? ' Downloaded.' : fsSize ? ` ${fsSize} download.` : ''}
+              {!props.flowScribe && ' Off: text comes straight from the speech model.'}
+            </span>
+          </div>
+          <Switch id="wizard-toggle-flowscribe" label="Polish with FlowScribe" on={props.flowScribe} onChange={props.setFlowScribe} />
+        </div>
+      </div>
+      {props.flowScribe && (
+        <div className="wz-styles" role="radiogroup" aria-label="How much FlowScribe changes">
+          {STYLES.map(s => (
+            <button key={s.id} type="button" role="radio" id={`wizard-style-${s.id.toLowerCase()}`} data-testid={`wizard-style-${s.id.toLowerCase()}`}
+              aria-checked={props.transcriptionStyle === s.id} className={`wz-style${props.transcriptionStyle === s.id ? ' wz-style--on' : ''}`}
+              onClick={() => props.setTranscriptionStyle(s.id)}>
+              <span className="wz-style-title">{s.title}</span>
+              <span className="wz-style-body">{s.body}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      <button type="button" className="wz-more" id="wizard-dictation-more-btn" data-testid="wizard-dictation-more-btn" aria-expanded={more} onClick={() => setMore(m => !m)}>
+        {more ? 'Fewer options' : 'More options'}
+      </button>
+      {more && (
+        <div className="wz-card">
+          {[
+            { id: 'wizard-toggle-overlay', title: 'Recording overlay', desc: 'A small capsule with the live waveform while you dictate.', on: props.enableOverlay, set: props.setEnableOverlay },
+            { id: 'wizard-toggle-denoise', title: 'Reduce background noise', desc: 'Cleans the audio before it is transcribed.', on: props.enableDenoise, set: props.setEnableDenoise },
+            { id: 'wizard-toggle-mute-bg', title: 'Pause other audio', desc: 'Mutes music and videos while you record.', on: props.muteBackgroundAudio, set: props.setMuteBackgroundAudio },
+          ].map(o => (
+            <div className="wz-row" key={o.id}>
+              <div className="wz-row-copy"><span className="wz-row-title">{o.title}</span><span className="wz-row-desc">{o.desc}</span></div>
+              <Switch id={o.id} label={o.title} on={o.on} onChange={o.set} />
+            </div>
+          ))}
+        </div>
+      )}
+
+      <Nav id="dictation" onBack={props.onBack} onNext={props.onNext} />
+    </>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────
+// 5 — MEETINGS
+// ─────────────────────────────────────────────────────────────────
+function StepMeetings({ speakerModel, actionItems, actionModel, onActionItems, onCancelActionItems, onNext, onBack }: {
+  speakerModel?: { progress: { pct: number; label: string } | null; onDownload: () => void };
+  actionItems: boolean; actionModel?: DownloadableModel;
+  onActionItems: () => void; onCancelActionItems: () => void;
+  onNext: () => void; onBack: () => void;
+}) {
+  const [detect, setDetect] = useState(true);
+  const [autoRecord, setAutoRecord] = useState(false);
+
+  useEffect(() => {
+    invoke<{ is_watching: boolean }>('get_meeting_detection_status').then(s => s && setDetect(s.is_watching)).catch(() => {});
+    invoke<boolean>('get_auto_record_meetings').then(v => setAutoRecord(v === true)).catch(() => {});
+  }, []);
+
+  const changeDetect = (on: boolean) => {
+    setDetect(on);
+    invoke(on ? 'start_meeting_detection' : 'stop_meeting_detection').catch(() => {});
+    void persist(MEETING_KEYS.detection, on).catch(() => {});
+    if (!on && autoRecord) changeAutoRecord(false);
+  };
+  const changeAutoRecord = (on: boolean) => {
+    setAutoRecord(on);
+    invoke('set_auto_record_meetings', { enabled: on }).catch(() => {});
+    void persist(MEETING_KEYS.autoRecord, on).catch(() => {});
+  };
+  return (
+    <>
+      <Head eyebrow="Meetings" title="Record calls without a bot"
+        sub="Taurscribe notices Zoom, Meet, Teams, Slack, Discord and Webex calls on this computer and records both sides. Nothing joins the call." />
+      <div className="wz-card">
+        <div className="wz-row">
+          <div className="wz-row-copy"><span className="wz-row-title">Notice calls</span><span className="wz-row-desc">Shows a banner when a call starts, with a record button.</span></div>
+          <Switch id="wizard-toggle-meeting-detection" label="Notice calls" on={detect} onChange={changeDetect} />
+        </div>
+        <div className="wz-row">
+          <div className="wz-row-copy"><span className="wz-row-title">Record automatically</span><span className="wz-row-desc">Starts recording when you join. You get a few seconds to cancel.</span></div>
+          <Switch id="wizard-toggle-auto-record" label="Record calls automatically" on={autoRecord} onChange={changeAutoRecord} disabled={!detect} />
+        </div>
+        <div className="wz-row">
+          <div className="wz-row-copy">
+            <span className="wz-row-title">Action items <span className="wz-tag">Optional</span></span>
+            <span className="wz-row-desc">Drafts tasks with owners and quotes from each meeting.{actionModel?.size ? ` ${actionModel.size} download.` : ''}</span>
+          </div>
+          <Switch id="wizard-toggle-action-items" label="Download the action items model" on={actionItems}
+            onChange={on => on ? onActionItems() : onCancelActionItems()} disabled={actionModel?.downloaded === true} />
+        </div>
+      </div>
+      <div className="wz-voice">
+        <VoiceEnrollment idPrefix="wizard" title="Your voice (optional)"
+          description="Read this aloud once so in-person meetings label you as “Me”. Calls already know which side is you. It stays on this computer."
+          speakerModel={speakerModel} />
+      </div>
+      <p className="wz-hint">Each meeting is transcribed again in full when it ends, with the most accurate model you have. Change it in Settings → Meetings.</p>
+      <Nav id="meetings" onBack={onBack} onNext={onNext} />
+    </>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────
+// 6 — TRY IT
+// ─────────────────────────────────────────────────────────────────
+function StepTry({ ready, modelLabel, modelSize, uses, progress, restartNeeded, downloading, onRestart, onDownload, onCancel, onLaunch, onSkip, onBack }: {
+  ready: boolean; modelLabel: string; modelSize?: string; uses: SetupUse[];
+  progress: { pct: number; label: string } | null;
+  restartNeeded: boolean; downloading: boolean; onRestart: () => void;
+  onDownload: () => void; onCancel: () => void; onLaunch: () => void; onSkip: () => void; onBack: () => void;
+}) {
+  const [binding, setBinding] = useState<HotkeyBinding>(DEFAULT_BINDING);
+  const [text, setText] = useState('');
+  useEffect(() => { loadHotkeyBinding().then(setBinding).catch(() => {}); }, []);
+  const combo = comboOf(binding);
+
+  const tips = [
+    ...(uses.includes('files') ? [{ title: 'Audio files', body: 'Drop recordings into the Files tab.' }] : []),
+    ...(uses.includes('meetings') ? [{ title: 'In-person meetings', body: 'Record a room from the Meetings tab.' }] : []),
+    { title: 'Dictionary', body: 'Teach it names and words. Settings → Dictionary.' },
+    { title: 'Your AI apps', body: 'Let Claude or Cursor search transcripts. Settings → General.' },
+  ];
+
+  return (
+    <>
+      <Head eyebrow="Try it" title={ready ? 'Say something' : 'Almost ready'}
+        sub={ready ? `Click in the box, ${binding.mode === 'hold' ? `hold ${combo} and speak, then let go` : `press ${combo}, speak, then press it again`}.` : `${modelLabel} needs to finish downloading first.`} />
+
+      <div className="wz-card wz-model" data-testid="wizard-try-model">
+        {ready ? (
+          <span className="wz-ok"><Check /> {modelLabel} is ready</span>
+        ) : progress ? (
+          <>
+            <div className="wz-model-line"><span>{modelLabel}</span><span>{progress.label}</span></div>
+            <span className="wz-download-bar wz-download-bar--big"><span style={{ width: `${progress.pct}%` }} /></span>
+            <button type="button" id="wizard-ready-cancel-download-btn" data-testid="wizard-ready-cancel-download-btn" className="wz-link" onClick={onCancel}>Cancel download</button>
+          </>
+        ) : (
+          <button type="button" id="wizard-ready-download-model-btn" data-testid="wizard-ready-download-model-btn" className="wz-btn wz-btn--primary wz-btn--full" onClick={onDownload}>
+            Download {modelLabel}{modelSize ? ` · ${modelSize}` : ''}
+          </button>
+        )}
+      </div>
+
+      {restartNeeded && (
+        <div className="wz-note wz-note--warn" data-testid="wizard-try-restart" role="status">
+          <strong>Restart first.</strong> macOS turns on the hotkey and typing after Taurscribe reopens.
+          {downloading ? ' Wait for the downloads to finish, then restart.' : ''}
+          <button type="button" id="wizard-try-restart-btn" data-testid="wizard-try-restart-btn" className="wz-btn wz-btn--small"
+            disabled={downloading} onClick={onRestart}>Finish and restart</button>
+        </div>
+      )}
+      <textarea id="wizard-try-box" data-testid="wizard-try-box" className="wz-try" value={text} onChange={e => setText(e.target.value)}
+        disabled={!ready} placeholder={ready ? 'Your words appear here.' : 'Waiting for the model…'} aria-label="Try dictation here" rows={4} />
+
+      <h2 className="wz-section">Also in Taurscribe</h2>
+      <ul className="wz-tips">
+        {tips.map(t => <li key={t.title}><strong>{t.title}</strong><span>{t.body}</span></li>)}
+      </ul>
+
+      <div className="wz-nav">
+        <button type="button" id="wizard-try-back-btn" data-testid="wizard-try-back-btn" className="wz-btn wz-btn--ghost" onClick={onBack}>Back</button>
+        <span className="wz-nav-right">
+          <button type="button" id="wizard-ready-skip-btn" data-testid="wizard-ready-skip-btn" className="wz-link" onClick={onSkip}>
+            {ready ? 'Open Models instead' : 'Skip, choose models myself'}
+          </button>
+          <button type="button" id="wizard-ready-launch-btn" data-testid="wizard-ready-launch-btn" className="wz-btn wz-btn--primary"
+            disabled={!ready} onClick={() => ready && onLaunch()}>Start using Taurscribe</button>
+        </span>
       </div>
     </>
   );

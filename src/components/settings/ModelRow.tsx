@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import type { DownloadableModel } from "./types";
 import type { DownloadProgress } from "./types";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { IconShieldCheck, IconTrash, IconCheck, IconWarning, IconDownload } from "../Icons";
 
 interface ModelRowProps {
@@ -9,14 +10,18 @@ interface ModelRowProps {
     onDownload: (id: string, name: string) => void;
     onDelete: (id: string, name: string) => Promise<void>;
     onCancelDownload: (id: string) => void;
-    /** Show the "⚡ ANE Accelerated" badge (Apple Silicon + ANE-capable Whisper model). */
+    /** Show the "Neural Engine" badge (Apple Silicon + ANE-capable Whisper model). */
     showAneBadge?: boolean;
+    /** Model id → its repository page (Hugging Face, or GitHub releases). */
+    pageUrls?: Record<string, string>;
 }
 
 type DeletePhase = 'idle' | 'confirm' | 'deleting' | 'deleted';
 
-export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCancelDownload, showAneBadge }: ModelRowProps) {
+export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCancelDownload, showAneBadge, pageUrls }: ModelRowProps) {
     const progress = downloadProgress[model.id];
+    const pageUrl = pageUrls?.[model.id];
+    const pageLabel = pageUrl?.startsWith('https://github.com/') ? 'GitHub' : 'Hugging Face';
     const [deletePhase, setDeletePhase] = useState<DeletePhase>('idle');
     const [deleteError, setDeleteError] = useState<string | null>(null);
     const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -83,18 +88,30 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
                             Beta
                         </span>
                     )}
-                    {showAneBadge && (
-                        <span
-                            className="model-hardware-badge model-hardware-badge--ane"
-                            title="Downloads with the Apple Neural Engine encoder on this Mac — up to 85x real-time"
-                        >
-                            ⚡ ANE Accelerated
-                        </span>
-                    )}
                 </div>
                 <div className="model-meta">
                     <span className={`model-tag ${tagClass}`}>{model.type}</span>
                     <span>{model.size}</span>
+                    {showAneBadge && (
+                        <span className="model-meta-ane"
+                            title="Downloads with the Apple Neural Engine encoder on this Mac — up to 85x real-time">
+                            Neural Engine
+                        </span>
+                    )}
+                    {pageUrl && (
+                        <button
+                            type="button"
+                            className="model-page-link"
+                            id={`model-page-${model.id}`}
+                            data-testid={`model-page-${model.id}`}
+                            title={pageUrl.replace('https://', '')}
+                            aria-label={`Open ${model.name} on ${pageLabel}`}
+                            onClick={() => { openUrl(pageUrl).catch(() => {}); }}
+                        >
+                            {pageLabel}
+                            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8" /></svg>
+                        </button>
+                    )}
                 </div>
                 <p className="model-desc">{model.description}</p>
                 {deleteError && (
