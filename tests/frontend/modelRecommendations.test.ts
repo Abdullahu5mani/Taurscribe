@@ -63,11 +63,12 @@ describe("computeModelRecommendation", () => {
     }
   }
 
-  test("multilingual never recommends English-only Whisper", () => {
+  test("multilingual never recommends English-only models", () => {
     for (const [, info, apple] of machines) {
       const rec = computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase: "multilingual" });
-      expect(rec.primaryEngine).toBe("whisper");
+      expect(["whisper", "qwen3"]).toContain(rec.primaryEngine);
       expect(rec.primaryModelId).not.toContain("-en");
+      expect(rec.primaryEngine).not.toBe("granite");
       expect(rec.backupModelId ?? "").not.toContain("-en");
     }
   });
@@ -83,12 +84,32 @@ describe("computeModelRecommendation", () => {
     }
   });
 
-  test("fast dictation prefers Granite only with acceleration", () => {
+  test("fast dictation: Granite with a GPU, Parakeet on the processor alone", () => {
     const cpu = computeModelRecommendation({ sysInfo: sys(8), isAppleSilicon: false, useCase: "quick_notes" });
-    expect(cpu.primaryEngine).toBe("whisper");
+    expect(cpu.primaryModelId).toBe("parakeet-tdt-0.6b-v3");
+    expect(cpu.backupEngine).toBe("whisper");
     const mac = computeModelRecommendation({ sysInfo: sys(16), isAppleSilicon: true, useCase: "quick_notes" });
-    expect(mac.primaryEngine).toBe("granite");
-    expect(mac.backupEngine).toBe("whisper");
+    expect(mac.primaryModelId).toBe("granite-speech-5");
+    expect(mac.backupEngine).toBe("parakeet");
+  });
+
+  test("Qwen3-ASR only where a GPU has room for it", () => {
+    const cuda = sys(32, { gpu_name: "RTX 4090", cuda_available: true, vram_gb: 24, backend_hint: "CUDA" });
+    for (const useCase of ["coding", "meetings", "multilingual"] as const) {
+      expect(computeModelRecommendation({ sysInfo: cuda, isAppleSilicon: false, useCase }).primaryModelId).toBe("qwen3-asr-1.7b-q8");
+      for (const ram of [4, 8, 16, 32]) {
+        expect(computeModelRecommendation({ sysInfo: sys(ram), isAppleSilicon: false, useCase }).primaryEngine).not.toBe("qwen3");
+      }
+    }
+  });
+
+  test("no recommendation is the non-commercial Granite build", () => {
+    for (const [, info, apple] of machines) {
+      for (const { id: useCase } of ONBOARDING_USE_CASES) {
+        const rec = computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase });
+        expect([rec.primaryModelId, rec.backupModelId]).not.toContain("granite-speech-5-nc");
+      }
+    }
   });
 });
 
@@ -99,11 +120,23 @@ test("getWhisperTierFromModelId", () => {
   expect(getWhisperTierFromModelId(null)).toBeNull();
 });
 
-test("every Whisper id the Models tab offers is in the download registry", () => {
-  const tab = readFileSync(join(root, "src/components/settings/ModelsTab.tsx"), "utf8");
-  const ids = [...new Set([...tab.matchAll(/'(whisper-[a-z0-9._-]+)'/g)].map((m) => m[1]))];
-  expect(ids.length).toBeGreaterThan(10);
-  expect(ids.filter((id) => !registryIds.has(id))).toEqual([]);
+test("one current build of each speech model per kind of machine, and every recommendation is one of them", () => {
+  const catalog = JSON.parse(readFileSync(join(root, "src/data/modelCatalog.json"), "utf8")) as
+    { id: string; type: string; retired?: boolean; appleSiliconOnly?: boolean; notAppleSilicon?: boolean }[];
+  const offered = (apple: boolean) => catalog.filter(m => !m.retired && !(m.appleSiliconOnly && !apple) && !(m.notAppleSilicon && apple));
+  for (const apple of [true, false]) {
+    for (const type of ["Whisper", "Granite", "Parakeet", "Qwen3"]) {
+      expect(offered(apple).filter(m => m.type === type)).toHaveLength(1);
+    }
+    const ids = new Set(offered(apple).map(m => m.id));
+    for (const [, info] of machines) {
+      for (const { id: useCase } of ONBOARDING_USE_CASES) {
+        const rec = computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase });
+        expect(ids.has(rec.primaryModelId)).toBe(true);
+        if (rec.backupModelId) expect(ids.has(rec.backupModelId)).toBe(true);
+      }
+    }
+  }
 });
 
 describe("hardwareVerdict", () => {
@@ -123,19 +156,21 @@ describe("hardwareVerdict", () => {
     const gpu: GpuReport = { ...rtx, build_flavor: "vulkan", recommended_label: "NVIDIA (CUDA)", better_build_available: true };
     const v = hardwareVerdict(nvidiaPc, gpu, false);
     expect(v?.warn).toBeUndefined();
-    expect(v?.title).toBe("GPU acceleration ready.");
-    expect(v?.text).toContain("NVIDIA (CUDA) build of Taurscribe is faster");
+    expect(v?.title).toBe("A faster build is available.");
+    expect(v?.text).toContain("NVIDIA (CUDA) build of Taurscribe runs faster");
   });
 
-  test("the matching build keeps the full-speed verdict", () => {
+  test("the matching build has nothing to say: a working GPU is the normal case", () => {
     const gpu: GpuReport = { ...rtx, build_flavor: "nvidia", recommended_label: "NVIDIA (CUDA)", better_build_available: false };
-    expect(hardwareVerdict(nvidiaPc, gpu, false)?.text).toBe("Whisper and Granite both run at full speed.");
+    expect(hardwareVerdict(nvidiaPc, gpu, false)).toBeNull();
   });
 
   test("Macs, machines without a GPU, and a missing report", () => {
     const mac = sys(16, { gpu_name: "Apple M4", backend_hint: "Metal" });
     const apple: GpuReport = { primary: null, build_flavor: "apple", recommended_label: "Apple (Metal)", better_build_available: false };
-    expect(hardwareVerdict(mac, apple, true)?.text).toBe("Models run on the GPU through Metal.");
+    expect(hardwareVerdict(mac, apple, true)).toBeNull();
+    // A Mac never offers another build, even if the report says one exists.
+    expect(hardwareVerdict(mac, { ...apple, better_build_available: true }, true)).toBeNull();
     expect(hardwareVerdict(sys(8, { gpu_name: "Unknown" }), null, false)?.title).toBeUndefined();
     expect(hardwareVerdict(null, null, false)).toBeNull();
   });
