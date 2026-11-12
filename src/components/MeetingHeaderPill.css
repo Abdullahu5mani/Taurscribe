@@ -102,10 +102,6 @@
   opacity: 0.9;
 }
 
-.meeting-header-pill__icon--rec {
-  color: var(--recording);
-}
-
 .meeting-header-pill__name {
   font-weight: 600;
   white-space: nowrap;

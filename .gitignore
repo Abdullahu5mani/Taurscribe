@@ -61,6 +61,8 @@ taurscribe-runtime/*
 taurscribe-runtime/samples/*
 !taurscribe-runtime/samples/jfk.wav
 !taurscribe-runtime/samples/otherjack.wav
+# Synthetic 10 s sine-wave MP3 (40 KB) the MP3 integrity tests read.
+!src-tauri/tests/fixtures/audit-full.mp3
 
 # Local ONNX Runtime diagnostics and disposable conversion environments
 .tmp_*/
@@ -139,3 +141,6 @@ archive/
 
 # Harness helper binaries (built from the .swift sources next to them)
 scripts/harness/bin/
+
+# Swift helper build output (dependencies are pinned by Package.resolved).
+

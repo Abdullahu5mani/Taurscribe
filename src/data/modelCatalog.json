@@ -1,7 +1,6 @@
 [
   {"id":"speaker-campplus-en","name":"Speaker Recognition (CAM++)","type":"Speaker","size":"28 MB","description":"Recognises meeting participants by voice across meetings. Required for the Speaker Vault."},
   {"id":"diarization-nemotron3","name":"Speaker Separation (Nemotron 3)","type":"Speaker","size":"199 MB","description":"Tells the people on a call apart (up to 8). Much more accurate than the built-in voice grouping. OpenMDW licence."},
-  {"id":"voice-separation","name":"Overlapping voice isolation","type":"Audio","size":"29 MB","description":"Optional experimental two-voice previews. Compare samples in a meeting, then listen to both isolated voices. Does not change speaker labels or transcripts.","beta":true},
   {"id":"whisper-tiny","name":"Tiny (Multilingual)","type":"Whisper","size":"75 MB","description":"Fastest, lowest accuracy. 99+ languages.","aneCapable":true,"retired":true},
   {"id":"whisper-tiny-q5_1","name":"Tiny (Multi, Q5_1)","type":"Whisper","size":"31 MB","description":"Quantized Tiny. 99+ languages.","retired":true},
   {"id":"whisper-tiny-en","name":"Tiny (English)","type":"Whisper","size":"75 MB","description":"Fastest model. English only.","aneCapable":true,"retired":true},

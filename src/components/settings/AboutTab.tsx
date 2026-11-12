@@ -1,8 +1,10 @@
 import { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
-import { Store } from '@tauri-apps/plugin-store';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { clearWebStorage } from '../../utils/webStorage';
+import { settingsStore } from "../../settings";
+import { log } from "../../utils/log";
 
 const RELEASES_URL = 'https://github.com/Abdullahu5mani/Taurscribe/releases/latest';
 
@@ -60,7 +62,14 @@ export interface HardwareDiagnostics {
     active_backend: string;
 }
 
-export function AboutTab() {
+interface AboutTabProps {
+    /** Opens first-run setup again over the app; absent while it can't (recording). */
+    onRunSetup?: () => void;
+    /** Why setup can't be opened right now. */
+    runSetupBlockedReason?: string;
+}
+
+export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = {}) {
     const [platform, setPlatform] = useState('');
     const [version, setVersion] = useState('');
     const [hw, setHw] = useState<HardwareDiagnostics | null>(null);
@@ -83,7 +92,7 @@ export function AboutTab() {
                 setHwLoading(false);
             })
             .catch((err) => {
-                console.warn('get_hardware_diagnostics failed:', err);
+                log.warn('get_hardware_diagnostics failed:', err);
                 setHwLoading(false);
             });
     }, []);
@@ -114,10 +123,20 @@ export function AboutTab() {
                 linux: '~/.local/share/Taurscribe/',
             },
         },
+        {
+            // What the app printed, for reporting a problem. Never what was said.
+            label: 'Logs',
+            folder: 'logs',
+            pathByPlatform: {
+                windows: '%LOCALAPPDATA%\\Taurscribe\\logs\\',
+                macos: '~/Library/Application Support/Taurscribe/logs/',
+                linux: '~/.local/share/Taurscribe/logs/',
+            },
+        },
     ];
 
     const openFolder = (folder: string) => {
-        invoke('open_app_folder', { folder }).catch(err => console.warn('open_app_folder failed:', err));
+        invoke('open_app_folder', { folder }).catch(err => log.warn('open_app_folder failed:', err));
     };
 
     const handleFactoryReset = async () => {
@@ -132,7 +151,9 @@ export function AboutTab() {
             setResetError('');
             const restarted = await invoke<boolean>('factory_reset_app_data');
             if (!restarted) {
-                const store = await Store.load('settings.json');
+                // A release build clears this on the launch after the reset.
+                clearWebStorage();
+                const store = await settingsStore();
                 await store.clear();
                 await store.save();
                 await store.close();
@@ -161,8 +182,12 @@ export function AboutTab() {
                     {version && <span className="about-version">v{version}</span>}
                 </div>
                 <p className="setting-card-desc">
-                    Local, offline speech-to-text. Nothing leaves your machine.
+                    Local speech-to-text. Recordings and transcripts stay on your machine.
                 </p>
+                <div className="about-row">
+                    <span className="about-row-label">Publisher</span>
+                    <span className="about-row-value">Abdullah Usmani</span>
+                </div>
                 <div className="about-row">
                     <span className="about-row-label">Platform</span>
                     <span className="about-row-value">{hw?.os_detail ?? platformLabel[platform] ?? platform} ({hw?.arch ?? 'unknown'})</span>
@@ -243,7 +268,7 @@ export function AboutTab() {
                                             className="about-open-btn"
 
                                             onClick={() => { openUrl(RELEASES_URL).catch(() => {}); }}
-                                        >Download ↗</button>
+                                        >Download</button>
                                     </span>
                                 </div>
                             )}
@@ -279,7 +304,7 @@ export function AboutTab() {
                                 <div className="about-engine-desc">{hw.whisper_framework}</div>
                                 {hw.whisper_coreml_models.length > 0 && (
                                     <div className="about-engine-extra">
-                                        ⚡ ANE Neural Engine Encoder: {hw.whisper_coreml_models.join(', ')} (85x Real-Time)
+                                        Neural Engine encoder: {hw.whisper_coreml_models.join(', ')} (up to 85× real time)
                                     </div>
                                 )}
                             </div>
@@ -325,10 +350,29 @@ export function AboutTab() {
                             aria-label={`Open ${label} storage folder`}
                             title={`Open ${label} folder`}
                         >
-                            Open ↗
+                            Open
                         </button>
                     </div>
                 ))}
+            </div>
+
+            <div className="setting-card" style={{ marginTop: '12px' }}>
+                <h4 className="setting-card-label-plain">Setup</h4>
+                <p className="setting-card-desc">Go through first-run setup again to pick a model, set the hotkey, FlowScribe and meeting options. Your history, models and other settings are kept.</p>
+                <div className="about-reset-actions">
+                    <button
+                        type="button"
+                        id="run-setup-btn"
+                        data-testid="run-setup-btn"
+                        className="about-open-btn"
+                        onClick={onRunSetup}
+                        disabled={!onRunSetup || !!runSetupBlockedReason}
+                        title={runSetupBlockedReason}
+                    >
+                        Run setup again
+                    </button>
+                    {runSetupBlockedReason && <span className="setting-card-desc" data-testid="run-setup-blocked">{runSetupBlockedReason}</span>}
+                </div>
             </div>
 
             <div className="setting-card" style={{ marginTop: '12px' }}>

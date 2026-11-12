@@ -413,11 +413,6 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
                 </div>
             </div>
 
-            <div className="model-group" id="models-group-isolation">
-                <div className="model-group-header"><h3 className="settings-section-title">Voice isolation</h3><span className="model-group-sub">optional listening aid for overlapping speakers</span></div>
-                <div className="model-list">{models.filter(m => m.id === 'voice-separation').map(model => <ModelRow key={model.id} model={model} {...rowProps} />)}</div>
-            </div>
-
             {/* ── Built-in models (ship with the app, nothing to download) ── */}
             <div className="model-group" id="models-group-builtin" data-testid="models-group-builtin">
                 <div className="model-group-header">
@@ -432,6 +427,19 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
                             </div>
                             <p className="model-desc">
                                 Small neural network compiled into Taurscribe. Used when Background noise reduction is on.
+                            </p>
+                        </div>
+                        <div className="model-row-actions">
+                            <span className="model-group-sub">Built in</span>
+                        </div>
+                    </div>
+                    <div className="model-item" aria-label="Overlapping voice isolation, built in" data-testid="models-builtin-voice-isolation">
+                        <div className="model-info">
+                            <div className="model-title-row">
+                                <h3>Overlapping voice isolation (Duet)</h3>
+                            </div>
+                            <p className="model-desc">
+                                Duet, a 2.8 MB two-voice separator built into Taurscribe and based on SEAL-small. Splits moments where two people talk at once into two voices for voice previews. Never changes the original recording or transcript. <a href="https://github.com/Xiang-Lin75/SEAL" target="_blank" rel="noreferrer">Model and credits (MIT)</a>
                             </p>
                         </div>
                         <div className="model-row-actions">

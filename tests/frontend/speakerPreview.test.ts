@@ -6,7 +6,6 @@ let delayed=false;
 const realCore={...(await import('@tauri-apps/api/core'))};
 mock.module('@tauri-apps/api/core',()=>({...realCore,convertFileSrc:(path:string)=>path,invoke:async(cmd:string,args:any)=>{
  calls.push({cmd,args});
- if(cmd==='voice_separation_available')return true;
  if(cmd==='generate_meeting_speaker_preview'){if(delayed)return new Promise<string>(resolve=>finish=resolve);return '/owned/new.wav';}
  if(cmd==='separate_meeting_sample')return ['/owned/isolated-a.wav','/owned/isolated-b.wav'];
  return null;
