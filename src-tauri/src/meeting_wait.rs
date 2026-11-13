@@ -1,0 +1,202 @@
+//! Keeping a call recording only if someone else talked.
+//!
+//! Joining a Discord voice channel or a Slack huddle turns on your
+//! microphone, which is what marks the call, so auto-record starts the moment
+//! you join, even alone. When auto-record starts one of these it arms this:
+//! the whole call is recorded as usual from the start, while the call's
+//! channel is listened to for another voice. If you stop before anyone else
+//! spoke, the recording is thrown away.
+use crate::lock::Recover as _;
+use nnnoiseless::DenoiseState;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+#[cfg(test)]
+const RATE: usize = 48_000;
+/// RNNoise frames are 10 ms.
+const FRAME: usize = 480;
+/// Speech in this many of the last `WINDOW` frames means someone is talking:
+/// 0.8 s in 3 s. Discord's join and leave chimes are tones under a second and
+/// score low as speech.
+const NEEDED: usize = 80;
+const WINDOW: usize = 300;
+
+/// Set by auto-record just before it starts a call; taken by that start.
+static REQUESTED: AtomicBool = AtomicBool::new(false);
+/// The current recording is waiting (armed and nobody heard yet).
+static WAITING: AtomicBool = AtomicBool::new(false);
+/// The current recording was armed (so a stop while waiting saves nothing).
+static ARMED: AtomicBool = AtomicBool::new(false);
+static ARMED_PLATFORM: Mutex<String> = Mutex::new(String::new());
+
+/// Auto-record asks for the next call recording to wait for others.
+#[tauri::command]
+pub fn request_meeting_wait_for_others() {
+    REQUESTED.store(true, Ordering::Release);
+}
+
+/// Whether the call being recorded is still waiting for someone else to talk.
+#[tauri::command]
+pub fn get_meeting_waiting() -> bool {
+    WAITING.load(Ordering::Acquire)
+}
+
+/// Platforms where joining alone looks like a call.
+pub fn waits_for_others(platform: &str) -> bool {
+    matches!(platform, "discord" | "slack")
+}
+
+/// Called when a recording starts: arms waiting if auto-record asked for it
+/// and the call is on a platform that needs it. Any start clears the request.
+pub fn begin(platform: Option<&str>, is_call: bool) -> bool {
+    let requested = REQUESTED.swap(false, Ordering::AcqRel);
+    let arm = requested && is_call && platform.is_some_and(waits_for_others);
+    ARMED.store(arm, Ordering::Release);
+    WAITING.store(arm, Ordering::Release);
+    *ARMED_PLATFORM.lock_or_recover() = if arm { platform.unwrap_or_default().to_string() } else { String::new() };
+    arm
+}
+
+pub fn is_waiting() -> bool {
+    WAITING.load(Ordering::Acquire)
+}
+
+/// Someone else was heard: the recording is kept from here on.
+fn heard() {
+    WAITING.store(false, Ordering::Release);
+}
+
+/// At stop: true when this recording waited and nobody else ever talked, so
+/// it must not be saved. Clears the state for the next recording.
+pub fn finish() -> bool {
+    let nobody = ARMED.swap(false, Ordering::AcqRel) && WAITING.swap(false, Ordering::AcqRel);
+    ARMED_PLATFORM.lock_or_recover().clear();
+    nobody
+}
+
+/// Notifies the app that waiting changed.
+pub fn emit(app: &tauri::AppHandle) {
+    use tauri::Emitter as _;
+    let _ = app.emit(crate::events::MEETING_WAITING, is_waiting());
+}
+
+/// The capture's side: listens to the call channel for someone else talking.
+pub struct Gate {
+    detector: CallerSpeech,
+}
+
+impl Gate {
+    pub fn new() -> Self {
+        Self { detector: CallerSpeech::new() }
+    }
+
+    /// Takes one [mic, call] interleaved chunk. True (once) when someone else
+    /// is heard; from then on the recording is kept.
+    pub fn listen(&mut self, interleaved: &[f32]) -> bool {
+        let call: Vec<f32> = interleaved.iter().skip(1).step_by(2).copied().collect();
+        let talking = self.detector.push(&call);
+        if talking {
+            heard();
+        }
+        talking
+    }
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Streaming speech detector for the call channel (48 kHz mono).
+struct CallerSpeech {
+    state: Box<DenoiseState<'static>>,
+    pending: Vec<f32>,
+    recent: VecDeque<bool>,
+    speech_in_window: usize,
+}
+
+impl CallerSpeech {
+    fn new() -> Self {
+        Self { state: DenoiseState::new(), pending: Vec::with_capacity(FRAME), recent: VecDeque::with_capacity(WINDOW), speech_in_window: 0 }
+    }
+
+    /// True once enough of the recent audio is speech.
+    fn push(&mut self, samples: &[f32]) -> bool {
+        let mut output = [0.0f32; FRAME];
+        for &s in samples {
+            self.pending.push(if s.is_finite() { s.clamp(-1.0, 1.0) * 32768.0 } else { 0.0 });
+            if self.pending.len() < FRAME {
+                continue;
+            }
+            let mut frame = [0.0f32; FRAME];
+            frame.copy_from_slice(&self.pending);
+            self.pending.clear();
+            let loud = frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32 > 30.0 * 30.0;
+            let speech = loud && self.state.process_frame(&mut output, &frame) >= 0.5;
+            self.recent.push_back(speech);
+            self.speech_in_window += speech as usize;
+            if self.recent.len() > WINDOW && self.recent.pop_front() == Some(true) {
+                self.speech_in_window -= 1;
+            }
+            if self.speech_in_window >= NEEDED {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jfk_48k() -> Vec<f32> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav");
+        let (pcm, rate) = crate::audio_decode::decode_audio_mono_f32(&path).unwrap();
+        crate::audio_preprocess::resample_mono_ratio(&pcm, rate, 48_000).unwrap()
+    }
+
+    /// [mic, call] interleaved chunks of 20 ms.
+    fn chunks(mic: &[f32], call: &[f32]) -> Vec<Vec<f32>> {
+        let n = mic.len().min(call.len()) / 960 * 960;
+        (0..n).step_by(960).map(|at| (at..at + 960).flat_map(|i| [mic[i], call[i]]).collect()).collect()
+    }
+
+    fn tone(seconds: f32, hz: f32) -> Vec<f32> {
+        (0..(seconds * RATE as f32) as usize).map(|i| 0.3 * (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin()).collect()
+    }
+
+    #[test]
+    fn only_the_platforms_that_need_it_wait_and_only_when_auto_record_asked() {
+        assert!(!begin(Some("discord"), true), "not requested");
+        request_meeting_wait_for_others();
+        assert!(!begin(Some("zoom"), true));
+        assert!(!begin(Some("discord"), true), "a start takes the request");
+        request_meeting_wait_for_others();
+        assert!(!begin(Some("discord"), false), "in person");
+        request_meeting_wait_for_others();
+        assert!(begin(Some("slack"), true));
+        assert!(finish());
+        request_meeting_wait_for_others();
+        assert!(begin(Some("discord"), true));
+        assert!(is_waiting());
+        assert!(finish(), "nobody spoke: save nothing");
+        assert!(!finish());
+    }
+
+    #[test]
+    fn your_own_voice_and_a_chime_dont_count_but_a_caller_does() {
+        let mut gate = Gate::new();
+        let speech = jfk_48k();
+        let quiet = vec![0.0f32; speech.len()];
+        // You talking alone in the channel: the call channel is silent.
+        assert!(!chunks(&speech, &quiet).iter().any(|c| gate.listen(c)));
+        // The join chime on the call channel.
+        let chime = [tone(0.3, 880.0), tone(0.3, 660.0)].concat();
+        assert!(!chunks(&vec![0.0; chime.len()], &chime).iter().any(|c| gate.listen(c)), "a chime is not a caller");
+        // Someone else talks.
+        assert!(chunks(&quiet, &speech).iter().any(|c| gate.listen(c)), "a caller is heard");
+    }
+}
