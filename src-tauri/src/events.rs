@@ -32,6 +32,8 @@ pub const MEETING_PROCESSING_QUEUED: &str = "meeting-processing-queued";
 pub const MEETING_PROCESSING_STARTED: &str = "meeting-processing-started";
 pub const MEETING_SYNC_STATUS: &str = "meeting-sync-status";
 pub const MEETING_LIVE_STATUS: &str = "meeting-live-status";
+/// A call recording waiting for someone else to talk (bool; meeting_wait.rs).
+pub const MEETING_WAITING: &str = "meeting-waiting";
 pub const SYNC_SETUP_PROGRESS: &str = "sync-setup-progress";
 pub const MEETING_LIVE_PIECE: &str = "meeting-live-piece";
 pub const MEETINGS_SYNCED: &str = "meetings-synced";

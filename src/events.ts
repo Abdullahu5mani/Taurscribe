@@ -31,6 +31,7 @@ export const EVENTS = {
   meetingProcessingStarted: "meeting-processing-started",
   meetingSyncStatus: "meeting-sync-status",
   meetingLiveStatus: "meeting-live-status",
+  meetingWaiting: "meeting-waiting",
   syncSetupProgress: "sync-setup-progress",
   meetingLivePiece: "meeting-live-piece",
   meetingsSynced: "meetings-synced",
