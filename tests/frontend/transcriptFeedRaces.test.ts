@@ -13,6 +13,8 @@ const calls: { cmd: string; args: any }[] = [];
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: string, args: any) => {
     calls.push({ cmd, args }); trace("invoke.start", { cmd, args });
+    // The system clipboard, played by the test's navigator.clipboard.
+    if (cmd === "copy_text_to_clipboard") return navigator.clipboard.writeText(args.text);
     const value = await respond(cmd, args); trace("invoke.finish", { cmd, value }); return value;
 } }));
 const { TranscriptFeed } = await import("../../src/components/TranscriptFeed");

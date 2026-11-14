@@ -27,6 +27,7 @@ mock.module("@tauri-apps/api/core", () => ({
     ...realCore,
     convertFileSrc: (path: string) => path,
     invoke: async (cmd: string, args: any) => {
+        if (cmd === "copy_text_to_clipboard") return navigator.clipboard.writeText(args.text);
         calls.push({ cmd, args });
         const override = invokeOverride?.(cmd, args);
         if (override) return override;
@@ -71,25 +72,38 @@ mock.module("@tauri-apps/plugin-dialog", () => ({
 const audios: FakeAudio[] = [];
 class FakeAudio {
     currentTime = 0;
+    readyState = 0;
+    onloadedmetadata!: () => void;
     duration = 120;
     paused = true;
     playbackRate = 1;
     ontimeupdate!: () => void;
     onended!: () => void;
     onerror!: () => void;
-    constructor(public src: string) { audios.push(this); }
+    constructor(public src: string) { if(src==="/continued.webm")this.duration=180; audios.push(this); }
     pause() { this.paused = true; }
-    async play() { this.paused = false; await (playPlans.shift() ?? Promise.resolve()); }
+    async play() { if(this.readyState===0){this.readyState=1;this.onloadedmetadata?.();} this.paused = false; await (playPlans.shift() ?? Promise.resolve()); }
 }
 (globalThis as any).Audio = FakeAudio;
 const { MeetingsPanel } = await import("../../src/components/MeetingsPanel");
+const { MeetingAudioDock } = await import("../../src/components/MeetingAudioDock");
+const { MeetingToolsTab } = await import("../../src/components/MeetingToolsTab");
+const { TranscriptPassage } = await import("../../src/components/TranscriptPassage");
+const { DeleteMeetingDialog } = await import("../../src/components/DeleteMeetingDialog");
+const { MeetingMenu, Item: MenuItem } = await import("../../src/components/MeetingMenu");
+// Stateless parts of the panel, rendered in place so their controls can be found.
+const INLINE = new Set<unknown>([MeetingAudioDock, MeetingToolsTab, TranscriptPassage, MeetingMenu, MenuItem]);
+// Calls a stateless component, or the one inside React.memo.
+const expand = (node: any) => (node.type.type ?? node.type)(node.props);
+const { announceMeetingModel } = await import("../../src/utils/meetingModel");
 const props = {
     activeMeeting: null, isRecording: false, isDualChannelRecording: false,
-    dualLevels: { mic: 0, system: 0 }, onStartDualRecording: () => {}, onStopRecording: () => {},
+    onStartDualRecording: () => {}, onStopRecording: () => {},
 };
 const nodes = (root: any): any[] => {
     if (root == null || typeof root !== "object") return [];
     if (Array.isArray(root)) return root.flatMap(nodes);
+    if (INLINE.has(root.type)) return [root, ...nodes(expand(root))];
     return [root, ...nodes(root.props?.children)];
 };
 const byTest = (root: any, id: string) => nodes(root).find(node => node.props?.["data-testid"] === id);
@@ -97,6 +111,7 @@ const textOf = (root: any): string => {
     if (root == null || typeof root === "boolean") return "";
     if (typeof root !== "object") return String(root);
     if (Array.isArray(root)) return root.map(textOf).join(" ");
+    if (INLINE.has(root.type)) return textOf(expand(root));
     return textOf(root.props?.children);
 };
 const select = (root: any, id: number) => {
@@ -132,6 +147,18 @@ test("completion refreshes the selected meeting without opening a review popup",
     expect(review.props.meetingId).toBeNull();
     await settle();
     expect(textOf(handle.current)).toContain("Continued transcript plus new speech");
+});
+
+test("a finished live recording opens in the list without a details popup", async () => {
+    const { handle, settle } = render();
+    await settle();
+    expect(byTest(handle.current, "meetings-detail-title-input").props.value).toBe("Meeting 1");
+    finished();
+    listeners.get("meeting-processing-complete")!({ payload: { meeting_id: 2 } });
+    await settle(); await settle();
+    const review = nodes(handle.current).find(node => typeof node.props?.onViewInCatalog === "function");
+    expect(review.props.meetingId).toBeNull();
+    expect(byTest(handle.current, "meetings-detail-title-input").props.value).toBe("Meeting 2");
 });
 
 test("the completion event alone refreshes existing detail", async () => {
@@ -172,9 +199,13 @@ test("refreshing the same recording retains its playback position", async () => 
     await settle();
     finished();
     await settle();
+    expect(audios).toHaveLength(1);
+    expect(audios[0].paused).toBe(false);
+    expect(audios[0].currentTime).toBe(32);
     byTest(handle.current, "meetings-audio-play-btn").props.onClick();
     await settle();
-    expect(audios[1].currentTime).toBe(32);
+    expect(audios[0].paused).toBe(true);
+    expect(audios[0].currentTime).toBe(32);
 });
 
 test("a continued audio file resets the player even with the same meeting ID", async () => {
@@ -285,7 +316,8 @@ test("late listener registrations are removed after unmount", async () => {
 test("strict effect replay leaves exactly one subscription per event", async () => {
     const view = renderHook(() => MeetingsPanel(props), { strictEffects: true });
     await view.settle();
-    expect([...subscriptions.values()].map(active => active.size)).toEqual([1, 1, 1, 1, 1]);
+    expect([...subscriptions.values()].every(active => active.size === 1)).toBe(true);
+    expect(subscriptions.has("meeting-processing-queued")).toBe(true);
     detail = makeDetail(1, "After strict effect replay");
     listeners.get("meeting-processing-complete")!({ payload: { meeting_id: 1 } });
     await view.settle();
@@ -384,6 +416,71 @@ test("an older search response cannot replace a newer filtered catalog", async (
     expect(cards.map(card => card.key)).toEqual(["2"]);
 });
 
+test("after going back to the list, searching shows results instead of opening the first one", async () => {
+    const view = render();
+    await view.settle();
+    expect(byTest(view.handle.current, "meetings-detail-title-input")).toBeDefined();
+    byTest(view.handle.current, "meetings-detail-back-btn").props.onClick();
+    await view.settle();
+    invokeOverride = (cmd) => cmd === "list_meetings" ? Promise.resolve([summary(1), summary(2)]) : undefined;
+    byTest(view.handle.current, "meetings-search-input").props.onChange({ target: { value: "white label" } });
+    await view.settle();
+    expect(byTest(view.handle.current, "meetings-detail-title-input")).toBeUndefined();
+    const cards = nodes(view.handle.current).filter(node => String(node.props?.className).includes("meeting-list-card"));
+    expect(cards.map(card => card.key)).toEqual(["1", "2"]);
+    // Opening one from the results works as before.
+    cards[1].props.onClick();
+    await view.settle();
+    expect(byTest(view.handle.current, "meetings-detail-title-input").props.value).toBe("Meeting 2");
+});
+
+test("a search hit opens its meeting on the transcript and plays from where the words were said", async () => {
+    const view = render();
+    await view.settle();
+    byTest(view.handle.current, "meetings-detail-back-btn").props.onClick();
+    await view.settle();
+    invokeOverride = (cmd) => cmd === "list_meetings"
+        ? Promise.resolve([summary(1), { ...summary(2), match_ms: 1_238_000, match_text: "white labeling those", match_speaker: "Speaker 4" }])
+        : undefined;
+    byTest(view.handle.current, "meetings-search-input").props.onChange({ target: { value: "white label" } });
+    await view.settle();
+    byTest(view.handle.current, "meetings-card-match-2").props.onClick({ stopPropagation() {} });
+    await view.settle();
+    expect(byTest(view.handle.current, "meetings-detail-title-input").props.value).toBe("Meeting 2");
+    expect(byTest(view.handle.current, "meetings-tab-transcript").props["aria-selected"]).toBe(true);
+    const audio = audios[audios.length - 1];
+    expect(audio).toBeDefined();
+    audio.onloadedmetadata?.();
+    expect(audio.currentTime).toBe(1238);
+});
+
+test("a search hit in the meeting that's already open still jumps there", async () => {
+    const view = render();
+    await view.settle();
+    invokeOverride = (cmd) => cmd === "list_meetings"
+        ? Promise.resolve([{ ...summary(1), match_ms: 42_000, match_text: "my name", match_speaker: "You" }, summary(2)])
+        : undefined;
+    byTest(view.handle.current, "meetings-search-input").props.onChange({ target: { value: "my name" } });
+    await view.settle();
+    // Meeting 1 is open already (opened first), then its hit is clicked.
+    expect(byTest(view.handle.current, "meetings-detail-title-input").props.value).toBe("Meeting 1");
+    const before = audios.length;
+    byTest(view.handle.current, "meetings-card-match-1").props.onClick({ stopPropagation() {} });
+    await view.settle();
+    expect(byTest(view.handle.current, "meetings-tab-transcript").props["aria-selected"]).toBe(true);
+    const audio = audios[audios.length - 1];
+    expect(audios.length).toBeGreaterThanOrEqual(before);
+    audio.onloadedmetadata?.();
+    expect(audio.currentTime).toBe(42);
+    // A second click on the same hit jumps again.
+    audio.currentTime = 0;
+    byTest(view.handle.current, "meetings-card-match-1").props.onClick({ stopPropagation() {} });
+    await view.settle();
+    audios[audios.length - 1].onloadedmetadata?.();
+    expect(audios[audios.length - 1].currentTime).toBe(42);
+    view.unmount();
+});
+
 test("no-speech completion explains that nothing was saved", async () => {
     const view = render();
     await view.settle();
@@ -418,46 +515,61 @@ Object.defineProperty(globalThis.navigator, "clipboard", {
     value: { writeText: async (t: string) => { if (clipboardFails) throw new Error("Document is not focused"); copied.push(t); } },
 });
 
-test("Delete asks first; only the confirming click deletes the meeting", async () => {
+// The dialog has its own effects, so it is found by type and driven through its props.
+const deleteDialog = (root: any) => nodes(root).find(n => n.type === DeleteMeetingDialog);
+
+test("Delete opens a dialog naming the meeting; only its Delete button deletes", async () => {
     const { handle, settle } = render();
     await settle();
-    await byTest(handle.current, "meetings-delete-btn").props.onClick();
+    expect(deleteDialog(handle.current)).toBeUndefined();
+    byTest(handle.current, "meetings-delete-btn").props.onClick();
     await settle();
     expect(calls.filter(c => c.cmd === "delete_meeting")).toHaveLength(0);
-    expect(textOf(byTest(handle.current, "meetings-delete-confirm-btn"))).toContain("Delete meeting?");
-    byTest(handle.current, "meetings-delete-cancel-btn").props.onClick();
+    expect(deleteDialog(handle.current).props).toMatchObject({ title: "Meeting 1", busy: false, error: "" });
+    deleteDialog(handle.current).props.onCancel();
     await settle();
-    expect(byTest(handle.current, "meetings-delete-confirm-btn")).toBeUndefined();
+    expect(deleteDialog(handle.current)).toBeUndefined();
+    expect(calls.filter(c => c.cmd === "delete_meeting")).toHaveLength(0);
 
     invokeOverride = (cmd) => cmd === "delete_meeting" ? Promise.resolve(null) : undefined;
-    await byTest(handle.current, "meetings-delete-btn").props.onClick();
+    byTest(handle.current, "meetings-delete-btn").props.onClick();
     await settle();
-    await byTest(handle.current, "meetings-delete-confirm-btn").props.onClick();
+    deleteDialog(handle.current).props.onConfirm();
     await settle();
     expect(calls.filter(c => c.cmd === "delete_meeting").map(c => c.args)).toEqual([{ meetingId: 1 }]);
+    expect(deleteDialog(handle.current)).toBeUndefined();
 });
 
-test("a pending delete question does not carry over to another meeting", async () => {
+test("the menu's Delete meeting… opens the dialog directly", async () => {
     const { handle, settle } = render();
     await settle();
-    await byTest(handle.current, "meetings-delete-btn").props.onClick();
+    byTest(handle.current, "meetings-panel-button-17").props.onClick();
+    await settle();
+    expect(deleteDialog(handle.current)).toBeDefined();
+    expect(calls.filter(c => c.cmd === "delete_meeting")).toHaveLength(0);
+});
+
+test("a delete dialog does not carry over to another meeting", async () => {
+    const { handle, settle } = render();
+    await settle();
+    byTest(handle.current, "meetings-delete-btn").props.onClick();
     await settle();
     select(handle.current, 2);
     await settle();
     select(handle.current, 1);
     await settle();
-    expect(byTest(handle.current, "meetings-delete-confirm-btn")).toBeUndefined();
+    expect(deleteDialog(handle.current)).toBeUndefined();
 });
 
-test("a failed delete is shown and the meeting stays", async () => {
+test("a failed delete is shown in the dialog and the meeting stays", async () => {
     invokeOverride = (cmd) => cmd === "delete_meeting" ? Promise.reject("database is locked") : undefined;
     const { handle, settle } = render();
     await settle();
-    await byTest(handle.current, "meetings-delete-btn").props.onClick();
+    byTest(handle.current, "meetings-delete-btn").props.onClick();
     await settle();
-    await byTest(handle.current, "meetings-delete-confirm-btn").props.onClick();
+    deleteDialog(handle.current).props.onConfirm();
     await settle();
-    expect(textOf(byTest(handle.current, "meetings-toolbar-error"))).toContain("Couldn't delete this meeting: database is locked");
+    expect(deleteDialog(handle.current).props.error).toBe("database is locked");
     expect(textOf(handle.current)).toContain("Original transcript");
 });
 
@@ -537,7 +649,8 @@ test("clicking transcript seeks and highlights all speakers active at that posit
         { speaker_id: "b", speaker_name: "Sam", start_ms: 6000, end_ms: 9000, channel: 1, text: "Second" },
     ];
     const view = renderHook(() => MeetingsPanel(props)); await view.settle();
-    const seek = nodes(view.handle.current).find(n=>n.props?.["aria-label"]?.startsWith("Jump to 0:06:"));
+    byTest(view.handle.current,"meetings-tab-transcript").props.onClick(); await view.settle();
+    const seek = byTest(view.handle.current,"meetings-word-1-0");
     expect(seek).toBeDefined(); seek.props.onClick(); await view.settle();
     expect(byTest(view.handle.current,"meetings-turn-0").props["aria-current"]).toBe("true");
     expect(byTest(view.handle.current,"meetings-turn-1").props["aria-current"]).toBe("true");
@@ -554,6 +667,35 @@ test("re-separation requires confirmation and passes the selected model and coun
   expect(calls.find(c=>c.cmd === "reseparate_meeting_speakers")?.args).toEqual({meetingId:1,expectedSpeakers:3,modelId:"tiny",useGpu:false});expect(busy).toEqual([true,false]);
 });
 
+test("re-transcribing defaults to Granite, follows the Settings default, and uses a one-off pick", async () => {
+  let settingModel: string | null = null;
+  invokeOverride=(cmd)=>cmd === "reseparate_meeting_speakers" ? Promise.resolve()
+    : cmd === "get_meeting_transcription_model" ? Promise.resolve(settingModel) : undefined;
+  const speechModels=[
+    {id:"granite-speech-5-nc",label:"Granite Speech 5",engine:"granite" as const,size_mb:600},
+    {id:"qwen3-asr-1.7b",label:"Qwen3 ASR 1.7B",engine:"qwen3" as const,size_mb:1900},
+    {id:"small.en-q5_1",label:"Whisper Small",engine:"whisper" as const,size_mb:181},
+    {id:"tiny.en-q5_1",label:"Whisper Tiny",engine:"whisper" as const,size_mb:31},
+  ];
+  const view=renderHook(()=>MeetingsPanel({...props,modelId:"tiny.en-q5_1",speechModels,useGpu:false}));await view.settle();
+  expect(byTest(view.handle.current,"meetings-model-select").props.value).toBe("granite-speech-5-nc");
+  byTest(view.handle.current,"meetings-reseparate-btn").props.onClick();await view.settle();
+  byTest(view.handle.current,"meetings-reseparate-btn").props.onClick();await view.settle();
+  expect(calls.find(c=>c.cmd === "reseparate_meeting_speakers")?.args.modelId).toBe("granite-speech-5-nc");
+  // A pick here applies to this panel only.
+  byTest(view.handle.current,"meetings-model-select").props.onChange({target:{value:"small.en-q5_1"}});await view.settle();
+  expect(byTest(view.handle.current,"meetings-model-select").props.value).toBe("small.en-q5_1");
+  // Changing the default in Settings replaces it.
+  announceMeetingModel("qwen3-asr-1.7b");await view.settle();
+  expect(byTest(view.handle.current,"meetings-model-select").props.value).toBe("qwen3-asr-1.7b");
+  view.unmount();
+  // A new panel starts from the saved default.
+  settingModel="small.en-q5_1";
+  const next=renderHook(()=>MeetingsPanel({...props,modelId:"tiny.en-q5_1",speechModels,useGpu:false}));await next.settle();
+  expect(byTest(next.handle.current,"meetings-model-select").props.value).toBe("small.en-q5_1");
+  next.unmount();
+});
+
 test("processing stage updates and completion clears the status", async () => {
     const view = render(); await view.settle();
     listeners.get("meeting-processing-started")!({ payload: { title: "Import", platform: "Imported recording" } }); await view.settle();
@@ -567,19 +709,27 @@ test("meeting tabs separate reading from speaker tools and reset for another mee
     const view = render();
     await view.settle();
     const panel = (name: string) => nodes(view.handle.current).find(node => node.props?.id === `meetings-panel-${name}`);
+    // A meeting opens on its summary; the transcript is one tab over.
+    expect(panel("summary").props.hidden).toBe(false);
+    expect(panel("transcript").props.hidden).toBe(true);
+    byTest(view.handle.current, "meetings-tab-transcript").props.onClick();
+    await view.settle();
     expect(panel("transcript").props.hidden).toBe(false);
     expect(panel("speakers").props.hidden).toBe(true);
     byTest(view.handle.current, "meetings-tab-speakers").props.onClick();
     await view.settle();
     expect(panel("speakers").props.hidden).toBe(false);
     expect(panel("transcript").props.hidden).toBe(true);
+    // Reprocess and delete live in the ⋯ menu.
+    byTest(view.handle.current, "meetings-more-btn").props.onClick();
+    await view.settle();
     byTest(view.handle.current, "meetings-tab-tools").props.onClick();
     await view.settle();
     expect(panel("tools").props.hidden).toBe(false);
     expect(nodes(panel("tools")).some(node => node.props?.["data-testid"] === "meetings-delete-btn")).toBe(true);
     select(view.handle.current, 2);
     await view.settle();
-    expect(panel("transcript").props.hidden).toBe(false);
+    expect(panel("summary").props.hidden).toBe(false);
     view.unmount();
 });
 
@@ -592,6 +742,7 @@ test("repeated transcript turns produce one speaker management card per person",
     const view = render();
     await view.settle();
     expect(nodes(view.handle.current).filter(node => node.props?.className === "meeting-speaker-card").length).toBe(2);
+    byTest(view.handle.current,"meetings-tab-transcript").props.onClick(); await view.settle();
     const transcript = nodes(view.handle.current).find(node => node.props?.id === "meetings-panel-transcript");
     expect(nodes(transcript).filter(node => String(node.props?.className).includes("turn-bubble")).length).toBe(2);
     expect(textOf(transcript)).toContain("One");
@@ -647,6 +798,7 @@ test("a passage can become a new person without relabeling the whole speaker gro
     detail.turns = [0, 1500, 9000].map(start => ({ speaker_id: "speaker_1", speaker_name: "Speaker 1", start_ms: start, end_ms: start + 1000, channel: 1, text: "Words" }));
     invokeOverride = (cmd) => cmd === "assign_meeting_turns" ? Promise.resolve() : undefined;
     const view = render(); await view.settle();
+    byTest(view.handle.current,"meetings-tab-transcript").props.onClick(); await view.settle();
     nodes(view.handle.current).find(n => n.props?.["aria-label"] === "Assign speaker for passage at 0:00").props.onClick(); await view.settle();
     const form = () => nodes(view.handle.current).find(n => n.props?.["aria-label"] === "Assign passage speaker");
     nodes(form()).find(n => n.type === "input" && n.props.placeholder === "Person’s name").props.onChange({ target: { value: "Alice" } }); await view.settle();
@@ -664,6 +816,7 @@ test("explicit whole-group assignment uses an existing meeting person", async ()
     ];
     invokeOverride = cmd => cmd === "assign_meeting_turns" ? Promise.resolve() : undefined;
     const view = render(); await view.settle();
+    byTest(view.handle.current,"meetings-tab-transcript").props.onClick(); await view.settle();
     nodes(view.handle.current).find(n => n.props?.["aria-label"] === "Assign speaker for passage at 0:00").props.onClick(); await view.settle();
     let form = nodes(view.handle.current).find(n => n.props?.["aria-label"] === "Assign passage speaker");
     nodes(form).find(n => n.type === "select").props.onChange({ target: { value: "alice" } });
@@ -677,7 +830,9 @@ test("model provenance is shown even if the recording is missing", async () => {
     detail.transcription_model = "granite-speech-5-nc";
     detail.audio_missing = true;
     const view = render(); await view.settle();
-    expect(textOf(byTest(view.handle.current, "meeting-transcription-model"))).toContain("Granite Speech 5");
+    const item = byTest(view.handle.current, "meeting-transcription-model");
+    expect(textOf(item)).toBe("Granite");
+    expect(item.props.title).toContain("Granite Speech 5");
 });
 
 test("import draft is readable before completion and saved meetings remain navigable", async () => {
@@ -856,4 +1011,249 @@ test("a detail response started before a title save cannot restore the old saved
     await input().props.onBlur(); await view.settle();
     expect(calls.filter(c => c.cmd === "update_meeting_title")).toHaveLength(1);
     view.unmount();
+});
+
+
+test("library result opens the requested meeting and seeks after metadata",async()=>{
+ const h=renderHook(()=>MeetingsPanel({...props,focusRequest:{id:2,startMs:450,request:12}}));await h.settle();
+ expect(audios[audios.length-1].src).toBe("/meeting2.webm");expect(audios[audios.length-1].currentTime).toBe(.45);
+ h.unmount();
+});
+test("a passage's Save clip button offers video and audio, and audio saves just that passage",async()=>{
+ detail={...makeDetail(1),turns:[{speaker_id:"you",speaker_name:"You",start_ms:200,end_ms:700,channel:0,text:"First"},{speaker_id:"sam",speaker_name:"Sam",start_ms:900,end_ms:1500,channel:1,text:"Last"}]};
+ savePath="/tmp/Sam at 0-00.wav";invokeOverride=(cmd)=>cmd==="export_meeting_clip_audio"?Promise.resolve(null):undefined;
+ const h=render();await h.settle();byTest(h.handle.current,"meetings-tab-transcript").props.onClick();await h.settle();
+ const passage=byTest(h.handle.current,"meetings-turn-1");
+ expect(passage).toBeTruthy();
+ byTest(h.handle.current,"meetings-turn-clip-1").props.onClick({currentTarget:{getBoundingClientRect:()=>({left:10,bottom:20})}});await h.settle();
+ // The button's menu has only the two clip formats.
+ expect(byTest(h.handle.current,"passage-menu-clip-video")).toBeTruthy();
+ expect(byTest(h.handle.current,"passage-menu-copy")).toBeFalsy();
+ byTest(h.handle.current,"passage-menu-clip-audio").props.onClick();await h.settle();
+ expect(saveRequests.at(-1)).toMatchObject({defaultPath:"Sam at 0-00.wav",filters:[{extensions:["wav"]}]});
+ expect(calls.find(c=>c.cmd==="export_meeting_clip_audio")?.args).toEqual({meetingId:1,startMs:900,endMs:1500,path:"/tmp/Sam at 0-00.wav"});
+ expect(byTest(h.handle.current,"clip-status")).toBeTruthy();
+ h.unmount();
+});
+test("excerpt exports a contiguous passage range with exact timing",async()=>{
+ detail={...makeDetail(1),turns:[{speaker_id:"you",speaker_name:"You",start_ms:200,end_ms:700,channel:0,text:"First"},{speaker_id:"sam",speaker_name:"Sam",start_ms:900,end_ms:1500,channel:1,text:"Last"}]};
+ savePath="/tmp/excerpt.zip";invokeOverride=(cmd)=>cmd==="export_meeting_excerpt"?Promise.resolve(null):undefined;
+ const h=render();await h.settle();byTest(h.handle.current,"meetings-tab-transcript").props.onClick();await h.settle();byTest(h.handle.current,"excerpt-select").props.onClick();await h.settle();
+ byTest(h.handle.current,"excerpt-passage-0").props.onChange();await h.settle();byTest(h.handle.current,"excerpt-passage-1").props.onChange();await h.settle();
+ byTest(h.handle.current,"excerpt-export").props.onClick();await h.settle();
+ expect(calls.find(c=>c.cmd==="export_meeting_excerpt")?.args).toEqual({meetingId:1,startMs:200,endMs:1500,path:"/tmp/excerpt.zip"});h.unmount();
+});
+
+test("paused words seek to their saved timing and remain clickable while filtering", async () => {
+  detail={...makeDetail(1,"First second"),turn_ids:[41],word_timings:[{turn_id:41,words:[
+    {text:"First",start_ms:100,end_ms:300,refined:true},{text:"second",start_ms:650,end_ms:950,refined:true}]}]};
+  const h=render();await h.settle();
+  byTest(h.handle.current,"meetings-tab-transcript").props.onClick();await h.settle();
+  const word=byTest(h.handle.current,"meetings-word-0-1");expect(word.type).toBe("button");expect(word.props.disabled).toBe(false);
+  word.props.onClick();await h.settle();expect(audios.at(-1)!.currentTime).toBe(.65);
+  byTest(h.handle.current,"meetings-audio-play-btn").props.onClick();await h.settle();
+  expect(audios.at(-1)!.paused).toBe(true);
+  expect(byTest(h.handle.current,"meetings-word-0-1").props["data-word-active"]).toBe("true");
+  expect(byTest(h.handle.current,"meetings-audio-scrubber").props.step).toBe(.01);
+  byTest(h.handle.current,"meetings-transcript-search").props.onChange({target:{value:"First"}});await h.settle();
+  byTest(h.handle.current,"meetings-word-0-0").props.onClick();await h.settle();expect(audios.at(-1)!.currentTime).toBe(.1);
+});
+test("missing recordings keep transcript words readable but disable seeking", async()=>{
+  detail={...makeDetail(1),audio_missing:true};const h=render();await h.settle();
+  byTest(h.handle.current,"meetings-tab-transcript").props.onClick();await h.settle();
+  expect(byTest(h.handle.current,"meetings-word-0-0").props.disabled).toBe(true);
+});
+
+test("renaming a speaker refreshes names without unmounting the detail or stopping playback", async () => {
+    detail = { ...makeDetail(1), turns: [{ ...makeDetail(1).turns[0], speaker_id: "speaker_remote_1", speaker_name: "Speaker 1", channel: 1 }] };
+    const view = render(); await view.settle();
+    byTest(view.handle.current, "meetings-audio-play-btn").props.onClick(); await view.settle();
+    const audio = audios.at(-1)!; audio.currentTime = 19;
+    byTest(view.handle.current, "meetings-rename-speaker-btn-0").props.onClick(); await view.settle();
+    byTest(view.handle.current, "meetings-speaker-rename-input-0").props.onChange({ target: { value: "Dana" } }); await view.settle();
+    let finish!: (value: any) => void;
+    invokeOverride = cmd => cmd === "rename_speaker" ? Promise.resolve() : cmd === "get_meeting_detail" ? new Promise(resolve => { finish = resolve; }) : undefined;
+    const rename = byTest(view.handle.current, "meetings-speaker-rename-input-0").props.onKeyDown({ key: "Enter" });
+    await view.settle();
+    expect(textOf(view.handle.current)).not.toContain("Loading meeting transcript");
+    expect(byTest(view.handle.current, "meetings-audio-scrubber")).toBeDefined();
+    expect(audio.paused).toBe(false);
+    finish({ ...detail, turns: detail.turns.map((t: any) => ({ ...t, speaker_id: "person_dana", speaker_name: "Dana" })) });
+    await rename; await view.settle();
+    expect(textOf(view.handle.current)).toContain("Dana");
+    expect(audio.paused).toBe(false); expect(audio.currentTime).toBe(19);
+    view.unmount();
+});
+
+test("a call recording keeps its stop button when meeting detection disappears", async () => {
+    let stops = 0;
+    const h = renderHook(() => MeetingsPanel({ ...props, activeMeeting: null, isRecording: true, isDualChannelRecording: true, onStopRecording: () => { stops++; } }));
+    await h.settle();
+    const stop = nodes(h.handle.current).find(n => n.props?.id === "meetings-stop-recording-btn");
+    expect(stop).toBeDefined(); expect(textOf(h.handle.current)).toContain("Call recording");
+    stop.props.onClick(); expect(stops).toBe(1);
+});
+
+test("an ended call stays labelled as a meeting recording with an accessible stop action", async () => {
+    const h = renderHook(() => MeetingsPanel({ ...props,
+        activeMeeting: { pid: 42, app_name: "Google Chrome", title: "Design review", url: "", platform: "meet", confidence: 100, should_record: true, is_using_mic: false, is_playing_audio: false },
+        callEnded: true, isRecording: true, isDualChannelRecording: true,
+    }));
+    await h.settle();
+    expect(textOf(h.handle.current)).toContain("Call no longer detected · recording continues");
+    expect(textOf(h.handle.current)).toContain("Design review");
+    expect(nodes(h.handle.current).some(n => n.props?.id === "meetings-stop-recording-btn")).toBe(true);
+    expect(nodes(h.handle.current).some(n => n.props?.id === "meetings-record-call-btn")).toBe(false);
+});
+
+test("recorded meetings show a waiting card and unrelated completions cannot clear the active job", async () => {
+    const h = render(); await h.settle();
+    listeners.get("meeting-processing-started")!({ payload: { title: "Meeting A", job_id: "a" } });
+    listeners.get("meeting-processing-queued")!({ payload: { title: "Meeting B", job_id: "b" } });
+    await h.settle();
+    expect(textOf(h.handle.current)).toContain("Audio saved · waiting to transcribe");
+    expect(textOf(h.handle.current)).toContain("Meeting B");
+    listeners.get("meeting-processing-finished")!({ payload: { meeting_id: null, error: "Meeting processing stopped", job_id: "b" } });
+    await h.settle();
+    expect(textOf(h.handle.current)).toContain("Meeting A");
+    expect(nodes(h.handle.current).some(n => n.props?.['data-testid'] === "meeting-recording-queued")).toBe(false);
+});
+
+test("a background meeting completion does not open a review over a newer recording", async () => {
+    const h = renderHook(() => MeetingsPanel({ ...props, isRecording: true, isDualChannelRecording: true })); await h.settle();
+    listeners.get("meeting-processing-complete")!({ payload: { meeting_id: 1, imported: false } }); await h.settle();
+    expect(nodes(h.handle.current).find(n => n.type?.name === "MeetingReviewModal")?.props.meetingId).toBeNull();
+});
+
+test("meetings shows the elapsed capture time even when the call detector has ended", async () => {
+    const h = renderHook(() => MeetingsPanel({ ...props, activeMeeting: null, callEnded: true,
+        isRecording: true, isDualChannelRecording: true, getRecordingMs: () => 3_723_000 }));
+    await h.settle();
+    expect(textOf(h.handle.current)).toContain("01:02:03");
+    expect(nodes(h.handle.current).some(n => n.props?.["aria-label"] === "Recording duration")).toBe(true);
+    h.unmount();
+});
+
+test("a hidden meetings library does not load summaries or full transcripts until opened", async () => {
+    let visible = false;
+    const h = renderHook(() => MeetingsPanel({ ...props, isVisible: visible }));
+    await h.settle();
+    expect(calls.filter(c => c.cmd === "list_meetings" || c.cmd === "get_meeting_detail")).toHaveLength(0);
+    visible = true; h.rerender(); await h.settle();
+    expect(calls.some(c => c.cmd === "get_meeting_detail")).toBe(true);
+    visible = false; h.rerender(); await h.settle();
+    expect(textOf(h.handle.current)).not.toContain("Original transcript");
+    h.unmount();
+});
+
+test("Summary does not mount word buttons for the hidden Transcript panel", async () => {
+    const h = render(); await h.settle();
+    expect(nodes(h.handle.current).filter(n => String(n.props?.["data-testid"] ?? "").startsWith("meetings-word-"))).toHaveLength(0);
+    byTest(h.handle.current,"meetings-tab-transcript").props.onClick(); await h.settle();
+    expect(nodes(h.handle.current).some(n => String(n.props?.["data-testid"] ?? "").startsWith("meetings-word-"))).toBe(true);
+    byTest(h.handle.current,"meetings-tab-summary").props.onClick(); await h.settle();
+    expect(nodes(h.handle.current).filter(n => String(n.props?.["data-testid"] ?? "").startsWith("meetings-word-"))).toHaveLength(0);
+    h.unmount();
+});
+
+test("playback volume updates the active player and survives switching meetings", async () => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const saved = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+        getItem: (key: string) => saved.get(key) ?? null,
+        setItem: (key: string, value: string) => saved.set(key, value),
+    } });
+    try {
+        const view = render(); await view.settle();
+        byTest(view.handle.current, "meetings-audio-play-btn").props.onClick(); await view.settle();
+        byTest(view.handle.current, "meetings-audio-volume").props.onChange({ target: { value: "0" } });
+        await view.settle();
+        expect((audios.at(-1) as any).volume).toBe(0);
+        expect(saved.get("meeting_playback_volume")).toBe("0");
+        select(view.handle.current, 2); await view.settle();
+        byTest(view.handle.current, "meetings-audio-play-btn").props.onClick(); await view.settle();
+        expect((audios.at(-1) as any).volume).toBe(0);
+        view.unmount();
+        const reopened = render(); await reopened.settle();
+        expect(byTest(reopened.handle.current, "meetings-audio-volume").props.value).toBe(0);
+        reopened.unmount();
+    } finally {
+        if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+        else delete (globalThis as any).localStorage;
+    }
+});
+
+test("audio levels during a call never re-render the meetings panel; only its meters subscribe", async () => {
+    let renders = 0;
+    const call = { ...props, isRecording: true, isDualChannelRecording: true };
+    const view = renderHook(() => { renders++; return MeetingsPanel(call); });
+    await view.settle();
+    const before = renders;
+    // The panel itself never listens for levels: 20 Hz updates go to MeetingLiveMeters.
+    expect(listeners.has("dual-audio-levels")).toBe(false);
+    for (let i = 0; i < 20; i++) listeners.get("dual-audio-levels")?.({ payload: { mic: i / 20, system: 0.5 } });
+    await view.settle();
+    expect(renders).toBe(before);
+    const meters = nodes(view.handle.current).find((node) => typeof node.type === "function" && node.type.name === "MeetingLiveMeters");
+    expect(meters).toBeDefined();
+    view.unmount();
+});
+
+const rightClick = (node: any, x = 40, y = 60) => node.props.onContextMenu({ preventDefault: () => {}, clientX: x, clientY: y, target: { closest: () => null } });
+
+test("right-clicking another meeting acts on it without opening it", async () => {
+    invokeOverride = (cmd) => cmd === "delete_meeting" ? Promise.resolve(null) : undefined;
+    const { handle, settle } = render();
+    await settle();
+    rightClick(byTest(handle.current, "meetings-card-2"));
+    await settle();
+    // Meeting 1 stays open; the menu offers to open meeting 2.
+    expect(textOf(byTest(handle.current, "meetings-detail-title-input")) || byTest(handle.current, "meetings-detail-title-input").props.value).toBe("Meeting 1");
+    expect(byTest(handle.current, "meetings-menu-open")).toBeDefined();
+    byTest(handle.current, "meetings-panel-button-17").props.onClick();
+    await settle();
+    expect(deleteDialog(handle.current).props.title).toBe("Meeting 2");
+    deleteDialog(handle.current).props.onConfirm();
+    await settle();
+    expect(calls.filter(c => c.cmd === "delete_meeting").map(c => c.args)).toEqual([{ meetingId: 2 }]);
+    expect(byTest(handle.current, "meetings-detail-title-input").props.value).toBe("Meeting 1");
+});
+
+test("Copy and Export open their own pages, and Back returns", async () => {
+    const { handle, settle } = render();
+    await settle();
+    byTest(handle.current, "meetings-more-btn").props.onClick();
+    await settle();
+    expect(byTest(handle.current, "meetings-menu-export-md")).toBeUndefined();
+    byTest(handle.current, "meetings-menu-export-page").props.onClick();
+    await settle();
+    expect(byTest(handle.current, "meetings-menu-export-md")).toBeDefined();
+    expect(byTest(handle.current, "meetings-panel-button-17")).toBeUndefined();
+    byTest(handle.current, "meetings-menu-back").props.onClick();
+    await settle();
+    byTest(handle.current, "meetings-menu-copy-page").props.onClick();
+    await settle();
+    byTest(handle.current, "meetings-menu-copy").props.onClick();
+    await settle();
+    expect(copied.length).toBeGreaterThan(0);
+});
+
+test("right-clicking a passage offers play, copy and assign for it", async () => {
+    const { handle, settle } = render();
+    await settle();
+    byTest(handle.current, "meetings-tab-transcript").props.onClick();
+    await settle();
+    const passage = nodes(handle.current).find(n => n.props?.["data-testid"] === "meetings-turn-0" && n.props.onContextMenu);
+    passage.props.onContextMenu({ preventDefault: () => {}, clientX: 50, clientY: 80, target: { closest: (sel: string) => sel === "[data-word-ms]" ? { dataset: { wordMs: "1500" } } : null } });
+    await settle();
+    expect(textOf(byTest(handle.current, "passage-menu-play"))).toContain("Play from this word");
+    const before = copied.length;
+    byTest(handle.current, "passage-menu-copy").props.onClick();
+    await settle();
+    expect(copied.length).toBe(before + 1);
+    passage.props.onContextMenu({ preventDefault: () => {}, clientX: 50, clientY: 80, target: { closest: () => null } });
+    await settle();
+    byTest(handle.current, "passage-menu-assign").props.onClick();
+    await settle();
+    expect(byTest(handle.current, "meetings-assign-person-0")).toBeDefined();
 });

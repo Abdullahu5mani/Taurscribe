@@ -7,6 +7,7 @@ const handlers: Record<string, (e: any) => void> = {};
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: string, args: any) => {
     calls.push({ cmd, args });
+    if (cmd === "copy_text_to_clipboard") return navigator.clipboard.writeText(args.text);
     if (cmd === "get_meeting_live_transcript") return status;
     if (cmd === "set_meeting_live_paused") {
         status = { ...status, paused: args.paused, catch_up_done_ms: args.paused ? null : 0, catch_up_total_ms: args.paused ? null : 300_000 };
@@ -31,7 +32,7 @@ test("nothing shows when no call is recording", async () => {
 });
 
 test("a paused call offers Transcribe now, which catches up and then follows the call", async () => {
-    const v = renderHook(() => LiveMeetingTranscript()); await v.settle();
+    const v = renderHook(() => LiveMeetingTranscript({ variant: "pane" })); await v.settle();
     expect(text(by(v, "live-transcript-state"))).toBe("Paused");
     expect(text(by(v, "live-transcript-pause"))).toContain("Transcribe now");
     by(v, "live-transcript-pause").props.onClick(); await v.settle();
@@ -48,5 +49,47 @@ test("a paused call offers Transcribe now, which catches up and then follows the
     // The lines stay: status updates don't carry them.
     expect(text(by(v, "live-transcript-list"))).toBe("0:12From the start4:50Live now");
     expect(text(by(v, "live-transcript-pause"))).toContain("Pause");
+    v.unmount();
+});
+
+test("the bar above the meeting list stays one line until opened", async () => {
+    status = { ...base, paused: false, pieces: [{ start_ms: 1_000, end_ms: 2_000, text: "Hello", catch_up: false }, { start_ms: 5_000, end_ms: 6_000, text: "Latest line", catch_up: false }] };
+    const v = renderHook(() => LiveMeetingTranscript({ variant: "bar" })); await v.settle();
+    expect(by(v, "live-transcript-list")).toBeUndefined();
+    expect(text(by(v, "live-transcript-bar"))).toContain("Latest line");
+    by(v, "live-transcript-toggle").props.onClick(); await v.settle();
+    expect(text(by(v, "live-transcript-list"))).toBe("0:01Hello0:05Latest line");
+    v.unmount();
+});
+
+test("with a meeting open, the bar's title goes back to the full transcript", async () => {
+    let opened = 0;
+    const v = renderHook(() => LiveMeetingTranscript({ variant: "bar", onOpen: () => { opened++; } })); await v.settle();
+    by(v, "live-transcript-toggle").props.onClick(); await v.settle();
+    expect(opened).toBe(1);
+    expect(by(v, "live-transcript-list")).toBeUndefined();
+    v.unmount();
+});
+
+test("Copy puts the latest lines on the clipboard as plain text with times", async () => {
+    const { liveTranscriptText } = await import("../../src/components/LiveMeetingTranscript");
+    let clip = "";
+    const realClipboard = (globalThis.navigator as any)?.clipboard;
+    Object.defineProperty(globalThis.navigator, "clipboard", { configurable: true, value: { writeText: async (t: string) => { clip = t; } } });
+    status = { ...base, paused: false, position_ms: 65_000, pieces: [{ start_ms: 1_000, end_ms: 2_000, text: "Hello", catch_up: false }] };
+    const v = renderHook(() => LiveMeetingTranscript({ variant: "pane" })); await v.settle();
+    handlers["meeting-live-piece"]({ payload: { start_ms: 61_000, end_ms: 63_000, text: " Ship it Friday ", catch_up: false } });
+    await v.settle();
+    await by(v, "live-transcript-copy").props.onClick(); await v.settle();
+    expect(clip).toBe("Meeting transcript so far (1:05 recorded; speakers aren't identified yet):\n\n[0:01] Hello\n[1:01] Ship it Friday");
+    expect(text(by(v, "live-transcript-copy"))).toContain("Copied");
+    expect(liveTranscriptText({ ...status, catch_up_total_ms: 1 })).toContain("still catching up");
+    v.unmount();
+    Object.defineProperty(globalThis.navigator, "clipboard", { configurable: true, value: realClipboard });
+});
+
+test("no Copy button before there's anything to copy", async () => {
+    const v = renderHook(() => LiveMeetingTranscript({ variant: "pane" })); await v.settle();
+    expect(by(v, "live-transcript-copy")).toBeUndefined();
     v.unmount();
 });

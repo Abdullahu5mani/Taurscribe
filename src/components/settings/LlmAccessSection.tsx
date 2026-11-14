@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { settingsStore } from "../../settings";
 import { log } from "../../utils/log";
+import { copyText } from "../../utils/clipboard";
 
 /** settings.json key the MCP server (`taurscribe mcp`) checks before answering. */
 const MCP_ENABLED_KEY = 'mcp_enabled';
@@ -65,7 +66,7 @@ export function LlmAccessSection() {
 
     const copy = (what: 'prompt' | 'json') => {
         if (!setup) return;
-        navigator.clipboard.writeText(what === 'prompt' ? setupPrompt(setup) : configJson(setup)).catch(() => {});
+        copyText(what === 'prompt' ? setupPrompt(setup) : configJson(setup)).catch(() => {});
         setCopied(what);
         setTimeout(() => setCopied(null), 1800);
     };

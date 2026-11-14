@@ -13,6 +13,7 @@ import "./FilesLibrary.css";
 import { IconChevronRight, IconClock, IconCopy, IconDownloadFile, IconFileText, IconPlay, IconPlus, IconRetry, IconSearch, IconWarning, IconX } from "./Icons";
 import { EVENTS } from "../events";
 import { log } from "../utils/log";
+import { copyText as copyToClipboard } from "../utils/clipboard";
 
 interface FileItem {
     id: string;
@@ -496,7 +497,7 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey=0, activeEngine, cu
         const request = ++copyRequestRef.current;
         setCopyError(null);
         try {
-            await navigator.clipboard.writeText(text);
+            await copyToClipboard(text);
             return true;
         } catch (error) {
             if (mountedRef.current && copyRequestRef.current === request) {

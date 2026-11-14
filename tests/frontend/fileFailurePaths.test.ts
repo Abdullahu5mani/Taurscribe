@@ -30,6 +30,8 @@ let nextFrame = 0;
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: string, args: any) => {
     calls.push({ cmd, args }); trace("invoke", { cmd, args });
+    // The system clipboard, played by the test's navigator.clipboard.
+    if (cmd === "copy_text_to_clipboard") return navigator.clipboard.writeText(args.text);
     if (cmd === "transcribe_file") {
         const pending = deferred<any>(); jobs.push({ args, ...pending }); return pending.promise;
     }
