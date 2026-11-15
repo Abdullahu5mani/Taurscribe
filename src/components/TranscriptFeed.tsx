@@ -11,6 +11,9 @@ import { Menu } from "./Menu";
 import type { TranscriptRecord } from "../types/transcript";
 import { TranscriptReview } from "./TranscriptReview";
 import { log } from "../utils/log";
+import { copyText } from "../utils/clipboard";
+import { Presence } from "./Presence";
+import { EXIT_MS, prefersReducedMotion } from "../hooks/usePresence";
 
 const FEED_PAGE_SIZE = 50;
 
@@ -146,7 +149,7 @@ function TranscriptFeedComponent({
         setCopiedId(null);
         setCopyError(null);
         try {
-            await navigator.clipboard.writeText(text);
+            await copyText(text);
             if (!mountedRef.current || request !== copyGenerationRef.current) return;
             setCopiedId(id);
             copyTimerRef.current = setTimeout(() => { setCopiedId(null); copyTimerRef.current = null; }, 1500);
@@ -155,13 +158,29 @@ function TranscriptFeedComponent({
         }
     };
 
+    // New dictations fade in (not the first load: the list is just there).
+    // Only opacity and a 4px nudge, so scroll anchoring keeps its place.
+    const seenIds = useRef<Set<number> | null>(null);
+    useEffect(() => {
+        if (!items.length && !seenIds.current) return;
+        seenIds.current = new Set(items.map(item => item.id));
+    }, [items]);
+    const [removing, setRemoving] = useState<Set<number>>(() => new Set());
+
     const onDelete = async (e: React.MouseEvent, id: number) => {
         e.stopPropagation();
         try {
             await invoke("delete_transcript_history", { id });
             if (!mountedRef.current) return;
             deletedIdsRef.current.add(id);
-            setItems(prev => prev.filter(item => item.id !== id));
+            // Fades out first, then the rows below close up.
+            setRemoving(prev => new Set(prev).add(id));
+            const drop = () => {
+                if (!mountedRef.current) return;
+                setItems(prev => prev.filter(item => item.id !== id));
+                setRemoving(prev => { const next = new Set(prev); next.delete(id); return next; });
+            };
+            if (prefersReducedMotion()) drop(); else setTimeout(drop, EXIT_MS);
         } catch (err) {
             log.warn("[TranscriptFeed] Failed to delete row:", err);
         }
@@ -177,7 +196,7 @@ function TranscriptFeedComponent({
             aria-label="Transcript feed"
             aria-live="polite"
         >
-            {reviewId !== null && <TranscriptReview key={reviewId} id={reviewId} onClose={() => setReviewId(null)} onRemember={onRemember} onChanged={() => void loadHistory()} />}
+            <Presence show={reviewId !== null}>{reviewId !== null && <TranscriptReview key={reviewId} id={reviewId} onClose={() => setReviewId(null)} onRemember={onRemember} onChanged={() => void loadHistory()} />}</Presence>
             {copyError && <p id="feed-copy-error" data-testid="feed-copy-error" className="file-card-error" role="alert">{copyError}</p>}
             {items.length > 0 && <h2 className="feed-section-title">Recent dictations</h2>}
             {items.length === 0 && <div className="feed-empty" id="feed-empty-state" data-testid="feed-empty-state"><p className="feed-empty-title">Your words, saved here</p><p className="feed-empty-hint">Dictate a thought to start your history.</p></div>}
@@ -189,11 +208,11 @@ function TranscriptFeedComponent({
                 return (
                     <div
                         key={item.id}
-                        className="feed-item-wrapper"
+                        className={`feed-item-wrapper${removing.has(item.id) ? " is-removing" : ""}`}
                     >
                         {startsDay && <h3 className="feed-day-heading">{day}</h3>}
                         <div
-                            className={`feed-item${isLatest ? " feed-item--latest" : ""}`}
+                            className={`feed-item${isLatest ? " feed-item--latest" : ""}${seenIds.current && !seenIds.current.has(item.id) ? " feed-item--entering" : ""}`}
                             id={`transcript-card-${item.id}`}
                             data-testid={`transcript-card-${item.id}`}
                             role="article"

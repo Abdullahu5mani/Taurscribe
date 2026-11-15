@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useDialogFocus } from "../hooks/useDialogFocus";
 import { IconCalendar, IconPlay, IconSearch, IconUser } from "./Icons";
 import "./LibraryTools.css";
+import { leavingClass, useLeaving } from "./Presence";
 export type MeetingFocus = {
   id: number;
   startMs: number | null;
@@ -66,6 +67,7 @@ export function LibrarySearch({
   /** File transcripts open in Files; without this they use the review dialog. */
   onOpenFile?: (id: number) => void;
 }) {
+    const leaving = useLeaving();
   const [text, setText] = useState("");
   const [kind, setKind] = useState("all");
   const [from, setFrom] = useState("");
@@ -141,7 +143,7 @@ export function LibrarySearch({
         : onOpenTranscript(hit.id);
   const content = (
     <div
-      className="library-backdrop library-backdrop--top"
+      className={`library-backdrop library-backdrop--top${leavingClass(leaving)}`}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

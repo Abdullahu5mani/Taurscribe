@@ -1,9 +1,16 @@
-import { useEffect, useRef, useCallback, useMemo } from "react";
+import { LibrarySearch, type MeetingFocus } from "./components/LibrarySearch";
+import type { MeetingImportRequest } from "./components/MeetingRecordingImport";
+import { TranscriptReview } from "./components/TranscriptReview";
+import { SpeechModelUnloadButton } from "./components/SpeechModelUnloadButton";
+import { lazy, Suspense, useEffect, useRef, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Store } from "@tauri-apps/plugin-store";
-import { SettingsModal } from "./components/SettingsModal";
-import { SetupWizard, type SetupResult } from "./components/SetupWizard";
+import { EVENTS } from "./events";
+// Loaded the first time Settings opens: its tabs and their CSS are a large
+// part of the app and nothing in them runs while it is closed.
+const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
+import { FLOWSCRIBE_MODEL_ID, SetupWizard, type SetupResult } from "./components/SetupWizard";
 import { TitleBar } from "./components/TitleBar";
 import { useState } from "react";
 import { useHeaderStatus } from "./hooks/useHeaderStatus";
@@ -13,16 +20,25 @@ import { useEngineSwitch } from "./hooks/useEngineSwitch";
 import type { ASREngine } from "./hooks/useEngineSwitch";
 import { useSessionState } from "./hooks/useSessionState";
 import { useRecording } from "./hooks/useRecording";
+import { useMacPermissions } from "./hooks/useMacPermissions";
+import { SetupChecklist, setupProgress } from "./components/SetupChecklist";
+import { useMicrophonePermission } from "./hooks/useMicrophonePermission";
+import { useRecordingMeeting } from "./hooks/useRecordingMeeting";
+import { useActiveMeeting } from "./hooks/useActiveMeeting";
 import { useSounds } from "./hooks/useSounds";
+import { useAppProfiles } from "./hooks/useAppProfiles";
 import { usePersonalization } from "./hooks/usePersonalization";
+import { DictationStatus } from "./components/DictationStatus";
 import { TranscriptFeed } from "./components/TranscriptFeed";
 import { FileTranscriptionPanel } from "./components/FileTranscriptionPanel";
 import { QuickSettings } from "./components/QuickSettings";
 import { EnginePicker } from "./components/EnginePicker";
 import { MeetingBanner } from "./components/MeetingBanner";
 import { MeetingsPanel } from "./components/MeetingsPanel";
+import { speechModelChoices } from "./utils/meetingModel";
 import { useWindowLayout } from "./hooks/useWindowLayout";
 import { levelToPercent } from "./utils/audioLevel";
+import { useDualLevels } from "./hooks/useDualLevels";
 import { SessionNoticeCard } from "./components/SessionNoticeCard";
 import { useDownloads } from "./hooks/useDownloads";
 import { useInitialLoad } from "./hooks/useInitialLoad";
@@ -34,62 +50,46 @@ import type { DownloadableModel } from "./components/settings/types";
 import { beautifyModelName } from "./utils/modelDisplay";
 import "./components/TitleBar.css";
 import "./App.css";
-import { IconFileText, IconBolt, IconEject, IconDownload, IconMic, IconVideo, IconLightbulb, IconSettings } from "./components/Icons";
+import { IconFileText, IconBolt, IconEject, IconDownload, IconMic, IconVideo, IconLightbulb, IconSettings, IconSearch } from "./components/Icons";
 import { InPersonPanel } from "./components/InPersonPanel";
 import { getEngineForModelId } from "./utils/engineUtils";
 import { useAutoUnload, AUTO_UNLOAD_OPTIONS, formatTimeoutLabel } from "./hooks/useAutoUnload";
 import { useSlidingIndicator } from "./hooks/useSlidingIndicator";
-import { useDismissOnOutside } from "./hooks/useDismissOnOutside";
+import { Menu } from "./components/Menu";
 import { OverlayScrollbarsComponent } from "overlayscrollbars-react";
 import type { EventListeners } from "overlayscrollbars";
 import { installAudioPlaybackLifecycle, setAudioPlaybackVisible } from "./utils/audioPlayback";
 import { trackScrollState } from "./utils/scrollState";
-import type { CommandResult } from "./types/session";
-
-
-type EngineSelectionState = {
-  active_engine: string;
-  selected_model_id: string | null;
-  loaded_engine: string | null;
-  loaded_model_id: string | null;
-  backend: string;
-  engine_loading: boolean;
-};
+import type { CommandResult, EngineSelectionState } from "./types/session";
 
 
 
 
-import type { MeetingInfo } from "./components/MeetingHeaderPill";
+import { settingsStore } from "./settings";
+import { setTrayState } from "./utils/tray";
+import { useTraySync } from "./hooks/useTraySync";
+import { log } from "./utils/log";
+// Last, so the identity rules (src/identity.css) sit above every component sheet.
+import "./identity.css";
+// Motion for things that open, close and change (after identity.css).
+import "./motion.css";
+import { Presence } from "./components/Presence";
+import { EXIT_MS, usePresence } from "./hooks/usePresence";
+import { leavingClass } from "./components/Presence";
 
-let currentActiveMeeting: MeetingInfo | null = null;
-
-/** Tray states; the processing ones say what is being processed. */
-export type TrayState =
-  | "ready" | "recording" | "paused" | "loading_model" | "downloading"
-  | "processing_speech" | "processing_meeting" | "processing_file" | "grammar"
-  | "done" | "nothing_heard" | "paste_failed" | "error" | "mic_blocked" | "cancelled";
-
-/** Sets the tray icon. `detail` shows in its tooltip (and, for errors, the tray menu).
- *  Short-lived states (done, nothing heard, errors…) return to idle on their own. */
-const setTrayState = async (
-  newState: TrayState,
-  meetingOverride?: MeetingInfo | null,
-  detail?: string,
-) => {
-  try {
-    const meeting = meetingOverride !== undefined ? meetingOverride : currentActiveMeeting;
-    await invoke("set_tray_state", {
-      newState,
-      meetingPlatform: meeting?.platform || null,
-      meetingProcess: meeting?.app_name || null,
-      meetingPid: meeting?.pid || null,
-      detail: detail ?? null,
-    });
-  } catch (e) {
-    console.error("Failed to set tray state:", e);
-  }
-};
-
+/** The badge's live levels; re-renders on its own at the 20 Hz level rate. */
+function DualChannelLevels() {
+  const levels = useDualLevels(true);
+  return (
+    <span className="dual-channel-levels">
+      <span className="dual-ch-tag">M</span>
+      <span className="dual-ch-val">{levelToPercent(levels.mic)}%</span>
+      <span className="dual-ch-sep">·</span>
+      <span className="dual-ch-tag">S</span>
+      <span className="dual-ch-val">{levelToPercent(levels.system)}%</span>
+    </span>
+  );
+}
 
 function App() {
   useWindowLayout();
@@ -112,7 +112,7 @@ function App() {
   // Close the settings modal when the window is hidden to tray so the hotkey
   // works immediately when the user restores the window.
   useEffect(() => {
-    const unlisten = listen("window-hidden", () => {
+    const unlisten = listen(EVENTS.windowHidden, () => {
       appHiddenRef.current = true;
       setAudioPlaybackVisible(false);
       setIsSettingsOpen(false);
@@ -127,15 +127,23 @@ function App() {
   const [backendInfo, setBackendInfo] = useState("Loading...");
   const [engineSelectionState, setEngineSelectionState] = useState<EngineSelectionState | null>(null);
   const [isInitialLoading, setIsInitialLoading] = useState(true);
+  const loadingPresence = usePresence(isInitialLoading, EXIT_MS);
   const [loadingMessage, setLoadingMessage] = useState("");
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  // Quick settings opens as a popover from the header (not a permanent column).
+  const [quickOpen, setQuickOpen] = useState(false);
+  const closeQuick = useCallback(() => setQuickOpen(false), []);
   const [isEnginePickerOpen, setIsEnginePickerOpen] = useState(false);
-  const autoUnloadMenuRef = useRef<HTMLDivElement>(null);
+  const autoUnloadAnchorRef = useRef<HTMLButtonElement>(null);
   const modeToggleRef = useRef<HTMLDivElement>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
-  const [settingsScrollTarget, setSettingsScrollTarget] = useState<ASREngine | null>(null);
+  const [settingsScrollTarget, setSettingsScrollTarget] = useState<ASREngine | "actions" | null>(null);
   /** null = not yet loaded from store; true = show wizard (first run); false = show main app */
   const [showSetupWizard, setShowSetupWizard] = useState<boolean | null>(null);
+  /** Setup was opened again from Settings, over a working app. */
+  const [setupRerun, setSetupRerun] = useState(false);
+  /** A recorded or imported meeting is being transcribed in the background. */
+  const [isMeetingProcessing, setIsMeetingProcessing] = useState(false);
   /** Incremented after each successful save_transcript_history; tells TranscriptFeed to reload. */
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
   type NavMode = "mic" | "meetings" | "files";
@@ -164,6 +172,8 @@ function App() {
   /** True while FileTranscriptionPanel has a file actively transcribing */
   const [isFileJobTranscribing, setIsFileTranscribing] = useState(false);
   const [isMeetingImporting, setIsMeetingImporting] = useState(false);
+  const [isUnloadingModel, setIsUnloadingModel] = useState(false);
+  const isUnloadingModelRef = useRef(false);
   const isFileTranscribing = isFileJobTranscribing || isMeetingImporting;
   const isFileJobTranscribingRef = useSyncedRef(isFileJobTranscribing);
   const [noModelCtaAttention, setNoModelCtaAttention] = useState(false);
@@ -174,10 +184,8 @@ function App() {
   // macOS fix: Track the two separate permissions involved in the hotkey flow.
   // Accessibility is needed for text insertion into other apps; Input Monitoring
   // is needed for the global keyboard listener to receive events system-wide.
-  const [accessibilityMissing, setAccessibilityMissing] = useState(false);
-  const [inputMonitoringMissing, setInputMonitoringMissing] = useState(false);
   // macOS fix: Track microphone permission so we can show a banner when denied.
-  const [micPermission, setMicPermission] = useState<'granted' | 'denied' | 'undetermined' | null>(null);
+
   // Silence warning: shown when recording is active but no audio comes through
   // (mic muted, wrong device, hardware issue, etc.).
   const [showSilenceWarning, setShowSilenceWarning] = useState(false);
@@ -193,6 +201,8 @@ function App() {
     invoke<string>('get_platform').then(setPlatform).catch(() => {});
   }, []);
   const isMac = platform === 'macos';
+  const microphoneAccess = useMicrophonePermission(isMac);
+  const micPermission = microphoneAccess.status;
 
   const refreshInputDevices = useCallback((force = false) => {
     const now = Date.now();
@@ -225,39 +235,18 @@ function App() {
     setActiveMic(name || null);
     try {
       await invoke('set_input_device', { name: value });
-      const store = await Store.load('settings.json');
+      const store = await settingsStore();
       if (value) { await store.set('input_device', value); }
       else { await store.delete('input_device'); }
       await store.save();
       // Re-resolve the actual device name (in case "default" mapped to a real name)
       invoke<string>('get_active_input_device').then(setActiveMic).catch(() => {});
       refreshInputDevices(true);
-    } catch (e) { console.error('Failed to set input device:', e); }
+    } catch (e) { log.error('Failed to set input device:', e); }
   }, [refreshInputDevices]);
 
-  const refreshMacPermissions = useCallback(async () => {
-    if (!isMac) {
-      setAccessibilityMissing(false);
-      setInputMonitoringMissing(false);
-      return;
-    }
-
-    const [micStatus, accessibilityGranted, inputMonitoringGranted] = await Promise.all([
-      invoke<string>('check_microphone_permission').catch(() => null),
-      invoke<boolean>('check_accessibility_permission').catch(() => true),
-      invoke<boolean>('check_input_monitoring_permission').catch(() => true),
-    ]);
-
-    if (micStatus) {
-      setMicPermission(micStatus as 'granted' | 'denied' | 'undetermined');
-    }
-    setAccessibilityMissing(!accessibilityGranted);
-    setInputMonitoringMissing(!inputMonitoringGranted);
-  }, [isMac]);
-
-  useEffect(() => {
-    void refreshMacPermissions();
-  }, [refreshMacPermissions]);
+  const macPermissions = useMacPermissions(isMac);
+  const { accessibilityMissing, inputMonitoringMissing, refresh: refreshMacPermissions } = macPermissions;
 
   const [settingsModels, setSettingsModels] = useState<DownloadableModel[]>(MODELS);
 
@@ -285,10 +274,14 @@ function App() {
       }] : undefined,
     });
   }, [micPermission, isMac, setSessionNotice]);
+  useEffect(() => {
+    if (micPermission === 'granted' && sessionState.notice?.code === 'mic_permission_denied') setSessionNotice(null);
+  }, [micPermission, sessionState.notice?.code, setSessionNotice]);
   const {
     models, setModels, currentModel, setCurrentModel,
     graniteModels, setGraniteModels, currentGraniteModel, setCurrentGraniteModel,
     qwen3Models, setQwen3Models, currentQwen3Model, setCurrentQwen3Model,
+    parakeetModels, setParakeetModels, currentParakeetModel, setCurrentParakeetModel,
     refreshModels,
   } = useModels(setHeaderStatus);
 
@@ -359,13 +352,22 @@ function App() {
   } = usePostProcessing(setHeaderStatus, () => setIsSettingsOpen(true), storeRef);
 
 
+  const [libraryOpen,setLibraryOpen]=useState(false);
+  const [libraryReview,setLibraryReview]=useState<number|null>(null);
+  const [meetingFocus,setMeetingFocus]=useState<MeetingFocus|null>(null);
+  // A recording sent from Files to Meetings' import ("Process as meeting…").
+  const [meetingImportRequest, setMeetingImportRequest] = useState<MeetingImportRequest | null>(null);
+  const [fileFocus, setFileFocus] = useState<{ id: number; request: number } | null>(null);
+  useEffect(()=>{const handler=(event:KeyboardEvent)=>{if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==="k"){if(document.querySelector('[role="dialog"][aria-modal="true"]'))return;event.preventDefault();setLibraryOpen(true);}};window.addEventListener("keydown",handler);return()=>window.removeEventListener("keydown",handler);},[]);
+  const appProfiles = useAppProfiles();
   const { volume, muted, setVolume, setMuted, playStart, playPaste, playError } = useSounds();
 
   const {
-    dictionary, dictionaryRef, addDictEntry, updateDictEntry, removeDictEntry,
+    dictionary, dictionaryRef, rememberCorrection, forgetLearned, addDictEntry, updateDictEntry, removeDictEntry,
     snippets, snippetsRef, addSnippet, updateSnippet, removeSnippet,
-    customVocabulary, contextBiasEnabled,
+    customVocabulary, vocabularyRef, contextBiasEnabled,
     addVocabWord, removeVocabWord, addVocabPreset, clearVocab, setContextBiasEnabled,
+    loadError: dictionaryLoadError, retryLoad: retryDictionaryLoad,
   } = usePersonalization();
 
   // useEngineSwitch must be declared before useRecording is *used* but after
@@ -377,19 +379,20 @@ function App() {
   const setLoadedEngineForwarded = useRef<(e: ASREngine | null) => void>(() => {});
 
   const {
-    isRecording, isRecordingRef, isPaused, isProcessingTranscript, isVoiceEnrolling,
-    latestLatency,
-    isDualChannelRecording, isInPersonRecording, dualLevels, getRecordingMs, getLiveTranscript,
-    handleStartRecording, handleStopRecording, handleTranscriptionChunk,
-    handlePauseRecording, handleResumeRecording,
+    isRecording, isRecordingRef, isPaused, isProcessingTranscript, pendingDictations, waitingDictations, isVoiceEnrolling,
+    isDualChannelRecording, isInPersonRecording, getRecordingMs, getLiveTranscript, hotkeyMayStop,
+    handleStartRecording, handleStopRecording, handleTranscriptionChunk, handleCancelRecording,
+    handleAddBookmark, handlePauseRecording, handleResumeRecording,
   } = useRecording({
     activeEngineRef: activeEngineForwarded,
     models, graniteModels, qwen3Models, currentModel, currentGraniteModel, currentQwen3Model,
+    parakeetModels, currentParakeetModel,
     asrBackend, isFileTranscribingRef: isFileJobTranscribingRef,
     setCurrentModel, setLoadedEngine: (e) => setLoadedEngineForwarded.current(e), enableGrammarLMRef,
     enableDenoiseRef, enableOverlayRef, muteBackgroundAudioRef, transcriptionStyleRef, setHeaderStatus, setTrayState, setIsSettingsOpen,
+    openModelSettings: () => handleOpenSettingsTab('models'),
     playStart, playPaste, playError,
-    dictionaryRef, snippetsRef,
+    dictionaryRef, snippetsRef, vocabularyRef, profilesRef: appProfiles.profilesRef,
     onHistorySaved: () => setHistoryRefreshKey(k => k + 1),
     setSessionPhase,
     setSessionNotice,
@@ -408,165 +411,58 @@ function App() {
     loadedEngine, setLoadedEngine,
     isLoading, setIsLoading, isLoadingRef,
     loadingTargetEngine,
-    handleModelChange, handleSwitchToWhisper, handleSwitchToGranite, handleSwitchToQwen3,
+    handleModelChange, handleSwitchToWhisper, handleSwitchToGranite, handleSwitchToQwen3, handleSwitchToParakeet,
     handleToggleAsrBackend,
   } = useEngineSwitch({
     models, graniteModels, qwen3Models,
     currentModel, currentGraniteModel, currentQwen3Model,
     setCurrentModel, setCurrentGraniteModel, setCurrentQwen3Model,
+    parakeetModels, currentParakeetModel, setCurrentParakeetModel,
     setBackendInfo, storeRef, setHeaderStatus, setTrayState, asrBackend,
     setAsrBackend, computeDevice, setComputeDevice,
     isRecordingRef: captureBusyRef,
+    isFileTranscribingRef: isFileJobTranscribingRef,
     downloadProgressRef,
     setSessionPhase,
     setSessionNotice,
   });
 
-  const [activeMeeting, setActiveMeeting] = useState<MeetingInfo | null>(null);
+  const activeMeeting = useActiveMeeting();
+  const recordingMeeting = useRecordingMeeting(activeMeeting, isRecording && isDualChannelRecording, {
+    // The call ended and nobody chose to keep going: stop and process it.
+    onAutoStop: () => { void handleStopRecordingRef.current(); },
+  });
 
-  // Sync active meeting state with system tray & menu bar
-  // While a stopped recording is processing, useRecording owns the tray (it shows
-  // what is being processed); this sync resumes when processing ends.
-  useEffect(() => {
-    currentActiveMeeting = activeMeeting;
-    if (isProcessingTranscript) return;
-    if (!isRecording) {
-      void setTrayState("ready", activeMeeting);
-    } else {
-      void setTrayState(isPaused ? "paused" : "recording", activeMeeting);
-    }
-  }, [activeMeeting, isRecording, isPaused, isProcessingTranscript]);
-
-  // Errors reach the tray from the notice the app shows for them.
-  const lastTrayNoticeRef = useRef<unknown>(null);
-  useEffect(() => {
-    const notice = sessionState.notice;
-    if (!notice || notice === lastTrayNoticeRef.current || notice.level !== "error") return;
-    lastTrayNoticeRef.current = notice;
-    if (notice.code === "mic_permission_denied") {
-      void setTrayState("mic_blocked");
-    } else {
-      void setTrayState("error", undefined, notice.title || notice.message);
-    }
-  }, [sessionState.notice]);
-
-  // Model downloads: show progress in the tray (updated per whole percent).
-  const trayDownloadRef = useRef<string | null>(null);
-  useEffect(() => {
-    const active = Object.entries(downloadProgress).filter(([, p]) => p.total > 0 && p.bytes < p.total && !p.error);
-    if (active.length === 0) {
-      if (trayDownloadRef.current !== null) {
-        trayDownloadRef.current = null;
-        if (!isRecording && !isProcessingTranscript) void setTrayState("ready", activeMeeting);
-      }
-      return;
-    }
-    const [id, p] = active[0];
-    const name = settingsModels.find((m) => m.id === id)?.name ?? id;
-    const label = `${name} · ${Math.floor((p.bytes / p.total) * 100)}%` + (active.length > 1 ? ` (+${active.length - 1} more)` : "");
-    if (label === trayDownloadRef.current) return;
-    trayDownloadRef.current = label;
-    if (!isRecording && !isProcessingTranscript) void setTrayState("downloading", activeMeeting, label);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [downloadProgress]);
+  useTraySync({
+    meeting: recordingMeeting.meeting, callEnded: recordingMeeting.callEnded, activeMeeting,
+    isRecording, isPaused, isProcessingTranscript, isFileTranscribing,
+    notice: sessionState.notice, downloadProgress, settingsModels,
+  });
 
   // The `taurscribe` CLI waits for this before sending a dictation start, which
   // the hotkey handler ignores while a model is loading (including at startup)
   // or the last dictation is still being transcribed, cleaned up and pasted.
   useEffect(() => {
-    invoke("cli_ui_busy", { busy: isLoading || isInitialLoading || isProcessingTranscript || isVoiceEnrolling }).catch(() => {});
+    invoke("cli_ui_busy", { busy: isLoading || isInitialLoading || isVoiceEnrolling }).catch(() => {});
   }, [isLoading, isInitialLoading, isProcessingTranscript, isVoiceEnrolling]);
-
-  // Foreground capture/cleanup takes priority over background file status.
-  const fileTrayActiveRef = useRef(false);
-  useEffect(() => {
-    if (isRecording || isProcessingTranscript) return;
-    if (isFileTranscribing) {
-      fileTrayActiveRef.current = true;
-      void setTrayState("processing_file");
-    } else if (fileTrayActiveRef.current) {
-      fileTrayActiveRef.current = false;
-      void setTrayState(isRecording ? "recording" : "ready", activeMeeting);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isFileTranscribing, isRecording, isProcessingTranscript]);
-
-  // Direct meeting detector event subscriptions and periodic reconciliation
-  useEffect(() => {
-    let isSubscribed = true;
-
-    // 1. Initial scan on mount
-    invoke<MeetingInfo[]>("scan_active_meetings")
-      .then((meetings) => {
-        if (!isSubscribed) return;
-        const live = meetings.find((m) => m.should_record || m.confidence >= 70);
-        setActiveMeeting(live || null);
-      })
-      .catch(() => {});
-
-    // 2. Real-time events from Rust meeting detector
-    const unlistenDetectedPromise = listen<MeetingInfo>("meeting-detected", (event) => {
-      const m = event.payload;
-      if (m.should_record || m.confidence >= 70) {
-        setActiveMeeting(curr => curr?.should_record && !m.should_record ? curr : m);
-      }
-    });
-
-    const unlistenChangedPromise = listen<MeetingInfo>("meeting-changed", (event) => {
-      const m = event.payload;
-      setActiveMeeting((curr) => (curr?.pid === m.pid ? m : curr));
-    });
-
-    const unlistenEndedPromise = listen<MeetingInfo>("meeting-ended", (event) => {
-      const m = event.payload;
-      setActiveMeeting((curr) => {
-        if (!curr || curr.pid === m.pid || m.pid === 99999) {
-          return null;
-        }
-        return curr;
-      });
-    });
-
-    // 3. Periodic reconciliation every 3 seconds to guarantee no stuck meeting state
-    const pollInterval = setInterval(() => {
-      if (!isSubscribed) return;
-      invoke<{ active_meetings: MeetingInfo[] }>("get_meeting_detection_status")
-        .then((status) => {
-          if (!isSubscribed) return;
-          const live = status.active_meetings?.find((m) => m.should_record || m.confidence >= 70);
-          setActiveMeeting((curr) => {
-            if (!live && curr !== null) {
-              return null;
-            } else if (live && (!curr || curr.pid !== live.pid || curr.title !== live.title)) {
-              return live;
-            }
-            return curr;
-          });
-        })
-        .catch(() => {});
-    }, 3000);
-
-    return () => {
-      isSubscribed = false;
-      clearInterval(pollInterval);
-      unlistenDetectedPromise.then((u) => u());
-      unlistenChangedPromise.then((u) => u());
-      unlistenEndedPromise.then((u) => u());
-    };
-  }, []);
 
   // Handle tray menu click "Record [Platform] Call"
   // Subscribed once: re-subscribing on every render (the handler changes each
   // render and unlisten is async) left several listeners live, and one click
   // started several recordings.
   useEffect(() => {
-    const unlistenPromise = listen("start-meeting-recording", () => {
+    const unlistenPromise = listen(EVENTS.startMeetingRecording, () => {
       void handleStartRecordingRef.current(false, "dual_channel");
     });
     return () => {
       unlistenPromise.then((unlisten) => unlisten());
     };
+    // Subscribed once; the handler is read through its ref when the event fires
+    // (the ref is declared further down, so it cannot be listed here).
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the handler is read through its ref
   }, []);
+
+  const meetingSpeechModels = useMemo(() => speechModelChoices(models, graniteModels, qwen3Models, parakeetModels), [models, graniteModels, qwen3Models, parakeetModels]);
 
   // Wire the forwarded refs so useRecording's handlers use the real values
   activeEngineForwarded.current = activeEngineRef.current;
@@ -592,7 +488,7 @@ function App() {
 
   // handleDeleteModel moved here so setLoadedEngine is in scope
   const handleDeleteModel = async (id: string, _name: string) => {
-    const isActiveModel = id === currentModel || id === currentGraniteModel || id === currentQwen3Model;
+    const isActiveModel = id === currentModel || id === currentGraniteModel || id === currentQwen3Model || id === currentParakeetModel;
     if (isFileTranscribing && isActiveModel) {
       throw new Error("Cannot delete the active model while a file is being transcribed.");
     }
@@ -602,7 +498,7 @@ function App() {
         throw new Error(result.error?.message ?? "Failed to delete model");
       }
       setSettingsModels(prev => prev.map(m => m.id === id ? { ...m, downloaded: false, verified: false } : m));
-      if (currentModel === id || currentGraniteModel === id || currentQwen3Model === id) {
+      if (currentModel === id || currentGraniteModel === id || currentQwen3Model === id || currentParakeetModel === id) {
         setLoadedEngine(null);
         setSessionNotice({
           level: "warning",
@@ -615,9 +511,10 @@ function App() {
       if (currentModel === id) setCurrentModel(null);
       if (currentGraniteModel === id) setCurrentGraniteModel(null);
       if (currentQwen3Model === id) setCurrentQwen3Model(null);
+      if (currentParakeetModel === id) setCurrentParakeetModel(null);
       await refreshModels(false);
     } catch (e) {
-      console.error("Failed to delete model", e);
+      log.error("Failed to delete model", e);
       throw e;
     }
   };
@@ -625,18 +522,22 @@ function App() {
   // ── Stable handler refs for useHotkeyListeners ──
   const handleStartRecordingRef = useSyncedRef(handleStartRecording);
   const handleStopRecordingRef = useSyncedRef(handleStopRecording);
+  const hotkeyMayStopRef = useSyncedRef(hotkeyMayStop);
   const handleTranscriptionChunkRef = useSyncedRef(handleTranscriptionChunk);
   const asrModelCountsRef = useRef({
     whisper: 0,
     granite: 0,
     qwen3: 0,
+    parakeet: 0,
   });
   asrModelCountsRef.current = {
     whisper: models.length,
     granite: graniteModels.length,
     qwen3: qwen3Models.length,
+    parakeet: parakeetModels.length,
   };
   const isMeetingImportingRef = useSyncedRef(isMeetingImporting);
+  const isMeetingRecordingRef = useSyncedRef(isDualChannelRecording || isInPersonRecording);
   const playErrorRef = useSyncedRef(playError);
   const setHeaderStatusRef = useSyncedRef(setHeaderStatus);
   const startNoModelCtaAttention = useCallback(() => {
@@ -673,13 +574,13 @@ function App() {
   // Tray "Load Model" runs the same load as the Load button.
   const loadActiveEngineRef = useRef<() => void>(() => {});
   useEffect(() => {
-    const unlisten = listen("tray-load-model", () => loadActiveEngineRef.current());
+    const unlisten = listen(EVENTS.trayLoadModel, () => loadActiveEngineRef.current());
     return () => { unlisten.then(fn => fn()); };
   }, []);
 
   // Window restored from the tray
   useEffect(() => {
-    const unlisten = listen("window-restored", () => {
+    const unlisten = listen(EVENTS.windowRestored, () => {
       appHiddenRef.current = false;
       if (pendingNoModelCtaPulseRef.current) {
         pendingNoModelCtaPulseRef.current = false;
@@ -695,6 +596,7 @@ function App() {
     setModels, setCurrentModel,
     setGraniteModels, setCurrentGraniteModel,
     setQwen3Models, setCurrentQwen3Model,
+    setParakeetModels, setCurrentParakeetModel,
     setSettingsModels,
     setLoadedEngine, setActiveEngine, activeEngineRef,
     isLoadingRef, setIsLoading, setLoadingMessage,
@@ -706,6 +608,7 @@ function App() {
 
   useHotkeyListeners({
     isRecordingRef,
+    isMeetingRecordingRef,
     isLoadingRef,
     activeEngineRef,
     isMeetingImportingRef,
@@ -713,6 +616,7 @@ function App() {
     asrModelCountsRef,
     handleStartRecordingRef,
     handleStopRecordingRef,
+    hotkeyMayStopRef,
     handleTranscriptionChunkRef,
     playErrorRef,
     setHeaderStatusRef,
@@ -735,29 +639,26 @@ function App() {
     setHeaderStatus,
   });
   const closeAutoUnloadMenu = useCallback(() => setIsAutoUnloadMenuOpen(false), [setIsAutoUnloadMenuOpen]);
-  useDismissOnOutside(autoUnloadMenuRef, closeAutoUnloadMenu, {
-    enabled: isAutoUnloadMenuOpen,
-    ignoreSelector: "#auto-unload-timer-btn",
-  });
 
   // ── Small helpers (local, use hook outputs) ──
+  const modelUnloadBusy = isInitialLoading || isLoading || isRecording || isProcessingTranscript
+    || isFileTranscribing || isVoiceEnrolling || pendingDictations > 0;
   const handleEjectModel = async () => {
-    if (isLoading || isLoadingRef.current || isRecording || isVoiceEnrolling) return;
+    if (modelUnloadBusy || isLoadingRef.current || isUnloadingModelRef.current
+      || !engineSelectionState?.can_unload_asr) return;
+    isUnloadingModelRef.current = true;
+    setIsUnloadingModel(true);
     try {
-      setHeaderStatus("Unloading model…", 10_000);
+      setHeaderStatus("Unloading speech models…", 10_000);
       const result = await invoke<CommandResult<string>>("unload_current_model");
       if (!result.ok) {
         throw new Error(result.error?.message ?? "Failed to unload model");
       }
       setLoadedEngine(null);
-      setHeaderStatus("Model unloaded — VRAM freed");
-      setSessionNotice({
-        level: "warning",
-        code: "model_missing",
-        title: "Model unloaded",
-        message: "VRAM was freed. The next dictation will reload the selected model before recording.",
-        sticky: true,
-      });
+      setEngineSelectionState(current => current ? {
+        ...current, loaded_engine: null, loaded_model_id: null, asr_models_loaded: false,
+      } : current);
+      setHeaderStatus("Speech models unloaded — RAM freed. Models reload when needed.");
       try {
         const backend = await invoke<string>("get_backend_info");
         setBackendInfo(backend);
@@ -767,15 +668,23 @@ function App() {
       await setTrayState("ready");
     } catch (e) {
       setHeaderStatus(`Failed to unload: ${e}`, 4000);
+    } finally {
+      isUnloadingModelRef.current = false;
+      setIsUnloadingModel(false);
     }
   };
 
   const handleLoadActiveEngine = () => {
     if (activeEngine === "whisper") void handleSwitchToWhisper();
     else if (activeEngine === "granite") void handleSwitchToGranite();
+    else if (activeEngine === "parakeet") void handleSwitchToParakeet();
     else void handleSwitchToQwen3();
   };
   loadActiveEngineRef.current = handleLoadActiveEngine;
+
+  // Settings stays loaded after its first opening (its close animation runs after isOpen turns false).
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  if (isSettingsOpen && !settingsLoaded) setSettingsLoaded(true);
 
   const refreshEngineSelectionState = useCallback(() => {
     invoke<EngineSelectionState>("get_engine_selection_state")
@@ -783,10 +692,38 @@ function App() {
       .catch(() => {});
   }, []);
 
+  // Only shown in the window: refresh when it comes into view, and slowly while
+  // it is visible. Model and job events update it in between.
   useEffect(() => {
     refreshEngineSelectionState();
-    const timer = window.setInterval(refreshEngineSelectionState, 4000);
-    return () => window.clearInterval(timer);
+    const whenVisible = () => { if (document.visibilityState === "visible") refreshEngineSelectionState(); };
+    const timer = window.setInterval(whenVisible, 15_000);
+    window.addEventListener("focus", refreshEngineSelectionState);
+    document.addEventListener("visibilitychange", whenVisible);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshEngineSelectionState);
+      document.removeEventListener("visibilitychange", whenVisible);
+    };
+  }, [refreshEngineSelectionState]);
+
+  // Jobs started by the CLI also reserve models. Disable immediately on their
+  // lifecycle events; the native snapshot and unload gate remain authoritative.
+  useEffect(() => {
+    const blockUnload = () => setEngineSelectionState(current => current?.can_unload_asr
+      ? { ...current, can_unload_asr: false } : current);
+    const off = [
+      listen(EVENTS.meetingProcessingStarted, blockUnload),
+      listen(EVENTS.meetingProcessingFinished, refreshEngineSelectionState),
+      // Auto-unload and model downloads/removals change what can be selected.
+      listen(EVENTS.modelUnloaded, refreshEngineSelectionState),
+      listen(EVENTS.modelsChanged, refreshEngineSelectionState),
+      listen<{status: string}>(EVENTS.fileTranscriptionProgress, ({payload}) => {
+        if (['done', 'error', 'cancelled'].includes(payload.status)) refreshEngineSelectionState();
+        else blockUnload();
+      }),
+    ];
+    return () => { off.forEach(p => p.then(unlisten => unlisten())); };
   }, [refreshEngineSelectionState]);
 
   useEffect(() => {
@@ -798,6 +735,7 @@ function App() {
     currentModel,
     currentGraniteModel,
     currentQwen3Model,
+    currentParakeetModel,
     backendInfo,
     isLoading,
     isRecording,
@@ -819,42 +757,49 @@ function App() {
         if (isExplicitSelection) {
           if (engineForModel === 'whisper') await handleModelChange(id);
           else if (engineForModel === 'granite') await handleSwitchToGranite(id);
+          else if (engineForModel === 'parakeet') await handleSwitchToParakeet(id);
           else await handleSwitchToQwen3(id);
           return;
         }
         if (loadedEngine) return;
         if (engineForModel === 'whisper') handleModelChange(id);
         else if (engineForModel === 'granite') handleSwitchToGranite(id);
+        else if (engineForModel === 'parakeet') handleSwitchToParakeet(id);
         else handleSwitchToQwen3(id);
       }
     };
-  }, [handleModelChange, handleSwitchToGranite, handleSwitchToQwen3, loadedEngine, refreshModels]);
+  }, [handleModelChange, handleSwitchToGranite, handleSwitchToQwen3, handleSwitchToParakeet, loadedEngine, refreshModels, makeDownloadStatusHandler, activeEngineRef, isLoadingRef]);
 
 
 
 
 
 
-  // Clear silence warning + any pending timer when recording ends
+  // Quiet time is normal in meetings; this hint belongs only to dictation.
   useEffect(() => {
-    if (!isRecording) {
+    if (!isRecording || isDualChannelRecording || isInPersonRecording) {
       if (silenceTimerRef.current) {
         clearTimeout(silenceTimerRef.current);
         silenceTimerRef.current = null;
       }
       setShowSilenceWarning(false);
     }
-  }, [isRecording]);
+  }, [isRecording, isDualChannelRecording, isInPersonRecording]);
+
+  /** The chosen model of the active engine. */
+  const activeSpeechModelId = { whisper: currentModel, granite: currentGraniteModel, qwen3: currentQwen3Model, parakeet: currentParakeetModel }[activeEngine];
 
   // --- Derived UI state ---
   const noWhisperModel = models.length === 0;
   const noGraniteModel = graniteModels.length === 0;
   const noQwen3Model = qwen3Models.length === 0;
-  const noAnyAsrModel = noWhisperModel && noGraniteModel && noQwen3Model;
+  const noParakeetModel = parakeetModels.length === 0;
+  const noAnyAsrModel = noWhisperModel && noGraniteModel && noQwen3Model && noParakeetModel;
   const activeEngineHasNoModel =
     (activeEngine === "whisper" && noWhisperModel) ||
     (activeEngine === "granite" && noGraniteModel) ||
-    (activeEngine === "qwen3" && noQwen3Model);
+    (activeEngine === "qwen3" && noQwen3Model) ||
+    (activeEngine === "parakeet" && noParakeetModel);
   const noModel = activeEngineHasNoModel;
   const noLlm = llmStatus === "Not Downloaded";
   const downloadProgressKeys = useMemo(() => Object.keys(downloadProgress), [downloadProgress]);
@@ -870,8 +815,12 @@ function App() {
     () => downloadProgressKeys.some((key) => key.startsWith("qwen3")),
     [downloadProgressKeys],
   );
+  const isParakeetDownloading = useMemo(
+    () => downloadProgressKeys.some((key) => key.startsWith("parakeet")),
+    [downloadProgressKeys],
+  );
   const recordBtnBusy = isLoading || isProcessingTranscript || isVoiceEnrolling;
-  const loadControlsBusy = isLoading || isRecording || isProcessingTranscript || isFileTranscribing;
+  const loadControlsBusy = modelUnloadBusy || isUnloadingModel;
   const recordBtnClass =
     noModel ? "record-btn disabled" :
       isMeetingImporting ? "record-btn disabled" :
@@ -894,8 +843,7 @@ function App() {
   const onRecordClick = () => {
     if (noModel) { setIsSettingsOpen(true); return; }
     if (isRecording) handleStopRecording();
-    else if (activeMeeting) handleStartRecording(false, "dual_channel");
-    else handleStartRecording();
+    else handleStartRecording(false, "mic");
   };
 
   const engineChipMeta = useMemo(() => {
@@ -917,6 +865,15 @@ function App() {
       const m = graniteModels.find(x => x.id === currentGraniteModel) ?? graniteModels[0];
       return { label, color, model: beautifyModelName(m.display_name) };
     }
+    if (activeEngine === "parakeet") {
+      const label = "Parakeet";
+      const color = "var(--parakeet-color)";
+      if (isLoading && loadingTargetEngine === "parakeet") return { label, color, model: "Loading…" };
+      if (isParakeetDownloading) return { label, color, model: "Downloading…" };
+      if (parakeetModels.length === 0) return { label, color, model: "No model" };
+      const m = parakeetModels.find(x => x.id === currentParakeetModel) ?? parakeetModels[0];
+      return { label, color, model: m.display_name };
+    }
     const label = "Qwen3-ASR";
     const color = "#a78bfa";
     if (isLoading && loadingTargetEngine === "qwen3") return { label, color, model: "Loading…" };
@@ -924,8 +881,15 @@ function App() {
     if (qwen3Models.length === 0) return { label, color, model: "No model" };
     const m = qwen3Models.find(x => x.id === currentQwen3Model) ?? qwen3Models[0];
     return { label, color, model: m.display_name };
-  }, [activeEngine, isLoading, loadingTargetEngine, isWhisperDownloading, isGraniteDownloading, isQwen3Downloading,
-      models, currentModel, graniteModels, currentGraniteModel, qwen3Models, currentQwen3Model]);
+  }, [activeEngine, isLoading, loadingTargetEngine, isWhisperDownloading, isGraniteDownloading, isQwen3Downloading, isParakeetDownloading,
+      models, currentModel, graniteModels, currentGraniteModel, qwen3Models, currentQwen3Model, parakeetModels, currentParakeetModel]);
+
+  // The family name is enough everywhere but Settings; the full model name is
+  // in the tooltip. Whisper adds its size only when there's more than one.
+  const engineShortName = activeEngine === "qwen3" ? "Qwen3"
+    : activeEngine === "whisper" && models.length > 1 && !/…|^No model$|^None$/.test(engineChipMeta.model)
+      ? `Whisper ${engineChipMeta.model.replace(/^Whisper\s*/i, "")}`
+      : engineChipMeta.label;
 
   const recordReadinessMeta = useMemo(() => {
     const loadedEngineName = engineSelectionState?.loaded_engine as ASREngine | null | undefined;
@@ -942,6 +906,10 @@ function App() {
       if (activeEngine === "granite") {
         const m = graniteModels.find(x => x.id === selectedOrLoadedModelId) ?? graniteModels.find(x => x.id === currentGraniteModel) ?? graniteModels[0];
         return m ? beautifyModelName(m.display_name) : engineChipMeta.model;
+      }
+      if (activeEngine === "parakeet") {
+        const m = parakeetModels.find(x => x.id === selectedOrLoadedModelId) ?? parakeetModels.find(x => x.id === currentParakeetModel) ?? parakeetModels[0];
+        return m ? m.display_name : engineChipMeta.model;
       }
       const m = qwen3Models.find(x => x.id === selectedOrLoadedModelId) ?? qwen3Models.find(x => x.id === currentQwen3Model) ?? qwen3Models[0];
       return m ? beautifyModelName(m.display_name) : engineChipMeta.model;
@@ -981,6 +949,8 @@ function App() {
     currentGraniteModel,
     qwen3Models,
     currentQwen3Model,
+    parakeetModels,
+    currentParakeetModel,
     engineChipMeta.model,
     backendInfo,
     asrBackend,
@@ -1014,22 +984,52 @@ function App() {
     }
   }, [activeEngineHasNoModel, sessionState.notice?.code, setSessionNotice]);
 
-  const colorizedStatus = useMemo(() => {
-    const msg = headerStatusMessage ?? "";
-    const parts = msg.split(/(Qwen3-ASR|Whisper|Granite|OpenAI|NVIDIA)/g);
-    return parts.map((part, i) => {
-      if (part === "Whisper" || part === "OpenAI") return <span key={i} style={{ color: 'var(--whisper-color)' }}>{part}</span>;
-      if (part === "Granite" || part === "NVIDIA") return <span key={i} style={{ color: 'var(--granite-color)' }}>{part}</span>;
-      if (part === "Qwen3-ASR") return <span key={i} style={{ color: '#a78bfa' }}>{part}</span>;
-      return part;
-    });
-  }, [headerStatusMessage]);
+  // Engine names are plain text: engines are metadata, not colour-coded categories.
+  // The last message stays while the rail fades away, instead of vanishing first.
+  const lastStatusRef = useRef("");
+  if (headerStatusMessage) lastStatusRef.current = headerStatusMessage;
+  const statusPresence = usePresence(headerStatusMessage !== null, 180);
+  const colorizedStatus = headerStatusMessage ?? lastStatusRef.current;
 
-  const handleSetupComplete = useCallback(({ openSettings, useCase, modelId }: SetupResult) => {
+  // FlowScribe chosen in setup is turned on once its download finishes.
+  const [flowScribeWanted, setFlowScribeWanted] = useState(false);
+  useEffect(() => {
+    if (!flowScribeWanted) return;
+    if (settingsModels.some(m => m.id === FLOWSCRIBE_MODEL_ID && m.downloaded)) {
+      setFlowScribeWanted(false);
+      setEnableGrammarLM(true);
+    }
+  }, [flowScribeWanted, settingsModels, setEnableGrammarLM]);
+
+  // The speech model in use, as the models list names it, for setup opened again.
+  const setupCurrentModel = useMemo(() => {
+    const id = activeSpeechModelId;
+    if (!id) return undefined;
+    const settingsId = activeEngine === "whisper" && !id.startsWith("whisper-") ? `whisper-${id.replace(/\./g, "-")}` : id;
+    const entry = settingsModels.find(m => m.id === settingsId);
+    if (!entry?.downloaded) return undefined;
+    const name = entry.name.toLowerCase().includes(entry.type.toLowerCase()) ? entry.name : `${entry.type} ${entry.name}`;
+    return { id: settingsId, name };
+  }, [activeEngine, activeSpeechModelId, settingsModels]);
+
+  useEffect(() => {
+    const unlisten = [
+      listen(EVENTS.meetingProcessingStarted, () => setIsMeetingProcessing(true)),
+      listen(EVENTS.meetingProcessingFinished, () => setIsMeetingProcessing(false)),
+    ];
+    return () => { unlisten.forEach(p => p.then(fn => fn()).catch(() => {})); };
+  }, []);
+
+  const handleSetupComplete = useCallback(({ openSettings, useCase, modelId, uses, enableFlowScribe }: SetupResult) => {
     storeRef.current?.set("setup_complete", true);
     storeRef.current?.set("onboarding_use_case", useCase);
-    storeRef.current?.save().catch(console.error);
+    if (uses) storeRef.current?.set("onboarding_uses", uses);
+    storeRef.current?.save().catch(log.error);
     setShowSetupWizard(false);
+    setSetupRerun(false);
+    if (enableFlowScribe) setFlowScribeWanted(true);
+    // Setup opened again from Settings starts from the current choice, so off here was switched off.
+    else if (enableGrammarLM) setEnableGrammarLM(false);
     // Start on the model the wizard recommended and showed as ready; switching
     // to it also saves it as the active engine.
     if (modelId) {
@@ -1037,15 +1037,16 @@ function App() {
       if (engine === "whisper") void handleModelChange(modelId);
       else if (engine === "granite") void handleSwitchToGranite(modelId);
       else if (engine === "qwen3") void handleSwitchToQwen3(modelId);
+      else if (engine === "parakeet") void handleSwitchToParakeet(modelId);
     }
     if (openSettings) {
       setSettingsInitialTab("models");
       setIsSettingsOpen(true);
     }
-  }, [handleModelChange, handleSwitchToGranite, handleSwitchToQwen3]);
+  }, [handleModelChange, handleSwitchToGranite, handleSwitchToQwen3, handleSwitchToParakeet, enableGrammarLM, setEnableGrammarLM]);
 
   useEffect(() => {
-    (window as any).__TAURSCRIBE_TEST__ = {
+    (window as Window & { __TAURSCRIBE_TEST__?: Record<string, (...args: never[]) => unknown> }).__TAURSCRIBE_TEST__ = {
       getActiveMeeting: () => activeMeeting,
       isRecording: () => isRecording,
       isDualChannel: () => isDualChannelRecording,
@@ -1056,6 +1057,8 @@ function App() {
       openSettings: () => setIsSettingsOpen(true),
     };
   }, [activeMeeting, isRecording, isDualChannelRecording, navMode, handleStartRecording, handleStopRecording]);
+
+  const silencePresence = usePresence(showSilenceWarning && isRecording && !isPaused && !isDualChannelRecording && !isInPersonRecording, EXIT_MS);
 
   if (showSetupWizard === null) {
     return (
@@ -1079,14 +1082,272 @@ function App() {
         setEnableOverlay={setEnableOverlay}
         muteBackgroundAudio={muteBackgroundAudio}
         setMuteBackgroundAudio={setMuteBackgroundAudio}
+        transcriptionStyle={transcriptionStyle}
+        setTranscriptionStyle={setTranscriptionStyle}
+        flowScribeOn={enableGrammarLM}
+        currentModel={setupRerun ? setupCurrentModel : undefined}
       />
     );
   }
 
+  const captureControls = (
+            <div className={`bottom-bar${navMode === "files" ? " bottom-bar--files" : ` dictation-card${isRecording ? " dictation-card--live" : isProcessingTranscript ? " dictation-card--working" : ""}`}`}>
+              {navMode === "mic" && <DictationStatus isRecording={isRecording} isPaused={isPaused}
+                isProcessing={isProcessingTranscript} pendingCount={pendingDictations} waitingCount={waitingDictations} getRecordingMs={getRecordingMs}
+                message={isRecording ? null : headerStatusMessage} />}
+              <div className="bottom-left">
+              {/* Microphone selector — lists all available input devices;
+                  selecting one persists the choice to settings.json.
+                  Files mode keeps only the engine/model controls. */}
+              {navMode === "mic" && (
+              <div className="bottom-left-status-row">
+                <div className="mic-selector-bar">
+                  <svg className="mic-selector-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                    <line x1="12" y1="19" x2="12" y2="23" />
+                    <line x1="8" y1="23" x2="16" y2="23" />
+                  </svg>
+                  {/* H5 fix: aria-label names the control for screen readers */}
+                  <select
+                    id="mic-selector-dropdown"
+                    data-testid="mic-selector-dropdown"
+                    className="mic-selector-dropdown"
+                    aria-label="Input device"
+                    title={activeMic || "System default microphone"}
+                    value={activeMic ?? ''}
+                    onChange={(e) => handleMicChange(e.target.value)}
+                    onFocus={() => refreshInputDevices(false)}
+                    onMouseEnter={() => refreshInputDevices(false)}
+                  >
+                    <option value="">System Default</option>
+                    {inputDevices.map((d) => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                </div>
+
+                {isDualChannelRecording && isRecording && (
+                  <div
+                    id="dual-channel-active-badge"
+                    data-testid="dual-channel-active-badge"
+                    className="dual-channel-active-badge"
+                    title="Recording Dual-Channel: Mic (CH1) + System Loopback (CH2)"
+                    role="status"
+                    aria-label="Dual-Channel Audio Active"
+                  >
+                    <span className="dual-channel-dot" />
+                    <span className="dual-channel-text">DUAL-CH</span>
+                    <DualChannelLevels />
+                  </div>
+                )}
+              </div>
+              )}
+
+              <button
+                type="button"
+                id="engine-chip-button"
+                data-testid="engine-chip-button"
+                className="engine-chip"
+                onClick={() => setIsEnginePickerOpen(o => !o)}
+                title={`${engineChipMeta.label} · ${engineChipMeta.model}`}
+                aria-label={`${engineShortName}. Switch engine or model; status ${recordReadinessMeta.phase}`}
+                aria-expanded={isEnginePickerOpen}
+                aria-haspopup="dialog"
+              >
+                {/* Ready and idle are the normal states and say nothing; the
+                    dot only marks something in progress. */}
+                {((isLoading && loadingTargetEngine === activeEngine) || isProcessingTranscript) && (
+                  <span className="eng-status-dot eng-status-dot--loading" aria-hidden="true" />
+                )}
+                <span className="eng-chip-text">{engineShortName}{navMode === "mic" && !recordReadinessMeta.activeModelLoaded
+                  ? (isLoading ? " · loading…" : " · loads when you record") : ""}</span>
+                {navMode === "files" && <span className={`eng-chip-backend eng-chip-backend--${recordReadinessMeta.backendKey}`}>
+                  {recordReadinessMeta.backend}
+                </span>}
+                <span className="eng-chip-caret" aria-hidden="true">▾</span>
+              </button>
+              <SpeechModelUnloadButton
+                loaded={engineSelectionState?.asr_models_loaded === true}
+                available={engineSelectionState?.can_unload_asr === true}
+                busy={modelUnloadBusy} unloading={isUnloadingModel}
+                onUnload={() => { void handleEjectModel(); }} />
+              {navMode === "mic" && (
+                <button
+                  type="button"
+                  role="switch"
+                  id="dictation-cleanup-toggle"
+                  data-testid="dictation-cleanup-toggle"
+                  className="dictation-cleanup"
+                  aria-checked={enableGrammarLM && !noLlm}
+                  aria-label="Grammar LLM cleanup"
+                  disabled={llmStatus === "Loading..."}
+                  title={noLlm ? "Download FlowScribe to clean up dictations"
+                    : enableGrammarLM ? `Cleanup is on (${transcriptionStyle}). Click to turn it off.`
+                    : "Cleanup is off. Click to fix grammar and punctuation after each dictation."}
+                  onClick={() => noLlm ? handleOpenSettingsTab("models") : setEnableGrammarLM(!enableGrammarLM)}
+                >
+                  <span className="dictation-cleanup-track" aria-hidden="true"><i /></span>
+                  Cleanup
+                  {enableGrammarLM && !noLlm && <span className="dictation-cleanup-style">{transcriptionStyle}</span>}
+                  {llmStatus === "Loading..." && <span className="dictation-cleanup-style">loading…</span>}
+                </button>
+              )}
+
+              {/* Load / unload toggle — hidden while busy (its space kept, so the
+                  bar doesn't jump when recording starts or a model loads), and
+                  absent while the active engine has no installed model to load. */}
+              {navMode === "files" && <div
+                className={`load-eject-slot${loadControlsBusy ? " load-eject-slot--busy" : ""}`}
+                inert={loadControlsBusy}
+              >
+              {(
+                loadedEngine === activeEngine ? (
+                  <div className="load-eject-group">
+                    <button
+                      ref={autoUnloadAnchorRef}
+                      type="button"
+                      id="auto-unload-timer-btn"
+                      data-testid="auto-unload-timer-btn"
+                      className={`auto-unload-timer-btn${isAutoUnloadMenuOpen ? " auto-unload-timer-btn--active" : ""}`}
+                      onClick={() => setIsAutoUnloadMenuOpen(!isAutoUnloadMenuOpen)}
+                      title={`Unload the model after ${formatTimeoutLabel(autoUnloadTimeout)} idle (click to change)`}
+                      aria-label="Configure model memory auto-unload"
+                    >
+                      <span className="auto-unload-pill-icon">⏱️</span>
+                      <span className="auto-unload-pill-text">{formatTimeoutLabel(autoUnloadTimeout)}</span>
+                      <span className="auto-unload-pill-caret" aria-hidden="true">▾</span>
+                    </button>
+
+                    <Menu anchorRef={autoUnloadAnchorRef} open={isAutoUnloadMenuOpen && !loadControlsBusy} onClose={closeAutoUnloadMenu}
+                      id="auto-unload-menu" testId="auto-unload-menu" className="auto-unload-menu" label="Model memory retention options">
+                          <div className="auto-unload-menu-header">
+                            <span className="auto-unload-menu-title">Model Memory & Auto-Unload</span>
+                          </div>
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            id="auto-unload-eject-btn"
+                            data-testid="auto-unload-eject-btn"
+                            className="auto-unload-eject-action"
+                            disabled={modelUnloadBusy || isUnloadingModel || engineSelectionState?.can_unload_asr !== true}
+                            onClick={() => {
+                              setIsAutoUnloadMenuOpen(false);
+                              void handleEjectModel();
+                            }}
+                          >
+                            <IconEject size={13} />
+                            <span>Unload Now (Free VRAM)</span>
+                          </button>
+
+                          <div className="auto-unload-menu-divider" />
+                          <div className="auto-unload-menu-section-label">Keep model loaded in memory:</div>
+
+                          {AUTO_UNLOAD_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={autoUnloadTimeout === opt.value}
+                              id={`auto-unload-option-${opt.value}`}
+                              data-testid={`auto-unload-option-${opt.value}`}
+                              className={`auto-unload-menu-item${autoUnloadTimeout === opt.value ? " auto-unload-menu-item--selected" : ""}`}
+                              onClick={() => {
+                                void handleUpdateAutoUnloadTimeout(opt.value);
+                                setIsAutoUnloadMenuOpen(false);
+                              }}
+                            >
+                              <div className="auto-unload-item-info">
+                                <span className="auto-unload-item-label">{opt.label}</span>
+                                <span className="auto-unload-item-desc">{opt.description}</span>
+                              </div>
+                              {autoUnloadTimeout === opt.value && (
+                                <span className="auto-unload-item-check" aria-hidden="true">✓</span>
+                              )}
+                            </button>
+                          ))}
+                    </Menu>
+                  </div>
+                ) : (
+                  (activeEngine === "whisper" ? !noWhisperModel :
+                   activeEngine === "granite" ? !noGraniteModel :
+                   !noQwen3Model) && (
+                    <button
+                      type="button"
+                      id="model-load-btn"
+                      data-testid="model-load-btn"
+                      className="load-eject-btn load-eject-btn--load"
+                      onClick={handleLoadActiveEngine}
+                      title="Load model"
+                      aria-label="Load model"
+                    >
+                      <IconBolt size={14} />
+                    </button>
+                  )
+                )
+              )}
+              </div>}
+
+              {isEnginePickerOpen && (
+                <EnginePicker
+                  activeEngine={activeEngine}
+                  loadedEngine={engineSelectionState ? engineSelectionState.loaded_engine as ASREngine | null : loadedEngine}
+                  loadedModelId={engineSelectionState?.loaded_model_id}
+                  loadingTargetEngine={loadingTargetEngine}
+                  models={models}
+                  currentModel={currentModel}
+                  graniteModels={graniteModels}
+                  currentGraniteModel={currentGraniteModel}
+                  qwen3Models={qwen3Models}
+                  currentQwen3Model={currentQwen3Model}
+                  parakeetModels={parakeetModels}
+                  currentParakeetModel={currentParakeetModel}
+                  isParakeetDownloading={isParakeetDownloading}
+                  onSelectParakeetModel={(id) => { void handleSwitchToParakeet(id); }}
+                  downloadProgress={downloadProgress}
+                  isWhisperDownloading={isWhisperDownloading}
+                  isGraniteDownloading={isGraniteDownloading}
+                  isQwen3Downloading={isQwen3Downloading}
+                  disabled={isRecording || isMeetingImporting}
+                  onSelectWhisperModel={(id) => handleModelChange(id)}
+                  onSelectGraniteModel={(id) => { void handleSwitchToGranite(id); }}
+                  onSelectQwen3Model={(id) => { void handleSwitchToQwen3(id); }}
+                  onUnload={handleEjectModel}
+                  unloadDisabled={modelUnloadBusy || isUnloadingModel || engineSelectionState?.can_unload_asr !== true}
+                  onOpenDownloads={openModelSettingsForEngine}
+                  onClose={() => setIsEnginePickerOpen(false)}
+                  autoUnloadTimeout={autoUnloadTimeout}
+                  onUpdateAutoUnloadTimeout={handleUpdateAutoUnloadTimeout}
+                />
+              )}
+            </div>
+
+            {navMode === "mic" && (
+            <div className="record-btn-wrap">
+              <button
+                type="button"
+                id="record-button"
+                data-testid="record-button"
+                aria-pressed={isRecording}
+                aria-label={recordBtnAriaLabel}
+                className={recordBtnClass}
+                disabled={!noModel && recordBtnDisabled}
+                onClick={onRecordClick}
+                title={noModel ? "Download a model first in Settings" : isMeetingImporting ? "Wait for the meeting import to finish" : recordBtnBusy ? "Please wait…" : isRecording ? "Stop recording" : "Start recording"}
+              >
+                {recordBtnLabel}
+              </button>
+            </div>
+            )}
+
+          </div>
+  );
+
   return (
     <>
       <TitleBar
-        meeting={activeMeeting}
+        meeting={recordingMeeting.meeting}
         isRecording={isRecording}
         isDualChannelRecording={isDualChannelRecording}
         onStartDualRecording={() => handleStartRecording(false, "dual_channel")}
@@ -1096,149 +1357,27 @@ function App() {
           <div>
             {/* macOS fix: Show a warning banner when the hotkey pipeline is missing
                 Input Monitoring and/or Accessibility permission. */}
-            {isMac && (accessibilityMissing || inputMonitoringMissing) && (
-              <div className="accessibility-banner">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                  <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-                  <line x1="12" y1="9" x2="12" y2="13" />
-                  <line x1="12" y1="17" x2="12.01" y2="17" />
-                </svg>
-                <span>
-                  {inputMonitoringMissing && accessibilityMissing ? (
-                    <>Use the buttons below: <strong>Input Monitoring</strong> for the global shortcut, then <strong>Accessibility</strong> to paste into other apps.</>
-                  ) : inputMonitoringMissing ? (
-                    <>Use <strong>Input Monitoring</strong> below — the shortcut will not work until this is enabled for Taurscribe.</>
-                  ) : (
-                    <>Use <strong>Accessibility</strong> below — otherwise text cannot be inserted into other apps.</>
-                  )}
-                </span>
-                <div className="accessibility-banner-actions">
-                  {inputMonitoringMissing && (
-                    <>
-                      <button
-                        type="button"
-                        id="enable-input-monitoring-btn"
-                        data-testid="enable-input-monitoring-btn"
-                        className="accessibility-banner-action"
-                        onClick={async () => {
-                          await invoke<boolean>('request_input_monitoring_permission').catch(() => false);
-                          await invoke('open_input_monitoring_settings').catch(() => {});
-                          setTimeout(() => { void refreshMacPermissions(); }, 700);
-                        }}
-                      >
-                        Enable Input Monitoring
-                      </button>
-                    </>
-                  )}
-                  {accessibilityMissing && (
-                    <button
-                      type="button"
-                      id="enable-accessibility-btn"
-                      data-testid="enable-accessibility-btn"
-                      className="accessibility-banner-action"
-                      onClick={async () => {
-                        await invoke<boolean>('request_accessibility_permission').catch(() => false);
-                        await invoke('open_accessibility_settings').catch(() => {});
-                        setTimeout(() => { void refreshMacPermissions(); }, 700);
-                      }}
-                    >
-                      Enable Accessibility
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    id="restart-app-btn"
-                    data-testid="restart-app-btn"
-                    className="accessibility-banner-action"
-                    onClick={async () => {
-                      await invoke('relaunch_app').catch(() => {});
-                    }}
-                  >
-                    Restart App
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  id="dismiss-accessibility-banner-btn"
-                  data-testid="dismiss-accessibility-banner-btn"
-                  className="accessibility-banner-dismiss"
-                  onClick={() => {
-                    setAccessibilityMissing(false);
-                    setInputMonitoringMissing(false);
-                  }}
-                  aria-label="Dismiss accessibility banner"
-                >
-                  ✕
-                </button>
-              </div>
+            {/* One setup card for microphone, shortcut and pasting (macOS). */}
+            {isMac && micPermission !== null && !setupProgress({ mic: micPermission, shortcutMissing: inputMonitoringMissing, pastingMissing: accessibilityMissing }).complete
+              && !(macPermissions.dismissedForLaunch && microphoneAccess.dismissed) && (
+              <SetupChecklist
+                state={{ mic: micPermission, micBusy: microphoneAccess.requesting, micError: microphoneAccess.error,
+                  shortcutMissing: inputMonitoringMissing, pastingMissing: accessibilityMissing,
+                  permissionBusy: macPermissions.busy, askedPermissions: macPermissions.asked }}
+                onMic={() => void microphoneAccess.request()}
+                onMicSettings={() => { void invoke('open_microphone_settings').catch(() => {}); }}
+                onMicRecheck={() => void microphoneAccess.recheck()}
+                onAllow={kind => void macPermissions.allow(kind)}
+                onRestart={() => { void invoke('relaunch_app').catch(() => {}); }}
+                onDismiss={() => { macPermissions.dismiss(); microphoneAccess.dismiss(); }}
+              />
             )}
 
-            {/* macOS fix: Show a banner when microphone permission is not granted.
-                "undetermined" → prompt the user to grant access (triggers the OS dialog).
-                "denied" → direct the user to System Settings. */}
-            {isMac && micPermission && micPermission !== 'granted' && (
-              <div className="mic-banner">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
-                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-                  <line x1="12" y1="19" x2="12" y2="23" />
-                  <line x1="8" y1="23" x2="16" y2="23" />
-                </svg>
-                {micPermission === 'undetermined' ? (
-                  <span>
-                    Microphone access is required for recording.{' '}
-                    <button
-                      type="button"
-                      id="grant-mic-permission-btn"
-                      data-testid="grant-mic-permission-btn"
-                      className="mic-banner-action"
-                      onClick={async () => {
-                        await invoke<string>('request_microphone_permission');
-                        // Re-check with a fresh AVFoundation status query — the
-                        // request call triggers the dialog but its return value
-                        // can race with the OS updating the authorization status.
-                        const status = await invoke<string>('check_microphone_permission');
-                        setMicPermission(status as 'granted' | 'denied' | 'undetermined');
-                      }}
-                    >
-                      Grant Access
-                    </button>
-                  </span>
-                ) : (
-                  <span>
-                    Microphone access denied — open <strong>System Settings → Privacy &amp; Security → Microphone</strong> and enable Taurscribe, then restart the app.
-                    {' '}
-                    <button
-                      type="button"
-                      id="open-mic-settings-btn"
-                      data-testid="open-mic-settings-btn"
-                      className="mic-banner-action"
-                      onClick={async () => {
-                        await invoke('open_microphone_settings').catch(() => {});
-                      }}
-                    >
-                      Open Settings
-                    </button>
-                  </span>
-                )}
-                <button
-                  type="button"
-                  id="dismiss-mic-banner-btn"
-                  data-testid="dismiss-mic-banner-btn"
-                  className="mic-banner-dismiss"
-                  onClick={() => setMicPermission(null)}
-                  aria-label="Dismiss microphone banner"
-                >
-                  ✕
-                </button>
-              </div>
-            )}
-
-            {showSilenceWarning && isRecording && !isPaused && (
+            {silencePresence.render && (
               <div
                 id="silence-warning-banner"
                 data-testid="silence-warning-banner"
-                className="silence-banner"
+                className={`silence-banner${leavingClass(silencePresence.leaving)}`}
                 role="alert"
               >
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
@@ -1266,7 +1405,9 @@ function App() {
             <MeetingBanner
               meeting={activeMeeting}
               isRecording={isRecording}
+              isProcessing={isVoiceEnrolling}
               onStartDualRecording={() => handleStartRecording(false, "dual_channel")}
+              onDiscardRecording={() => { void handleCancelRecording(); }}
               suppressBanner={navMode === "meetings"}
             />
           </div>
@@ -1331,36 +1472,71 @@ function App() {
               </button>
             </div>
 
-            <button
-              type="button"
-              id="settings-open-btn"
-              data-testid="settings-open-btn"
-              className="top-settings-btn"
-              onClick={() => setIsSettingsOpen(true)}
-              title="Settings"
-              aria-label="Settings"
-            >
-              <IconSettings size={14} />
-            </button>
+            <div className="top-actions">
+              <button type="button" id="library-search-open" data-testid="library-search-open" className="library-search-trigger" title={`Search library (${isMac ? "⌘K" : "Ctrl+K"})`} aria-label="Search library" aria-keyshortcuts={isMac ? "Meta+K" : "Control+K"} onClick={()=>setLibraryOpen(true)}>
+                <IconSearch size={13} />
+                <span>Search</span>
+                <kbd aria-hidden="true">{isMac ? "⌘K" : "Ctrl K"}</kbd>
+              </button>
+              <button
+                type="button"
+                id="quick-settings-btn"
+                data-testid="quick-settings-btn"
+                className="top-settings-btn"
+                onClick={() => setQuickOpen(o => !o)}
+                title="Quick settings"
+                aria-label="Quick settings"
+                aria-expanded={quickOpen}
+                aria-controls="quick-settings"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                  <path d="M4 7h10M18 7h2M4 17h4M12 17h8" /><circle cx="16" cy="7" r="2" /><circle cx="10" cy="17" r="2" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                id="settings-open-btn"
+                data-testid="settings-open-btn"
+                className="top-settings-btn"
+                onClick={() => setIsSettingsOpen(true)}
+                title="Settings"
+                aria-label="Settings"
+              >
+                <IconSettings size={14} />
+              </button>
+            </div>
           </div>
 
-          <div className={`app-status-rail${headerStatusMessage ? " app-status-rail--visible" : ""}`}>
-            {headerStatusMessage !== null && (
+          {navMode !== "mic" && <div className={`app-status-rail${headerStatusMessage ? " app-status-rail--visible" : ""}`}>
+            {statusPresence.render && (
               <span
                 className={`header-status-message ${headerStatusIsProcessing ? "header-status-message--processing" : ""}`}
-                key={headerStatusMessage}
+                key={colorizedStatus}
               >
                 {colorizedStatus}
               </span>
             )}
-          </div>
+          </div>}
+
+          {recordingMeeting.needsDecision && (
+            <section data-testid="call-ended-recording-notice" id="call-ended-recording-notice" className="session-notice-card session-notice-card--warning" role="alert">
+              <div className="session-notice-card__body">
+                <div className="session-notice-card__title">Call ended — saving the recording{recordingMeeting.autoStopIn !== null ? ` in ${recordingMeeting.autoStopIn}s` : ""}</div>
+                <div className="session-notice-card__message">Keep recording if the call is still going.</div>
+              </div>
+              <div className="session-notice-card__actions">
+                <button data-testid="call-ended-stop" type="button" id="call-ended-stop" className="session-notice-card__action" onClick={() => { void handleStopRecording(); }}>Save now</button>
+                <button data-testid="call-ended-continue" type="button" id="call-ended-continue" className="session-notice-card__action" onClick={recordingMeeting.keepRecording}>Keep recording</button>
+              </div>
+            </section>
+          )}
 
           {sessionState.notice && (
             <SessionNoticeCard notice={sessionState.notice} />
           )}
 
-          {isInitialLoading && (
-            <div className="loading-overlay-backdrop" aria-busy="true" aria-live="polite">
+          {loadingPresence.render && (
+            <div className={`loading-overlay-backdrop${leavingClass(loadingPresence.leaving)}`} aria-busy={isInitialLoading} aria-live="polite">
               <div className="loading-overlay">
                 <div className="loading-spinner" />
                 <span className="loading-text">{loadingMessage || "Loading model…"}</span>
@@ -1368,22 +1544,34 @@ function App() {
             </div>
           )}
 
+          {navMode === "mic" && captureControls}
+
           <OverlayScrollbarsComponent
-            className={`output-area output-area--feed${navMode === "meetings" ? " output-area--meetings" : ""}`}
+            className={`output-area output-area--feed${navMode === "meetings" ? " output-area--meetings" : navMode === "files" ? " output-area--files" : ""}`}
             options={{
               scrollbars: { theme: "os-theme-pure", autoHide: "move", autoHideDelay: 400 },
-              overflow: { x: "hidden", y: navMode === "meetings" ? "hidden" : "scroll" },
+              // Meetings and Files scroll their own panes (list, transcript), not the page.
+              overflow: { x: "hidden", y: navMode === "mic" ? "scroll" : "hidden" },
             }}
             events={feedScrollEvents}
             defer
           >
-            <div className="nav-view-enter" style={navMode === "files" ? undefined : { display: 'none' }}>
+            <div className="nav-view-enter files-view-frame" style={navMode === "files" ? undefined : { display: 'none' }}>
               <FileTranscriptionPanel
+                libraryRefreshKey={historyRefreshKey}
+                focusRequest={fileFocus}
+                onProcessAsMeeting={(path, title) => {
+                  // Meetings' import transcribes it, tells the speakers apart and summarises.
+                  setNavMode("meetings");
+                  setMeetingImportRequest({ id: Date.now(), paths: [path], title });
+                  if (isFileJobTranscribing) setHeaderStatus("The meeting import opens when the current file finishes", 6000);
+                }}
                 activeEngine={activeEngine}
                 asrBackend={asrBackend}
                 currentModel={currentModel}
                 currentGraniteModel={currentGraniteModel}
                 currentQwen3Model={currentQwen3Model}
+                currentParakeetModel={currentParakeetModel}
                 isModelLoading={isLoading}
                 isVoiceEnrolling={isVoiceEnrolling}
                 isVisible={navMode === "files"}
@@ -1392,27 +1580,35 @@ function App() {
             </div>
             <div className="meetings-view-frame" style={{ display: navMode === "meetings" ? "flex" : "none" }}>
               <MeetingsPanel
+                focusRequest={meetingFocus}
+                onBookmarkRecording={isDualChannelRecording || isInPersonRecording ? handleAddBookmark : undefined}
                 isVisible={navMode === "meetings"}
-                modelId={activeEngine === "whisper" ? currentModel : activeEngine === "granite" ? currentGraniteModel : currentQwen3Model}
+                modelId={activeSpeechModelId}
+                speechModels={meetingSpeechModels}
                 useGpu={asrBackend !== "cpu"}
                 importBlocked={isLoading || isVoiceEnrolling || isProcessingTranscript || isFileJobTranscribing}
+                importRequest={meetingImportRequest}
                 hasDiarizationModel={settingsModels.some((m) => m.id === DIARIZATION_MODEL_ID && m.downloaded)}
                 onImportProcessingChange={setIsMeetingImporting}
-                activeMeeting={activeMeeting}
+                onMovedToFiles={id => { setNavMode("files"); setFileFocus({ id, request: Date.now() }); }}
+                activeMeeting={recordingMeeting.meeting}
+                callEnded={recordingMeeting.callEnded}
+                getRecordingMs={getRecordingMs}
                 isRecording={isRecording}
                 isDualChannelRecording={isDualChannelRecording}
-                dualLevels={dualLevels}
                 onStartDualRecording={() => handleStartRecording(false, "dual_channel")}
                 onStopRecording={handleStopRecording}
                 onOpenSettings={() => handleOpenSettingsTab("meetings")}
                 onOpenModelSettings={() => handleOpenSettingsTab("models")}
+                speechModelMissing={noModel}
+                onOpenActionModelSettings={() => {setSettingsScrollTarget("actions");handleOpenSettingsTab("models");}}
                 onRecordInPerson={() => setInPersonOpen(true)}
                 inPerson={(inPersonOpen || isInPersonRecording) ? (
                   <InPersonPanel
                     isRecording={isRecording}
                     isInPersonRecording={isInPersonRecording}
                     isPaused={isPaused}
-                    isProcessing={isProcessingTranscript || isVoiceEnrolling}
+                    isProcessing={isVoiceEnrolling}
                     separatorInstalled={settingsModels.some((m) => m.id === DIARIZATION_MODEL_ID && m.downloaded)}
                     onStart={() => handleStartRecording(false, "in_person")}
                     onStop={handleStopRecording}
@@ -1436,7 +1632,7 @@ function App() {
             {navMode === "mic" && (activeEngineHasNoModel ? (
               <div className="empty-state">
                 <div className="empty-state-icon" aria-hidden="true">
-                  {noAnyAsrModel ? <IconDownload size={32} /> : activeEngine === "whisper" ? <IconMic size={32} /> : <IconBolt size={32} style={{ color: '#facc15' }} />}
+                  {noAnyAsrModel ? <IconDownload size={32} /> : activeEngine === "whisper" ? <IconMic size={32} /> : <IconBolt size={32} style={{ color: 'var(--warning-text)' }} />}
                 </div>
                 <h2 className="empty-state-title">
                   {noAnyAsrModel
@@ -1445,15 +1641,19 @@ function App() {
                       ? "No Whisper model downloaded"
                       : activeEngine === "granite"
                         ? "Granite not downloaded"
-                        : "Qwen3-ASR not downloaded"}
+                        : activeEngine === "parakeet"
+                          ? "Parakeet not downloaded"
+                          : "Qwen3-ASR not downloaded"}
                 </h2>
                 <p className="empty-state-body">
                   {noAnyAsrModel ? (
-                    <>Download a <strong>Whisper</strong>, <strong>Granite</strong>, or <strong>Qwen3-ASR</strong> model to start transcribing. Whisper Base is a good starting point.</>
+                    <>Download a <strong>Whisper</strong>, <strong>Granite</strong>, <strong>Parakeet</strong> or <strong>Qwen3-ASR</strong> model to start transcribing. Parakeet is a fast start on any computer.</>
                   ) : activeEngine === "whisper" ? (
-                    <>You're on the <strong>Whisper</strong> engine but haven't downloaded a model yet. Try <strong>Whisper Base</strong> — it's small and accurate. Or switch to Granite if you already have it.</>
+                    <>You're on the <strong>Whisper</strong> engine but haven't downloaded it yet. Download Whisper from Settings, or switch to <strong>Parakeet</strong> for faster dictation in English and 24 other languages.</>
                   ) : activeEngine === "granite" ? (
                     <>You're on the <strong>Granite</strong> engine but Granite Speech 5 isn't downloaded yet. Switch to Whisper if you already have a model, or download Granite from Settings.</>
+                  ) : activeEngine === "parakeet" ? (
+                    <>You're on the <strong>Parakeet</strong> engine but its model isn't downloaded yet. Download Parakeet from Settings or switch to another installed engine.</>
                   ) : (
                     <>You're on the <strong>Qwen3-ASR</strong> engine but the model isn't downloaded yet. Download Qwen3-ASR from Settings or switch to another installed engine.</>
                   )}
@@ -1489,314 +1689,83 @@ function App() {
             ) : (
               <TranscriptFeed
                 refreshKey={historyRefreshKey}
-                isRecording={isRecording}
-                isPaused={isPaused}
-                isProcessingTranscript={isProcessingTranscript}
-                latestLatency={sessionState.latestLatency ?? latestLatency}
+                onRemember={rememberCorrection}
               />
             ))}
           </OverlayScrollbarsComponent>
 
-          {navMode !== "meetings" && (
-            <div className={`bottom-bar${navMode === "files" ? " bottom-bar--files" : ""}`}>
-              <div className="bottom-left">
-              {/* Microphone selector — lists all available input devices;
-                  selecting one persists the choice to settings.json.
-                  Files mode keeps only the engine/model controls. */}
-              {navMode === "mic" && (
-              <div className="bottom-left-status-row">
-                <div className="mic-selector-bar">
-                  <svg className="mic-selector-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
-                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
-                    <line x1="12" y1="19" x2="12" y2="23" />
-                    <line x1="8" y1="23" x2="16" y2="23" />
-                  </svg>
-                  {/* H5 fix: aria-label names the control for screen readers */}
-                  <select
-                    id="mic-selector-dropdown"
-                    data-testid="mic-selector-dropdown"
-                    className="mic-selector-dropdown"
-                    aria-label="Input device"
-                    value={activeMic ?? ''}
-                    onChange={(e) => handleMicChange(e.target.value)}
-                    onFocus={() => refreshInputDevices(false)}
-                    onMouseEnter={() => refreshInputDevices(false)}
-                  >
-                    <option value="">System Default</option>
-                    {inputDevices.map((d) => (
-                      <option key={d} value={d}>{d}</option>
-                    ))}
-                  </select>
-                </div>
+          {navMode === "files" && captureControls}
 
-                {isDualChannelRecording && isRecording && (
-                  <div
-                    id="dual-channel-active-badge"
-                    data-testid="dual-channel-active-badge"
-                    className="dual-channel-active-badge"
-                    title="Recording Dual-Channel: Mic (CH1) + System Loopback (CH2)"
-                    role="status"
-                    aria-label="Dual-Channel Audio Active"
-                  >
-                    <span className="dual-channel-dot" />
-                    <span className="dual-channel-text">DUAL-CH</span>
-                    <span className="dual-channel-levels">
-                      <span className="dual-ch-tag">M</span>
-                      <span className="dual-ch-val">{levelToPercent(dualLevels?.mic ?? 0)}%</span>
-                      <span className="dual-ch-sep">·</span>
-                      <span className="dual-ch-tag">S</span>
-                      <span className="dual-ch-val">{levelToPercent(dualLevels?.system ?? 0)}%</span>
-                    </span>
-                  </div>
-                )}
-              </div>
-              )}
-
-              <button
-                type="button"
-                id="engine-chip-button"
-                data-testid="engine-chip-button"
-                className="engine-chip"
-                onClick={() => setIsEnginePickerOpen(o => !o)}
-                aria-label={`Switch engine or model; status ${recordReadinessMeta.phase}`}
-                aria-expanded={isEnginePickerOpen}
-                aria-haspopup="dialog"
-              >
-                <span
-                  className={`eng-status-dot eng-status-dot--${
-                    isLoading && loadingTargetEngine === activeEngine ? "loading" :
-                      isProcessingTranscript ? "processing" :
-                        loadedEngine === activeEngine ? "loaded" : "unloaded"
-                  }`}
-                  aria-hidden="true"
-                />
-                <span className="eng-chip-text">{engineChipMeta.label} · {engineChipMeta.model}</span>
-                <span className={`eng-chip-backend eng-chip-backend--${recordReadinessMeta.backendKey}`}>
-                  {recordReadinessMeta.backend}
-                </span>
-                <span className="eng-chip-caret" aria-hidden="true">▾</span>
-              </button>
-
-              {/* Load / unload toggle — hidden while busy (its space kept, so the
-                  bar doesn't jump when recording starts or a model loads), and
-                  absent while the active engine has no installed model to load. */}
-              <div
-                className={`load-eject-slot${loadControlsBusy ? " load-eject-slot--busy" : ""}`}
-                inert={loadControlsBusy}
-              >
-              {(
-                loadedEngine === activeEngine ? (
-                  <div className="load-eject-group">
-                    <button
-                      type="button"
-                      id="model-eject-btn"
-                      data-testid="model-eject-btn"
-                      className="load-eject-btn"
-                      onClick={handleEjectModel}
-                      title="Unload model (free VRAM immediately)"
-                      aria-label="Unload model"
-                    >
-                      <IconEject size={14} />
-                    </button>
-
-                    <button
-                      type="button"
-                      id="auto-unload-timer-btn"
-                      data-testid="auto-unload-timer-btn"
-                      className={`auto-unload-timer-btn${isAutoUnloadMenuOpen ? " auto-unload-timer-btn--active" : ""}`}
-                      onClick={() => setIsAutoUnloadMenuOpen(!isAutoUnloadMenuOpen)}
-                      title={`Unload the model after ${formatTimeoutLabel(autoUnloadTimeout)} idle (click to change)`}
-                      aria-label="Configure model memory auto-unload"
-                    >
-                      <span className="auto-unload-pill-icon">⏱️</span>
-                      <span className="auto-unload-pill-text">{formatTimeoutLabel(autoUnloadTimeout)}</span>
-                      <span className="auto-unload-pill-caret" aria-hidden="true">▾</span>
-                    </button>
-
-                    {isAutoUnloadMenuOpen && !loadControlsBusy && (
-                      <>
-                        <div
-                          className="auto-unload-backdrop"
-                          onClick={() => setIsAutoUnloadMenuOpen(false)}
-                        />
-                        <div
-                          ref={autoUnloadMenuRef}
-                          id="auto-unload-menu"
-                          data-testid="auto-unload-menu"
-                          className="auto-unload-menu"
-                          role="menu"
-                          aria-label="Model memory retention options"
-                        >
-                          <div className="auto-unload-menu-header">
-                            <span className="auto-unload-menu-title">Model Memory & Auto-Unload</span>
-                          </div>
-
-                          <button
-                            type="button"
-                            id="auto-unload-eject-btn"
-                            data-testid="auto-unload-eject-btn"
-                            className="auto-unload-eject-action"
-                            onClick={() => {
-                              setIsAutoUnloadMenuOpen(false);
-                              void handleEjectModel();
-                            }}
-                          >
-                            <IconEject size={13} />
-                            <span>Unload Now (Free VRAM)</span>
-                          </button>
-
-                          <div className="auto-unload-menu-divider" />
-                          <div className="auto-unload-menu-section-label">Keep model loaded in memory:</div>
-
-                          {AUTO_UNLOAD_OPTIONS.map((opt) => (
-                            <button
-                              key={opt.value}
-                              type="button"
-                              id={`auto-unload-option-${opt.value}`}
-                              data-testid={`auto-unload-option-${opt.value}`}
-                              className={`auto-unload-menu-item${autoUnloadTimeout === opt.value ? " auto-unload-menu-item--selected" : ""}`}
-                              onClick={() => {
-                                void handleUpdateAutoUnloadTimeout(opt.value);
-                                setIsAutoUnloadMenuOpen(false);
-                              }}
-                            >
-                              <div className="auto-unload-item-info">
-                                <span className="auto-unload-item-label">{opt.label}</span>
-                                <span className="auto-unload-item-desc">{opt.description}</span>
-                              </div>
-                              {autoUnloadTimeout === opt.value && (
-                                <span className="auto-unload-item-check" aria-hidden="true">✓</span>
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                ) : (
-                  (activeEngine === "whisper" ? !noWhisperModel :
-                   activeEngine === "granite" ? !noGraniteModel :
-                   !noQwen3Model) && (
-                    <button
-                      type="button"
-                      id="model-load-btn"
-                      data-testid="model-load-btn"
-                      className="load-eject-btn load-eject-btn--load"
-                      onClick={handleLoadActiveEngine}
-                      title="Load model"
-                      aria-label="Load model"
-                    >
-                      <IconBolt size={14} />
-                    </button>
-                  )
-                )
-              )}
-              </div>
-
-              {isEnginePickerOpen && (
-                <EnginePicker
-                  activeEngine={activeEngine}
-                  loadedEngine={engineSelectionState ? engineSelectionState.loaded_engine as ASREngine | null : loadedEngine}
-                  loadedModelId={engineSelectionState?.loaded_model_id}
-                  loadingTargetEngine={loadingTargetEngine}
-                  models={models}
-                  currentModel={currentModel}
-                  graniteModels={graniteModels}
-                  currentGraniteModel={currentGraniteModel}
-                    qwen3Models={qwen3Models}
-                  currentQwen3Model={currentQwen3Model}
-                  downloadProgress={downloadProgress}
-                  isWhisperDownloading={isWhisperDownloading}
-                  isGraniteDownloading={isGraniteDownloading}
-                  isQwen3Downloading={isQwen3Downloading}
-                  disabled={isRecording || isFileTranscribing}
-                  onSelectWhisperModel={(id) => handleModelChange(id)}
-                  onSelectGraniteModel={(id) => { void handleSwitchToGranite(id); }}
-                  onSelectQwen3Model={(id) => { void handleSwitchToQwen3(id); }}
-                  onUnload={handleEjectModel}
-                  onOpenDownloads={openModelSettingsForEngine}
-                  onClose={() => setIsEnginePickerOpen(false)}
-                  autoUnloadTimeout={autoUnloadTimeout}
-                  onUpdateAutoUnloadTimeout={handleUpdateAutoUnloadTimeout}
-                />
-              )}
-            </div>
-
-            {navMode === "mic" && (
-            <div className="record-btn-wrap">
-              <button
-                type="button"
-                id="record-button"
-                data-testid="record-button"
-                aria-pressed={isRecording}
-                aria-label={recordBtnAriaLabel}
-                className={recordBtnClass}
-                disabled={!noModel && recordBtnDisabled}
-                onClick={onRecordClick}
-                title={noModel ? "Download a model first in Settings" : isMeetingImporting ? "Wait for the meeting import to finish" : recordBtnBusy ? "Please wait…" : isRecording ? "Stop recording" : "Start recording"}
-              >
-                {recordBtnLabel}
-              </button>
-            </div>
-            )}
-
-          </div>
+          <Presence show={libraryOpen}>{libraryOpen && <LibrarySearch onClose={()=>setLibraryOpen(false)} onOpenTranscript={id=>{setLibraryOpen(false);setLibraryReview(id);}} onOpenFile={id=>{setLibraryOpen(false);setNavMode("files");setFileFocus({id,request:Date.now()});}} onOpenMeeting={hit=>{setLibraryOpen(false);setNavMode("meetings");setMeetingFocus(hit);}}/>}</Presence>
+          <Presence show={libraryReview!==null}>{libraryReview!==null && <TranscriptReview key={libraryReview} id={libraryReview} onClose={()=>setLibraryReview(null)} onRemember={rememberCorrection} onChanged={()=>setHistoryRefreshKey(k=>k+1)}/>}</Presence>
+          {settingsLoaded && (
+          <Suspense fallback={null}>
+            <SettingsModal
+              appProfiles={appProfiles}
+              isOpen={isSettingsOpen}
+              onClose={handleCloseSettings}
+              meetingSpeechModels={meetingSpeechModels}
+              activeSpeechModelId={activeSpeechModelId}
+              onRunSetup={() => { setIsSettingsOpen(false); setSetupRerun(true); setShowSetupWizard(true); }}
+              runSetupBlockedReason={isRecording ? "Stop recording first."
+                : isProcessingTranscript ? "Wait for the current transcript to finish."
+                : isFileTranscribing || isMeetingProcessing ? "Wait for the current file or meeting to finish transcribing."
+                : undefined}
+              initialTab={settingsInitialTab as Parameters<typeof SettingsModal>[0]['initialTab']}
+              scrollTarget={settingsScrollTarget ?? undefined}
+              onScrollHandled={() => setSettingsScrollTarget(null)}
+              enableGrammarLM={enableGrammarLM}
+              setEnableGrammarLM={setEnableGrammarLM}
+              llmStatus={llmStatus}
+  
+              enableDenoise={enableDenoise}
+              setEnableDenoise={setEnableDenoise}
+              muteBackgroundAudio={muteBackgroundAudio}
+              setMuteBackgroundAudio={setMuteBackgroundAudio}
+              enableOverlay={enableOverlay}
+              setEnableOverlay={setEnableOverlay}
+              transcriptionStyle={transcriptionStyle}
+              setTranscriptionStyle={setTranscriptionStyle}
+              llmBackend={llmBackend}
+              setLlmBackend={setLlmBackend}
+              asrBackend={asrBackend}
+              computeDevice={computeDevice}
+              onSelectComputeDevice={handleToggleAsrBackend}
+              deviceSwitchBlocked={isLoading || isRecording || isVoiceEnrolling || llmStatus === "Loading..."}
+              llmComputeDevice={llmComputeDevice}
+              onSelectLlmDevice={setLlmComputeDevice}
+              soundVolume={volume}
+              soundMuted={muted}
+              setSoundVolume={setVolume}
+              setSoundMuted={setMuted}
+              dictionary={dictionary}
+              dictionaryLoadError={dictionaryLoadError}
+              onRetryDictionaryLoad={retryDictionaryLoad}
+              addDictEntry={addDictEntry}
+              updateDictEntry={updateDictEntry}
+              removeDictEntry={removeDictEntry}
+              forgetLearned={forgetLearned}
+              snippets={snippets}
+              addSnippet={addSnippet}
+              updateSnippet={updateSnippet}
+              removeSnippet={removeSnippet}
+              customVocabulary={customVocabulary}
+              contextBiasEnabled={contextBiasEnabled}
+              addVocabWord={addVocabWord}
+              removeVocabWord={removeVocabWord}
+              addVocabPreset={addVocabPreset}
+              clearVocab={clearVocab}
+              setContextBiasEnabled={setContextBiasEnabled}
+              settingsModels={settingsModels}
+              downloadProgress={downloadProgress}
+              onDownload={handleDownloadWithCoreml}
+              onDelete={handleDeleteModel}
+              onCancelDownload={handleCancelDownloadWithSelection}
+              closeBehavior={closeBehavior}
+              setCloseBehavior={setCloseBehavior}
+            />
+          </Suspense>
           )}
-
-          <SettingsModal
-            isOpen={isSettingsOpen}
-            onClose={handleCloseSettings}
-            initialTab={settingsInitialTab as Parameters<typeof SettingsModal>[0]['initialTab']}
-            scrollTarget={settingsScrollTarget ?? undefined}
-            onScrollHandled={() => setSettingsScrollTarget(null)}
-            enableGrammarLM={enableGrammarLM}
-            setEnableGrammarLM={setEnableGrammarLM}
-            llmStatus={llmStatus}
-
-            enableDenoise={enableDenoise}
-            setEnableDenoise={setEnableDenoise}
-            muteBackgroundAudio={muteBackgroundAudio}
-            setMuteBackgroundAudio={setMuteBackgroundAudio}
-            enableOverlay={enableOverlay}
-            setEnableOverlay={setEnableOverlay}
-            transcriptionStyle={transcriptionStyle}
-            setTranscriptionStyle={setTranscriptionStyle}
-            llmBackend={llmBackend}
-            setLlmBackend={setLlmBackend}
-            asrBackend={asrBackend}
-            computeDevice={computeDevice}
-            onSelectComputeDevice={handleToggleAsrBackend}
-            deviceSwitchBlocked={isLoading || isRecording || isVoiceEnrolling || llmStatus === "Loading..."}
-            llmComputeDevice={llmComputeDevice}
-            onSelectLlmDevice={setLlmComputeDevice}
-            soundVolume={volume}
-            soundMuted={muted}
-            setSoundVolume={setVolume}
-            setSoundMuted={setMuted}
-            dictionary={dictionary}
-            addDictEntry={addDictEntry}
-            updateDictEntry={updateDictEntry}
-            removeDictEntry={removeDictEntry}
-            snippets={snippets}
-            addSnippet={addSnippet}
-            updateSnippet={updateSnippet}
-            removeSnippet={removeSnippet}
-            customVocabulary={customVocabulary}
-            contextBiasEnabled={contextBiasEnabled}
-            addVocabWord={addVocabWord}
-            removeVocabWord={removeVocabWord}
-            addVocabPreset={addVocabPreset}
-            clearVocab={clearVocab}
-            setContextBiasEnabled={setContextBiasEnabled}
-            settingsModels={settingsModels}
-            downloadProgress={downloadProgress}
-            onDownload={handleDownloadWithCoreml}
-            onDelete={handleDeleteModel}
-            onCancelDownload={handleCancelDownloadWithSelection}
-            closeBehavior={closeBehavior}
-            setCloseBehavior={setCloseBehavior}
-          />
         </main>
 
         <QuickSettings
@@ -1823,6 +1792,8 @@ function App() {
           soundMuted={muted}
           setSoundVolume={setVolume}
           setSoundMuted={setMuted}
+          open={quickOpen}
+          onClose={closeQuick}
         />
       </div>
     </>

@@ -9,6 +9,8 @@ import { speakerCountHint } from "../utils/meetingTimeline";
 import { finishImportBatch, importStopRequested, setFailedImportActions, startImportBatch, stopRemainingImports, updateImportItem } from "../utils/importBatch";
 import { waitWhileBusy } from "../utils/waitWhileBusy";
 import "./MeetingRecordingImport.css";
+import { leavingClass } from "./Presence";
+import { EXIT_MS, usePresence } from "../hooks/usePresence";
 
 interface Props {
   compact?: boolean;
@@ -39,6 +41,7 @@ export function recordingDate(value: string | null): string {
 
 export function MeetingRecordingImport({ compact = false, isVisible = true, blocked = false, blockedReason, hasDiarizationModel = true, onProcessingChange, onComplete, dropTargetRef, modelId, useGpu, request }: Props) {
   const [modalOpen, setModalOpen] = useState(false);
+  const modalPresence = usePresence(modalOpen, EXIT_MS);
   const [sources, setSources] = useState<RecordingSource[]>([]);
   const [expectedSpeakers, setExpectedSpeakers] = useState("");
   const [title, setTitle] = useState("");
@@ -278,7 +281,7 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
       <span>{error}</span>
       <button id="meeting-recording-import-button-2" data-testid="meeting-recording-import-button-2" type="button" className="meeting-import-notice-dismiss" aria-label="Dismiss" onClick={() => setError("")}><IconX size={12} /></button>
     </p>}
-    <ModalLayer>{modalOpen && <div className="meeting-import-overlay" data-testid="meeting-import-overlay" onClick={event => { if (event.target === event.currentTarget) closeModal(); }}>
+    <ModalLayer>{modalPresence.render && <div className={`meeting-import-overlay${leavingClass(modalPresence.leaving)}`} data-testid="meeting-import-overlay" onClick={event => { if (event.target === event.currentTarget) closeModal(); }}>
       <div id="meeting-import-modal" data-testid="meeting-import-modal" ref={modal} className={`meeting-import-modal ${dragging ? "meeting-import--dragging" : ""}`} role="dialog" aria-modal="true" aria-labelledby="meeting-import-dialog-title" aria-describedby="meeting-import-dialog-description" tabIndex={-1} aria-busy={importing || inspecting} {...dropHandlers}>
         <header className="meeting-import-modal-header">
           <div className="meeting-import-modal-heading"><span className="meeting-import-launcher-icon"><IconFileText size={22} /></span><div>

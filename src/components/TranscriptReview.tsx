@@ -11,6 +11,8 @@ import {
 import { useDialogFocus } from "../hooks/useDialogFocus";
 import { IconBook, IconCopy, IconX } from "./Icons";
 import "./LibraryTools.css";
+import { copyText } from "../utils/clipboard";
+import { leavingClass, useLeaving } from "./Presence";
 
 type Correction = { soundsLike: string; correct: string };
 export function TranscriptReview({
@@ -25,6 +27,7 @@ export function TranscriptReview({
   /** Resolves to the vocabulary term it added, if any. */
   onRemember?: (entry: Correction) => Promise<{ vocabulary: string | null } | void>;
 }) {
+    const leaving = useLeaving();
   const [record, setRecord] = useState<TranscriptRecord | null>(null);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
@@ -158,7 +161,7 @@ export function TranscriptReview({
   const words = draft.trim() ? draft.trim().split(/\s+/).length : 0;
   const content = (
     <div
-      className="library-backdrop"
+      className={`library-backdrop${leavingClass(leaving)}`}
       onClick={(e) => {
         if (e.target === e.currentTarget && !busy) onClose();
       }}
@@ -424,8 +427,7 @@ export function TranscriptReview({
               id="review-copy"
               data-testid="review-copy"
               onClick={() => {
-                void navigator.clipboard
-                  .writeText(draft)
+                void copyText(draft)
                   .then(() => setNotice("Copied."))
                   .catch((e) => setError(String(e)));
               }}

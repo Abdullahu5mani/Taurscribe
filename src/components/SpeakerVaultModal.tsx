@@ -17,6 +17,8 @@ function speakerTone(id: string): number {
 }
 import "./SpeakerVaultModal.css";
 import { log } from "../utils/log";
+import { leavingClass } from "./Presence";
+import { EXIT_MS, usePresence } from "../hooks/usePresence";
 
 interface SpeakerVaultModalProps {
     isOpen: boolean;
@@ -202,11 +204,12 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
     }, [isOpen, confirmDeleteId, editingSpeakerId, onClose]);
+    const presence = usePresence(isOpen, EXIT_MS);
 
-    if (!isOpen) return null;
+    if (!presence.render) return null;
 
     const content = (
-        <div className="speaker-vault-overlay" onClick={onClose}>
+        <div className={`speaker-vault-overlay${leavingClass(presence.leaving)}`} onClick={onClose}>
             <div className="speaker-vault-modal" onClick={(e) => e.stopPropagation()}>
                 <div className="vault-header">
                     <div className="vault-title-wrap">

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { IconTrash } from "./Icons";
 import { formatDurationMs } from "../utils/formatTime";
 import "./DeleteMeetingDialog.css";
+import { leavingClass, useLeaving } from "./Presence";
 
 interface DeleteMeetingDialogProps {
   title: string;
@@ -21,6 +22,7 @@ interface DeleteMeetingDialogProps {
  * never in doubt. Cancel has the focus: Return or Escape keeps the meeting.
  */
 export function DeleteMeetingDialog({ title, createdAt, durationMs, busy, error, onConfirm, onCancel }: DeleteMeetingDialogProps) {
+    const leaving = useLeaving();
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -40,7 +42,7 @@ export function DeleteMeetingDialog({ title, createdAt, durationMs, busy, error,
   // On the page itself: the Meetings area contains its layout and paint, which
   // would otherwise frame a fixed overlay inside it.
   const content = (
-    <div className="delete-meeting-overlay" data-testid="meetings-delete-dialog-backdrop" onMouseDown={e => { if (e.target === e.currentTarget && !busy) onCancel(); }}>
+    <div className={`delete-meeting-overlay${leavingClass(leaving)}`} data-testid="meetings-delete-dialog-backdrop" onMouseDown={e => { if (e.target === e.currentTarget && !busy) onCancel(); }}>
       <div className="delete-meeting-modal" role="alertdialog" aria-modal="true" aria-labelledby="meetings-delete-dialog-title" aria-describedby="meetings-delete-dialog-desc" data-testid="meetings-delete-dialog">
         <div className="delete-meeting-icon" aria-hidden="true"><IconTrash size={18} /></div>
         <h2 id="meetings-delete-dialog-title">Delete this meeting?</h2>

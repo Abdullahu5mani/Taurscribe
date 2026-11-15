@@ -1,6 +1,7 @@
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { menuPosition, type MenuPlacement } from "../utils/menuPosition";
+import { prefersReducedMotion, usePresence } from "../hooks/usePresence";
 import "./Menu.css";
 
 /**
@@ -14,6 +15,9 @@ import "./Menu.css";
  * `aria-haspopup="menu"` opens a page (Right arrow or click), and Left arrow
  * goes back (`onBack`). Each new page puts focus on its first item.
  */
+/** Matches .app-menu--leaving in Menu.css. */
+const MENU_EXIT_MS = 90;
+
 export function Menu({ anchorRef, anchorPoint, open, onClose, label, className, id, testId, page, onBack, children }: {
     anchorRef?: RefObject<HTMLElement | null>;
     /** Open at this window position instead of beside `anchorRef`. */
@@ -41,7 +45,8 @@ export function Menu({ anchorRef, anchorPoint, open, onClose, label, className, 
     useLayoutEffect(() => {
         // Rebuilt from its coordinates so a new object for the same spot does not re-run this.
         const point = anchorX === undefined || anchorY === undefined ? null : { x: anchorX, y: anchorY };
-        if (!open) { setPlacement(null); return; }
+        // Closing keeps the last spot, so the menu fades out where it was.
+        if (!open) return;
         const place = () => {
             const menu = menuRef.current;
             const rect = point
@@ -102,15 +107,40 @@ export function Menu({ anchorRef, anchorPoint, open, onClose, label, className, 
         if (open && placed) menuRef.current?.querySelector<HTMLElement>('[role^="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
     }, [open, placed, page]);
 
-    if (!open) return null;
+    // Fades out where it was (with what it showed), rather than vanishing.
+    const presence = usePresence(open, MENU_EXIT_MS);
+    const lastChildren = useRef<ReactNode>(children);
+    if (open) lastChildren.current = children;
+
+    // Moving to another page slides its items in and eases the height
+    // instead of jumping (forward to a page, back to the first).
+    const lastPage = useRef(page);
+    const lastHeight = useRef(0);
+    useLayoutEffect(() => {
+        const menu = menuRef.current;
+        if (!menu) return;
+        const height = menu.offsetHeight;
+        if (open && placed && page !== lastPage.current && lastHeight.current && typeof menu.animate === "function" && !prefersReducedMotion()) {
+            const timing = { duration: 140, easing: "cubic-bezier(0.25, 1, 0.5, 1)" };
+            menu.animate([{ height: `${lastHeight.current}px` }, { height: `${height}px` }], timing);
+            const from = onBackRef.current ? 8 : -8;
+            for (const item of Array.from(menu.children) as HTMLElement[]) {
+                item.animate?.([{ opacity: 0, transform: `translateX(${from}px)` }, { opacity: 1, transform: "none" }], timing);
+            }
+        }
+        lastPage.current = page;
+        lastHeight.current = height;
+    });
+
+    if (!presence.render) return null;
     const menu = (
         <div ref={menuRef} id={id} data-testid={testId} role="menu" aria-label={label}
-            className={`app-menu${placement && !placement.opensBelow ? " app-menu--above" : ""}${className ? ` ${className}` : ""}`}
+            className={`app-menu${placement && !placement.opensBelow ? " app-menu--above" : ""}${presence.leaving ? " app-menu--leaving" : ""}${className ? ` ${className}` : ""}`}
             // Inline so a menu's own class (sized or styled elsewhere) can't move it.
             style={placement
                 ? { position: "fixed", top: placement.top, left: placement.left, right: "auto", bottom: "auto", maxHeight: placement.maxHeight }
                 : { position: "fixed", visibility: "hidden", top: 0, left: 0, right: "auto", bottom: "auto" }}>
-            {children}
+            {open ? children : lastChildren.current}
         </div>
     );
     return typeof document !== "undefined" && document.body ? createPortal(menu, document.body) : menu;

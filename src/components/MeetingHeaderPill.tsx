@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from "react";
-import { IconVideo, IconRecord } from "./Icons";
+import { IconVideo } from "./Icons";
 import "./MeetingHeaderPill.css";
+import { leavingClass, useLeaving } from "./Presence";
 
 export interface MeetingInfo {
   pid: number;
@@ -36,6 +37,7 @@ export function MeetingHeaderPill({
     };
   }, []);
 
+  const leaving = useLeaving();
   if (!meeting) return null;
 
   const platformDisplayName =
@@ -67,7 +69,7 @@ export function MeetingHeaderPill({
 
   return (
     <div
-      className="meeting-header-pill-wrapper"
+      className={`meeting-header-pill-wrapper${leavingClass(leaving)}`}
       onMouseEnter={() => {
         if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
         setShowTooltip(true);
@@ -114,7 +116,6 @@ export function MeetingHeaderPill({
 
         {isRecordingCall ? (
           <>
-            <IconRecord size={12} className="meeting-header-pill__icon meeting-header-pill__icon--rec" />
             <span className="meeting-header-pill__name">REC: {platformDisplayName}</span>
             <span className="meeting-header-pill__proc">Ch1: Mic • Ch2: Call</span>
           </>

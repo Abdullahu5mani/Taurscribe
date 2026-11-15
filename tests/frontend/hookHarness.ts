@@ -19,6 +19,10 @@ const depsChanged = (prev: unknown[] | undefined, next: unknown[] | undefined) =
     !prev || !next || prev.length !== next.length || next.some((d, i) => !Object.is(d, prev[i]));
 
 const hooks = {
+    /** No providers render here, so a context reads its default value. */
+    useContext<T>(context: { _currentValue?: T; _defaultValue?: T }) {
+        return (context._currentValue ?? context._defaultValue) as T;
+    },
     useState<T>(init: T | (() => T)) {
         const r = runtime(), i = r.cursor++;
         if (!(i in r.slots)) {

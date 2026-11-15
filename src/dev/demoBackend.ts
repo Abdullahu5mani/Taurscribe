@@ -29,6 +29,31 @@ const demoFlag = (flag: string) => {
 };
 export const DEMO_ERRORS = demoFlag("errors");
 const DEMO_NO_MODEL = demoFlag("nomodel");
+// "#preview/app?call" has a Discord call going on, to record from the Meetings tab.
+const DEMO_CALL = demoFlag("call");
+// "…?call&wait": that call is recording but nobody else has talked yet.
+const DEMO_WAIT = demoFlag("wait");
+// "…?call&catchup": live transcription starts paused; Transcribe now catches up
+// on 40 lines from the start while new lines keep arriving at the end.
+const DEMO_CATCHUP = demoFlag("catchup");
+let demoCatchUpTimer: ReturnType<typeof setInterval> | null = null;
+const demoLive = (paused: boolean, done: number | null) => ({ active: true, paused, position_ms: Date.now() - recStart, catch_up_done_ms: done, catch_up_total_ms: done == null ? null : 240_000, pieces: [] });
+function startDemoCatchUp() {
+    if (demoCatchUpTimer) clearInterval(demoCatchUpTimer);
+    let i = 0;
+    demoCatchUpTimer = setInterval(() => {
+        if (i < 40) {
+            emitDemo("meeting-live-piece", { start_ms: i * 6000, end_ms: i * 6000 + 4000, text: `Earlier line ${i + 1}: something that was said before you pressed Transcribe now, long enough to wrap onto a second line in a narrow pane.`, catch_up: true });
+            emitDemo("meeting-live-status", demoLive(false, i * 6000));
+        } else if (i === 40) {
+            emitDemo("meeting-live-status", demoLive(false, null));
+        }
+        if (i % 4 === 0) emitDemo("meeting-live-piece", { start_ms: 300_000 + i * 1500, end_ms: 301_000 + i * 1500, text: `Live line at ${i}`, catch_up: false });
+        i++;
+        if (i > 80 && demoCatchUpTimer) { clearInterval(demoCatchUpTimer); demoCatchUpTimer = null; }
+    }, 350);
+}
+const DEMO_CALL_INFO = { pid: 4242, app_name: "Discord", title: "General | Demo server", url: "", platform: "discord", confidence: 90, should_record: true, is_using_mic: true, is_playing_audio: true };
 const MISSING_MODEL = "Model not found: 'ggml-tiny.en-q5_1.bin'. Please download the Base model from Settings > Download Manager.";
 const LONG_PATH = "/Users/me/Library/Application Support/Taurscribe/meetings/audio/meeting_import_2026-11-08_22-41-07_combined_recording_with_a_very_long_name.wav";
 const DEMO_FAILURES: Record<string, string> = {
@@ -360,7 +385,18 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
         }
         case "sync_setup_ignore": demoSetup = { ...demoSetup, requests: demoSetup.requests.filter(p => p.id !== args.id) }; return { ...demoSetup };
         case "sync_setup_disable": demoSetup = { ...demoSetup, running: false }; return { ...demoSetup };
-        case "get_meeting_live_transcript": return { active: false, paused: false, position_ms: 0, catch_up_done_ms: null, catch_up_total_ms: null, pieces: [] };
+        case "request_meeting_wait_for_others": return null;
+        case "copy_text_to_clipboard": return navigator.clipboard.writeText(String(args?.text ?? ""));
+        case "get_meeting_waiting": return DEMO_WAIT && levelTimer !== null && demoRecordingSource !== "mic";
+        case "set_meeting_live_paused": if (!args.paused) startDemoCatchUp(); return demoLive(!!args.paused, args.paused ? null : 0);
+        case "get_meeting_live_transcript": {
+            const active = DEMO_CALL && levelTimer !== null && demoRecordingSource !== "mic";
+            if (DEMO_WAIT) return { active, paused: false, position_ms: 0, catch_up_done_ms: null, catch_up_total_ms: null, pieces: [] };
+            if (DEMO_CATCHUP) return { active, paused: true, position_ms: active ? Date.now() - recStart : 0, catch_up_done_ms: null, catch_up_total_ms: null, pieces: [] };
+            const lines = ["Okay, can everyone hear me?", "Yes, loud and clear.", "Great, let's start with the release.", "The build is green on both platforms.", "Then we ship it on Thursday.", "I'll write the notes tonight."];
+            return { active, paused: false, position_ms: active ? Date.now() - recStart : 0, catch_up_done_ms: null, catch_up_total_ms: null,
+                pieces: active ? lines.map((text, i) => ({ start_ms: i * 6000, end_ms: i * 6000 + 4000, text, catch_up: false })) : [] };
+        }
         case "rename_sync_device": {
             demoSync = { ...demoSync, devices: demoSync.devices.map(d => d.id === args.id ? { ...d, name: String(args.name) } : d) };
             emitDemo("meeting-sync-status", { ...demoSync });
@@ -494,7 +530,9 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
             });
         }
         case "suggest_speaker_names": return [];
-        case "get_meeting_detection_status": return { is_watching: true, active_meetings_count: 0, active_meetings: [] };
+        case "get_meeting_detection_status": return DEMO_CALL
+            ? { is_watching: true, active_meetings_count: 1, active_meetings: [DEMO_CALL_INFO] }
+            : { is_watching: true, active_meetings_count: 0, active_meetings: [] };
         case "list_meetings":
             return meetings.map((m) => ({
                 id: m.id, session_id: m.session_id, title: m.title, platform: m.platform, app_name: m.app_name, url: m.url,

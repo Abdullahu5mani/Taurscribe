@@ -8,3 +8,12 @@ afterEach(() => {
     const mounted: Set<() => void> | undefined = (globalThis as any).__hookHarnessMounted;
     for (const unmount of [...(mounted ?? [])]) unmount();
 });
+
+// Tests run as if Reduce Motion is on: things close at once instead of
+// playing an exit animation, so tests check behaviour rather than timing.
+if (typeof globalThis.matchMedia !== "function") {
+    (globalThis as any).matchMedia = (query: string) => ({
+        matches: query.includes("prefers-reduced-motion: reduce"), media: query,
+        addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, onchange: null, dispatchEvent: () => false,
+    });
+}

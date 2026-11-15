@@ -1,0 +1,194 @@
+/* ════════════════════════════════════════════════════════════════════════
+   Motion: quick, quiet movement for things that open, close and change, so
+   nothing just snaps. Loaded after identity.css (App.tsx), so these win over
+   each component's own older keyframes.
+
+   Timing: things arrive in about 160 ms (--motion-in) and leave faster
+   (--motion-out, 110 ms; EXIT_MS in hooks/usePresence.ts must match).
+   Everything new animates only under `prefers-reduced-motion: no-preference`;
+   with Reduce Motion on, the last block also stops transitions everywhere.
+   ════════════════════════════════════════════════════════════════════════ */
+:root {
+  --motion-in: 160ms;
+  --motion-out: 110ms;
+  --motion-quick: 120ms;
+  --motion-ease: var(--ease-smooth, cubic-bezier(0.25, 1, 0.5, 1));
+  --motion-ease-out: cubic-bezier(0.4, 0, 1, 1);
+}
+
+@keyframes ts-fade-in { from { opacity: 0; } }
+@keyframes ts-fade-out { to { opacity: 0; } }
+@keyframes ts-panel-in { from { opacity: 0; transform: translateY(6px) scale(0.97); } }
+@keyframes ts-panel-out { to { opacity: 0; transform: translateY(4px) scale(0.97); } }
+@keyframes ts-rise-in { from { opacity: 0; transform: translateY(4px); } }
+@keyframes ts-drop-in { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes ts-pop-in { from { opacity: 0; transform: scale(0.96); } }
+@keyframes ts-pop-out { to { opacity: 0; transform: scale(0.96); } }
+@keyframes ts-slide-up-in { from { opacity: 0; transform: translateY(8px); } }
+
+/* ── Dialogs: the backdrop fades, only the box grows; both reverse on close ── */
+:root {
+}
+@media (prefers-reduced-motion: no-preference) {
+  html .delete-meeting-overlay,
+  html .speaker-naming-overlay,
+  html .speaker-vault-overlay,
+  html .meeting-review-overlay,
+  html .meeting-import-overlay,
+  html .library-backdrop,
+  html .loading-overlay-backdrop {
+    animation: ts-fade-in var(--motion-in) var(--motion-ease) both;
+  }
+  html .delete-meeting-modal,
+  html .speaker-naming-modal,
+  html .speaker-vault-modal,
+  html .meeting-review-modal,
+  html .meeting-import-modal,
+  html .library-dialog,
+  html .loading-overlay {
+    animation: ts-panel-in var(--motion-in) var(--motion-ease) both;
+  }
+  html .is-leaving {
+    animation: ts-fade-out var(--motion-out) var(--motion-ease-out) forwards;
+  }
+  html .is-leaving > .delete-meeting-modal,
+  html .is-leaving > .speaker-naming-modal,
+  html .is-leaving > .speaker-vault-modal,
+  html .is-leaving > .meeting-review-modal,
+  html .is-leaving > .meeting-import-modal,
+  html .is-leaving > .library-dialog,
+  html .is-leaving > .loading-overlay {
+    animation: ts-panel-out var(--motion-out) var(--motion-ease-out) forwards;
+  }
+}
+/* A closing dialog can't be clicked again while it fades. */
+html .is-leaving { pointer-events: none; }
+
+/* ── Tabs: one underline slides along; the incoming panel rises in ────── */
+html .meeting-detail-tabs { position: relative; }
+html .meeting-tab-indicator {
+  position: absolute; left: 0; bottom: -1px; height: 2px; border-radius: 1px;
+  background: var(--meeting-accent, var(--brand)); pointer-events: none;
+}
+html .meeting-detail-tabs--sliding > button[aria-selected="true"] { border-bottom-color: transparent; }
+@media (prefers-reduced-motion: no-preference) {
+  html .meeting-tab-indicator {
+    transition: transform 200ms var(--motion-ease), width 200ms var(--motion-ease), opacity var(--motion-quick) ease;
+  }
+  html .meeting-detail-card [role="tabpanel"]:not([hidden]) {
+    animation: ts-rise-in var(--motion-in) var(--motion-ease) both;
+  }
+  html .transcript-feed { animation: ts-rise-in 200ms var(--motion-ease) both; }
+}
+
+/* ── Expand and collapse: content eases open, chevrons turn ───────────── */
+html .platform-group-chevron-icon { transform: rotate(0deg); }
+html .platform-group-chevron-icon--open { transform: rotate(90deg); }
+@media (prefers-reduced-motion: no-preference) {
+  html .live-transcript--bar .live-transcript-list,
+  html .meeting-library-filters:not([hidden]),
+  html .platform-group-cards,
+  html .sync-problems ul,
+  html .file-pipeline-checklist,
+  html .file-history-metadata,
+  html .voicebank-panel,
+  html details[open] > :not(summary) {
+    animation: ts-drop-in var(--motion-in) var(--motion-ease) both;
+  }
+  html .meeting-library-filters.is-collapsing {
+    animation: ts-fade-out var(--motion-out) var(--motion-ease-out) forwards;
+    pointer-events: none;
+  }
+  html .platform-group-chevron-icon { transition: transform 150ms var(--motion-ease); }
+}
+
+/* ── Lists: new rows and lines fade in; removed ones fade out ─────────── */
+@media (prefers-reduced-motion: no-preference) {
+  html .live-transcript-list li,
+  html .meeting-list-row,
+  html .meeting-processing-card {
+    animation: ts-rise-in 180ms var(--motion-ease) both;
+  }
+  html .is-removing {
+    animation: ts-fade-out var(--motion-out) var(--motion-ease-out) forwards;
+    pointer-events: none;
+  }
+}
+
+/* ── Notices, errors and banners appear instead of popping ──────────────── */
+@media (prefers-reduced-motion: no-preference) {
+  html .session-notice-card,
+  html .detail-toolbar-error,
+  html .file-card-error,
+  html .storage-warning,
+  html .meeting-import-notice,
+  html .meeting-import-error--inline,
+  html .live-transcript-error,
+  html .header-status-message {
+    animation: ts-drop-in var(--motion-in) var(--motion-ease) both;
+  }
+  html .is-dismissing {
+    animation: ts-fade-out var(--motion-out) var(--motion-ease-out) forwards;
+    pointer-events: none;
+  }
+  /* "Copied": the tick pops in where the copy icon was, and back. */
+  html .copy-swap-icon { display: inline-flex; animation: ts-pop-in var(--motion-quick) var(--motion-ease) both; }
+}
+html .copy-swap-icon { display: inline-flex; }
+
+/* ── Smaller pieces ─────────────────────────────────────────────────────── */
+@media (prefers-reduced-motion: no-preference) {
+  html .meeting-header-pill-wrapper { animation: ts-pop-in var(--motion-in) var(--motion-ease) both; }
+  html .meeting-header-pill-wrapper.is-leaving { animation: ts-pop-out var(--motion-out) var(--motion-ease-out) forwards; }
+  html .meeting-audio-player--dock { animation: ts-slide-up-in 200ms var(--motion-ease) both; }
+  html .files-drop-overlay { animation: ts-fade-in var(--motion-quick) var(--motion-ease) both; }
+  html [id^="meetings-speaker-rename-input-"],
+  html .vault-rename-input,
+  html [data-testid="sync-device-name"] { animation: ts-fade-in var(--motion-quick) var(--motion-ease) both; }
+  html .meeting-search-clear { animation: ts-pop-in var(--motion-quick) var(--motion-ease) both; }
+}
+
+/* ── Views: the app fades in after setup; narrow Files slides between list and file ── */
+@keyframes ts-from-right { from { opacity: 0; transform: translateX(14px); } }
+@keyframes ts-from-left { from { opacity: 0; transform: translateX(-14px); } }
+@media (prefers-reduced-motion: no-preference) {
+  html main.container { animation: ts-fade-in 220ms var(--motion-ease) both; }
+  html .silence-banner.is-leaving { animation: ts-fade-out var(--motion-out) var(--motion-ease-out) forwards; }
+  html .saved-confirm { animation: ts-pop-in var(--motion-quick) var(--motion-ease) both; }
+}
+@media (prefers-reduced-motion: no-preference) and (max-width: 860px) {
+  html .files-library--has-selection .files-detail { animation: ts-from-right 200ms var(--motion-ease) both; }
+  html .files-library:not(.files-library--has-selection) .files-list { animation: ts-from-left 200ms var(--motion-ease) both; }
+}
+
+/* ── Hover and press: colours ease instead of flicking ──────────────────── */
+html .live-transcript-btn,
+html .meeting-search-clear,
+html .meeting-processing-dismiss,
+html .audio-speed-btn,
+html .meeting-background-toggle,
+html .meeting-filter-toggle,
+html .delete-meeting-modal button,
+html .speaker-naming-modal button,
+html .meeting-import-modal button,
+html .meeting-import-notice-dismiss,
+html .library-icon-btn,
+html .library-btn-primary,
+html .library-search-hit,
+html .bookmark-chip,
+html .files-load-more,
+html .files-link,
+html .venroll-btn,
+html .session-notice-card__action,
+html .setup-checklist-dismiss {
+  transition: background-color var(--motion-quick) ease, color var(--motion-quick) ease,
+    border-color var(--motion-quick) ease, box-shadow var(--motion-quick) ease, opacity var(--motion-quick) ease;
+}
+
+/* ── Reduce Motion: no movement anywhere, new or old ───────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  html *, html *::before, html *::after {
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

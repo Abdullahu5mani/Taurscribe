@@ -933,6 +933,15 @@ export function useRecording({
                 }
                 ui.reset();
                 setStopProcessing(false);
+                // The call waited for someone else to talk and nobody did (Discord).
+                if (outcome.meeting_id == null && !outcome.recording_path && captureWarning) {
+                    await ui.tray("done", undefined, "Nothing saved");
+                    ui.phase("idle");
+                    ui.notice(null);
+                    ui.header(captureWarning, 6000);
+                    if (isOverlay) hideOverlay();
+                    return;
+                }
                 await ui.tray("done", undefined, "Meeting saved to Meetings");
                 ui.phase(captureNotice ? "warning" : "idle");
                 ui.notice(captureNotice);

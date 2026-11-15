@@ -110,7 +110,7 @@ function TranscriptPassageView({
             <button id={`meetings-turn-speaker-${idx}`} data-testid={`meetings-turn-speaker-${idx}`} type="button" className="turn-speaker-link" onClick={actions.showSpeakers} aria-label={`Manage speaker ${speaker}`}>{speaker}</button>
             <button id={`meetings-turn-play-${idx}`} data-testid={`meetings-turn-play-${idx}`} type="button" className="turn-time-stamp" aria-label={`Play from ${at}`} disabled={!canPlay} onClick={() => actions.play(t.start_ms / 1000)}>{formatSeconds(Math.round(t.start_ms / 1000))}</button>
             <button id={`meetings-turn-copy-${idx}`} type="button" className="turn-copy-btn" data-testid={`meetings-turn-copy-${idx}`} aria-label={copied ? "Copied passage" : `Copy passage spoken by ${t.speaker_name}`} title={copied ? "Copied" : "Copy passage"}
-              onClick={() => actions.copy(t.speaker_name, t.text, idx)}>{copied ? <IconCheck size={13} /> : <IconCopy size={13} />}</button>
+              onClick={() => actions.copy(t.speaker_name, t.text, idx)}><span className="copy-swap-icon" key={copied ? "done" : "copy"}>{copied ? <IconCheck size={13} /> : <IconCopy size={13} />}</span></button>
             <button id={`meetings-turn-clip-${idx}`} type="button" className="turn-copy-btn" data-testid={`meetings-turn-clip-${idx}`} aria-label={`Save a clip of the passage spoken by ${t.speaker_name}`} aria-haspopup="menu" title={canPlay ? "Save clip" : "This meeting has no recording to clip"}
               disabled={!canPlay} onClick={e => { const box = e.currentTarget.getBoundingClientRect(); actions.openClipMenu(idx, box.left, box.bottom + 4); }}><IconDownloadFile size={13} /></button>
           </div>

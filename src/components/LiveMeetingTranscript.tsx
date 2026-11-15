@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { EVENTS } from "../events";
 import { formatSeconds } from "../utils/formatTime";
-import { IconPause, IconPlay } from "./Icons";
+import { IconCheck, IconCopy, IconPause, IconPlay } from "./Icons";
 import "./LiveMeetingTranscript.css";
+import { copyText } from "../utils/clipboard";
 
 export interface LivePiece { start_ms: number; end_ms: number; text: string; catch_up: boolean }
 export interface LiveStatus {
@@ -22,19 +23,53 @@ const insertPiece = (pieces: LivePiece[], piece: LivePiece) => {
     return at < 0 ? [...pieces, piece] : [...pieces.slice(0, at), piece, ...pieces.slice(at)];
 };
 
+/** The transcript so far as plain text, ready to paste into a chat assistant. */
+export const liveTranscriptText = (status: LiveStatus) => {
+    const recorded = formatSeconds(Math.round(Math.max(status.position_ms, ...status.pieces.map(p => p.end_ms)) / 1000));
+    const notes = ["speakers aren't identified yet"];
+    if (status.catch_up_total_ms != null) notes.push("still catching up, so some earlier lines may be missing");
+    return [
+        `Meeting transcript so far (${recorded} recorded; ${notes.join("; ")}):`,
+        "",
+        ...status.pieces.map(p => `[${formatSeconds(Math.round(p.start_ms / 1000))}] ${p.text.trim()}`),
+    ].join("\n");
+};
+
 /**
  * What's been said so far in the call being recorded (meeting_live.rs). It
  * transcribes as you go, or waits until you ask ("Transcribe now"), which
  * first catches up on everything said so far. Pause stops the work to save
  * power. Speakers are worked out when the meeting ends.
  */
-export function LiveMeetingTranscript() {
+export function LiveMeetingTranscript({ variant = "bar", onOpen, className = "" }: {
+    /** "pane" fills the meeting detail pane; "bar" is one line above the meeting list. */
+    variant?: "pane" | "bar";
+    /** Bar only: show the transcript in the pane instead of opening it in place. */
+    onOpen?: () => void;
+    className?: string;
+} = {}) {
+    const pane = variant === "pane";
     const [status, setStatus] = useState<LiveStatus | null>(null);
-    const [open, setOpen] = useState(true);
+    const [openBar, setOpenBar] = useState(false);
+    const open = pane || openBar;
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
+    const [copied, setCopied] = useState(false);
+    useEffect(() => {
+        if (!copied) return;
+        const t = setTimeout(() => setCopied(false), 1500);
+        return () => clearTimeout(t);
+    }, [copied]);
     const listRef = useRef<HTMLOListElement | null>(null);
     const stickToEnd = useRef(true);
+    // The line you're reading and how far it sat from the top of the list.
+    // Catch-up inserts earlier lines above it; keep it where it was.
+    const anchor = useRef<{ key: string; offset: number } | null>(null);
+    const noteAnchor = (list: HTMLOListElement) => {
+        const top = list.scrollTop;
+        const line = Array.from(list.children).find(li => (li as HTMLElement).offsetTop + (li as HTMLElement).offsetHeight > top) as HTMLElement | undefined;
+        anchor.current = line?.dataset.key ? { key: line.dataset.key, offset: line.offsetTop - top } : null;
+    };
 
     useEffect(() => {
         let disposed = false;
@@ -49,11 +84,20 @@ export function LiveMeetingTranscript() {
         return () => { disposed = true; offStatus.then(f => f()); offPiece.then(f => f()); };
     }, []);
 
-    // Follow the newest line unless you've scrolled up to read.
-    useEffect(() => {
+    // Follow the newest line unless you've scrolled up to read; then the line
+    // you're reading stays put while lines are added above or below it.
+    // Before paint, so it never visibly jumps.
+    useLayoutEffect(() => {
         const list = listRef.current;
-        if (list && stickToEnd.current) list.scrollTop = list.scrollHeight;
-    }, [status?.pieces.length]);
+        if (!list) return;
+        if (stickToEnd.current) {
+            list.scrollTop = list.scrollHeight;
+            return;
+        }
+        const a = anchor.current;
+        const line = a && Array.from(list.children).find(li => (li as HTMLElement).dataset.key === a.key) as HTMLElement | undefined;
+        if (a && line) list.scrollTop = line.offsetTop - a.offset;
+    }, [status?.pieces.length, open]);
 
     if (!status?.active) return null;
     const catchingUp = status.catch_up_total_ms != null;
@@ -63,35 +107,51 @@ export function LiveMeetingTranscript() {
         catch (e) { setError(String(e)); }
         finally { setBusy(false); }
     };
+    // Copies whatever is there at the moment you press it.
+    const copy = async () => {
+        try { await copyText(liveTranscriptText(status)); setError(""); setCopied(true); }
+        catch (e) { setError(`Couldn't copy: ${String(e)}`); }
+    };
     const state = status.paused ? "Paused" : catchingUp
         ? `Catching up · ${formatSeconds(Math.round((status.catch_up_done_ms ?? 0) / 1000))} of ${formatSeconds(Math.round((status.catch_up_total_ms ?? 0) / 1000))}`
         : "Live";
 
     return (
-        <section className="live-transcript" id="live-transcript" data-testid="live-transcript" aria-label="Live transcript">
+        <section className={`live-transcript live-transcript--${variant} ${className}`.trim()} id={pane ? "live-transcript" : "live-transcript-bar"} data-testid={pane ? "live-transcript" : "live-transcript-bar"} aria-label="Live transcript">
             <div className="live-transcript-head">
-                <button type="button" className="live-transcript-title" aria-expanded={open} onClick={() => setOpen(o => !o)} data-testid="live-transcript-toggle">
-                    Transcript so far
-                </button>
+                {pane ? <h3 className="live-transcript-title">Transcript so far</h3> : (
+                    <button type="button" className="live-transcript-title" aria-expanded={onOpen ? undefined : open}
+                        onClick={() => onOpen ? onOpen() : setOpenBar(o => !o)} data-testid="live-transcript-toggle">
+                        Transcript so far{onOpen ? " ›" : ""}
+                    </button>
+                )}
+                {!pane && !onOpen && status.pieces.length > 0 && !open && <span className="live-transcript-last">{status.pieces[status.pieces.length - 1].text}</span>}
                 <span className={`live-transcript-state${status.paused ? " live-transcript-state--paused" : ""}`} role="status" data-testid="live-transcript-state">
                     {!status.paused && <i aria-hidden="true" />}{state}
                 </span>
+                {status.pieces.length > 0 && (
+                    <button type="button" className="live-transcript-btn" data-testid="live-transcript-copy" onClick={() => void copy()}
+                        aria-label="Copy the transcript so far" title="Copy the transcript so far, with times, to paste into ChatGPT or anywhere else">
+                        <span className="copy-swap-icon" key={copied ? "done" : "copy"}>{copied ? <IconCheck size={11} /> : <IconCopy size={11} />}</span>{copied ? "Copied" : "Copy"}
+                    </button>
+                )}
                 <button type="button" className="live-transcript-btn" id="live-transcript-pause" data-testid="live-transcript-pause" disabled={busy} onClick={() => void toggle()}
                     title={status.paused ? "Transcribe everything said so far, then keep up as the call goes on" : "Stop transcribing to save power; the recording carries on"}>
                     {status.paused ? <><IconPlay size={11} /> Transcribe now</> : <><IconPause size={11} /> Pause</>}
                 </button>
             </div>
-            {catchingUp && (
-                <span className="live-transcript-progress" aria-hidden="true">
-                    <span style={{ width: `${Math.min(100, ((status.catch_up_done_ms ?? 0) / Math.max(1, status.catch_up_total_ms ?? 1)) * 100)}%` }} />
+            {/* Always takes its line in the pane, so starting and finishing a catch-up doesn't shift the transcript. */}
+            {(catchingUp || pane) && (
+                <span className={`live-transcript-progress${catchingUp ? "" : " live-transcript-progress--idle"}`} aria-hidden="true">
+                    <span style={{ width: `${catchingUp ? Math.min(100, ((status.catch_up_done_ms ?? 0) / Math.max(1, status.catch_up_total_ms ?? 1)) * 100) : 0}%` }} />
                 </span>
             )}
             {error && <p className="live-transcript-error" role="alert">{error}</p>}
             {open && (status.pieces.length ? (
                 <ol className="live-transcript-list" ref={listRef} data-testid="live-transcript-list"
-                    onScroll={e => { const el = e.currentTarget; stickToEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; }}>
+                    onScroll={e => { const el = e.currentTarget; stickToEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; noteAnchor(el); }}>
                     {status.pieces.map(p => (
-                        <li key={`${p.start_ms}-${p.text.slice(0, 12)}`}>
+                        <li key={`${p.start_ms}-${p.text.slice(0, 12)}`} data-key={`${p.start_ms}-${p.text.slice(0, 12)}`}>
                             <time>{formatSeconds(Math.round(p.start_ms / 1000))}</time>
                             <span>{p.text}</span>
                         </li>

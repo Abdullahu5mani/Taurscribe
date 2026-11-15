@@ -4,6 +4,7 @@ import type { SpeakerNameSuggestion, SpeakerVaultRecord } from "../types/meeting
 import { claimAudioPlayback, releaseAudioPlayback } from "../utils/audioPlayback";
 import "./SpeakerNamingDialog.css";
 import { isYouName, useMyName } from "../utils/myName";
+import { leavingClass, useLeaving } from "./Presence";
 
 export interface NamingTurn { speaker_id: string; speaker_name: string; start_ms: number; end_ms: number; text?: string; channel?: number }
 export interface NamingSpeaker { speaker_id: string; name: string }
@@ -91,6 +92,7 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
     onBackground: (speakerId: string) => Promise<void>;
     onClose: () => void;
 }) {
+    const leaving = useLeaving();
     // The list is fixed when the dialog opens: naming reloads the meeting, and a
     // speaker filed under background disappears from it.
     const [queue] = useState(speakers);
@@ -175,7 +177,7 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
 
     const playing = player.playing;
     return (
-        <div className="speaker-naming-overlay" onClick={onClose}>
+        <div className={`speaker-naming-overlay${leavingClass(leaving)}`} onClick={onClose}>
             <div className="speaker-naming-modal" role="dialog" aria-modal="true" aria-labelledby="speaker-naming-title" id="speaker-naming-dialog" data-testid="speaker-naming-dialog" onClick={e => e.stopPropagation()}>
                 <div className="speaker-naming-header">
                     <div>

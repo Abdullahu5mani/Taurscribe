@@ -2,6 +2,7 @@ import { useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { MeetingHeaderPill, MeetingInfo } from "./MeetingHeaderPill";
 import { Logo } from "./Logo";
+import { Presence } from "./Presence";
 
 function isMac(): boolean {
   if (typeof navigator === "undefined") return false;
@@ -79,14 +80,14 @@ export function TitleBar({
     </div>
   );
 
-  const extras = meeting ? (
+  const extras = <Presence show={!!meeting}>{meeting ? (
     <MeetingHeaderPill
       meeting={meeting}
       isRecording={isRecording}
       isDualChannelRecording={isDualChannelRecording}
       onStartDualRecording={onStartDualRecording}
     />
-  ) : null;
+  ) : null}</Presence>;
 
   return (
     <header

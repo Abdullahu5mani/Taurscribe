@@ -7,6 +7,8 @@ import "./MeetingBanner.css";
 import { settingsStore } from "../settings";
 import { EVENTS } from "../events";
 import { callIdentity } from "../hooks/useRecordingMeeting";
+import { useMeetingWaiting, waitsForOthers, WAITING_TEXT } from "../hooks/useMeetingWaiting";
+import { EXIT_MS, usePresence } from "../hooks/usePresence";
 
 /** How long a dismissed call stays dismissed after its room stops being detected. */
 export const CALL_RESTART_GRACE_MS = 30_000;
@@ -36,6 +38,7 @@ interface MeetingBannerProps {
 export function MeetingBanner({ meeting, isRecording, isProcessing = false, onStartDualRecording, onDiscardRecording, suppressBanner }: MeetingBannerProps) {
     const [dismissedMeetingKey, setDismissedMeetingKey] = useState<string | null>(null);
     const [autoRecordCountdown, setAutoRecordCountdown] = useState<number | null>(null);
+    const waiting = useMeetingWaiting(isRecording);
     const [bannerEnabled, setBannerEnabled] = useState(true);
     const [autoRecordRevision, setAutoRecordRevision] = useState(0);
     const [autoRecordReady, setAutoRecordReady] = useState(false);
@@ -151,7 +154,12 @@ export function MeetingBanner({ meeting, isRecording, isProcessing = false, onSt
             isRecording: () => isRecordingRef.current,
             start: () => {
                 consumedMeetingKeyRef.current = meetingKey;
-                onStartDualRecordingRef.current();
+                // Joining a Discord channel alone looks like a call: record once someone else talks.
+                if (waitsForOthers(meeting.platform)) {
+                    void invoke("request_meeting_wait_for_others").catch(() => {}).finally(() => onStartDualRecordingRef.current());
+                } else {
+                    onStartDualRecordingRef.current();
+                }
             },
             onCountdown: setAutoRecordCountdown,
         });
@@ -184,11 +192,17 @@ export function MeetingBanner({ meeting, isRecording, isProcessing = false, onSt
     // banners are off or the meetings view shows its own header pill: its ✕ is
     // the way to discard. Otherwise a recording hides it.
     const discarding = autoRecordCountdown !== null;
-    if (!meeting || isDismissed || (isRecording && !discarding) || ((suppressBanner || !bannerEnabled) && !discarding)) {
+    const visible = !!meeting && !isDismissed && !(isRecording && !discarding) && !((suppressBanner || !bannerEnabled) && !discarding);
+    // Slides away showing the call it was about, rather than vanishing.
+    const presence = usePresence(visible, EXIT_MS);
+    const lastMeetingRef = useRef(meeting);
+    if (visible) lastMeetingRef.current = meeting;
+    const shownMeeting = visible ? meeting : lastMeetingRef.current;
+    if (!presence.render || !shownMeeting) {
         return null;
     }
 
-    const platform = (meeting?.platform || "").toLowerCase();
+    const platform = (shownMeeting?.platform || "").toLowerCase();
     const platformDisplayName =
         platform === "zoom"
             ? "Zoom"
@@ -202,16 +216,16 @@ export function MeetingBanner({ meeting, isRecording, isProcessing = false, onSt
             ? "Discord"
             : platform === "webex"
             ? "Cisco Webex"
-            : meeting?.app_name || "Meeting";
+            : shownMeeting?.app_name || "Meeting";
 
-    const titleStr = (meeting?.title || "").trim();
+    const titleStr = (shownMeeting?.title || "").trim();
     const displayTitle = titleStr || `${platformDisplayName} Call`;
 
     return (
         <div
             id="meeting-banner"
             data-testid="meeting-banner"
-            className="meeting-banner-container"
+            className={`meeting-banner-container${presence.leaving ? " is-leaving" : ""}`}
             style={{
                 display: "flex",
                 alignItems: "center",
@@ -238,7 +252,7 @@ export function MeetingBanner({ meeting, isRecording, isProcessing = false, onSt
                     <div className="meeting-banner-sub">
                         {isProcessing ? "Finishing the previous recording…"
                             : discarding
-                            ? (isRecording ? `Recording this call • press ✕ within ${autoRecordCountdown}s to discard it` : "Starting to record this call…")
+                            ? (isRecording ? (waiting ? WAITING_TEXT : `Recording this call • press ✕ within ${autoRecordCountdown}s to discard it`) : "Starting to record this call…")
                             : "Active Call Detected • Ready for Dual-Channel Recording (Mic + Call Audio)"}
                     </div>
                 </div>

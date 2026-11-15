@@ -8,6 +8,7 @@ import { IconX, IconCheck, IconPlay, IconStop, IconUsers, IconListCheck, IconTag
 import { useSpeakerModelInstalled } from "../hooks/useSpeakerModelInstalled";
 import "./MeetingReviewModal.css";
 import { log } from "../utils/log";
+import { leavingClass, useLeaving } from "./Presence";
 
 interface MeetingReviewModalProps {
     meetingId: number | null;
@@ -22,6 +23,7 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
     onClose,
     onViewInCatalog,
 }) => {
+    const leaving = useLeaving();
     const [meeting, setMeeting] = useState<MeetingDetailRecord | null>(null);
     const [title, setTitle] = useState("");
     const [category, setCategory] = useState("General");
@@ -200,7 +202,7 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
     );
 
     const content = (
-        <div className="meeting-review-overlay" onClick={dismiss}>
+        <div className={`meeting-review-overlay${leavingClass(leaving)}`} onClick={dismiss}>
             <div className="meeting-review-modal" onClick={(e) => e.stopPropagation()}>
                 <div className="review-header">
                     <div style={{ flex: 1, minWidth: 0 }}>
