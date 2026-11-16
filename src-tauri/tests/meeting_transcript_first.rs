@@ -104,7 +104,7 @@ fn two_public_speakers_preserve_words_and_attribution() {
         },
         &mut transcribe,
         Some(2),
-        Some(Ok(neural.clone())),
+        Some(Ok((neural.clone(), Vec::new()))),
     )
     .unwrap();
     let old_calls = calls;
@@ -123,7 +123,7 @@ fn two_public_speakers_preserve_words_and_attribution() {
         },
         &mut transcribe,
         Some(2),
-        Some(Ok(neural)),
+        Some(Ok((neural, Vec::new()))),
     )
     .unwrap();
     let joined = |turns: &[taurscribe_lib::diarization::DiarizedTurn]| {

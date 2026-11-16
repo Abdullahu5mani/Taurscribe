@@ -35,6 +35,7 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
     const [autoRecordDelay, setAutoRecordDelay] = useState(DEFAULT_AUTORECORD_DELAY);
     const [showBanner, setShowBanner] = useState(true);
     const [copySpeakerLabel, setCopySpeakerLabel] = useState(true);
+    const [separateOverlaps, setSeparateOverlaps] = useState(true);
     const [matchThreshold, setMatchThreshold] = useState(DEFAULT_MATCH_THRESHOLD);
     const [continueMinutes, setContinueMinutes] = useState(DEFAULT_CONTINUE_MINUTES);
     const [activeMeetingCount, setActiveMeetingCount] = useState(0);
@@ -54,6 +55,7 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
                 setAutoRecordDelay((await store.get<number>(MEETING_KEYS.autoRecordDelay)) ?? DEFAULT_AUTORECORD_DELAY);
                 setShowBanner((await store.get<boolean>(MEETING_KEYS.showBanner)) ?? true);
                 setCopySpeakerLabel((await store.get<boolean>(MEETING_KEYS.copySpeakerLabel)) ?? true);
+                setSeparateOverlaps((await store.get<boolean>(MEETING_KEYS.separateOverlaps)) ?? true);
                 const status = await invoke<{ is_watching: boolean; active_meetings_count: number }>('get_meeting_detection_status').catch(() => null);
                 if (status) {
                     setDetectionEnabled(status.is_watching);
@@ -108,6 +110,11 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
     const handleCopySpeakerLabel = (enabled: boolean) => {
         setCopySpeakerLabel(enabled);
         void save('transcript copy format', async () => {}, MEETING_KEYS.copySpeakerLabel, enabled);
+    };
+
+    const handleSeparateOverlaps = (enabled: boolean) => {
+        setSeparateOverlaps(enabled);
+        void save('overlapping speech', async () => {}, MEETING_KEYS.separateOverlaps, enabled);
     };
 
     const handleContinue = (minutes: number) => {
@@ -380,6 +387,14 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
                     {diarizationModelDownloaded
                         ? ' Runs once when a meeting ends.'
                         : ' Without the Nemotron model, similar-sounding people can be merged into one speaker.'}
+                </p>
+                <div className="setting-card-header" style={{ marginTop: '12px' }}>
+                    <span className="setting-card-label-plain">Separate people talking at once</span>
+                    {toggle('meeting-separate-overlaps', 'Separate people talking at once', separateOverlaps, handleSeparateOverlaps)}
+                </div>
+                <p className="setting-card-desc" data-testid="meeting-separate-overlaps-desc">
+                    In room recordings, when two people talk over each other, each gets their own line.
+                    {!(diarizationModelDownloaded && speakerModelDownloaded) && ' Needs the Nemotron and speaker recognition models.'}
                 </p>
             </div>
 

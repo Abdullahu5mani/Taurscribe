@@ -62,6 +62,8 @@ export const MEETING_KEYS = {
     matchThreshold: 'speaker_match_threshold',
     continueMinutes: 'meeting_continue_minutes',
     transcriptionModel: 'meeting_transcription_model',
+    /** Read by the backend (diarization.rs, SEPARATE_OVERLAPS_KEY); on unless set to false. */
+    separateOverlaps: 'meeting_separate_overlaps',
 } as const;
 
 export const DEFAULT_AUTORECORD_DELAY = 3;

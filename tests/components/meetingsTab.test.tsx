@@ -75,3 +75,12 @@ test("a chosen meeting model is applied and saved; Automatic clears it", async (
     fireEvent.click(screen.getByTestId("meeting-model-custom-toggle"));
     await waitFor(() => expect(backend.settings.meeting_transcription_model).toBeNull());
 });
+
+test("separating overlapping speech is on by default and saves when turned off", async () => {
+    view(); await ready();
+    const toggle = screen.getByTestId("meeting-separate-overlaps") as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(backend.settings.meeting_separate_overlaps).toBe(false));
+    expect(toggle.checked).toBe(false);
+});
