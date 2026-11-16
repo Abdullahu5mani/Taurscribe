@@ -71,7 +71,9 @@ pub static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("The clipboard isn't available: {e}"))?;
-        clipboard.set_text(text).map_err(|e| format!("Couldn't put the text on the clipboard: {e}"))
+        clipboard
+            .set_text(text)
+            .map_err(|e| format!("Couldn't put the text on the clipboard: {e}"))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1340,6 +1342,47 @@ mod macos_tests {
             assert_eq!(command_v_in(layout), Some(ANSI_V_KEY_CODE), "{layout}");
         }
     }
+
+    #[test]
+    fn remote_desktop_clients_are_recognised_by_bundle_id() {
+        for bid in [
+            "com.p5sys.jump.mac.viewer",        // Jump Desktop
+            "com.p5sys.jump.mac.viewer.setapp", // Jump Desktop (Setapp)
+            "com.microsoft.rdc.macos",          // Windows App / Microsoft Remote Desktop
+            "com.apple.ScreenSharing",          // Screen Sharing (mixed case)
+            "com.realvnc.vncviewer",            // RealVNC Viewer
+            "com.edovia.screens.mac",           // Screens
+            "com.teamviewer.TeamViewer",        // TeamViewer
+        ] {
+            assert!(is_remote_desktop_client(bid), "{bid}");
+        }
+        for bid in [
+            "com.apple.Terminal",
+            "com.google.Chrome",
+            "com.microsoft.VSCode",
+            "com.microsoft.Word",
+            // Jump's own connect helper on this Mac, not a viewer of another one.
+            "com.p5sys.jumpconnect",
+            "",
+        ] {
+            assert!(!is_remote_desktop_client(bid), "{bid}");
+        }
+    }
+
+    #[test]
+    fn browsers_and_terminals_paste_through_the_clipboard_but_native_text_views_do_not() {
+        for bid in [
+            "com.google.Chrome",
+            "com.apple.Terminal",
+            "com.microsoft.VSCode",
+            "com.apple.mail",
+        ] {
+            assert!(should_prefer_clipboard_paste(bid), "{bid}");
+        }
+        for bid in ["com.apple.TextEdit", "com.apple.finder", "com.p5sys.jump.mac.viewer"] {
+            assert!(!should_prefer_clipboard_paste(bid), "{bid}");
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -1361,6 +1404,13 @@ mod remote_viewer_tests {
             "JUMPCLIENT.EXE",
             "mstsc.exe",
             "msrdc.exe",
+            // Windows App (the RDP client that replaced Remote Desktop) and VNC.
+            r"C:\Program Files\WindowsApps\MicrosoftCorporationII.Windows365\WindowsApp.exe",
+            "vncviewer.exe",
+            "rustdesk.exe",
+            "AnyDesk.exe",
+            "TeamViewer.exe",
+            "parsecd.exe",
         ] {
             assert!(super::is_remote_desktop_executable(name), "{name}");
         }

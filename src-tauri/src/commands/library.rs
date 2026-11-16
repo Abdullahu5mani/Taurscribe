@@ -307,7 +307,7 @@ fn export_excerpt(conn: &Connection, meeting: i64, start: i64, end: i64, path: &
             .create_new(true)
             .open(&archive)?;
         let mut zip = zip::ZipWriter::new(file);
-        let options = zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("audio.wav", options)?;
         std::io::copy(&mut std::fs::File::open(&wav)?, &mut zip)?;
         zip.start_file("transcript.md", options)?;
@@ -735,6 +735,36 @@ mod tests {
         assert!(export_clip_audio(&c, id, 0, 2000, &output).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn a_clip_may_be_up_to_15_minutes_and_no_longer() {
+        let c = db();
+        let id = meeting(&c, Some("/recordings/long.wav"));
+        c.execute("UPDATE meetings SET duration_ms=3600000 WHERE id=?1", [id])
+            .unwrap();
+        // Exactly 15 minutes reaches the audio file; one millisecond more does not.
+        assert_eq!(
+            clip_audio_source(&c, id, 60_000, 60_000 + 15 * 60_000).unwrap(),
+            "/recordings/long.wav"
+        );
+        let err = clip_audio_source(&c, id, 60_000, 60_001 + 15 * 60_000).unwrap_err();
+        assert!(err.to_string().contains("at most 15 minutes"), "{err}");
+        // A clip of a meeting without audio says so, after the range checks.
+        c.execute(
+            "UPDATE meetings SET audio_path=NULL, duration_ms=1000 WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+        let silent = id;
+        assert!(clip_audio_source(&c, silent, 200, 700)
+            .unwrap_err()
+            .to_string()
+            .contains("no audio"));
+        assert!(clip_audio_source(&c, silent, 200, 1001)
+            .unwrap_err()
+            .to_string()
+            .contains("within the meeting"));
+    }
+
     #[test]
     fn a_video_clip_is_saved_only_when_it_is_an_mp4() {
         let dir = std::env::temp_dir().join(format!("taurscribe-clip-video-{:032x}", rand::random::<u128>()));

@@ -220,11 +220,19 @@ fn sysinfo_process_memory_stats() -> ProcessMemoryStats {
         }
     };
     // Only this process's memory, not every process on the machine.
-    let mut system = sysinfo::System::new();
+    let Ok(mut system) = sysinfo::System::new() else {
+        return ProcessMemoryStats {
+            working_set_bytes: 0,
+            private_bytes: None,
+            virtual_bytes: None,
+            peak_working_set_bytes: None,
+            source: "unavailable".to_string(),
+        };
+    };
     system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[pid]),
         true,
-        sysinfo::ProcessRefreshKind::new().with_memory(),
+        sysinfo::ProcessRefreshKind::nothing().with_memory(),
     );
 
     let Some(process) = system.process(pid) else {

@@ -273,7 +273,7 @@ impl Refiner {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().min(4))
             .unwrap_or(2);
-        let session = ort::session::Session::builder()
+        let session = crate::ort_session::session_builder()
             .map_err(|e| format!("Word timing model: {e}"))?
             .with_intra_threads(threads)
             .map_err(|e| format!("Word timing model: {e}"))?

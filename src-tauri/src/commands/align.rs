@@ -1,8 +1,8 @@
 //! Word timing refinement with Taurscribe's bundled boundary model
 //! (`crate::tick`). Runs in-process on every platform; audio and
 //! text never leave the device and nothing is downloaded.
-use crate::tick::{Audio, Refiner};
 use crate::error::{AppError, AppResult};
+use crate::tick::{Audio, Refiner};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom, Write};

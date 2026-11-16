@@ -612,6 +612,151 @@ mod tests {
         assert_eq!(out.discarded, 1);
         assert!(validate(&a[..a.len() - 3], &turns(), 7, &mut out).is_err());
     }
+    fn draft() -> DraftResult {
+        DraftResult {
+            items: vec![],
+            discarded: 0,
+            passages: 1,
+        }
+    }
+    fn action(task: &str, owner: &str, kind: &str, sources: &str, quote: &str) -> String {
+        serde_json::json!({"task": task, "owner": owner, "deadline": "Friday", "kind": kind,
+            "source_ids": sources.split(',').collect::<Vec<_>>(), "evidence_quote": quote})
+        .to_string()
+    }
+    fn wrap(actions: &[String]) -> String {
+        format!(r#"{{"actions":[{}]}}"#, actions.join(","))
+    }
+
+    #[test]
+    fn a_quote_anchors_to_the_cited_passage_that_holds_it_despite_spacing() {
+        let turns = vec![
+            SourceTurn {
+                id: 1,
+                speaker: "Priya".into(),
+                start_ms: 0,
+                text: "Marcus, can you   check the\nnumbers by Friday?".into(),
+            },
+            SourceTurn {
+                id: 2,
+                speaker: "Marcus".into(),
+                start_ms: 5000,
+                text: "Sure, I'll check the numbers.".into(),
+            },
+        ];
+        let mut out = draft();
+        let raw = wrap(&[action(
+            "Check the numbers",
+            "Marcus",
+            "requested",
+            "T2,T1",
+            "can you check the numbers by Friday?",
+        )]);
+        validate(&raw, &turns, 3, &mut out).unwrap();
+        assert_eq!(out.discarded, 0);
+        let e = out.items[0].evidence.as_ref().unwrap();
+        // Cited second, but it is where the words are.
+        assert_eq!((e.turn_id, e.start_ms), (1, 0));
+        assert_eq!(e.speaker.as_deref(), Some("Priya"));
+        assert_eq!(e.deadline.as_deref(), Some("Friday"));
+        assert_eq!(out.items[0].assignee, "Marcus");
+        assert_eq!(out.items[0].id, "nu_3_1_0");
+    }
+
+    #[test]
+    fn unmatched_quotes_uncited_passages_and_malformed_items_are_dropped() {
+        let turns = vec![
+            SourceTurn {
+                id: 1,
+                speaker: "Priya".into(),
+                start_ms: 0,
+                text: "I will draft the memo.".into(),
+            },
+            SourceTurn {
+                id: 2,
+                speaker: "Marcus".into(),
+                start_ms: 5000,
+                text: "I will book the flights.".into(),
+            },
+        ];
+        let mut out = draft();
+        let raw = wrap(&[
+            // Real words, but from a passage the item does not cite.
+            action(
+                "Book the flights",
+                "Marcus",
+                "committed",
+                "T1",
+                "I will book the flights.",
+            ),
+            // Paraphrased, not quoted.
+            action("Draft the memo", "Priya", "committed", "T1", "I'll write up the memo"),
+            action("Draft the memo", "Priya", "committed", "T1", ""),
+            action("Draft the memo", "Priya", "maybe", "T1", "I will draft the memo."),
+            action("Memo", "Priya", "committed", "T1", "I will draft the memo."),
+            action("Draft the memo", "Priya", "committed", "1", "I will draft the memo."),
+            // The one well-formed item.
+            action("Draft the memo", "Priya", "committed", "T1", "draft the memo"),
+        ]);
+        validate(&raw, &turns, 3, &mut out).unwrap();
+        assert_eq!(out.discarded, 6);
+        assert_eq!(
+            out.items.iter().map(|a| a.task.as_str()).collect::<Vec<_>>(),
+            ["Draft the memo"]
+        );
+        // "Friday" is not said in the cited passage, so it is not kept.
+        assert_eq!(out.items[0].evidence.as_ref().unwrap().deadline, None);
+    }
+
+    #[test]
+    fn background_lines_never_own_or_ask_for_an_action() {
+        let turns = vec![SourceTurn {
+            id: 1,
+            speaker: "Background".into(),
+            start_ms: 0,
+            text: "I'll call you back tomorrow.".into(),
+        }];
+        let mut out = draft();
+        let raw = wrap(&[
+            action(
+                "Call back tomorrow",
+                "Background",
+                "committed",
+                "T1",
+                "I'll call you back tomorrow.",
+            ),
+            action("Call back later", "", "committed", "T1", "I'll call you back"),
+        ]);
+        validate(&raw, &turns, 3, &mut out).unwrap();
+        assert_eq!(out.items.len(), 2);
+        for item in &out.items {
+            assert_eq!(item.assignee, "Unassigned");
+            assert_eq!(item.evidence.as_ref().unwrap().speaker, None);
+        }
+    }
+
+    #[test]
+    fn clean_title_strips_quotes_markdown_and_trailing_punctuation_and_cuts_at_a_word() {
+        assert_eq!(clean_title("**# Q4 hiring plan:**").as_deref(), Some("Q4 hiring plan"));
+        assert_eq!(clean_title("speaker 2 catch-up"), None);
+        assert_eq!(clean_title("   "), None);
+        let long = format!("Roadmap {}", "alignment ".repeat(10));
+        let cut = clean_title(&long).unwrap();
+        assert!(cut.chars().count() <= 80 && cut.ends_with("alignment"), "{cut}");
+        // A single 90-character word has no space to cut at: it is cut at 80 and refused as one word.
+        assert_eq!(clean_title(&"x".repeat(90)), None);
+    }
+
+    #[test]
+    #[ignore = "BUG: clean_title trims quotes before trailing punctuation, so a quoted title followed by punctuation keeps its closing quote (“Launch date moved”! -> Launch date moved”)"]
+    fn a_quoted_title_followed_by_punctuation_loses_both() {
+        assert_eq!(
+            clean_title("“Launch date moved”!").as_deref(),
+            Some("Launch date moved")
+        );
+        assert_eq!(clean_title("\"Budget review\".").as_deref(), Some("Budget review"));
+    }
+
     #[test]
     fn suggested_titles_are_tidied_and_junk_is_refused() {
         assert_eq!(

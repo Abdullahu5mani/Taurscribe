@@ -495,7 +495,7 @@ impl SpeakerEmbeddingEngine {
             // CAM++ is small and uses varying snippet lengths. CoreML retains
             // compiled graphs for those shapes; the CPU provider avoids that
             // growing cache and its arena need not survive the current run.
-            let session = ort::session::Session::builder()
+            let session = crate::ort_session::session_builder()
                 .map_err(|e| format!("Failed to create ORT builder: {e}"))?
                 .with_memory_pattern(false)
                 .map_err(|e| e.to_string())?

@@ -757,6 +757,24 @@ mod context_tests {
     }
 
     #[test]
+    fn words_inside_longer_words_do_not_pick_an_app_category() {
+        // "code" in Barcode/Zip code, "teams" in Teamspeak, "epic" in Epic Games:
+        // none is a code editor, chat app or medical record system.
+        for title in [
+            "Epic Games Launcher",
+            "Barcode Generator",
+            "Zip code lookup",
+            "Teamspeak 3",
+            "Reggae playlist - Spotify",
+        ] {
+            assert_eq!(app_category_for(title), "generic", "{title}");
+        }
+        // The real apps those words come from still match.
+        assert_eq!(app_category_for("Microsoft Teams"), "chat");
+        assert_eq!(app_category_for("Visual Studio Code"), "code_editor");
+    }
+
+    #[test]
     fn test_app_category_for() {
         assert_eq!(app_category_for("Slack"), "chat");
         assert_eq!(

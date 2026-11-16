@@ -591,7 +591,7 @@ pub fn start_dual_channel_capture(
 ) -> Result<DualChannelCaptureHandle, String> {
     // Snapshot BEFORE opening the tap. Taking this afterwards could classify a
     // helper that started in between as already tapped and never recover it.
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new().map_err(|e| format!("Couldn't list running apps: {e}"))?;
     let meeting_app = match target {
         DualChannelTarget::Process(pid) => app_path_of(&mut sys, pid),
         DualChannelTarget::System => None,

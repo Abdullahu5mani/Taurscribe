@@ -737,7 +737,7 @@ fn sample_from_pcm(
         for sample in chunk {
             hasher.update(sample.to_le_bytes());
         }
-        let name = format!("sample-{:x}.wav", hasher.finalize());
+        let name = format!("sample-{}.wav", hex::encode(hasher.finalize()));
         let clip = dir.join(name).to_string_lossy().to_string();
         let enrolled: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM speaker_voiceprints WHERE person_id=?1 AND clip_path=?2)",
@@ -990,7 +990,7 @@ fn add_vault_sample_in(
     let clip = if is_generated {
         path.to_string()
     } else {
-        dir.join(format!("voice-{:x}.wav", hash.finalize()))
+        dir.join(format!("voice-{}.wav", hex::encode(hash.finalize())))
             .to_string_lossy()
             .to_string()
     };
@@ -1215,6 +1215,49 @@ mod tests {
         meeting(&conn, 2, "Next call");
         speaker(&conn, 2, "speaker_remote_1", 1, &DANA, "Hello");
         assert_eq!(label_known_speakers_in(&conn, Some(2)).unwrap(), 0);
+    }
+
+    #[test]
+    fn saved_meetings_are_relabelled_only_at_0_65_or_closer_even_if_new_meetings_match_looser() {
+        // cos(angle) to Dana's voiceprint: 0.62 passes the default live
+        // threshold (0.60) but not the saved-meeting floor; 0.70 passes both.
+        let at = |cos: f32| [cos, (1.0 - cos * cos).sqrt(), 0.0, 0.0];
+        let conn = db();
+        person(&conn, "p_dana", "Dana", &DANA);
+        meeting(&conn, 1, "Call");
+        speaker(&conn, 1, "speaker_remote_1", 1, &at(0.62), "Close but not close enough");
+        meeting(&conn, 2, "Call");
+        speaker(&conn, 2, "speaker_remote_1", 1, &at(0.70), "Clearly Dana");
+        assert_eq!(label_known_speakers_in(&conn, None).unwrap(), 1);
+        let name = |m: i64| -> String {
+            conn.query_row("SELECT speaker_name FROM meeting_turns WHERE meeting_id=?1", [m], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(name(1), "Speaker 1");
+        assert_eq!(name(2), "Dana");
+    }
+
+    #[test]
+    fn short_or_manual_speakers_in_saved_meetings_are_left_alone() {
+        let conn = db();
+        person(&conn, "p_dana", "Dana", &DANA);
+        meeting(&conn, 1, "Call");
+        speaker(&conn, 1, "speaker_remote_1", 1, &DANA, "Hi");
+        // Under two seconds of speech is too little to go on.
+        conn.execute(
+            "UPDATE meeting_turns SET end_ms=1500 WHERE speaker_id='speaker_remote_1'",
+            [],
+        )
+        .unwrap();
+        speaker(&conn, 1, "manual_1", 1, &DANA, "Assigned by hand");
+        conn.execute(
+            "UPDATE meeting_turns SET speaker_name='Speaker 3' WHERE speaker_id='manual_1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(label_known_speakers_in(&conn, None).unwrap(), 0);
     }
 
     #[test]

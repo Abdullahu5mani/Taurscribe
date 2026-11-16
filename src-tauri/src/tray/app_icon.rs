@@ -38,8 +38,7 @@ pub fn app_display_name(app_name: Option<&str>, pid: Option<u32>) -> Option<Stri
 }
 
 fn bundle_for(pid: Option<u32>, app_name: Option<&str>) -> Option<PathBuf> {
-    if let Some(pid) = pid {
-        let mut sys = sysinfo::System::new();
+    if let (Some(pid), Ok(mut sys)) = (pid, sysinfo::System::new()) {
         let spid = sysinfo::Pid::from_u32(pid);
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[spid]), true);
         if let Some(exe) = sys.process(spid).and_then(|p| p.exe()) {

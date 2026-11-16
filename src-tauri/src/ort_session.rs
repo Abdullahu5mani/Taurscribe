@@ -1,6 +1,7 @@
 use std::env;
 
 use ort::environment::GlobalThreadPoolOptions;
+use ort::session::builder::SessionBuilder;
 
 fn parse_usize_env(key: &str) -> Option<usize> {
     env::var(key).ok()?.trim().parse::<usize>().ok()
@@ -22,4 +23,11 @@ pub fn initialize_low_ram_ort_environment() -> Result<bool, String> {
         .map_err(|e| format!("[ort-env] Disable thread spinning: {e}"))?;
 
     Ok(ort::init().with_global_thread_pool(thread_pool).commit())
+}
+
+/// A session builder under the committed environment. Every session is made
+/// here, so moving to ort 2.0.0-rc.13+ (which passes an `Environment` to each
+/// session instead of committing a global one) only changes this file.
+pub fn session_builder() -> Result<SessionBuilder, String> {
+    ort::session::Session::builder().map_err(|e| e.to_string())
 }

@@ -650,4 +650,48 @@ mod tests {
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn a_recovered_meeting_is_filed_under_when_it_began_not_when_it_was_found() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("taurscribe-recover-date-{nonce}"));
+        let temp = root.join("temp");
+        let meetings = root.join("meetings");
+        std::fs::create_dir_all(&temp).unwrap();
+        let conn = crate::test_support::meetings_db();
+        // Ten seconds recorded, last written three days ago, then the app quit.
+        let wav = temp.join("meeting_dated.wav");
+        write_meeting(&wav, 10 * 48_000);
+        std::fs::write(open_marker(&wav), b"call").unwrap();
+        let ended = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&wav)
+            .unwrap()
+            .set_modified(ended)
+            .unwrap();
+
+        assert_eq!(recover_interrupted_meetings(&temp, &meetings, &conn).unwrap(), 1);
+        let (title, created): (String, String) = conn
+            .query_row("SELECT title, created_at FROM meetings", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let created = chrono::DateTime::parse_from_rfc3339(&created)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let began = chrono::DateTime::<chrono::Utc>::from(ended) - chrono::Duration::seconds(10);
+        assert!(
+            (created - began).num_milliseconds().abs() < 1000,
+            "filed at {created}, began {began}"
+        );
+        let day = chrono::DateTime::<chrono::Local>::from(began)
+            .format("%b %-d, %Y")
+            .to_string();
+        assert_eq!(title, format!("Recovered meeting on {day}"));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

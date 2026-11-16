@@ -81,15 +81,46 @@ fn cpu_display_name(sys: &System) -> String {
     format!("{} CPU", std::env::consts::ARCH)
 }
 
+/// CPU and memory figures for the diagnostics. When the system can't be read
+/// (sysinfo 0.40+ reports that as an error), the CPU is named by architecture
+/// and the counts are zero, as on a platform sysinfo doesn't support.
+struct SystemSnapshot {
+    cpu_name: String,
+    cpu_cores: usize,
+    total_memory: u64,
+    available_memory: u64,
+}
+
+impl SystemSnapshot {
+    fn take() -> Self {
+        match System::new_all() {
+            Ok(mut sys) => {
+                sys.refresh_all();
+                Self {
+                    cpu_name: cpu_display_name(&sys),
+                    cpu_cores: sys.cpus().len(),
+                    total_memory: sys.total_memory(),
+                    available_memory: sys.available_memory(),
+                }
+            }
+            Err(e) => {
+                log::warn!("[diagnostics] System information unavailable: {e}");
+                Self {
+                    cpu_name: format!("{} CPU", std::env::consts::ARCH),
+                    cpu_cores: 0,
+                    total_memory: 0,
+                    available_memory: 0,
+                }
+            }
+        }
+    }
+}
+
 fn get_system_info_blocking() -> SystemInfo {
-    let mut sys = System::new_all();
-    sys.refresh_all();
-
-    let cpu_name = cpu_display_name(&sys);
-
-    let cpu_cores = sys.cpus().len();
-
-    let ram_total_gb = sys.total_memory() as f32 / 1_073_741_824.0; // bytes → GB
+    let snap = SystemSnapshot::take();
+    let cpu_name = snap.cpu_name;
+    let cpu_cores = snap.cpu_cores;
+    let ram_total_gb = snap.total_memory as f32 / 1_073_741_824.0; // bytes → GB
 
     let (gpu_name, cuda_available, vram_gb) = detect_gpu();
     // CUDA is only usable in the NVIDIA flavor, whatever the hardware.
@@ -156,15 +187,11 @@ pub async fn get_hardware_diagnostics(state: tauri::State<'_, AudioState>) -> Re
 }
 
 fn get_hardware_diagnostics_blocking(state: &AudioState) -> HardwareDiagnostics {
-    let mut sys = System::new_all();
-    sys.refresh_all();
-
-    let cpu_name = cpu_display_name(&sys);
-
-    let cpu_cores = sys.cpus().len();
-
-    let ram_total_gb = sys.total_memory() as f32 / 1_073_741_824.0;
-    let ram_used_gb = (sys.total_memory().saturating_sub(sys.available_memory())) as f32 / 1_073_741_824.0;
+    let snap = SystemSnapshot::take();
+    let cpu_name = snap.cpu_name;
+    let cpu_cores = snap.cpu_cores;
+    let ram_total_gb = snap.total_memory as f32 / 1_073_741_824.0;
+    let ram_used_gb = snap.total_memory.saturating_sub(snap.available_memory) as f32 / 1_073_741_824.0;
 
     let (gpu_name, cuda_available, vram_gb) = detect_gpu();
     // CUDA is only usable in the NVIDIA flavor, whatever the hardware.

@@ -36,12 +36,24 @@ const JOIN_GAP_MS: u64 = 1_000;
 /// Diarizes 16 kHz mono PCM. Loads the model for this call only, so its memory
 /// is released afterwards (meetings are diarized once, after recording).
 pub fn diarize_16k(pcm: &[f32]) -> Result<Vec<SpeakerTurn>, String> {
+    diarize_16k_with_raw(pcm).map(|(turns, _)| turns)
+}
+
+/// Tidy (or refined) turns and the model's raw segments, which keep overlaps.
+pub type TurnsAndRaw = (Vec<SpeakerTurn>, Vec<SpeakerTurn>);
+
+/// [`diarize_16k`], also returning the model's raw segments, which keep
+/// overlapping speech (`tidy_turns` gives each moment to one speaker). Raw
+/// segments use the same speaker numbers as the turns; a speaker heard only in
+/// fragments that tidying dropped gets a number after the turns' speakers.
+pub fn diarize_16k_with_raw(pcm: &[f32]) -> Result<TurnsAndRaw, String> {
     crate::meeting_job::check_current()?;
     let path = model_path().ok_or("diarization model not installed")?;
     let t = std::time::Instant::now();
     let (raw, backend) = run_model(&path, pcm)?;
     crate::meeting_job::check_current()?;
-    let turns = tidy_turns(raw);
+    let (turns, order) = tidy_turns_with_order(raw.clone());
+    let raw = renumber_raw(raw, &order);
     log::info!(
         "[DIARIZE] Nemotron-3 on {backend}: {:.1}s of audio in {:.2}s, {} turns, {} speakers",
         pcm.len() as f64 / 16_000.0,
@@ -49,7 +61,7 @@ pub fn diarize_16k(pcm: &[f32]) -> Result<Vec<SpeakerTurn>, String> {
         turns.len(),
         count_speakers(&turns)
     );
-    Ok(turns)
+    Ok((turns, raw))
 }
 
 /// Diarizes, then checks the speakers against voiceprints
@@ -60,6 +72,18 @@ pub fn diarize_16k(pcm: &[f32]) -> Result<Vec<SpeakerTurn>, String> {
 /// memory charged to the app: ~2 GB more after one 25-minute meeting, held for
 /// as long as the app ran. A worker's memory goes back when it exits.
 pub fn diarize_and_refine_16k(pcm: &[f32], split: bool, expected: Option<usize>) -> Result<Vec<SpeakerTurn>, String> {
+    diarize_and_refine_16k_with_raw(pcm, split, expected).map(|(turns, _)| turns)
+}
+
+/// [`diarize_and_refine_16k`], also returning the model's raw segments (as
+/// [`diarize_16k_with_raw`] numbers them), which keep overlapping speech for
+/// `overlap_separation`. Their speakers are not the refined turns' speakers;
+/// `overlap_separation::map_to_final` relates the two.
+pub fn diarize_and_refine_16k_with_raw(
+    pcm: &[f32],
+    split: bool,
+    expected: Option<usize>,
+) -> Result<TurnsAndRaw, String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -70,21 +94,22 @@ pub fn diarize_and_refine_16k(pcm: &[f32], split: bool, expected: Option<usize>)
             crate::meeting_job::check_current()?;
             let path = model_path().ok_or("diarization model not installed")?;
             let t = std::time::Instant::now();
-            let (turns, backend) = isolated_diarization(&path, pcm, &exe, Some(refine_arg(split, expected)))?;
+            let (turns, raw, backend) = isolated_diarization(&path, pcm, &exe, Some(refine_arg(split, expected)))?;
             crate::meeting_job::check_current()?;
             log::info!(
                 "[DIARIZE] Nemotron-3 + voiceprints on {backend} (worker): {:.1}s of audio in {:.2}s, {} turns, {} speakers",
                 pcm.len() as f64 / 16_000.0, t.elapsed().as_secs_f64(), turns.len(), count_speakers(&turns)
             );
-            return Ok(turns);
+            return Ok((turns, raw));
         }
     }
-    let turns = diarize_16k(pcm)?;
-    Ok(if turns.is_empty() {
+    let (turns, raw) = diarize_16k_with_raw(pcm)?;
+    let turns = if turns.is_empty() {
         turns
     } else {
         crate::diarization::refine_with_voiceprints(turns, pcm, split, expected)
-    })
+    };
+    Ok((turns, raw))
 }
 
 /// `diarize_and_refine_16k` through a given app executable's worker, for the
@@ -97,7 +122,7 @@ pub(crate) fn diarize_and_refine_with_worker(
     expected: Option<usize>,
 ) -> Result<Vec<SpeakerTurn>, String> {
     let path = model_path().ok_or("diarization model not installed")?;
-    isolated_diarization(&path, pcm, executable, Some(refine_arg(split, expected))).map(|(turns, _)| turns)
+    isolated_diarization(&path, pcm, executable, Some(refine_arg(split, expected))).map(|(turns, _, _)| turns)
 }
 
 /// The worker argument asking it to refine its turns: `refine:<split 0|1>:<expected, 0 = unknown>`.
@@ -158,7 +183,17 @@ fn run_model(path: &std::path::Path, pcm: &[f32]) -> Result<(Vec<SpeakerTurn>, S
     {
         return run_model_in_process(path, pcm);
     }
-    isolated_diarization(path, pcm, &exe, None)
+    isolated_diarization(path, pcm, &exe, None).map(|(turns, _, backend)| (turns, backend))
+}
+
+/// What the worker writes: its turns (refined when asked to refine, else the
+/// model's segments) and the model's raw segments numbered like
+/// [`diarize_16k_with_raw`] does.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorkerOutput {
+    turns: Vec<SpeakerTurn>,
+    raw: Vec<SpeakerTurn>,
 }
 
 /// Samples per write or read of the worker's audio file (1 MiB).
@@ -209,13 +244,14 @@ fn read_pcm(path: &std::path::Path) -> Result<Vec<f32>, String> {
 
 /// Runs the model in a one-shot worker. With `refine`, the worker also tidies
 /// the turns and refines them with voiceprints, and returns the final turns.
+/// Also returns the raw segments (see [`WorkerOutput`]).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn isolated_diarization(
     path: &std::path::Path,
     pcm: &[f32],
     executable: &std::path::Path,
     refine: Option<String>,
-) -> Result<(Vec<SpeakerTurn>, String), String> {
+) -> Result<(Vec<SpeakerTurn>, Vec<SpeakerTurn>, String), String> {
     use std::{
         os::unix::fs::PermissionsExt,
         process::{Command, Stdio},
@@ -276,9 +312,9 @@ fn isolated_diarization(
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let turns =
+    let WorkerOutput { turns, raw } =
         serde_json::from_slice(&std::fs::read(&output).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok((turns, "MLX".into()))
+    Ok((turns, raw, "MLX".into()))
 }
 
 /// Internal one-shot worker: never starts Tauri, a window, or a tray instance.
@@ -297,19 +333,21 @@ pub fn run_worker(args: &[String]) -> Result<(), String> {
         // Foreground app for ~30 ms before the change, an icon flashing in the
         // Dock on every meeting. Nothing else in the worker checks in.
         let pcm = read_pcm(std::path::Path::new(&args[1]))?;
-        let (turns, _) = run_model_in_process(std::path::Path::new(&args[0]), &pcm)?;
+        let (model_turns, _) = run_model_in_process(std::path::Path::new(&args[0]), &pcm)?;
+        let (tidy, order) = tidy_turns_with_order(model_turns.clone());
+        let raw = renumber_raw(model_turns.clone(), &order);
         let turns = match refine {
             Some((split, expected)) => {
-                let turns = tidy_turns(turns);
-                if turns.is_empty() {
-                    turns
+                if tidy.is_empty() {
+                    tidy
                 } else {
-                    crate::diarization::refine_with_voiceprints(turns, &pcm, split, expected)
+                    crate::diarization::refine_with_voiceprints(tidy, &pcm, split, expected)
                 }
             }
-            None => turns,
+            None => model_turns,
         };
-        std::fs::write(&args[2], serde_json::to_vec(&turns).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        let output = WorkerOutput { turns, raw };
+        std::fs::write(&args[2], serde_json::to_vec(&output).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
@@ -351,7 +389,13 @@ fn run_model(path: &std::path::Path, pcm: &[f32]) -> Result<(Vec<SpeakerTurn>, S
 /// sorted, no overlap (overlapped speech goes to whoever was talking first),
 /// same-speaker neighbours joined, fragments dropped, speakers renumbered 0..n
 /// in order of first appearance.
-pub fn tidy_turns(mut turns: Vec<SpeakerTurn>) -> Vec<SpeakerTurn> {
+pub fn tidy_turns(turns: Vec<SpeakerTurn>) -> Vec<SpeakerTurn> {
+    tidy_turns_with_order(turns).0
+}
+
+/// [`tidy_turns`], also returning the model speaker id behind each new number
+/// (`order[new] == old`).
+fn tidy_turns_with_order(mut turns: Vec<SpeakerTurn>) -> (Vec<SpeakerTurn>, Vec<usize>) {
     turns.sort_by_key(|t| (t.start_ms, t.end_ms));
     let mut out: Vec<SpeakerTurn> = Vec::new();
     for mut t in turns {
@@ -390,7 +434,25 @@ pub fn tidy_turns(mut turns: Vec<SpeakerTurn>) -> Vec<SpeakerTurn> {
     for t in &mut joined {
         t.speaker = order.iter().position(|&s| s == t.speaker).unwrap();
     }
-    joined
+    (joined, order)
+}
+
+/// Raw segments renumbered like the tidy turns (`order` from
+/// [`tidy_turns_with_order`]), so an overlap's speakers are the turns' speakers.
+/// Speakers missing from `order` get the next numbers, by first appearance.
+fn renumber_raw(mut raw: Vec<SpeakerTurn>, order: &[usize]) -> Vec<SpeakerTurn> {
+    raw.sort_by_key(|t| (t.start_ms, t.end_ms));
+    let mut order = order.to_vec();
+    for t in &mut raw {
+        t.speaker = match order.iter().position(|&s| s == t.speaker) {
+            Some(i) => i,
+            None => {
+                order.push(t.speaker);
+                order.len() - 1
+            }
+        };
+    }
+    raw
 }
 
 // ── voiceprint check (in-person meetings) ────────────────────────────────────
@@ -968,6 +1030,19 @@ mod tests {
     fn renumbers_by_first_appearance() {
         let got = tidy_turns(vec![t(0, 1000, 4), t(3000, 4000, 2), t(6000, 7000, 4)]);
         assert_eq!(got.iter().map(|t| t.speaker).collect::<Vec<_>>(), vec![0, 1, 0]);
+    }
+
+    #[test]
+    fn raw_segments_use_the_turns_speaker_numbers() {
+        // Model slot 5 talks first, slot 2 overlaps it, slot 7 only in a fragment.
+        let raw = vec![t(3000, 6000, 2), t(0, 4000, 5), t(6500, 6600, 7), t(7000, 9000, 2)];
+        let (turns, order) = tidy_turns_with_order(raw.clone());
+        assert_eq!(turns, vec![t(0, 4000, 0), t(4000, 9000, 1)]);
+        let renumbered = renumber_raw(raw, &order);
+        assert_eq!(
+            renumbered,
+            vec![t(0, 4000, 0), t(3000, 6000, 1), t(6500, 6600, 2), t(7000, 9000, 1)]
+        );
     }
 }
 

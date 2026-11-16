@@ -233,6 +233,34 @@ mod tests {
     }
 
     #[test]
+    fn repeated_roll_overs_never_keep_more_than_two_logs() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ts_log_bounded_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A previous launch's log, then a long run that rolls over several times.
+        writeln!(open_fresh(&dir).unwrap(), "last launch").unwrap();
+        let mut log = open_fresh(&dir).unwrap();
+        let max = 64;
+        for round in 0..5 {
+            for _ in 0..10 {
+                writeln!(log, "round {round} line").unwrap();
+            }
+            assert!(roll_over_if_large(&log, &dir, max));
+            let size = |name: &str| std::fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0);
+            assert!(size(FILE) <= max, "current log is emptied");
+            // The previous log holds only the last round, not every earlier one.
+            let previous = std::fs::read_to_string(dir.join(PREVIOUS)).unwrap();
+            assert!(previous.starts_with(&format!("round {round} ")), "{previous}");
+            assert!(!previous.contains("last launch"));
+        }
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(files.len(), 2);
+        // The real limit: two files of at most MAX_BYTES each, about 40 MB.
+        assert_eq!(2 * MAX_BYTES, 40 * 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn spoken_text_is_only_measured_in_the_file() {
         assert_eq!(spoken("hello there"), "hello there");
         TO_FILE.store(true, Ordering::Relaxed);

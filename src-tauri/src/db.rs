@@ -109,6 +109,161 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn temp_db(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("taurscribe-db-{name}-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript_history.db");
+        (dir, path)
+    }
+
+    fn columns(conn: &Connection, table: &str) -> Vec<String> {
+        conn.prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn every_connection_waits_for_writers_and_uses_normal_durability() {
+        let (dir, path) = temp_db("pragmas");
+        let conn = open_app_db(&path).unwrap();
+        let timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(timeout, 5000);
+        // 1 = NORMAL.
+        let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+        assert_eq!(sync, 1);
+        // A second connection (another command) gets the same settings, and
+        // reads while the first holds a write transaction (WAL).
+        let other = open_app_db(&path).unwrap();
+        let timeout: i64 = other.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(timeout, 5000);
+        conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO transcriptions(created_at,transcript,engine,grammar_llm_used) VALUES('2026-11-01T00:00:00Z','pending','whisper',0);").unwrap();
+        let visible: i64 = other
+            .query_row("SELECT count(*) FROM transcriptions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(visible, 0, "a reader sees the last commit, not the open write");
+        conn.execute_batch("COMMIT").unwrap();
+        let visible: i64 = other
+            .query_row("SELECT count(*) FROM transcriptions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(visible, 1);
+        drop((conn, other));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_again_with_this_builds_stamp_skips_the_setup() {
+        let (dir, path) = temp_db("stamp");
+        drop(open_app_db(&path).unwrap());
+        // Remove something the setup would recreate: a reopen must not run it.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE meeting_tags").unwrap();
+        drop(conn);
+        let conn = open_app_db(&path).unwrap();
+        assert!(!tables(&conn).iter().any(|t| t == "meeting_tags"));
+        // A different stamp (another build) runs it once more.
+        conn.pragma_update(None, "user_version", SCHEMA_STAMP.wrapping_add(2))
+            .unwrap();
+        drop(conn);
+        let conn = open_app_db(&path).unwrap();
+        assert!(tables(&conn).iter().any(|t| t == "meeting_tags"));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_database_from_the_october_23_build_upgrades_and_keeps_its_data() {
+        let (dir, path) = temp_db("upgrade");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(include_str!("../tests/fixtures/db/history-2026-10-23.sql"))
+            .unwrap();
+        let version: i32 = old.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 0);
+        drop(old);
+
+        let conn = open_app_db(&path).unwrap();
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_STAMP);
+        let names = tables(&conn);
+        for table in [
+            "meeting_bookmarks",
+            "meeting_word_timings",
+            "meeting_tags",
+            "speaker_vault",
+        ] {
+            assert!(names.iter().any(|t| t == table), "{table} missing: {names:?}");
+        }
+        assert!(columns(&conn, "meetings").iter().any(|c| c == "origin_device"));
+
+        // The old rows are all still there and read through today's code.
+        let dictations: Vec<(i64, String)> = conn
+            .prepare("SELECT id, transcript FROM transcriptions ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(dictations.len(), 3);
+        assert_eq!(dictations[0].1, "Send the release notes to Priya before Friday.");
+        let meetings = crate::commands::meetings::list_meetings_in(&conn, None, None, None, None, None).unwrap();
+        assert_eq!(meetings.len(), 1);
+        assert_eq!(
+            (meetings[0].title.as_str(), meetings[0].platform.as_str()),
+            ("Budget sync", "zoom")
+        );
+        let turns = crate::commands::meetings::stored_turns(&conn, 1);
+        assert_eq!(turns.len(), 2);
+        let sam: (String, i64) = conn
+            .query_row(
+                "SELECT name, meeting_count FROM speaker_vault WHERE id='sam'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sam, ("Sam".into(), 1));
+        // New rows can be written next to the old ones.
+        conn.execute(
+            "INSERT INTO meeting_bookmarks(id,meeting_id,at_ms,label,created_at) VALUES('b1',1,2000,'Decision','')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_a_meeting_removes_its_bookmarks_and_word_timings_only() {
+        let conn = crate::test_support::app_db();
+        conn.execute_batch(
+            "INSERT INTO meetings (id,session_id,title,platform,app_name,url,created_at,duration_ms,transcript_raw,category) VALUES
+               (1,'call_1','Deleted','zoom','','','2026-10-22T15:00:00+00:00',7000,'','General'),
+               (2,'call_2','Kept','meet','','','2026-10-24T10:00:00+00:00',1000,'','General');
+             INSERT INTO meeting_turns (id,meeting_id,speaker_id,speaker_name,start_ms,end_ms,channel,text) VALUES
+               (1,1,'sam','Sam',0,4000,1,'The budget is final.'),
+               (2,1,'speaker_you','You',4500,7000,0,'I will send it today.'),
+               (3,2,'sam','Sam',0,900,1,'Other meeting.');
+             INSERT INTO meeting_bookmarks(id,meeting_id,at_ms,label,created_at) VALUES('b1',1,2000,'Decision',''),('b2',2,100,'Kept','');
+             INSERT INTO meeting_word_timings(turn_id,text,start_ms,end_ms,audio_key,language,words) VALUES
+               (1,'The budget is final.',0,4000,'k','en','[]'),(3,'Other meeting.',0,900,'k','en','[]');",
+        )
+        .unwrap();
+        crate::commands::meetings::delete_meeting_internal(&conn, 1).unwrap();
+        let ids = |sql: &str| -> Vec<String> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |r| r.get::<_, rusqlite::types::Value>(0))
+                .unwrap()
+                .map(|v| format!("{:?}", v.unwrap()))
+                .collect()
+        };
+        assert_eq!(ids("SELECT id FROM meeting_bookmarks"), ["Text(\"b2\")"]);
+        assert_eq!(ids("SELECT turn_id FROM meeting_word_timings"), ["Integer(3)"]);
+        assert_eq!(ids("SELECT id FROM meeting_turns"), ["Integer(3)"]);
+        assert_eq!(ids("SELECT id FROM meetings"), ["Integer(2)"]);
+    }
+
     #[test]
     fn the_schema_runs_again_when_the_stamp_differs() {
         let conn = Connection::open_in_memory().unwrap();

@@ -308,7 +308,9 @@ fn disk_info(path: &Path) -> (Option<u64>, Option<String>, bool) {
         return (None, None, false);
     };
     let existing = existing.canonicalize().unwrap_or(existing);
-    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else {
+        return (None, None, false);
+    };
     let best = disks
         .iter()
         .filter(|d| existing.starts_with(d.mount_point()))

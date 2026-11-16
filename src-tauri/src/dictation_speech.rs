@@ -174,4 +174,43 @@ mod tests {
         println!("click: {e:?}");
         assert!(!e.speech());
     }
+    /// Eight seconds of typing: a key click (a short decaying noise burst)
+    /// every 90-250 ms over quiet room noise. Nothing here is speech, so the
+    /// dictation ends as "Nothing heard" instead of transcribing the clicks.
+    #[test]
+    fn a_burst_of_typing_is_not_speech() {
+        for rate in [16_000_u32, 48_000] {
+            let mut pcm = noise(8, 0.0005);
+            if rate == 48_000 {
+                pcm = crate::audio_preprocess::resample_mono_ratio(&pcm, 16_000, 48_000).unwrap();
+            }
+            let mut seed = 777_u32;
+            let mut rand = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / 16777216.0
+            };
+            let mut at = rate as usize / 10;
+            while at + rate as usize / 50 < pcm.len() {
+                // 20 ms click, decaying from up to 0.6.
+                let len = rate as usize / 50;
+                let peak = 0.2 + rand() * 0.4;
+                for i in 0..len {
+                    let decay = (-(i as f32) / (len as f32 / 5.0)).exp();
+                    pcm[at + i] += (rand() * 2.0 - 1.0) * peak * decay;
+                }
+                at += (rate as f32 * (0.09 + rand() * 0.16)) as usize;
+            }
+            let e = evidence(&pcm, rate).unwrap();
+            println!("typing at {rate} Hz: {e:?}");
+            assert!(!e.speech(), "{rate} Hz: {e:?}");
+            assert!(!has_speech(&pcm, rate).unwrap());
+        }
+    }
+    #[test]
+    fn speech_is_found_at_48_khz_and_a_zero_sample_rate_is_an_error() {
+        let pcm = crate::audio_preprocess::resample_mono_ratio(&jfk(), 16_000, 48_000).unwrap();
+        assert!(has_speech(&pcm, 48_000).unwrap());
+        assert!(has_speech(&[0.0; 160], 0).is_err());
+        assert!(!has_speech(&[], 16_000).unwrap());
+    }
 }

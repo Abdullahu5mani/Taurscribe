@@ -96,4 +96,39 @@ mod tests {
         let end = piece_end(&speech(25.0), 16_000).expect("cut by 20 s");
         assert!((19 * 16_000..=20 * 16_000).contains(&end), "cut at {end}");
     }
+
+    #[test]
+    fn without_a_pause_the_cut_falls_at_the_quietest_moment_of_the_last_second() {
+        // 25 s of talk with only a 100 ms dip at 19.4 s: too short to be a
+        // pause, so nothing ends the piece before 20 s, where the dip is the
+        // quietest place to cut.
+        let mut audio = speech(19.4);
+        let dip = audio.len();
+        audio.extend(vec![0.0; 1600]);
+        audio.extend(speech(5.5));
+        let end = piece_end(&audio, 16_000).expect("cut by 20 s");
+        assert!((dip..dip + 1600).contains(&end), "cut at {end}, dip at {dip}");
+    }
+
+    #[test]
+    fn a_pause_is_judged_against_this_audios_own_loudness() {
+        // Quiet speech with a background hiss: a pause in it is still a pause.
+        let quiet: Vec<f32> = speech(4.0).iter().map(|s| s * 0.05).collect();
+        let hiss = |n: usize| {
+            (0..n)
+                .map(|i| if i % 2 == 0 { 2e-4 } else { -2e-4 })
+                .collect::<Vec<f32>>()
+        };
+        let mut audio = quiet.clone();
+        let pause_at = audio.len();
+        audio.extend(hiss(8000));
+        audio.extend(quiet);
+        let end = piece_end(&audio, 16_000).expect("a pause after 3 s");
+        assert!(
+            end > pause_at && end < pause_at + 8000,
+            "cut at {end}, pause from {pause_at}"
+        );
+        // An empty buffer just waits.
+        assert_eq!(piece_end(&[], 16_000), None);
+    }
 }

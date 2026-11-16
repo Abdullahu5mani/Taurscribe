@@ -29,7 +29,7 @@ export function MeetingHeaderPill({
   onStartDualRecording,
 }: MeetingHeaderPillProps) {
   const [showTooltip, setShowTooltip] = useState(false);
-  const hideTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {

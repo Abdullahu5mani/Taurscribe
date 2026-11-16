@@ -856,6 +856,94 @@ mod tests {
             .starts_with("1 transcript(s)"));
     }
 
+    /// A database file from the October 23 build, opened the way `open_db` opens it.
+    fn read_only_old_db() -> (std::path::PathBuf, Connection) {
+        let dir = std::env::temp_dir().join(format!("taurscribe-mcp-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript_history.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(include_str!("../tests/fixtures/db/history-2026-10-23.sql"))
+            .unwrap();
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        (dir, conn)
+    }
+
+    #[test]
+    fn every_tool_reads_an_unmigrated_database_without_writing() {
+        let (dir, d) = read_only_old_db();
+        let path = dir.join("transcript_history.db");
+        let before = std::fs::read(&path).unwrap();
+        let calls = [
+            ("search", json!({"query": "budget"})),
+            ("list_meetings", json!({})),
+            ("get_meeting", json!({"id": 1})),
+            ("list_transcripts", json!({})),
+            ("list_transcripts", json!({"kind": "file"})),
+            ("get_transcript", json!({"id": 3})),
+            ("list_people", json!({})),
+        ];
+        let mut out = Vec::new();
+        for (name, args) in calls {
+            out.push(call_tool(&d, name, &args).unwrap_or_else(|e| panic!("{name}: {e}")));
+        }
+        assert!(
+            out[0].contains("meeting #1") && out[0].contains("dictation #2"),
+            "{}",
+            out[0]
+        );
+        assert!(out[2].contains("[0:04] You: I will send it today."), "{}", out[2]);
+        // The kind column is empty in this database: it is derived from the source.
+        assert!(
+            out[4].starts_with("1 transcript(s)") && out[4].contains("#3"),
+            "{}",
+            out[4]
+        );
+        assert!(out[6].contains("Sam · 1 meeting(s)"), "{}", out[6]);
+        // A read-only connection cannot change anything, and nothing did.
+        assert!(d.execute("DELETE FROM meetings", []).is_err());
+        drop(d);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn items_saved_at_the_same_moment_keep_a_stable_newest_first_order() {
+        let d = db();
+        d.execute_batch(
+            "INSERT INTO meetings (id, session_id, title, platform, app_name, url, created_at, duration_ms, transcript_raw, category, speaker_count) VALUES
+               (8,'s8','Twin A','zoom','zoom.us','','2026-09-25T09:00:00+00:00',1000,'twin','general',1),
+               (9,'s9','Twin B','zoom','zoom.us','','2026-09-25T09:00:00+00:00',1000,'twin','general',1);
+             INSERT INTO transcriptions VALUES (3,'2026-09-25T09:00:00+00:00','twin note','qwen3',1,0,0,NULL,'microphone');
+             INSERT INTO transcriptions VALUES (4,'2026-09-25T09:00:00+00:00','twin note','qwen3',1,0,0,NULL,'microphone');",
+        )
+        .unwrap();
+        let order = |text: &str, marks: &[&str]| -> Vec<usize> {
+            marks
+                .iter()
+                .map(|m| text.find(m).unwrap_or_else(|| panic!("{m} not in {text}")))
+                .collect()
+        };
+        for _ in 0..3 {
+            let meetings = list_meetings(&d, None, None, None, 20).unwrap();
+            let at = order(&meetings, &["#9 ", "#8 ", "#7 "]);
+            assert!(at[0] < at[1] && at[1] < at[2], "{meetings}");
+            let notes = list_transcripts(&d, None, None, None, 20).unwrap();
+            let at = order(&notes, &["#4 ", "#3 "]);
+            assert!(at[0] < at[1], "{notes}");
+            let found = search(&d, "twin", None, None, None, 20).unwrap();
+            let at = order(&found, &["meeting #9", "meeting #8"]);
+            assert!(at[0] < at[1], "{found}");
+        }
+        // A limit cuts the same tie the same way every time.
+        let one = list_meetings(&d, None, None, None, 1).unwrap();
+        assert!(one.contains("#9 ") && !one.contains("#8 "), "{one}");
+    }
+
     #[test]
     fn protocol_basics() {
         let init =

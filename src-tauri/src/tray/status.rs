@@ -172,6 +172,11 @@ pub fn render(app: &AppHandle) -> Result<(), String> {
         let _ = tray.set_title(Some(""));
     }
     let _ = template;
+    let tooltip = if hotkey_off(app) {
+        format!("Hotkey off while Settings is open\n{tooltip}")
+    } else {
+        tooltip
+    };
     tray.set_tooltip(Some(format!("Taurscribe — {tooltip}")))
         .map_err(|e| format!("Failed to set tooltip: {e}"))?;
     log::info!("[TRAY] {:?}: {}", state, tooltip.replace('\n', " | "));
@@ -210,7 +215,35 @@ fn icon_id(app: &AppHandle, state: AppState) -> &'static str {
     }
 }
 
+/// Settings is open, so the dictation hotkey does nothing until it closes.
+pub fn hotkey_off(app: &AppHandle) -> bool {
+    app.try_state::<AudioState>()
+        .is_some_and(|s| s.hotkey_suppressed.load(Ordering::Relaxed))
+}
+
+/// A status icon with a dot (non-template so the dot keeps its colour).
+fn status_icon_with_dot(id: &str, dot: Dot) -> (Image<'static>, bool) {
+    let (base, _) = status_icon(id);
+    let (w, h) = (base.width(), base.height());
+    let mut rgba = base.rgba().to_vec();
+    #[cfg(target_os = "macos")]
+    for px in rgba.chunks_mut(4) {
+        // The macOS icons are black templates; grey reads on both bar colours.
+        if px[3] > 0 {
+            px[0] = 142;
+            px[1] = 142;
+            px[2] = 147;
+        }
+    }
+    draw_dot(&mut rgba, w, h, dot);
+    (Image::new_owned(rgba, w, h), false)
+}
+
 fn icon_for(app: &AppHandle, state: AppState, meeting: Option<&Meeting>) -> (Image<'static>, bool) {
+    // Idle with Settings open: the hotkey is off, so say so in the menu bar.
+    if meeting.is_none() && state == AppState::Ready && hotkey_off(app) {
+        return status_icon_with_dot(idle_kind(app), Dot::Paused);
+    }
     if let Some(m) = meeting {
         let dot = match state {
             AppState::Ready => Some(Dot::Green),
@@ -497,6 +530,41 @@ mod tests {
         let at = |x: u32, y: u32| rgba[((y * px + x) * 4) as usize..((y * px + x) * 4 + 4) as usize].to_vec();
         assert_eq!(at(px - 10, px - 10), vec![255, 59, 48, 255]);
         assert_eq!(at(4, 4), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_paused_badge_is_an_orange_dot_with_white_pause_bars() {
+        let px = 44u32;
+        let dot = |d: Dot| {
+            let mut rgba = vec![0u8; (px * px * 4) as usize];
+            draw_dot(&mut rgba, px, px, d);
+            rgba
+        };
+        let (paused, orange) = (dot(Dot::Paused), dot(Dot::Orange));
+        let whites = |rgba: &[u8]| rgba.chunks(4).filter(|p| p == &[255, 255, 255, 255]).count();
+        // Same colour and ring, plus two white bars inside.
+        assert!(whites(&paused) > whites(&orange));
+        assert!(paused.chunks(4).any(|p| p == [255, 149, 0, 255]));
+        // Only the bottom-right corner is touched.
+        assert!(paused[..(px * px * 2) as usize].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn idle_with_settings_open_gets_a_coloured_icon_with_the_paused_badge() {
+        // The idle icon badged while the hotkey is off (icon_for): drawn in
+        // colour (not a template, so the dot keeps its orange) at the icon's size.
+        let (plain, _) = status_icon("ready");
+        let (badged, template) = status_icon_with_dot("ready", Dot::Paused);
+        assert!(!template);
+        assert_eq!((badged.width(), badged.height()), (plain.width(), plain.height()));
+        let (w, h) = (badged.width(), badged.height());
+        let rgba = badged.rgba();
+        let r = w as f32 * 0.22;
+        // The dot's centre, between the pause bars: orange.
+        let (x, y) = ((w as f32 - r - 0.5) as u32, (h as f32 - r - 0.5) as u32);
+        let i = ((y * w + x) * 4) as usize;
+        assert_eq!(&rgba[i..i + 4], &[255, 149, 0, 255]);
+        assert_ne!(rgba, plain.rgba());
     }
 
     #[test]
