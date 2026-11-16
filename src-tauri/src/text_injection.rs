@@ -65,6 +65,18 @@ pub fn is_wayland_session() -> bool {
 
 pub static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Puts `text` on the system clipboard for a Copy button. The WebView's own
+/// clipboard can refuse ("NotAllowedError"), so copies go through here.
+#[tauri::command]
+pub async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("The clipboard isn't available: {e}"))?;
+        clipboard.set_text(text).map_err(|e| format!("Couldn't put the text on the clipboard: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// What was on the clipboard before a paste, put back after it.
 enum SavedClipboard {
     Text(String),

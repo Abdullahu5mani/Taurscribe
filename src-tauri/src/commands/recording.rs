@@ -403,6 +403,9 @@ pub async fn start_recording(
     if let Some(key) = crate::meeting_continuation::call_key(meeting_at_start.as_ref()) {
         crate::meeting_continuation::claim_for_recording(&key);
     }
+    // Auto-record on Discord or Slack keeps the call only if someone else talks (meeting_wait.rs).
+    crate::meeting_wait::begin(meeting_at_start.as_ref().map(|m| m.platform.as_str()), mode == CaptureMode::Call);
+    crate::meeting_wait::emit(&app_handle);
     *state.recording_meeting.lock_or_recover() = meeting_at_start;
 
     // Clone the whole state — every field is Arc<…> so this is just ref-count bumps.
@@ -2761,6 +2764,27 @@ fn stop_recording_blocking(
     if mode.is_meeting() {
         crate::meeting_live::end(&app);
     }
+    // Auto-record on Discord waited for someone else to talk and nobody did:
+    // there is nothing to keep (meeting_wait.rs).
+    let nobody_joined = crate::meeting_wait::finish();
+    crate::meeting_wait::emit(&app);
+    if nobody_joined && mode.is_meeting() {
+        log::info!("[MEETING] Nobody else talked on the call; nothing saved");
+        if let Some(path) = last_recording_path.as_deref() {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(format!("{path}.open"));
+        }
+        return Ok(RecordingOutcome {
+            warnings: vec!["Nobody else talked on the call, so nothing was saved.".into()],
+            recording_path: None,
+            transcript: String::new(),
+            kind,
+            meeting_id: None,
+            duration_ms: None,
+            too_short: false,
+            history: HistoryOutcome::Skipped,
+        });
+    }
     // The microphone is closed and the live transcriber has stopped: a
     // dictation's remaining work only reads its own WAV and text, so the next
     // dictation may start while it finishes.
@@ -2975,6 +2999,9 @@ fn meeting_finished_payload(outcome: &Result<RecordingOutcome, String>) -> serde
         Ok(outcome) => {
             let warning = if outcome.warnings.is_empty() {
                 None
+            } else if outcome.meeting_id.is_none() && outcome.recording_path.is_none() {
+                // Nothing was kept on purpose (nobody else talked): say why, plainly.
+                Some(outcome.warnings.join(" "))
             } else {
                 let recovery = outcome
                     .recording_path

@@ -1,56 +1,76 @@
+use crate::lock::Recover as _;
 mod asr_priority;
 // Module declarations
+pub mod action_extraction;
 mod audio;
 pub mod audio_decode;
-pub mod recording_import;
-pub mod meeting_transcript;
-pub mod meeting_job;
 pub mod audio_dual_channel;
 pub mod audio_preprocess;
-pub mod commands;
-pub mod context;
-pub mod cpu_features;
-mod denoise;
-pub mod echo_cancel;
-pub mod diarization;
-pub mod neural_diarizer;
-pub mod diar_refine;
-pub mod word_align;
-pub mod meeting_continuation;
-pub mod mcp_server;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub mod nemotron_diar_mlx;
-/// Granite Speech 5 and Qwen3-ASR (GGUF, transcribe.cpp).
-pub mod gguf_asr;
-mod hotkeys;
-pub mod librispeech_wer;
-pub mod llm;
-pub mod memory;
-pub mod meeting_audio;
-pub mod recording_recovery;
-pub mod meeting_detector;
-pub mod meeting_summary;
+pub mod tick;
 pub mod cli;
 pub mod cli_server;
+pub mod commands;
+pub mod context;
 pub mod control_server;
+pub mod cpu_features;
+pub(crate) mod db;
+mod denoise;
+pub mod diar_refine;
+pub mod diarization;
+mod dictation_speech;
+pub mod echo_cancel;
+pub mod error;
+pub mod events;
+/// Granite Speech 5 and Qwen3-ASR (GGUF, transcribe.cpp).
+pub mod gguf_asr;
 pub mod gpu;
+pub mod gpu_ready;
+mod hotkeys;
+pub mod librispeech_wer;
+pub mod live_chunks;
+pub mod llm;
+pub(crate) mod lock;
+pub mod log_file;
+pub mod mcp_server;
+pub mod meeting_audio;
+pub mod meeting_continuation;
+pub mod meeting_detector;
+pub mod meeting_dictation;
+pub mod meeting_job;
+pub mod meeting_live;
+pub mod meeting_wait;
+pub mod meeting_summary;
+pub mod meeting_sync;
+pub mod meeting_transcript;
+pub mod memory;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod nemotron_diar_mlx;
+pub mod neural_diarizer;
 mod ort_session;
 mod overlay;
 pub mod platform_tuning;
+pub mod recording_import;
+pub mod recording_recovery;
+pub mod speaker_embedding;
 mod state;
 pub mod storage;
-pub mod speaker_embedding;
-pub mod voice_separation;
+pub mod sync_setup;
+pub mod overlap_separation;
 mod system_audio;
+mod test_profile;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod text_injection;
 mod tray;
 pub mod types;
 pub mod utils;
 pub mod vad;
+pub mod voice_separation;
 mod watcher;
 pub mod whisper;
+pub mod word_align;
 
-pub use commands::misc::sort_audio_devices_by_priority;
+pub use commands::devices::sort_audio_devices_by_priority;
 
 // Imports
 use gguf_asr::GgufAsrManager;
@@ -61,8 +81,7 @@ use whisper::WhisperManager;
 
 /// A boolean from settings.json (written by the frontend's store), if set.
 fn saved_setting(key: &str) -> Option<bool> {
-    let text = std::fs::read_to_string(mcp_server::settings_path()?).ok()?;
-    mcp_server::parse_settings(&text)?.get(key)?.as_bool()
+    mcp_server::read_settings()?.get(key)?.as_bool()
 }
 
 /// The window opens at its configured 780×730. Where the screen has less room
@@ -114,7 +133,7 @@ fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
     // destructors. Without this, ggml_metal_device's unique_ptr destructor
     // races with a background dispatch queue that may still be initializing
     // Metal resource sets, causing ggml_abort → SIGABRT on quit.
-    println!("[EXIT] App exiting — cleaning up AI engine resources...");
+    log::info!("[EXIT] App exiting — cleaning up AI engine resources...");
     if let Some(state) = app_handle.try_state::<AudioState>() {
         if let Ok(mut whisper) = state.whisper.lock() {
             whisper.unload();
@@ -125,41 +144,74 @@ fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
         if let Ok(mut qwen3) = state.qwen3.lock() {
             qwen3.unload();
         }
+        if let Ok(mut parakeet) = state.parakeet.lock() {
+            parakeet.unload();
+        }
         if let Ok(mut llm) = state.llm.lock() {
             *llm = None;
         }
     }
     // Restore system audio if the app exits mid-recording (no-op otherwise)
     let _ = system_audio::unmute();
-    println!("[EXIT] Cleanup complete");
+    log::info!("[EXIT] Cleanup complete");
 }
 
 /// MAIN ENTRY POINT
 /// This is where the app starts!
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// When `run` began, for the `[STARTUP]` timing lines.
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Logs how long after launch a startup step finished.
+pub(crate) fn startup_step(step: &str) {
+    let started = STARTED.get_or_init(std::time::Instant::now);
+    log::info!("[STARTUP] {step} at {} ms", started.elapsed().as_millis());
+}
+
 pub fn run() {
-    if let Err(e) = commands::perform_pending_factory_reset_on_startup() {
-        eprintln!("[RESET] Failed to complete pending factory reset: {}", e);
+    STARTED.get_or_init(std::time::Instant::now);
+    log_file::init_logger();
+    // Set the identifier before creating plugins: Store.load("settings.json")
+    // and the single-instance lock then belong to this disposable profile too.
+    let mut context = tauri::generate_context!();
+    if let Some(identifier) = test_profile::identifier().expect("invalid test profile") {
+        context.config_mut().identifier = identifier;
     }
+    let reset = commands::reset::perform_pending_factory_reset_on_startup();
+    // After the reset, which would otherwise delete the open log.
+    log_file::start();
+    match reset {
+        Ok(true) => log::info!("[RESET] Factory reset completed"),
+        Ok(false) => {}
+        Err(e) => log::warn!(
+            "[RESET] Failed to complete pending factory reset (retries next launch): {}",
+            e
+        ),
+    }
+    // Roll back an interrupted move before any worker can read or convert audio
+    // using the paths still recorded in its journal.
+    storage::recover_interrupted_move();
+    startup_step("data folder checked");
 
     match ort_session::initialize_low_ram_ort_environment() {
-        Ok(true) => println!("[INFO] ONNX Runtime low-RAM environment configured"),
-        Ok(false) => println!("[INFO] ONNX Runtime environment already configured"),
-        Err(e) => eprintln!("[WARN] Failed to configure ONNX Runtime environment: {}", e),
+        Ok(true) => log::info!("[INFO] ONNX Runtime low-RAM environment configured"),
+        Ok(false) => log::info!("[INFO] ONNX Runtime environment already configured"),
+        Err(e) => log::warn!("[WARN] Failed to configure ONNX Runtime environment: {}", e),
     }
+    startup_step("ONNX Runtime configured");
 
     // 1. Create Whisper manager only. The model itself loads lazily on first use.
-    println!("[INFO] Initializing Whisper transcription engine manager...");
+    log::info!("[INFO] Initializing Whisper transcription engine manager...");
     let whisper = WhisperManager::new();
-    println!("[INFO] Whisper startup load disabled; model will load on demand");
+    log::info!("[INFO] Whisper startup load disabled; model will load on demand");
 
     // 2. Initialize VAD
-    println!("[INFO] Initializing Voice Activity Detection...");
+    log::info!("[INFO] Initializing Voice Activity Detection...");
     let vad = VADManager::new().unwrap_or_else(|e| {
-        eprintln!("[ERROR] Failed to initialize VAD: {}", e);
+        log::error!("[ERROR] Failed to initialize VAD: {}", e);
         panic!("VAD initialization failed");
     });
-    println!("[SUCCESS] VAD initialized successfully");
+    log::info!("[SUCCESS] VAD initialized successfully");
 
     // 3. Granite Speech 5 and Qwen3-ASR managers (models load on demand).
     let granite = GgufAsrManager::granite();
@@ -170,7 +222,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // This callback is called when a second instance tries to launch.
             // Instead of allowing it, we bring the existing window to the front.
-            println!("[INFO] Second instance detected - focusing existing window");
+            log::info!("[INFO] Second instance detected - focusing existing window");
 
             focus_main_window(app);
         }))
@@ -182,345 +234,234 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .manage(AudioState::new(whisper, granite, vad, qwen3))
-        .setup(move |app| {
-            // Clean up any partial model files left over from a previous download
-            // that was interrupted by a crash or force-quit.
-            commands::downloader::scan_and_clean_stale_downloads();
-
-            // If the app crashed mid-recording while it had system audio muted,
-            // restore it now. Audio the user muted themselves is left alone.
-            if let Err(e) = system_audio::unmute() {
-                eprintln!("[WARN] Restoring system audio on startup failed: {}", e);
-            }
-
-            // Older meetings kept their raw WAV; convert them to small playback
-            // copies in the background (can take a while for long recordings).
-            std::thread::spawn(|| {
-                match recording_recovery::recover_from_app_dirs() {
-                    Ok(n) if n > 0 => println!("[INFO] Recovered {n} meeting recording(s) interrupted by a quit"),
-                    Err(e) => eprintln!("[WARN] Could not recover interrupted meeting recordings: {e}"),
-                    _ => {}
-                }
-                if let Ok(conn) = commands::meetings::open_connection() {
-                    let n = commands::meetings::compress_legacy_meeting_audio(&conn);
-                    if n > 0 {
-                        println!("[INFO] Compressed {} older meeting recording(s) for playback", n);
-                    }
-                }
-            });
-
-            // Log CPU SIMD features for quantized inference dispatch
-            cpu_features::log_simd_capabilities();
-
-            // Initialise the native overlay (macOS: creates NSPanel; others: no-op)
-            overlay::init(app.handle());
-            #[cfg(debug_assertions)]
-            overlay::debug_demo(app.handle());
-
-            if let Some(window) = app.get_webview_window("main") {
-                fit_window_to_screen(&window);
-            }
-
-            // Setup System Tray
-            // The window starts invisible; the frontend shows it once loaded unless
-            // "start hidden" is on. If the frontend never gets that far (a crash
-            // or script error), show it anyway so the app is never stuck unseen.
-            if saved_setting("start_hidden") != Some(true) {
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(15));
-                    if !commands::misc::MAIN_WINDOW_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
-                        eprintln!("[WARN] Frontend never showed the window; showing it now");
-                        focus_main_window(&handle);
-                    }
-                });
-            }
-
-            tray::setup_tray(app)?;
-            if saved_setting("show_tray_icon") == Some(false) {
-                if let Some(tray) = app.tray_by_id("main-tray") {
-                    let _ = tray.set_visible(false);
-                }
-            }
-
-            // Sync initial model state with tray menu item (no model loaded at startup).
-            use std::sync::atomic::Ordering;
-            app.state::<AudioState>()
-                .model_loaded
-                .store(false, Ordering::Relaxed);
-            tray::update_tray_model_item(app.handle(), false);
-
-            // Start Hotkey Listener in Background Thread
-            // Clone the hotkey_config Arc so the listener reacts to config changes immediately.
-            let hotkey_config = app.state::<AudioState>().hotkey_config.clone();
-            let hotkey_suppressed = app.state::<AudioState>().hotkey_suppressed.clone();
-            let app_handle = app.handle().clone();
-            std::thread::spawn(move || {
-                hotkeys::start_hotkey_listener(app_handle, hotkey_config, hotkey_suppressed);
-            });
-
-            println!("[INFO] Global hotkey listener started (configurable hotkey)");
-
-            // Start File Watcher for Models Directory
-            let watcher_handle = app.handle().clone();
-            if let Err(e) = watcher::start_models_watcher(watcher_handle) {
-                eprintln!("[WARN] Failed to start models watcher: {}", e);
-            }
-
-            // Before recordings are used: undo a move the app stopped in the middle of.
-            storage::recover_interrupted_move();
-            mcp_server::strip_settings_bom();
-            gpu::load_preferred_device();
-            storage::allow_recordings_in_asset_scope(app.handle());
-
-            // A kept recording for continuing a meeting outlives its window if the
-            // app quit meanwhile; drop it now.
-            meeting_continuation::cleanup_expired();
-
-            // Start Automated Meeting Detection Watcher
-            let meeting_handle = app.handle().clone();
-            let state = app.state::<AudioState>();
-            if let Err(e) = state.meeting_detector.start_watching(meeting_handle) {
-                eprintln!("[WARN] Failed to start meeting detector: {}", e);
-            }
-
-            // Start In-Process Test Control Server (Localhost simulation & test harness)
-            control_server::spawn_control_server(app.handle().clone());
-
-            // Local endpoint for the `taurscribe` command-line tool.
-            cli_server::spawn_cli_server(app.handle().clone());
-
-            // Start Inactivity Auto-Unload Watchdog Background Thread
-            let auto_unload_handle = app.handle().clone();
-            std::thread::spawn(move || {
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(5));
-                    let state = auto_unload_handle.state::<AudioState>();
-                    let timeout = state.auto_unload_seconds.load(std::sync::atomic::Ordering::Relaxed);
-                    // 0 = never, 1 = immediate (handled synchronously on transcription finish)
-                    if timeout <= 1 {
-                        continue;
-                    }
-
-                    // Only check if an ASR model is loaded
-                    if !state.model_loaded.load(std::sync::atomic::Ordering::Relaxed) {
-                        continue;
-                    }
-
-                    // Guard: Do not unload if recording or engine is actively loading
-                    if state.engine_loading.load(std::sync::atomic::Ordering::Relaxed)
-                        || state.recording_handle.lock().unwrap().is_some()
-                    {
-                        continue;
-                    }
-
-                    let last = state.last_activity_timestamp.load(std::sync::atomic::Ordering::Relaxed);
-                    if last == 0 {
-                        continue;
-                    }
-
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-
-                    if now.saturating_sub(last) >= timeout {
-                        println!(
-                            "[AUTO-UNLOAD] Inactivity timeout reached ({}s). Unloading models to free VRAM...",
-                            timeout
-                        );
-                        if let Ok(unloaded) = state.unload_all_loaded_asr() {
-                            if !unloaded.is_empty() {
-                                state.last_activity_timestamp.store(0, std::sync::atomic::Ordering::Relaxed);
-                                crate::memory::trim_process_memory();
-                                crate::tray::reconcile_model_loaded_tray(&auto_unload_handle, &state);
-                                use tauri::Emitter;
-                                let _ = auto_unload_handle.emit("model-unloaded", ());
-                                let _ = auto_unload_handle.emit(
-                                    "model-auto-unloaded",
-                                    serde_json::json!({
-                                        "timeout_seconds": timeout,
-                                        "unloaded_engines": unloaded,
-                                    }),
-                                );
-                                let _ = crate::tray::update_tray_icon(&auto_unload_handle, crate::types::AppState::Ready);
-                                println!("[AUTO-UNLOAD] Successfully freed VRAM for: {:?}", unloaded);
-                            }
-                        }
-                    }
-                }
-            });
-
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // Check the user's preferred close behavior (persisted in settings.json
-                // and applied to AudioState at startup via set_close_behavior command).
-                // "tray" (default) → hide to system tray, keep process alive.
-                // "quit"           → exit the process immediately.
-                let behavior = {
-                    let state = window.app_handle().state::<AudioState>();
-                    // Explicitly bind the clone so the MutexGuard is dropped
-                    // before the block closes (avoiding E0597 borrow error).
-                    let b = state.close_behavior.lock().unwrap().clone();
-                    b
-                };
-                if behavior == "quit" {
-                    println!("[INFO] Window close → quit (close_behavior=quit)");
-                    window.app_handle().exit(0);
-                } else {
-                    let _ = window.hide();
-                    api.prevent_close();
-                    // Notify the frontend so it can close the settings modal before the
-                    // window is hidden (hotkey won't work while settings is open).
-                    use tauri::Emitter;
-                    let _ = window.emit("window-hidden", ());
-                    println!("[INFO] Window close → hide to tray (close_behavior=tray)");
-                }
-            }
-        })
+        .setup(setup_app)
+        .on_window_event(handle_window_event)
         .invoke_handler(tauri::generate_handler![
-            commands::show_main_window,
-            commands::set_tray_icon_visible,
-            commands::get_system_info,
-            commands::get_hardware_diagnostics,
-            commands::start_recording,
-            commands::stop_recording,
-            commands::get_backend_info,
-            commands::get_engine_selection_state,
-            commands::list_models,
-            commands::get_current_model,
-            commands::switch_model,
-            commands::list_granite_models,
-            commands::init_granite,
-            commands::get_granite_status,
-            commands::list_qwen3_models,
-            commands::init_qwen3,
-            commands::get_qwen3_status,
-            commands::set_tray_state,
-            commands::check_grammar_llm_available,
-            commands::init_llm,
-            commands::unload_llm,
-            commands::correct_text,
-            commands::type_text,
-            commands::save_transcript_history,
-            commands::update_transcript_history,
-            commands::list_transcript_history,
-            commands::delete_transcript_history,
-            commands::download_model,
-            commands::cancel_download,
-            commands::get_download_status,
-            commands::delete_model,
-            commands::get_platform,
-            commands::is_apple_silicon,
-            commands::get_hotkey,
-            commands::set_hotkey,
-            commands::set_hotkey_suppressed,
-            commands::list_input_devices,
-            commands::get_active_input_device,
-            commands::set_input_device,
-            commands::show_overlay,
-            commands::hide_overlay,
-            commands::set_overlay_state,
+            // commands/align.rs
+            commands::align::get_align_status,
+            commands::align::set_align_enabled,
+            commands::align::cancel_align_word_timing,
+            commands::align::refine_meeting_word_timing,
+            // commands/benchmark.rs
+            commands::benchmark::benchmark_compute_devices,
+            // commands/devices.rs
+            commands::devices::list_input_devices,
+            commands::devices::get_active_input_device,
+            commands::devices::mute_system_audio,
+            commands::devices::unmute_system_audio,
+            // commands/diagnostics.rs
+            commands::diagnostics::get_system_info,
+            commands::diagnostics::get_hardware_diagnostics,
+            commands::diagnostics::get_platform,
+            commands::diagnostics::is_apple_silicon,
+            // commands/downloader.rs
+            commands::downloader::download_model,
+            commands::downloader::cancel_download,
+            commands::downloader::get_download_status,
+            commands::downloader::delete_model,
+            // commands/file_transcription.rs
+            commands::file_transcription::transcribe_file,
+            commands::file_transcription::finish_file_transcription_batch,
+            commands::file_transcription::cancel_file_transcription,
+            commands::file_transcription::set_file_transcription_paused,
+            commands::file_transcription::get_file_transcription_paused,
+            commands::file_transcription::reveal_file_source,
+            commands::file_transcription::export_file_transcript,
+            // commands/history.rs
+            commands::history::save_transcript_history,
+            commands::history::rename_file_transcript,
+            commands::history::update_transcript_history,
+            commands::history::revise_transcript_history,
+            commands::history::get_transcript_history,
+            commands::history::set_transcript_profile,
+            commands::history::list_transcript_history,
+            commands::history::delete_transcript_history,
+            // commands/library.rs
+            commands::library::search_library,
+            commands::library::add_recording_bookmark,
+            commands::library::add_meeting_bookmark,
+            commands::library::list_meeting_bookmarks,
+            commands::library::delete_meeting_bookmark,
+            commands::library::export_meeting_excerpt,
+            commands::library::export_meeting_clip_audio,
+            commands::library::meeting_clip_audio,
+            commands::library::save_meeting_clip_video,
+            meeting_sync::get_meeting_sync,
+            meeting_sync::set_meeting_sync,
+            meeting_sync::sync_meetings_now,
+            meeting_sync::rename_sync_device,
+            meeting_live::get_meeting_live_transcript,
+            meeting_live::set_meeting_live_paused,
+            meeting_live::set_meeting_live_default,
+            meeting_dictation::start_meeting_dictation,
+            meeting_dictation::stop_meeting_dictation,
+            meeting_dictation::cancel_meeting_dictation,
+            sync_setup::sync_setup_enable,
+            sync_setup::sync_setup_disable,
+            sync_setup::sync_setup_status,
+            sync_setup::sync_setup_pair,
+            sync_setup::sync_setup_accept,
+            sync_setup::sync_setup_ignore,
+            // commands/llm.rs
+            commands::llm::check_grammar_llm_available,
+            commands::llm::init_llm,
+            commands::llm::unload_llm,
+            commands::llm::correct_text,
+            // commands/meeting_actions.rs
+            commands::meeting_actions::get_meeting_action_model_status,
+            commands::meeting_actions::generate_meeting_action_items,
+            commands::meeting_actions::suggest_meeting_title,
+            commands::meeting_actions::list_my_action_items,
+            commands::meeting_actions::summarize_meeting,
+            commands::meeting_actions::save_meeting_summary,
+            commands::meeting_actions::set_action_item_status,
+            commands::meeting_actions::cancel_meeting_action_generation,
+            commands::meeting_actions::save_meeting_action_items,
+            // commands/meeting_import.rs
+            commands::meeting_import::inspect_meeting_recordings,
+            commands::meeting_import::import_meeting_recordings,
+            commands::meeting_import::get_meeting_import_status,
+            commands::meeting_import::cancel_meeting_processing,
+            commands::meeting_import::reseparate_meeting_speakers,
+            commands::meeting_import::reprocess_meeting,
+            // commands/meeting_video.rs
+            commands::meeting_video::get_meeting_video_sources,
+            // commands/meetings.rs
+            commands::meetings::move_meeting_to_files,
+            commands::meetings::scan_active_meetings,
+            commands::meetings::get_meeting_detection_status,
+            commands::meetings::start_meeting_detection,
+            commands::meetings::stop_meeting_detection,
+            commands::meetings::set_audio_source_mode,
+            commands::meetings::get_audio_source_mode,
+            commands::meetings::set_auto_record_meetings,
+            commands::meetings::get_auto_record_meetings,
+            commands::meetings::get_speaker_match_threshold,
+            commands::meetings::set_speaker_match_threshold,
+            commands::meetings::get_meeting_continue_minutes,
+            commands::meetings::set_meeting_continue_minutes,
+            commands::meetings::list_meetings,
+            commands::meetings::check_duplicate_meetings,
+            commands::meetings::get_meeting_tags,
+            commands::meetings::set_meeting_tags,
+            commands::meetings::get_meeting_platform_counts,
+            commands::meetings::get_meeting_detail,
+            commands::meetings::update_meeting,
+            commands::meetings::update_meeting_title,
+            commands::meetings::save_meeting_review,
+            commands::meetings::delete_meeting,
+            commands::meetings::rename_speaker,
+            commands::meetings::assign_meeting_turns,
+            commands::meetings::merge_meeting_speakers,
+            commands::meetings::undo_meeting_speaker_merge,
+            commands::meetings::rename_vault_speaker,
+            commands::meetings::list_speaker_vault,
+            commands::meetings::delete_speaker_from_vault,
+            commands::meetings::cycle_speaker_turn_snippet,
+            commands::meetings::cycle_vault_speaker_snippet,
+            commands::meetings::export_meeting_notes,
+            commands::meetings::save_meeting_notes,
+            // commands/misc.rs
+            commands::misc::unload_current_model,
+            commands::misc::set_auto_unload_timeout,
+            commands::misc::get_auto_unload_status,
+            commands::misc::get_mcp_setup,
+            // commands/model_registry.rs
+            commands::model_registry::get_model_page_urls,
+            // commands/models.rs
+            commands::models::list_models,
+            commands::models::get_current_model,
+            commands::models::switch_model,
+            commands::models::list_granite_models,
+            commands::models::init_granite,
+            commands::models::get_granite_status,
+            commands::models::list_qwen3_models,
+            commands::models::init_qwen3,
+            commands::models::get_qwen3_status,
+            commands::models::list_parakeet_models,
+            commands::models::init_parakeet,
+            commands::models::get_parakeet_status,
+            // commands/my_voice.rs
+            commands::my_voice::get_my_voice,
+            commands::my_voice::record_my_voice,
+            commands::my_voice::stop_my_voice,
+            commands::my_voice::delete_my_voice,
+            // commands/permissions.rs
+            commands::permissions::check_microphone_permission,
+            commands::permissions::request_microphone_permission,
+            commands::permissions::check_meeting_permissions,
+            commands::permissions::request_system_audio_permission,
+            commands::permissions::open_system_audio_settings,
+            commands::permissions::retry_meeting_audio_capture,
+            commands::permissions::check_accessibility_permission,
+            commands::permissions::request_accessibility_permission,
+            commands::permissions::check_input_monitoring_permission,
+            commands::permissions::request_input_monitoring_permission,
+            commands::permissions::reset_macos_permission,
+            commands::permissions::open_accessibility_settings,
+            commands::permissions::open_input_monitoring_settings,
+            commands::permissions::open_microphone_settings,
+            // commands/recording.rs
+            commands::recording::start_recording,
+            commands::recording::stop_recording,
+            commands::recording::type_text,
+            commands::recording::pause_recording,
+            commands::recording::resume_recording,
+            commands::recording::cancel_recording,
+            commands::recording::get_meeting_transcription_model,
+            commands::recording::set_meeting_transcription_model,
+            // commands/reset.rs
+            commands::reset::factory_reset_app_data,
+            commands::reset::take_factory_reset_completed,
+            // commands/settings.rs
+            commands::settings::set_tray_icon_visible,
+            commands::settings::get_backend_info,
+            commands::settings::get_engine_selection_state,
+            commands::settings::select_idle_asr_engine,
+            commands::settings::set_tray_state,
+            commands::settings::get_hotkey,
+            commands::settings::set_hotkey,
+            commands::settings::set_hotkey_suppressed,
+            commands::settings::set_input_device,
+            commands::settings::set_close_behavior,
+            // commands/voice_bank.rs
+            commands::voice_bank::generate_vault_voice_sample,
+            commands::voice_bank::generate_meeting_speaker_preview,
+            commands::voice_bank::discard_generated_voice_sample,
+            commands::voice_bank::add_vault_voice_sample,
+            commands::voice_bank::find_voice_samples,
+            commands::voice_bank::accept_voice_sample,
+            commands::voice_bank::reject_voice_sample,
+            commands::voice_bank::list_voiceprints,
+            commands::voice_bank::delete_voiceprint,
+            commands::voice_bank::suggest_speaker_names,
+            // commands/window.rs
+            commands::window::show_main_window,
+            commands::window::show_overlay,
+            commands::window::get_overlay_state,
+            commands::window::hide_overlay,
+            commands::window::set_overlay_state,
+            commands::window::open_app_folder,
+            commands::window::relaunch_app,
+            // elsewhere
             storage::get_storage_locations,
             storage::set_storage_location,
             storage::measure_storage_speed,
             storage::open_storage_location,
-            commands::mute_system_audio,
-            commands::unmute_system_audio,
-            commands::check_microphone_permission,
-            commands::request_microphone_permission,
-            commands::check_meeting_permissions,
-            commands::request_system_audio_permission,
-            commands::open_system_audio_settings,
-            commands::retry_meeting_audio_capture,
-            commands::check_accessibility_permission,
-            commands::request_accessibility_permission,
-            commands::check_input_monitoring_permission,
-            commands::request_input_monitoring_permission,
-            commands::open_accessibility_settings,
-            commands::open_input_monitoring_settings,
-            commands::open_microphone_settings,
-            commands::open_app_folder,
-            commands::unload_current_model,
-            commands::relaunch_app,
-            commands::factory_reset_app_data,
-            commands::set_close_behavior,
-            commands::set_auto_unload_timeout,
-            commands::get_auto_unload_status,
-            commands::pause_recording,
-            commands::resume_recording,
-            commands::cancel_recording,
-            commands::transcribe_file,
-            commands::finish_file_transcription_batch,
-            commands::cancel_file_transcription,
-            commands::scan_active_meetings,
-            commands::get_meeting_detection_status,
-            commands::start_meeting_detection,
-            commands::stop_meeting_detection,
-            commands::set_audio_source_mode,
-            commands::get_audio_source_mode,
-            commands::set_auto_record_meetings,
-            commands::get_auto_record_meetings,
-            commands::get_speaker_match_threshold,
-            commands::set_speaker_match_threshold,
-            commands::get_meeting_continue_minutes,
-            commands::set_meeting_continue_minutes,
-            commands::get_mcp_setup,
             cli_server::cli_ui_ready,
             cli_server::cli_ui_busy,
             gpu::get_gpu_report,
             gpu::set_compute_device,
-            commands::benchmark_compute_devices,
-            commands::get_my_voice,
-            commands::record_my_voice,
-            commands::delete_my_voice,
             cli_server::cli_install_status,
             cli_server::install_cli,
             cli_server::uninstall_cli,
-            commands::list_meetings,
-            commands::check_duplicate_meetings,
-            commands::get_meeting_tags,
-            commands::set_meeting_tags,
-            commands::inspect_meeting_recordings,
-            commands::import_meeting_recordings,
-            commands::get_meeting_import_status,
-            commands::cancel_meeting_processing,
-            commands::reseparate_meeting_speakers,
-            commands::reprocess_meeting,
-            commands::get_meeting_platform_counts,
-            commands::get_meeting_detail,
-            commands::update_meeting,
-            commands::update_meeting_title,
-            commands::save_meeting_review,
-            commands::delete_meeting,
-            commands::rename_speaker,
-            commands::assign_meeting_turns,
-            commands::merge_meeting_speakers,
-            commands::undo_meeting_speaker_merge,
-            commands::rename_vault_speaker,
-            commands::list_speaker_vault,
-            commands::delete_speaker_from_vault,
-            commands::cycle_speaker_turn_snippet,
-            commands::cycle_vault_speaker_snippet,
-            commands::export_meeting_notes,
-            commands::save_meeting_notes,
-            commands::generate_vault_voice_sample,
-            commands::generate_meeting_speaker_preview,
-            voice_separation::voice_separation_available,
             voice_separation::separate_meeting_sample,
-            commands::discard_generated_voice_sample,
-            commands::add_vault_voice_sample,
-            commands::find_voice_samples,
-            commands::accept_voice_sample,
-            commands::reject_voice_sample,
-            commands::list_voiceprints,
-            commands::delete_voiceprint,
-            commands::suggest_speaker_names,
-            crate::context::get_active_context_preview
+            meeting_wait::request_meeting_wait_for_others,
+            text_injection::copy_text_to_clipboard,
+            meeting_wait::get_meeting_waiting,
+            crate::context::get_active_context_preview,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             match event {
@@ -532,11 +473,290 @@ pub fn run() {
                 }
                 tauri::RunEvent::Exit => {
                     cli_server::remove_endpoint();
+                    sync_setup::stop();
                     cleanup_before_exit(app_handle)
                 }
                 _ => {}
             }
         });
+}
+
+/// Everything that runs once the app object exists: maintenance, tray,
+/// hotkeys, detector, local servers and the auto-unload watchdog.
+fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    // Clean up any partial model files left over from a previous download
+    // that was interrupted by a crash or force-quit.
+    commands::downloader::scan_and_clean_stale_downloads();
+    startup_step("models folder scanned");
+
+    // If the app crashed mid-recording while it had system audio muted,
+    // restore it now. Audio the user muted themselves is left alone.
+    if let Err(e) = system_audio::unmute() {
+        log::warn!("[WARN] Restoring system audio on startup failed: {}", e);
+    }
+
+    start_meeting_maintenance();
+    // After an update, settle the system-audio check now rather than as a meeting starts.
+    commands::permissions::recheck_system_audio_after_update(app.handle().clone());
+
+    // Log CPU SIMD features for quantized inference dispatch
+    cpu_features::log_simd_capabilities();
+
+    // Initialise the native overlay (macOS: creates NSPanel; others: no-op)
+    overlay::init(app.handle());
+    #[cfg(debug_assertions)]
+    overlay::debug_demo(app.handle());
+
+    if let Some(window) = app.get_webview_window("main") {
+        fit_window_to_screen(&window);
+    }
+
+    setup_tray_and_window(app)?;
+    start_background_services(app);
+    start_auto_unload_watchdog(app.handle().clone());
+    meeting_sync::start_background_sync(app.handle().clone());
+    sync_setup::resume_at_launch();
+
+    Ok(())
+}
+
+/// Converts and repairs older meetings' audio and cleans up leftovers, on a
+/// background thread so startup does not wait for it.
+fn start_meeting_maintenance() {
+    // Older meetings kept their raw WAV; convert them to small playback
+    // copies in the background (can take a while for long recordings).
+    std::thread::spawn(|| {
+        match recording_recovery::recover_from_app_dirs() {
+            Ok(n) if n > 0 => log::info!("[INFO] Recovered {n} meeting recording(s) interrupted by a quit"),
+            Err(e) => log::warn!("[WARN] Could not recover interrupted meeting recordings: {e}"),
+            _ => {}
+        }
+        if let Ok(conn) = commands::meetings::open_connection() {
+            let n = commands::meetings::compress_legacy_meeting_audio(&conn);
+            if n > 0 {
+                log::info!("[INFO] Compressed {} older meeting recording(s) for playback", n);
+            }
+            // New meetings are saved in stereo, so once every older copy has
+            // been checked this never needs to read them all again.
+            let stereo_marker = commands::meetings::migration_done_marker("stereo-playback-v1");
+            if !stereo_marker.as_deref().is_some_and(std::path::Path::exists) {
+                if let Some(n) = commands::meetings::upgrade_mono_meeting_playback(&conn) {
+                    if n > 0 {
+                        log::info!("[INFO] Made {} meeting playback cop(ies) stereo", n);
+                    }
+                    if let Some(marker) = stereo_marker {
+                        let _ = marker.parent().map(std::fs::create_dir_all);
+                        let _ = std::fs::write(&marker, b"done\n");
+                    }
+                }
+            }
+            // Never while an import (started during the work above) is running.
+            if let (Ok(dir), None) = (commands::meetings::get_meetings_dir(), meeting_job::current_cancel()) {
+                let freed = commands::meetings::remove_orphaned_import_audio(
+                    &conn,
+                    &dir.join("audio"),
+                    std::time::Duration::from_secs(600),
+                );
+                if freed > 0 {
+                    log::info!(
+                        "[INFO] Removed {:.1} GB of unused import working copies",
+                        freed as f64 / 1e9
+                    );
+                }
+            }
+            let n = commands::meetings::redate_meetings_from_file_names(&conn);
+            if n > 0 {
+                log::info!("[INFO] Dated {} imported meeting(s) from their file names", n);
+            }
+        }
+        remove_retired_models();
+    });
+}
+
+/// Deletes downloads of models the app now bundles: the 29 MB SepFormer voice
+/// separator (replaced by the built-in Duet) and Desert Ant Align's
+/// models and helper (replaced by the built-in Tick).
+fn remove_retired_models() {
+    let mut dirs = Vec::new();
+    if let Ok(models) = utils::get_models_dir() {
+        dirs.push(models.join("voice-separation"));
+    }
+    if let Ok(root) = storage::app_data_root() {
+        dirs.push(root.join("align").join("models"));
+        dirs.push(root.join("align").join("runtime"));
+    }
+    for dir in dirs.into_iter().filter(|d| d.is_dir()) {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => log::info!("[INFO] Removed retired model files at {}", dir.display()),
+            Err(e) => log::warn!("[WARN] Could not remove retired model files at {}: {e}", dir.display()),
+        }
+    }
+}
+
+/// The tray icon and the main window's first appearance.
+fn setup_tray_and_window(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    // Setup System Tray
+    // The window starts invisible; the frontend shows it once loaded unless
+    // "start hidden" is on. If the frontend never gets that far (a crash
+    // or script error), show it anyway so the app is never stuck unseen.
+    if saved_setting("start_hidden") != Some(true) {
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            if !commands::window::MAIN_WINDOW_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                log::warn!("[WARN] Frontend never showed the window; showing it now");
+                focus_main_window(&handle);
+            }
+        });
+    }
+
+    tray::setup_tray(app)?;
+    startup_step("tray ready");
+    if saved_setting("show_tray_icon") == Some(false) {
+        if let Some(tray) = app.tray_by_id("main-tray") {
+            let _ = tray.set_visible(false);
+        }
+    }
+
+    // Sync initial model state with tray menu item (no model loaded at startup).
+    use std::sync::atomic::Ordering;
+    app.state::<AudioState>().model_loaded.store(false, Ordering::Relaxed);
+    tray::update_tray_model_item(app.handle(), false);
+    Ok(())
+}
+
+/// Hotkeys, the models folder watcher, meeting detection and the local servers.
+fn start_background_services(app: &mut tauri::App) {
+    // Start Hotkey Listener in Background Thread
+    // Clone the hotkey_config Arc so the listener reacts to config changes immediately.
+    let hotkey_config = app.state::<AudioState>().hotkey_config.clone();
+    let hotkey_suppressed = app.state::<AudioState>().hotkey_suppressed.clone();
+    let app_handle = app.handle().clone();
+    std::thread::spawn(move || {
+        hotkeys::start_hotkey_listener(app_handle, hotkey_config, hotkey_suppressed);
+    });
+
+    log::info!("[INFO] Global hotkey listener started (configurable hotkey)");
+
+    // Start File Watcher for Models Directory
+    let watcher_handle = app.handle().clone();
+    if let Err(e) = watcher::start_models_watcher(watcher_handle) {
+        log::warn!("[WARN] Failed to start models watcher: {}", e);
+    }
+
+    mcp_server::strip_settings_bom();
+    gpu::load_preferred_device();
+    storage::allow_recordings_in_asset_scope(app.handle());
+
+    // A kept recording for continuing a meeting outlives its window if the
+    // app quit meanwhile; drop it now.
+    meeting_continuation::cleanup_expired();
+
+    // Start Automated Meeting Detection Watcher
+    let meeting_handle = app.handle().clone();
+    let state = app.state::<AudioState>();
+    if let Err(e) = state.meeting_detector.start_watching(meeting_handle) {
+        log::warn!("[WARN] Failed to start meeting detector: {}", e);
+    }
+
+    // Start In-Process Test Control Server (Localhost simulation & test harness)
+    control_server::spawn_control_server(app.handle().clone());
+
+    // Local endpoint for the `taurscribe` command-line tool.
+    cli_server::spawn_cli_server(app.handle().clone());
+    startup_step("detector and local servers started");
+}
+
+/// Unloads speech models after the chosen idle time.
+fn start_auto_unload_watchdog(auto_unload_handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let state = auto_unload_handle.state::<AudioState>();
+            crate::memory::reclaim_idle(&state);
+            let timeout = state.auto_unload_seconds.load(std::sync::atomic::Ordering::Relaxed);
+            // 0 = never, 1 = immediate (handled synchronously on transcription finish)
+            if timeout <= 1 {
+                continue;
+            }
+
+            // Only check if an ASR model is loaded
+            if !state.model_loaded.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+
+            // Guard: Do not unload if recording or engine is actively loading
+            if state.engine_loading.load(std::sync::atomic::Ordering::Relaxed)
+                || state.recording_handle.lock_or_recover().is_some()
+            {
+                continue;
+            }
+
+            let last = state.last_activity_timestamp.load(std::sync::atomic::Ordering::Relaxed);
+            if last == 0 {
+                continue;
+            }
+
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+
+            if now.saturating_sub(last) >= timeout {
+                log::info!(
+                    "[AUTO-UNLOAD] Inactivity timeout reached ({}s). Unloading models to free VRAM...",
+                    timeout
+                );
+                if let Ok(unloaded) = state.unload_all_loaded_asr() {
+                    if !unloaded.is_empty() {
+                        state
+                            .last_activity_timestamp
+                            .store(0, std::sync::atomic::Ordering::Relaxed);
+                        crate::memory::trim_process_memory();
+                        crate::tray::reconcile_model_loaded_tray(&auto_unload_handle, &state);
+                        use tauri::Emitter;
+                        let _ = auto_unload_handle.emit(crate::events::MODEL_UNLOADED, ());
+                        let _ = auto_unload_handle.emit(
+                            crate::events::MODEL_AUTO_UNLOADED,
+                            serde_json::json!({
+                                "timeout_seconds": timeout,
+                                "unloaded_engines": unloaded,
+                            }),
+                        );
+                        let _ = crate::tray::update_tray_icon(&auto_unload_handle, crate::types::AppState::Ready);
+                        log::info!("[AUTO-UNLOAD] Successfully freed VRAM for: {:?}", unloaded);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Closing the main window either hides it to the tray or quits, as set.
+fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        // Check the user's preferred close behavior (persisted in settings.json
+        // and applied to AudioState at startup via set_close_behavior command).
+        // "tray" (default) → hide to system tray, keep process alive.
+        // "quit"           → exit the process immediately.
+        let behavior = *window
+            .app_handle()
+            .state::<AudioState>()
+            .close_behavior
+            .lock_or_recover();
+        if behavior == crate::types::CloseBehavior::Quit {
+            log::info!("[INFO] Window close → quit (close_behavior=quit)");
+            window.app_handle().exit(0);
+        } else {
+            let _ = window.hide();
+            api.prevent_close();
+            // Notify the frontend so it can close the settings modal before the
+            // window is hidden (hotkey won't work while settings is open).
+            use tauri::Emitter;
+            let _ = window.emit(crate::events::WINDOW_HIDDEN, ());
+            log::info!("[INFO] Window close → hide to tray (close_behavior=tray)");
+        }
+    }
 }
 
 #[cfg(test)]

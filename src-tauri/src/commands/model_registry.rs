@@ -169,16 +169,6 @@ pub fn get_model_page_urls(ids: Vec<String>) -> std::collections::HashMap<String
 
 pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
     match model_id {
-        "voice-separation" => Some(ModelConfig {
-            repo: "dellusional/sepformer-wsj02mix-int8-onnx",
-            branch: "183c54cd3d3b791a8acb7fc1defb83106865f26b",
-            files: vec![ModelFile {
-                filename: "sepformer_int8.onnx",
-                remote_path: "sepformer_int8.onnx",
-                sha1: "c28ef4168295b182fbf4b18b3c5743d649d39cbf7e0eee8b0e49a653f35bcb5e",
-            }],
-            subdirectory: Some("voice-separation"),
-        }),
         // Word timing for decoders without timestamps (Granite, Qwen3-ASR):
         // wav2vec2-base-960h (Apache-2.0), int8 ONNX export by Xenova.
         crate::word_align::MODEL_ID => Some(ModelConfig {
@@ -738,7 +728,6 @@ mod path_safety_tests {
         "nuextract3-4b-q4",
         "qwen3-asr-0.6b",
         "qwen3-asr-1.7b",
-        "voice-separation",
         "whisper-base",
         "whisper-base-coreml",
         "whisper-base-en",

@@ -682,6 +682,12 @@ pub fn start_dual_channel_capture(
         const CHUNK_SIZE: usize = 960; // 20ms @ 48kHz
                                        // Without headphones the mic hears the callers too; take them back out.
         let mut aec = crate::echo_cancel::EchoCanceller::new();
+        // Auto-record on Discord or Slack records as usual but listens for
+        // another voice; a call where nobody else spoke is not kept.
+        let mut wait_gate = crate::meeting_wait::is_waiting().then(crate::meeting_wait::Gate::new);
+        if wait_gate.is_some() {
+            log::info!("[INFO] Call recording is kept only if another voice is heard");
+        }
 
         while !stop_combiner.load(Ordering::Relaxed) {
             let mut got_anything = false;
@@ -854,7 +860,7 @@ pub fn start_dual_channel_capture(
                 }
             }
 
-            if call_health.needs_warning(started.elapsed()) {
+            if wait_gate.is_none() && call_health.needs_warning(started.elapsed()) {
                 emit_call_audio_status(&app_handle, "silent", "No sound from other participants has been captured yet. If someone is speaking, retry call audio or check System Audio Recording permission.");
             }
 
@@ -932,14 +938,20 @@ pub fn start_dual_channel_capture(
 
                     // A dictation during the call takes the mic channel too.
                     crate::meeting_dictation::feed_stereo(&interleaved);
+                    if wait_gate.as_mut().is_some_and(|gate| gate.listen(&interleaved)) {
+                        log::info!("[INFO] Another voice on the call; the recording will be kept");
+                        wait_gate = None;
+                        crate::meeting_wait::emit(&app_handle);
+                    }
+                    let frames = mono_mix.len() as u64;
                     let before = loss.file_frames.load(Ordering::Relaxed);
                     if loss.send_file(&file_tx, interleaved, 2) {
                         let _ = app_handle.emit(crate::events::RECORDING_AUDIO_DROPPED, "The disk fell behind and a moment of meeting audio was lost. Recording continues; the recording will be kept.");
                     }
                     dropped_file_samples += loss.file_frames.load(Ordering::Relaxed) - before;
                     if whisper_tx.try_send(mono_mix).is_err() {
-                        loss.preview_frames.fetch_add(frames as u64, Ordering::Relaxed);
-                        dropped_transcriber_samples += frames as u64;
+                        loss.preview_frames.fetch_add(frames, Ordering::Relaxed);
+                        dropped_transcriber_samples += frames;
                     }
                     if !warned_drop && (dropped_file_samples > 0 || dropped_transcriber_samples > 0) {
                         warned_drop = true;
@@ -995,7 +1007,7 @@ pub fn start_dual_channel_capture(
             call_health.observe(&frames);
             sys_deque.extend(frames);
         }
-        if !call_health.seen && started.elapsed() >= std::time::Duration::from_secs(15) {
+        if wait_gate.is_none() && !call_health.seen && started.elapsed() >= std::time::Duration::from_secs(15) {
             loss.warn_meeting("No sound was captured from other participants. They may have been silent; verify call audio before relying on this recording.".into());
         }
 
