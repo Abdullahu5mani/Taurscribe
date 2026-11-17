@@ -666,11 +666,13 @@ mod platform_impl {
     #[cfg(target_os = "macos")]
     fn confirmed_browser_calls() -> Vec<MeetingInfo> {
         // Names only: this runs every reconciliation tick.
-        let mut sys = sysinfo::System::new();
+        let Ok(mut sys) = sysinfo::System::new() else {
+            return Vec::new();
+        };
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
-            sysinfo::ProcessRefreshKind::new(),
+            sysinfo::ProcessRefreshKind::nothing(),
         );
         let mut calls = Vec::new();
         for (pid, process) in sys.processes() {
@@ -717,7 +719,9 @@ mod platform_impl {
         use std::collections::HashMap;
         use std::path::PathBuf;
 
-        let mut sys = sysinfo::System::new();
+        let Ok(mut sys) = sysinfo::System::new() else {
+            return Vec::new();
+        };
         let mut app_of = |pid: u32| -> Option<(PathBuf, PathBuf)> {
             let spid = sysinfo::Pid::from_u32(pid);
             sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[spid]), true);
@@ -795,11 +799,13 @@ mod platform_impl {
             .chain(using_mic.iter().copied())
             .map(sysinfo::Pid::from_u32)
             .collect();
-        let mut sys = sysinfo::System::new();
+        let Ok(mut sys) = sysinfo::System::new() else {
+            return false;
+        };
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&pids),
             true,
-            sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+            sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
         );
         let app_of = |pid: u32| {
             sys.process(sysinfo::Pid::from_u32(pid))
@@ -984,11 +990,13 @@ mod platform_impl {
         let mut results = Vec::new();
         // Process names only: `new_all` also gathered CPU, memory, disks,
         // networks and sensors on every reconciliation tick.
-        let mut sys = sysinfo::System::new();
+        let Ok(mut sys) = sysinfo::System::new() else {
+            return Vec::new();
+        };
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
-            sysinfo::ProcessRefreshKind::new(),
+            sysinfo::ProcessRefreshKind::nothing(),
         );
 
         for (pid, process) in sys.processes() {
@@ -1192,7 +1200,10 @@ impl MeetingDetectorManager {
         let app_handle_reaper = app_handle.clone();
 
         tauri::async_runtime::spawn(async move {
-            let mut sys = sysinfo::System::new();
+            let Ok(mut sys) = sysinfo::System::new() else {
+                log::warn!("[meeting-detector] Process list unavailable; call reconciliation is off");
+                return;
+            };
             // Consecutive reconciliation scans each cached meeting has been missing
             // from. A single scan can come back empty while windows change focus
             // (e.g. another browser window opening), so one miss is not an ending.
@@ -1214,7 +1225,7 @@ impl MeetingDetectorManager {
                     sys.refresh_processes_specifics(
                         sysinfo::ProcessesToUpdate::Some(&cached_pids),
                         true,
-                        sysinfo::ProcessRefreshKind::new(),
+                        sysinfo::ProcessRefreshKind::nothing(),
                     );
                 }
                 let mut dead_meetings = Vec::new();
@@ -1711,6 +1722,45 @@ return (current application's NSProcessInfo's processInfo()'s processIdentifier(
         assert_eq!(untitled_call_name("other", "Signal"), None);
         // A name is not a lobby: the call stays recordable.
         assert!(!is_prejoin_window_title("Slack huddle"));
+    }
+
+    #[test]
+    fn webex_and_discord_calls_without_a_title_get_a_name_too() {
+        assert_eq!(
+            untitled_call_name("webex", "Cisco Webex Meetings"),
+            Some("Webex meeting")
+        );
+        assert_eq!(untitled_call_name("discord", "Discord"), Some("Discord call"));
+        // discord.com in a browser is not named: a browser process alone is no call.
+        assert_eq!(untitled_call_name("discord", "Firefox"), None);
+        assert_eq!(untitled_call_name("webex", "Arc"), None);
+    }
+
+    #[test]
+    fn a_call_is_the_same_call_when_its_app_restarts_its_audio_process() {
+        // A Slack huddle's helper process is replaced mid-call: same app, same
+        // platform, new pid. It must neither end the call nor add a second one.
+        let mut cache = vec![meeting(10, "Slack Helper", "slack", 95)];
+        let mut missed = std::collections::HashMap::new();
+        let none = std::collections::HashSet::new();
+        let restarted = [meeting(11, "Slack Helper", "slack", 95)];
+        for _ in 0..REAPER_MISSES_BEFORE_END + 1 {
+            let r = reconcile(&mut cache, &restarted, &none, &mut missed);
+            assert!(r.closed.is_empty() && r.adopted.is_empty() && r.promoted.is_empty());
+        }
+        assert_eq!(cache.len(), 1);
+        // A call on the same platform in another app is another call.
+        let other = [restarted[0].clone(), meeting(12, "Google Chrome", "slack", 95)];
+        let r = reconcile(&mut cache, &other, &none, &mut missed);
+        assert_eq!(r.adopted.iter().map(|m| m.pid).collect::<Vec<_>>(), [12]);
+        // Without a platform, the app name alone does not make it the same call.
+        let mut unknown = vec![meeting(20, "Signal", "", 95)];
+        let lost = [meeting(21, "Signal", "", 95)];
+        for _ in 1..REAPER_MISSES_BEFORE_END {
+            reconcile(&mut unknown, &lost, &none, &mut missed);
+        }
+        let r = reconcile(&mut unknown, &lost, &none, &mut missed);
+        assert_eq!(r.closed.iter().map(|m| m.pid).collect::<Vec<_>>(), [20]);
     }
 
     #[test]

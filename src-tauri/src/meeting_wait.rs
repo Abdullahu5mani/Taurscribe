@@ -54,7 +54,11 @@ pub fn begin(platform: Option<&str>, is_call: bool) -> bool {
     let arm = requested && is_call && platform.is_some_and(waits_for_others);
     ARMED.store(arm, Ordering::Release);
     WAITING.store(arm, Ordering::Release);
-    *ARMED_PLATFORM.lock_or_recover() = if arm { platform.unwrap_or_default().to_string() } else { String::new() };
+    *ARMED_PLATFORM.lock_or_recover() = if arm {
+        platform.unwrap_or_default().to_string()
+    } else {
+        String::new()
+    };
     arm
 }
 
@@ -88,7 +92,9 @@ pub struct Gate {
 
 impl Gate {
     pub fn new() -> Self {
-        Self { detector: CallerSpeech::new() }
+        Self {
+            detector: CallerSpeech::new(),
+        }
     }
 
     /// Takes one [mic, call] interleaved chunk. True (once) when someone else
@@ -119,14 +125,23 @@ struct CallerSpeech {
 
 impl CallerSpeech {
     fn new() -> Self {
-        Self { state: DenoiseState::new(), pending: Vec::with_capacity(FRAME), recent: VecDeque::with_capacity(WINDOW), speech_in_window: 0 }
+        Self {
+            state: DenoiseState::new(),
+            pending: Vec::with_capacity(FRAME),
+            recent: VecDeque::with_capacity(WINDOW),
+            speech_in_window: 0,
+        }
     }
 
     /// True once enough of the recent audio is speech.
     fn push(&mut self, samples: &[f32]) -> bool {
         let mut output = [0.0f32; FRAME];
         for &s in samples {
-            self.pending.push(if s.is_finite() { s.clamp(-1.0, 1.0) * 32768.0 } else { 0.0 });
+            self.pending.push(if s.is_finite() {
+                s.clamp(-1.0, 1.0) * 32768.0
+            } else {
+                0.0
+            });
             if self.pending.len() < FRAME {
                 continue;
             }
@@ -161,15 +176,25 @@ mod tests {
     /// [mic, call] interleaved chunks of 20 ms.
     fn chunks(mic: &[f32], call: &[f32]) -> Vec<Vec<f32>> {
         let n = mic.len().min(call.len()) / 960 * 960;
-        (0..n).step_by(960).map(|at| (at..at + 960).flat_map(|i| [mic[i], call[i]]).collect()).collect()
+        (0..n)
+            .step_by(960)
+            .map(|at| (at..at + 960).flat_map(|i| [mic[i], call[i]]).collect())
+            .collect()
     }
 
+    /// The waiting state is process-wide; tests that arm it or hear a caller
+    /// take turns, or a caller heard in one would end another's wait.
+    static SHARED_STATE: Mutex<()> = Mutex::new(());
+
     fn tone(seconds: f32, hz: f32) -> Vec<f32> {
-        (0..(seconds * RATE as f32) as usize).map(|i| 0.3 * (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin()).collect()
+        (0..(seconds * RATE as f32) as usize)
+            .map(|i| 0.3 * (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin())
+            .collect()
     }
 
     #[test]
     fn only_the_platforms_that_need_it_wait_and_only_when_auto_record_asked() {
+        let _turn = SHARED_STATE.lock_or_recover();
         assert!(!begin(Some("discord"), true), "not requested");
         request_meeting_wait_for_others();
         assert!(!begin(Some("zoom"), true));
@@ -188,6 +213,7 @@ mod tests {
 
     #[test]
     fn your_own_voice_and_a_chime_dont_count_but_a_caller_does() {
+        let _turn = SHARED_STATE.lock_or_recover();
         let mut gate = Gate::new();
         let speech = jfk_48k();
         let quiet = vec![0.0f32; speech.len()];
@@ -195,8 +221,53 @@ mod tests {
         assert!(!chunks(&speech, &quiet).iter().any(|c| gate.listen(c)));
         // The join chime on the call channel.
         let chime = [tone(0.3, 880.0), tone(0.3, 660.0)].concat();
-        assert!(!chunks(&vec![0.0; chime.len()], &chime).iter().any(|c| gate.listen(c)), "a chime is not a caller");
+        assert!(
+            !chunks(&vec![0.0; chime.len()], &chime).iter().any(|c| gate.listen(c)),
+            "a chime is not a caller"
+        );
         // Someone else talks.
-        assert!(chunks(&quiet, &speech).iter().any(|c| gate.listen(c)), "a caller is heard");
+        assert!(
+            chunks(&quiet, &speech).iter().any(|c| gate.listen(c)),
+            "a caller is heard"
+        );
+    }
+
+    #[test]
+    fn once_someone_else_talks_the_recording_is_kept() {
+        let _turn = SHARED_STATE.lock_or_recover();
+        request_meeting_wait_for_others();
+        assert!(begin(Some("discord"), true));
+        assert!(is_waiting() && get_meeting_waiting());
+        let mut gate = Gate::new();
+        let speech = jfk_48k();
+        let heard = chunks(&vec![0.0; speech.len()], &speech).iter().any(|c| gate.listen(c));
+        assert!(heard);
+        assert!(!is_waiting(), "no longer waiting once a caller is heard");
+        assert!(!finish(), "someone talked: the recording is saved");
+        // The next recording starts clean: not armed, not waiting.
+        assert!(!begin(Some("discord"), true));
+        assert!(!is_waiting() && !finish());
+    }
+
+    #[test]
+    fn hearing_a_caller_takes_most_of_a_second_of_their_speech() {
+        // 0.8 s of speech within 3 s: a half-second remark followed by silence
+        // isn't enough, but the same caller talking on is.
+        let speech = jfk_48k();
+        let silent = |n: usize| vec![0.0f32; n];
+        let start = RATE;
+        let mut brief = speech[start..start + RATE / 2].to_vec();
+        brief.extend(silent(3 * RATE));
+        let _turn = SHARED_STATE.lock_or_recover();
+        let mut gate = Gate::new();
+        assert!(!chunks(&silent(brief.len()), &brief).iter().any(|c| gate.listen(c)));
+        let longer = &speech[start..start + 4 * RATE];
+        let mut gate = Gate::new();
+        assert!(chunks(&silent(longer.len()), longer).iter().any(|c| gate.listen(c)));
+        // Garbage samples are not speech and don't panic.
+        let junk = vec![f32::NAN; 3 * RATE];
+        let mut gate = Gate::new();
+        assert!(!chunks(&junk, &junk).iter().any(|c| gate.listen(c)));
+        let _ = finish();
     }
 }
