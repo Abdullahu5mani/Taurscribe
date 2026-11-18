@@ -1,0 +1,150 @@
+// The dictation feed (TranscriptFeed): day headings, "Load older" paging,
+// the right-click menu, and rows fading in and out.
+import "./dom";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { backend, installBackend } from "./backend";
+
+await installBackend();
+const { render, fireEvent, screen, cleanup, waitFor, act } = await import("@testing-library/react");
+const { TranscriptFeed, dictationDay } = await import("../../src/components/TranscriptFeed");
+const { EXIT_MS } = await import("../../src/hooks/usePresence");
+
+type Row = { id: number; created_at: string; transcript: string; original_transcript?: string | null };
+let rows: Row[];
+const record = (r: Row) => ({
+    engine: "granite", duration_ms: 1000, grammar_llm_used: false, processing_time_ms: 10,
+    audio_source: "mic", kind: "dictation", ...r,
+});
+const at = (daysAgo: number, hour: number) => {
+    const d = new Date();
+    d.setDate(d.getDate() - daysAgo);
+    d.setHours(hour, 0, 0, 0);
+    return d.toISOString();
+};
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const originalMatchMedia = globalThis.matchMedia;
+
+beforeEach(() => {
+    backend.reset();
+    rows = [];
+    backend.handlers.set("list_transcript_history", (args) => rows.slice(args.offset, args.offset + args.limit).map(record));
+    backend.handlers.set("delete_transcript_history", (args) => { rows = rows.filter((r) => r.id !== args.id); return null; });
+});
+afterEach(() => { cleanup(); globalThis.matchMedia = originalMatchMedia; });
+
+test("dictationDay names today and yesterday, then dates, with the year only for other years", () => {
+    const now = new Date(2026, 10, 20, 12);
+    expect(dictationDay(new Date(2026, 10, 20, 0, 5).toISOString(), now)).toBe("Today");
+    expect(dictationDay(new Date(2026, 10, 19, 23, 59).toISOString(), now)).toBe("Yesterday");
+    const earlier = dictationDay(new Date(2026, 10, 3, 9).toISOString(), now);
+    expect(earlier).not.toMatch(/Today|Yesterday|2026/);
+    expect(earlier).toContain("3");
+    expect(dictationDay(new Date(2025, 10, 3, 9).toISOString(), now)).toContain("2025");
+    expect(dictationDay("not a date", now)).toBe("Earlier");
+});
+
+test("each day gets one heading above its first dictation", async () => {
+    rows = [
+        { id: 4, created_at: at(0, 15), transcript: "today late" },
+        { id: 3, created_at: at(0, 9), transcript: "today early" },
+        { id: 2, created_at: at(1, 9), transcript: "yesterday" },
+        { id: 1, created_at: at(10, 9), transcript: "older" },
+    ];
+    const { container } = render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    const headings = [...container.querySelectorAll(".feed-day-heading")].map((h) => h.textContent);
+    expect(headings).toEqual(["Today", "Yesterday", dictationDay(at(10, 9))]);
+    // The heading sits in the wrapper of the first row of its day.
+    expect(screen.getByTestId("transcript-card-4").parentElement!.querySelector(".feed-day-heading")?.textContent).toBe("Today");
+    expect(screen.getByTestId("transcript-card-3").parentElement!.querySelector(".feed-day-heading")).toBeNull();
+});
+
+test("Load older fetches 50 more each time and disappears once fewer come back", async () => {
+    rows = Array.from({ length: 120 }, (_, i) => ({ id: 1000 - i, created_at: at(0, 12), transcript: `clip ${i}` }));
+    const { container } = render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("feed-load-older")).toBeDefined());
+    expect(container.querySelectorAll("[role=article]")).toHaveLength(50);
+    expect(backend.called("list_transcript_history")[0].args).toEqual({ limit: 50, offset: 0, kind: "dictation" });
+
+    fireEvent.click(screen.getByTestId("feed-load-older"));
+    await waitFor(() => expect(container.querySelectorAll("[role=article]")).toHaveLength(100));
+    expect(backend.called("list_transcript_history").at(-1)!.args.limit).toBe(100);
+    expect(screen.getByTestId("feed-load-older")).toBeDefined();
+
+    fireEvent.click(screen.getByTestId("feed-load-older"));
+    await waitFor(() => expect(container.querySelectorAll("[role=article]")).toHaveLength(120));
+    expect(screen.queryByTestId("feed-load-older")).toBeNull();
+});
+
+test("fewer than a page: no Load older button", async () => {
+    rows = [{ id: 1, created_at: at(0, 9), transcript: "only one" }];
+    render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    expect(screen.queryByTestId("feed-load-older")).toBeNull();
+});
+
+test("right-click opens the row's menu; Copy and Copy original go through the app's clipboard command", async () => {
+    rows = [
+        { id: 2, created_at: at(0, 10), transcript: "Cleaned text.", original_transcript: "um cleaned text" },
+        { id: 1, created_at: at(0, 9), transcript: "Same text", original_transcript: "Same text" },
+    ];
+    render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-2")).toBeDefined());
+
+    fireEvent.contextMenu(screen.getByTestId("transcript-card-2"), { clientX: 40, clientY: 50 });
+    const menu = await screen.findByRole("menu", { name: "Dictation actions" });
+    const items = [...menu.querySelectorAll("[role=menuitem]")].map((i) => i.textContent);
+    expect(items).toEqual(["Copy", "Copy original (before cleanup)", "Review and edit…", "Delete"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy original (before cleanup)" }));
+    await waitFor(() => expect(backend.called("copy_text_to_clipboard")).toHaveLength(1));
+    expect(backend.called("copy_text_to_clipboard")[0].args).toEqual({ text: "um cleaned text" });
+
+    // An unchanged original offers no second copy.
+    fireEvent.contextMenu(screen.getByTestId("transcript-card-1"), { clientX: 40, clientY: 90 });
+    await waitFor(() => expect(screen.queryByRole("menuitem", { name: "Copy original (before cleanup)" })).toBeNull());
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
+    await waitFor(() => expect(backend.called("copy_text_to_clipboard")).toHaveLength(2));
+    expect(backend.called("copy_text_to_clipboard")[1].args).toEqual({ text: "Same text" });
+});
+
+test("Delete from the menu fades the row out, then removes it", async () => {
+    rows = [
+        { id: 2, created_at: at(0, 10), transcript: "keep" },
+        { id: 1, created_at: at(0, 9), transcript: "remove me" },
+    ];
+    render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    fireEvent.contextMenu(screen.getByTestId("transcript-card-1"), { clientX: 10, clientY: 10 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    await waitFor(() => expect(backend.called("delete_transcript_history")).toHaveLength(1));
+    expect(backend.called("delete_transcript_history")[0].args).toEqual({ id: 1 });
+    // Still on screen, marked as leaving.
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1").parentElement!.className).toContain("is-removing"));
+    expect(screen.getByTestId("transcript-card-2").parentElement!.className).not.toContain("is-removing");
+    await act(() => wait(EXIT_MS + 40));
+    expect(screen.queryByTestId("transcript-card-1")).toBeNull();
+    expect(screen.getByTestId("transcript-card-2")).toBeDefined();
+});
+
+test("with reduced motion a deleted row goes at once", async () => {
+    globalThis.matchMedia = ((q: string) => ({ matches: q.includes("reduce"), media: q, addEventListener() {}, removeEventListener() {} })) as any;
+    rows = [{ id: 1, created_at: at(0, 9), transcript: "remove me" }];
+    render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    fireEvent.click(screen.getByTestId("transcript-delete-1"));
+    await waitFor(() => expect(screen.queryByTestId("transcript-card-1")).toBeNull());
+});
+
+test("the first load appears without animation; a new dictation fades in alone", async () => {
+    rows = [{ id: 1, created_at: at(0, 9), transcript: "first" }];
+    const view = render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    expect(screen.getByTestId("transcript-card-1").className).not.toContain("feed-item--entering");
+
+    rows = [{ id: 2, created_at: at(0, 10), transcript: "second" }, ...rows];
+    view.rerender(<TranscriptFeed refreshKey={1} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-2")).toBeDefined());
+    expect(screen.getByTestId("transcript-card-2").className).toContain("feed-item--entering");
+    expect(screen.getByTestId("transcript-card-2").className).toContain("feed-item--latest");
+    expect(screen.getByTestId("transcript-card-1").className).not.toContain("feed-item--entering");
+});
