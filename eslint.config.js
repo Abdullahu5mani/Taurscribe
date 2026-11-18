@@ -13,7 +13,11 @@ export default tseslint.config(
         linterOptions: { reportUnusedDisableDirectives: "error" },
         plugins: { "react-hooks": reactHooks },
         rules: {
-            ...reactHooks.configs.recommended.rules,
+            // The classic hook rules. eslint-plugin-react-hooks 7's recommended set
+            // adds React Compiler rules (refs, set-state-in-effect, immutability…);
+            // the app doesn't use the compiler, so those are left off.
+            "react-hooks/rules-of-hooks": "error",
+            "react-hooks/exhaustive-deps": "warn",
             // Unused values are an error except deliberate `_`-prefixed ones.
             "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_", varsIgnorePattern: "^_", caughtErrors: "none" }],
             // Logging goes through src/utils/log.ts.
