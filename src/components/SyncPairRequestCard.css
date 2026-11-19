@@ -1,0 +1,83 @@
+/* Another computer asking to pair: a toast in the corner, above everything. */
+.sync-pair-toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(360px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.sync-pair-toast {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-hover);
+  border-left: 3px solid var(--success);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  color: var(--text-primary);
+  box-shadow: 0 10px 28px rgba(var(--shade-rgb), calc(0.28 * var(--shade-k)));
+  animation: sync-pair-toast-in 0.22s var(--ease-pop);
+}
+
+.sync-pair-toast__title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sync-pair-toast__message {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.sync-pair-toast__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.sync-pair-toast__btn {
+  padding: 5px 12px;
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.sync-pair-toast__btn:hover:not(:disabled) {
+  background: rgba(var(--ink-rgb), 0.06);
+}
+
+.sync-pair-toast__btn--primary {
+  border-color: transparent;
+  background: var(--brand);
+  color: var(--brand-ink);
+}
+
+.sync-pair-toast__btn--primary:hover:not(:disabled) {
+  background: var(--brand-hover);
+}
+
+.sync-pair-toast__btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+@keyframes sync-pair-toast-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sync-pair-toast { animation: none; }
+}
