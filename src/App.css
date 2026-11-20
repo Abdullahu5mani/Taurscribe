@@ -3614,9 +3614,11 @@ button.top-settings-btn:focus-visible {
 @media (prefers-reduced-motion: reduce) { .setup-checklist, .setup-row--done .setup-row-mark { animation: none; } .setup-checklist-bar span { transition: none; } }
 
 /* Which computer made it (DeviceChip), beside the engine badge. */
-.device-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.device-chip { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 200px; }
 .device-chip svg { flex: none; }
 .device-chip:not(.device-chip--here) { color: var(--text-primary); border-color: rgba(var(--ink-rgb), 0.22); }
 .meeting-row-device { margin-top: 3px; font-size: 11.5px; color: var(--text-muted); max-width: 100%; }
 .meeting-row-device:not(.device-chip--here) { color: var(--text-secondary); border: 0; }
 .detail-meta-item.device-chip { max-width: none; }
+/* The detail pane has room: show the whole name, wrapping if it must. */
+.detail-meta-item.device-chip .device-chip-name { white-space: normal; overflow-wrap: anywhere; }

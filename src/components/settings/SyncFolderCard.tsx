@@ -5,6 +5,9 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { EVENTS } from '../../events';
 import { updateSyncDevices, type SyncDevice } from '../../utils/syncDevices';
 import { SyncSetupPanel } from './SyncSetupPanel';
+import { DEVICE_COLORS, DEVICE_COLOR_NAMES, deviceColor, deviceColorVar, type DeviceColor } from '../../utils/deviceColors';
+import '../../deviceColors.css';
+import type { CSSProperties } from 'react';
 
 /** What `get_meeting_sync` reports (meeting_sync.rs). */
 export interface SyncReport {
@@ -93,6 +96,13 @@ export function SyncFolderCard() {
         if (typeof picked === 'string') await apply(picked, status?.include_audio ?? true);
     };
 
+    const [coloring, setColoring] = useState<string | null>(null);
+    const recolor = async (id: string, color: DeviceColor | null) => {
+        setBusy(true); setError('');
+        try { show(await invoke<SyncStatus>('set_sync_device_color', { id, color })); setColoring(null); }
+        catch (e) { setError(String(e)); }
+        finally { setBusy(false); }
+    };
     const rename = async () => {
         if (!renaming) return;
         const name = renaming.name.trim();
@@ -133,7 +143,7 @@ export function SyncFolderCard() {
         <div className="setting-card storage-card sync-card" id="storage-sync" data-testid="storage-sync">
             <div className="setting-card-header">
                 <span className="setting-card-label">Sync across computers</span>
-                <span className={`storage-chip${chip.tone}`} data-testid="sync-state" role="status">{chip.text}</span>
+                <span className={`storage-chip${chip.tone}`} id="sync-state" data-testid="sync-state" role="status">{chip.text}</span>
             </div>
             <p className="setting-card-desc">
                 Meetings and dictations are copied to a folder you choose, and the ones other computers put there show up here.
@@ -154,7 +164,7 @@ export function SyncFolderCard() {
                     </div>
                     <label className="sync-option" htmlFor="sync-include-audio">
                         <span className="switch">
-                            <input id="sync-include-audio" data-testid="sync-include-audio" role="switch" type="checkbox" aria-checked={status.include_audio}
+                            <input id="sync-include-audio" data-testid="sync-include-audio" aria-label="Include recordings" role="switch" type="checkbox" aria-checked={status.include_audio}
                                 checked={status.include_audio} disabled={busy} onChange={e => void apply(status.folder, e.target.checked)} />
                             <span className="slider round" />
                         </span>
@@ -163,35 +173,51 @@ export function SyncFolderCard() {
                             <span className="storage-hint">About 8 MB per hour of meeting. Off syncs transcripts and notes only; turn it off on every computer to keep recordings out of the folder.</span>
                         </span>
                     </label>
-                    {status.last_error && <p className="storage-warning storage-warning--error" role="alert" data-testid="sync-error">{status.last_error}</p>}
-                    {line && !status.last_error && <p className="storage-estimate" data-testid="sync-report">Last sync: {line}.</p>}
+                    {status.last_error && <p className="storage-warning storage-warning--error" role="alert" id="sync-error" data-testid="sync-error">{status.last_error}</p>}
+                    {line && !status.last_error && <p className="storage-estimate" id="sync-report" data-testid="sync-report">Last sync: {line}.</p>}
                     {problems.length > 0 && (
-                        <div className="sync-problems" data-testid="sync-problems">
+                        <div className="sync-problems" id="sync-problems" data-testid="sync-problems">
                             <button type="button" className="sync-problems-toggle" id="sync-problems-toggle" data-testid="sync-problems-toggle" aria-expanded={showProblems} onClick={() => setShowProblems(v => !v)}>
                                 {problems.length === 1 ? '1 item in the folder was skipped' : `${problems.length} items in the folder were skipped`}
                             </button>
                             {showProblems && <ul>{problems.map(p => <li key={p}>{p}</li>)}</ul>}
                         </div>
                     )}
-                    <div className="sync-devices" data-testid="sync-devices">
+                    <div className="sync-devices" id="sync-devices" data-testid="sync-devices">
                         <span className="sync-option-title">Computers</span>
-                        <span className="storage-hint">Each meeting and dictation shows which of these made it. Renaming one changes it on every computer.</span>
+                        <span className="storage-hint">Each meeting and dictation shows which of these made it, with its color. Renaming or recoloring one changes it on every computer.</span>
                         <ul>
                             {(status.devices ?? []).map(d => (
-                                <li key={d.id} className="sync-device" data-testid={`sync-device-${d.id}`}>
+                                <li key={d.id} className="sync-device" id={`sync-device-${d.id}`} data-testid={`sync-device-${d.id}`}>
                                     {renaming?.id === d.id ? (
                                         <form className="sync-device-rename" onSubmit={e => { e.preventDefault(); void rename(); }}>
                                             <input id={`sync-device-name-${d.id}`} data-testid="sync-device-name" aria-label={`New name for ${d.name}`} autoFocus maxLength={60}
                                                 value={renaming.name} onChange={e => setRenaming({ id: d.id, name: e.target.value })} disabled={busy} />
-                                            <button type="submit" className="ghost-btn storage-primary" data-testid="sync-device-save" disabled={busy}>Save</button>
-                                            <button type="button" className="ghost-btn" data-testid="sync-device-cancel" onClick={() => setRenaming(null)} disabled={busy}>Cancel</button>
+                                            <button type="submit" className="ghost-btn storage-primary" id="sync-device-save" data-testid="sync-device-save" disabled={busy}>Save</button>
+                                            <button type="button" className="ghost-btn" id="sync-device-cancel" data-testid="sync-device-cancel" onClick={() => setRenaming(null)} disabled={busy}>Cancel</button>
                                         </form>
                                     ) : (
                                         <>
-                                            <span className="sync-device-name">{d.name}</span>
+                                            <button type="button" className="sync-device-color" id={`sync-device-color-${d.id}`} data-testid={`sync-device-color-${d.id}`}
+                                                aria-label={`Color for ${d.name}: ${DEVICE_COLOR_NAMES[deviceColor(d)]}${d.color ? '' : ' (automatic)'}`} aria-expanded={coloring === d.id}
+                                                title="Change this computer's color" disabled={busy} onClick={() => setColoring(c => c === d.id ? null : d.id)}>
+                                                <i className="device-dot" aria-hidden="true" style={{ '--dot': deviceColorVar(deviceColor(d)) } as CSSProperties} />
+                                            </button>
+                                            <span className="sync-device-name" title={d.name}>{d.name}</span>
                                             <span className="storage-hint">{d.platform === 'macos' ? 'Mac' : d.platform === 'windows' ? 'Windows' : d.platform === 'linux' ? 'Linux' : ''}{d.id === status.device_id ? ' · this computer' : ''}</span>
-                                            <button type="button" className="ghost-btn" data-testid={`sync-device-rename-${d.id}`} onClick={() => setRenaming({ id: d.id, name: d.name })} disabled={busy}>Rename</button>
+                                            <button type="button" className="ghost-btn" id={`sync-device-rename-${d.id}`} data-testid={`sync-device-rename-${d.id}`} onClick={() => setRenaming({ id: d.id, name: d.name })} disabled={busy}>Rename</button>
                                         </>
+                                    )}
+                                    {coloring === d.id && renaming?.id !== d.id && (
+                                        <div className="sync-device-swatches" role="radiogroup" aria-label={`Color for ${d.name}`} id={`sync-device-swatches-${d.id}`} data-testid={`sync-device-swatches-${d.id}`}>
+                                            {DEVICE_COLORS.map(c => (
+                                                <button key={c} type="button" role="radio" aria-checked={d.color === c} className="sync-device-swatch"
+                                                    id={`sync-device-swatch-${d.id}-${c}`} data-testid={`sync-device-swatch-${c}`} title={DEVICE_COLOR_NAMES[c]} aria-label={DEVICE_COLOR_NAMES[c]}
+                                                    style={{ '--dot': deviceColorVar(c) } as CSSProperties} disabled={busy} onClick={() => void recolor(d.id, c)} />
+                                            ))}
+                                            <button type="button" role="radio" aria-checked={!d.color} className="ghost-btn sync-device-auto" id={`sync-device-auto-${d.id}`} data-testid="sync-device-auto"
+                                                disabled={busy} onClick={() => void recolor(d.id, null)}>Automatic</button>
+                                        </div>
                                     )}
                                 </li>
                             ))}
@@ -202,7 +228,7 @@ export function SyncFolderCard() {
             ) : null}
             <SyncSetupPanel syncOn={on} onChooseFolder={() => void choose()}
                 onEnabled={() => { invoke<SyncStatus>('get_meeting_sync').then(show).catch(() => {}); }} />
-            {error && <p className="storage-warning storage-warning--error" role="alert" data-testid="sync-set-error">{error}</p>}
+            {error && <p className="storage-warning storage-warning--error" role="alert" id="sync-set-error" data-testid="sync-set-error">{error}</p>}
         </div>
     );
 }

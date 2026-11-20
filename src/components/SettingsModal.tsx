@@ -97,7 +97,7 @@ const TABS: { id: Tab; label: string; blurb: string; icon: React.ReactNode }[] =
       icon: <><rect x="3" y="6" width="13" height="12" rx="2" /><path d="M16 10.5l5-3v9l-5-3" /></> },
     { id: 'models', label: 'Models', blurb: 'Download and manage speech and speaker models.',
       icon: <><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z" /><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" /></> },
-    { id: 'storage', label: 'Storage', blurb: 'Where models and recordings are kept, and how fast that drive is.',
+    { id: 'storage', label: 'Storage', blurb: 'Where models and recordings are kept, how fast that drive is, and backing everything up.',
       icon: <><ellipse cx="12" cy="6" rx="8" ry="3" /><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6" /><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" /></> },
     { id: 'sync', label: 'Sync', blurb: 'Your meetings and dictations on every computer: set up syncing, pair computers and name them.',
       icon: <><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8" /><path d="M4 4v4h4" /><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16" /><path d="M20 20v-4h-4" /></> },
@@ -396,7 +396,7 @@ export function SettingsModal({
                             </div>
                             <span id="settings-hotkey-paused" data-testid="settings-hotkey-paused" className="settings-hotkey-paused" role="status" title="The dictation hotkey is turned off while Settings is open, so changing the hotkey can't start a recording. It turns back on when you close Settings.">
                                 <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1" width="2.4" height="8" rx="0.8" fill="currentColor" /><rect x="6.1" y="1" width="2.4" height="8" rx="0.8" fill="currentColor" /></svg>
-                                Hotkey off until you close Settings
+                                Hotkey off while Settings is open
                             </span>
                             <button
                                 type="button"

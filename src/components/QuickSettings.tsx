@@ -2,6 +2,7 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { IconBolt, IconCpu, IconVolumeHigh, IconVolumeLow, IconVolumeMuted, InfoTooltip } from "./Icons";
+import { SyncQuickRow } from "./SyncButton";
 import { deviceChoices, deviceLabel, loadDeviceReport, selectedDeviceId, type DeviceReport } from "../utils/computeDevices";
 
 const STYLES: { value: string; label: string }[] = [
@@ -154,6 +155,9 @@ function QuickSettingsComponent({
             </div>
 
             <div className="qs-body">
+                {/* Only while syncing is on. */}
+                <SyncQuickRow />
+
                 {/* ── Post-processing ─────────────────────────── */}
                 <Section label="Post-processing" />
 

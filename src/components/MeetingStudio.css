@@ -374,6 +374,12 @@
 .meeting-row-meta > span + span::before { content: "·"; margin: 0 6px; }
 .meeting-row-platform { display: inline-flex; align-items: center; gap: 5px; }
 .meeting-row-platform > i { width: 6px; height: 6px; border-radius: 50%; background: var(--platform, var(--text-muted)); }
+/* The call being recorded, as a row (a <button>, so it needs the row's look back). */
+.meeting-live-row { width: 100%; margin-bottom: 6px; text-align: left; font: inherit; color: inherit; background: rgba(var(--recording-rgb, 220, 38, 38), 0.06); }
+.meeting-live-row:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+.meeting-live-row-now { display: inline-flex; align-items: center; gap: 5px; color: var(--recording); font-weight: 600; }
+.meeting-live-row-now > i { width: 6px; height: 6px; border-radius: 50%; background: var(--recording); animation: live-transcript-beat 1.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .meeting-live-row-now > i { animation: none; } }
 .meetings-panel--workspace .meeting-list-card.selected::before { background: var(--text-primary); }
 
 /* ── ⋯ menu ───────────────────────────────────────────── */
@@ -516,7 +522,9 @@
 .bulk-names-thinking { color:var(--text-secondary); animation:meeting-suggestion-pulse 1.6s ease-in-out infinite; }
 .bulk-names-footer { display:flex; align-items:center; gap:10px; margin-top:8px; }
 .bulk-names-nudge { display:flex; flex-direction:row; align-items:center; gap:12px; font-size:13px; color:var(--text-secondary); }
-.bulk-names-nudge > span { margin-right:auto; }
+.bulk-names-nudge > span { margin-right:auto; flex:1 1 0; min-width:0; }
+/* One line, always: wrapped inside its fixed height, the hover box looked squashed. */
+.bulk-names-nudge .detail-tool-btn { flex:none; white-space:nowrap; }
 @keyframes bulk-names-in { from { opacity:0; transform:translateY(2px); } to { opacity:1; transform:none; } }
 @keyframes meeting-suggestion-pulse { 50% { opacity:.55; } }
 @media (prefers-reduced-motion: reduce) { .bulk-names-row, .bulk-names-new strong, .bulk-names-thinking { animation:none; } .bulk-names-thinking { color:var(--text-muted); background:none; } }

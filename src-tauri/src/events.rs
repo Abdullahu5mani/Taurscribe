@@ -35,8 +35,12 @@ pub const MEETING_LIVE_STATUS: &str = "meeting-live-status";
 /// A call recording waiting for someone else to talk (bool; meeting_wait.rs).
 pub const MEETING_WAITING: &str = "meeting-waiting";
 pub const SYNC_SETUP_PROGRESS: &str = "sync-setup-progress";
+/// Computers asking to pair (`Vec<sync_setup::Peer>`, the full current list).
+pub const SYNC_PAIR_REQUESTS: &str = "sync-pair-requests";
 pub const MEETING_LIVE_PIECE: &str = "meeting-live-piece";
 pub const MEETINGS_SYNCED: &str = "meetings-synced";
+/// A backup being made or restored: `{ done, total }` bytes (backup.rs).
+pub const BACKUP_PROGRESS: &str = "backup-progress";
 pub const MODELS_CHANGED: &str = "models-changed";
 pub const MODEL_AUTO_UNLOADED: &str = "model-auto-unloaded";
 pub const MODEL_UNLOADED: &str = "model-unloaded";
@@ -52,6 +56,8 @@ pub const START_MEETING_RECORDING: &str = "start-meeting-recording";
 pub const STORAGE_MOVE_PROGRESS: &str = "storage-move-progress";
 pub const TRANSCRIPTION_CHUNK: &str = "transcription-chunk";
 pub const TRAY_LOAD_MODEL: &str = "tray-load-model";
+/// Tray menu: close Settings (which turns the hotkey back on).
+pub const CLOSE_SETTINGS: &str = "close-settings";
 pub const VOICE_ENROLLMENT_STATE: &str = "voice-enrollment-state";
 pub const WINDOW_HIDDEN: &str = "window-hidden";
 pub const WINDOW_RESTORED: &str = "window-restored";

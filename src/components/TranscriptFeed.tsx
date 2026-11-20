@@ -13,6 +13,9 @@ import { TranscriptReview } from "./TranscriptReview";
 import { log } from "../utils/log";
 import { copyText } from "../utils/clipboard";
 import { Presence } from "./Presence";
+import { useSyncArrivals } from "../hooks/useSyncArrivals";
+import { originOf as deviceOrigin, useSyncDevices } from "../utils/syncDevices";
+import { deviceColorVar } from "../utils/deviceColors";
 import { EXIT_MS, prefersReducedMotion } from "../hooks/usePresence";
 
 const FEED_PAGE_SIZE = 50;
@@ -166,6 +169,9 @@ function TranscriptFeedComponent({
         seenIds.current = new Set(items.map(item => item.id));
     }, [items]);
     const [removing, setRemoving] = useState<Set<number>>(() => new Set());
+    // Dictations a sync just brought in slide in with their computer's color.
+    const arrivals = useSyncArrivals(items, item => item.id, item => item.origin_device, "dictations");
+    const syncDeviceState = useSyncDevices();
 
     const onDelete = async (e: React.MouseEvent, id: number) => {
         e.stopPropagation();
@@ -212,7 +218,8 @@ function TranscriptFeedComponent({
                     >
                         {startsDay && <h3 className="feed-day-heading">{day}</h3>}
                         <div
-                            className={`feed-item${isLatest ? " feed-item--latest" : ""}${seenIds.current && !seenIds.current.has(item.id) ? " feed-item--entering" : ""}`}
+                            className={`feed-item${isLatest ? " feed-item--latest" : ""}${seenIds.current && !seenIds.current.has(item.id) ? " feed-item--entering" : ""}${arrivals.has(item.id) ? " synced-new" : ""}`}
+                            style={arrivals.has(item.id) ? { "--dot": deviceColorVar(deviceOrigin(item.origin_device, syncDeviceState)?.color ?? "blue") } as React.CSSProperties : undefined}
                             id={`transcript-card-${item.id}`}
                             data-testid={`transcript-card-${item.id}`}
                             role="article"

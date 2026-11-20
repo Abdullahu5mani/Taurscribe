@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { EVENTS } from "../../events";
+import { BackupCard } from './BackupCard';
 
 type Area = 'models' | 'recordings';
 
@@ -39,7 +40,7 @@ const COPY: Record<Area, { title: string; desc: string }> = {
 /** A 4.1 GB model (Qwen3-ASR 1.7B) is the largest one people usually load. */
 const REFERENCE_MODEL_GB = 4.1;
 
-function formatBytes(bytes: number) {
+export function formatBytes(bytes: number) {
     if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
     if (bytes >= 1e6) return `${Math.round(bytes / 1e6)} MB`;
     return `${Math.round(bytes / 1e3)} KB`;
@@ -293,6 +294,7 @@ export function StorageTab() {
                     onChanged={(next) => setAreas((prev) => prev?.map((a) => (a.area === next.area ? next : a)) ?? null)}
                 />
             ))}
+            <BackupCard />
         </div>
     );
 }

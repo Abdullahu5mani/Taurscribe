@@ -1,0 +1,39 @@
+/* The header's Sync button and its panel (SyncButton.tsx). */
+.sync-btn-wrap { position: relative; display: inline-flex; }
+.sync-btn { position: relative; }
+.top-settings-btn.sync-btn:hover svg { transform: rotate(-60deg); }
+.sync-btn--busy svg, .sync-now-spin svg { animation: sync-spin 0.9s linear infinite; }
+.sync-now-spin { display: inline-flex; }
+.sync-btn-alert { position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 50%; background: var(--warning, #e5a33a); box-shadow: 0 0 0 2px var(--bg-app, var(--bg-card)); }
+@keyframes sync-spin { to { transform: rotate(360deg); } }
+
+.sync-panel { position: absolute; top: calc(100% + 6px); right: 0; z-index: 60; width: 300px; max-width: calc(100vw - 32px); display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 8px; border: 1px solid var(--border-color); background: var(--bg-raised, var(--bg-card)); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28); transform-origin: top right; }
+.sync-panel-head { display: flex; align-items: center; gap: 10px; }
+.sync-now-line { flex: 1; min-width: 0; font-size: 12.5px; color: var(--text-secondary); }
+.sync-now-line--warn { color: var(--warning-text, var(--warning, #e5a33a)); }
+.sync-now-btn { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 5px; border: 0; background: var(--brand); color: var(--brand-ink); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.sync-now-btn:hover:not(:disabled) { background: var(--brand-hover); }
+.sync-now-btn:disabled { opacity: 0.7; cursor: default; }
+.sync-panel-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border-top: 1px solid var(--border-color); }
+.sync-panel-peer { display: flex; align-items: flex-start; gap: 10px; padding: 8px 2px; }
+.sync-panel-peer + .sync-panel-peer { border-top: 1px solid rgba(var(--ink-rgb), 0.06); }
+.sync-panel-peer .device-dot { margin-top: 5px; }
+.sync-panel-peer-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.sync-panel-peer-name { font-size: 13px; color: var(--text-primary); overflow-wrap: anywhere; }
+.sync-panel-peer-state { font-size: 11.5px; color: var(--text-muted); }
+.sync-panel-peer-state--ok { color: var(--success-text, var(--success)); }
+.sync-panel-peer-state--busy { color: var(--brand); }
+.sync-panel-peer-state--wait { color: var(--warning-text, var(--warning, #e5a33a)); }
+.sync-panel-empty { margin: 0; font-size: 12px; color: var(--text-muted); }
+.sync-panel-settings { align-self: flex-start; border: 0; padding: 0; background: none; color: var(--text-secondary); font: inherit; font-size: 12px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.sync-panel-settings:hover { color: var(--text-primary); }
+.sync-quick-row .sync-now-line { font-size: inherit; color: inherit; }
+.sync-quick-row .sync-now-line--warn { color: var(--warning-text, var(--warning, #e5a33a)); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .sync-panel { animation: sync-panel-in 160ms var(--motion-ease, ease-out) both; }
+  .sync-panel-peer { animation: ts-rise-in var(--motion-in, 220ms) var(--motion-ease, ease-out) both; }
+  .sync-now-line, .sync-panel-peer-state { animation: ts-fade-in var(--motion-quick, 140ms) var(--motion-ease, ease-out) both; }
+}
+@media (prefers-reduced-motion: reduce) { .sync-btn--busy svg, .sync-now-spin svg { animation: none; } }
+@keyframes sync-panel-in { from { opacity: 0; transform: translateY(-4px) scale(0.98); } }
