@@ -176,6 +176,59 @@ fn free_port() -> AppResult<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
+/// Whether a running process is a copy of our Syncthing helper.
+fn is_our_helper(exe: Option<&Path>, bin: &Path) -> bool {
+    let Some(exe) = exe else { return false };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    exe == bin || canon(exe) == canon(bin)
+}
+
+/// Stops Syncthing copies an earlier Taurscribe left running. That happens
+/// when the app was force-quit or replaced by an install while syncing: the
+/// leftover holds Syncthing's database lock, so a new one can't start and
+/// this computer never shows up to pair. Only one Taurscribe runs at a time,
+/// so any copy of our helper not started by this run is a leftover.
+fn stop_leftovers(bin: &Path) {
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return;
+    };
+    let refresh = sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet);
+    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, refresh);
+    // One this run already started (two starts racing) isn't a leftover.
+    let own = HELPER
+        .lock_or_recover()
+        .as_ref()
+        .map(|r| sysinfo::Pid::from_u32(r.child.id()));
+    let leftovers: Vec<sysinfo::Pid> = sys
+        .processes()
+        .iter()
+        .filter(|(pid, p)| own.is_none_or(|own| **pid != own && p.parent() != Some(own)))
+        .filter(|(_, p)| is_our_helper(p.exe(), bin))
+        .map(|(pid, _)| *pid)
+        .collect();
+    if leftovers.is_empty() {
+        return;
+    }
+    log::warn!(
+        "[SYNC] Stopping {} Syncthing process(es) left by an earlier run",
+        leftovers.len()
+    );
+    for pid in &leftovers {
+        if let Some(p) = sys.process(*pid) {
+            p.kill();
+        }
+    }
+    // Give them a moment to exit and release the lock.
+    for _ in 0..20 {
+        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&leftovers), true, refresh);
+        if leftovers.iter().all(|pid| sys.process(*pid).is_none()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    log::warn!("[SYNC] A leftover Syncthing process didn't exit");
+}
+
 fn command(bin: &Path) -> Command {
     let mut c = Command::new(bin);
     #[cfg(windows)]
@@ -229,6 +282,10 @@ async fn start(folder: &Path) -> AppResult<()> {
     let bin = binary()?;
     if !bin.is_file() {
         return Err("Syncthing isn't installed yet.".into());
+    }
+    {
+        let bin = bin.clone();
+        let _ = tokio::task::spawn_blocking(move || stop_leftovers(&bin)).await;
     }
     let mut config = load();
     if config.api_key.is_empty() {
@@ -321,6 +378,7 @@ async fn start(folder: &Path) -> AppResult<()> {
     )
     .await?;
     beacon::start(my_id, me.name, me.platform);
+    watch_requests();
     Ok(())
 }
 
@@ -423,6 +481,57 @@ pub struct Peer {
     pub platform: String,
     pub paired: bool,
     pub connected: bool,
+    /// Paired computers only (see `peer_state`): "up_to_date", "sending",
+    /// "waiting" (it hasn't accepted yet), "never" (never connected),
+    /// "unreachable" or "paused".
+    pub state: String,
+    /// When Syncthing last had it connected (RFC 3339); None if never.
+    pub last_seen: Option<String>,
+    /// Items it still needs from this computer.
+    pub need_items: u64,
+}
+
+/// What a paired computer is doing, from Syncthing's connection, stats and
+/// completion answers for it.
+fn peer_state(connection: &serde_json::Value, completion: &serde_json::Value, last_seen: Option<&str>) -> &'static str {
+    if connection["paused"].as_bool() == Some(true) {
+        return "paused";
+    }
+    if connection["connected"].as_bool() != Some(true) {
+        return if last_seen.is_some() { "unreachable" } else { "never" };
+    }
+    if completion["remoteState"].as_str() == Some("notSharing") {
+        return "waiting";
+    }
+    if completion["needItems"].as_u64().unwrap_or(0) > 0 {
+        return "sending";
+    }
+    "up_to_date"
+}
+
+/// Syncthing's lastSeen, or None for its "never" (the Unix epoch).
+fn seen_at(stats: &serde_json::Value) -> Option<String> {
+    let at = stats["lastSeen"].as_str()?;
+    let t = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+    (t.timestamp() > 86_400).then(|| t.with_timezone(&chrono::Utc).to_rfc3339())
+}
+
+/// The folder's own errors, as "file: why" lines (at most 20).
+fn folder_errors(db_status: &serde_json::Value, errors: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(e) = db_status["error"].as_str().filter(|e| !e.is_empty()) {
+        out.push(e.to_string());
+    }
+    for e in errors["errors"].as_array().into_iter().flatten().take(20) {
+        let path = e["path"].as_str().unwrap_or("");
+        let why = e["error"].as_str().unwrap_or("");
+        out.push(if path.is_empty() {
+            why.to_string()
+        } else {
+            format!("{path}: {why}")
+        });
+    }
+    out
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -439,6 +548,12 @@ pub struct SetupStatus {
     /// Computers asking to sync with this one.
     pub requests: Vec<Peer>,
     pub error: Option<String>,
+    /// Syncthing's state for the shared folder: "idle", "scanning", "syncing", "error"…
+    pub folder_state: String,
+    /// Items this computer is still receiving.
+    pub receiving: u64,
+    /// Files Syncthing couldn't sync, and why.
+    pub folder_errors: Vec<String>,
 }
 
 async fn status() -> SetupStatus {
@@ -456,17 +571,35 @@ async fn status() -> SetupStatus {
     let connections = api(port, &key, reqwest::Method::GET, "/rest/system/connections", None)
         .await
         .unwrap_or_default();
-    let nearby = beacon::nearby();
-    let name_of = |id: &str| -> String {
-        config
-            .paired
-            .get(id)
-            .cloned()
-            .or_else(|| nearby.iter().find(|h| h.st == id).map(|h| h.name.clone()))
-            .unwrap_or_else(|| format!("Computer {}", &id[..7.min(id.len())]))
+    let stats = api(port, &key, reqwest::Method::GET, "/rest/stats/device", None)
+        .await
+        .unwrap_or_default();
+    let get = |path: String| {
+        let key = key.clone();
+        async move {
+            api(port, &key, reqwest::Method::GET, &path, None)
+                .await
+                .unwrap_or_default()
+        }
     };
+    let db = get(format!("/rest/db/status?folder={FOLDER_ID}")).await;
+    let errors = get(format!("/rest/folder/errors?folder={FOLDER_ID}")).await;
+    s.folder_state = db["state"].as_str().unwrap_or("").to_string();
+    s.receiving = db["needTotalItems"].as_u64().unwrap_or(0);
+    s.folder_errors = folder_errors(&db, &errors);
+    let nearby = beacon::nearby();
     for (id, name) in &config.paired {
+        let connection = &connections["connections"][id];
+        let last_seen = seen_at(&stats[id]);
+        let completion = if connection["connected"].as_bool() == Some(true) {
+            get(format!("/rest/db/completion?folder={FOLDER_ID}&device={id}")).await
+        } else {
+            serde_json::Value::Null
+        };
         s.paired.push(Peer {
+            state: peer_state(connection, &completion, last_seen.as_deref()).to_string(),
+            need_items: completion["needItems"].as_u64().unwrap_or(0),
+            last_seen,
             id: id.clone(),
             name: nearby
                 .iter()
@@ -479,7 +612,7 @@ async fn status() -> SetupStatus {
                 .map(|h| h.platform.clone())
                 .unwrap_or_default(),
             paired: true,
-            connected: connections["connections"][id]["connected"].as_bool().unwrap_or(false),
+            connected: connection["connected"].as_bool().unwrap_or(false),
         });
     }
     for h in &nearby {
@@ -493,25 +626,86 @@ async fn status() -> SetupStatus {
         }
     }
     if let Ok(pending) = api(port, &key, reqwest::Method::GET, "/rest/cluster/pending/devices", None).await {
-        if let Some(map) = pending.as_object() {
-            for id in map.keys() {
-                if config.paired.contains_key(id) || config.ignored.contains(id) {
-                    continue;
-                }
-                s.requests.push(Peer {
-                    id: id.clone(),
-                    name: name_of(id),
-                    platform: nearby
-                        .iter()
-                        .find(|h| &h.st == id)
-                        .map(|h| h.platform.clone())
-                        .unwrap_or_default(),
-                    ..Default::default()
-                });
-            }
-        }
+        s.requests = requests_from(&pending, &config, &nearby);
     }
     s
+}
+
+/// The computers asking to pair, from Syncthing's pending-devices answer:
+/// leaves out ones already paired or that the user said "Not now" to.
+fn requests_from(pending: &serde_json::Value, config: &HelperConfig, nearby: &[beacon::Hello]) -> Vec<Peer> {
+    let Some(map) = pending.as_object() else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter(|(id, _)| !config.paired.contains_key(*id) && !config.ignored.contains(*id))
+        .map(|(id, info)| {
+            let hello = nearby.iter().find(|h| &h.st == id);
+            Peer {
+                id: id.clone(),
+                name: hello
+                    .map(|h| h.name.clone())
+                    .or_else(|| {
+                        info["name"]
+                            .as_str()
+                            .filter(|n| !n.trim().is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| format!("Computer {}", &id[..7.min(id.len())])),
+                platform: hello.map(|h| h.platform.clone()).unwrap_or_default(),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+/// Set at launch so the request watcher can tell the window.
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// Request ids the watcher has already announced, so each one is told once.
+fn newly_asking(seen: &mut std::collections::HashSet<String>, now: &[Peer]) -> Vec<Peer> {
+    let fresh: Vec<Peer> = now.iter().filter(|p| !seen.contains(&p.id)).cloned().collect();
+    seen.retain(|id| now.iter().any(|p| &p.id == id));
+    seen.extend(fresh.iter().map(|p| p.id.clone()));
+    fresh
+}
+
+/// Watches for other computers asking to pair while syncing runs, and tells
+/// the window (`sync-pair-requests`, the full current list) whenever the list
+/// changes, so the user sees the request without opening Settings → Sync.
+fn watch_requests() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if STARTED.set(()).is_err() {
+        return;
+    }
+    tauri::async_runtime::spawn(async {
+        let mut seen = std::collections::HashSet::new();
+        let mut last: Vec<String> = Vec::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let Some((port, key, _)) = running() else {
+                continue;
+            };
+            let Ok(pending) = api(port, &key, reqwest::Method::GET, "/rest/cluster/pending/devices", None).await else {
+                continue;
+            };
+            let now = requests_from(&pending, &load(), &beacon::nearby());
+            let fresh = newly_asking(&mut seen, &now);
+            let ids: Vec<String> = now.iter().map(|p| p.id.clone()).collect();
+            if ids == last {
+                continue;
+            }
+            last = ids;
+            let Some(app) = APP.get() else { continue };
+            let _ = app.emit(crate::events::SYNC_PAIR_REQUESTS, &now);
+            if !fresh.is_empty() {
+                log::info!("[SYNC] {} computer(s) asking to pair", fresh.len());
+                if let Some(w) = tauri::Manager::get_webview_window(app, "main") {
+                    let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
+                }
+            }
+        }
+    });
 }
 
 /// Adds a computer and shares the folder with it (Pair, or Accept).
@@ -559,6 +753,7 @@ async fn add_peer(id: &str, name: &str) -> AppResult<()> {
 /// folder at the folder it shares.
 #[tauri::command]
 pub async fn sync_setup_enable(app: AppHandle) -> AppResult<SetupStatus> {
+    let _ = APP.set(app.clone());
     if !binary()?.is_file() {
         download(&app).await?;
     }
@@ -601,6 +796,76 @@ pub async fn sync_setup_accept(id: String, name: String) -> AppResult<SetupStatu
     Ok(status().await)
 }
 
+/// Makes Syncthing try a paired computer again now instead of after its
+/// back-off: pausing and resuming a device drops its wait and dials it.
+/// Waits up to 10 s for it to connect.
+async fn redial(port: u16, key: &str, id: &str) -> AppResult<bool> {
+    let connected = |c: &serde_json::Value| c["connections"][id]["connected"].as_bool() == Some(true);
+    let now = api(port, key, reqwest::Method::GET, "/rest/system/connections", None).await?;
+    if connected(&now) {
+        return Ok(true);
+    }
+    api(
+        port,
+        key,
+        reqwest::Method::POST,
+        &format!("/rest/system/pause?device={id}"),
+        None,
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    api(
+        port,
+        key,
+        reqwest::Method::POST,
+        &format!("/rest/system/resume?device={id}"),
+        None,
+    )
+    .await?;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = api(port, key, reqwest::Method::GET, "/rest/system/connections", None).await?;
+        if connected(&now) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Reconnect: try to reach one paired computer now.
+#[tauri::command]
+pub async fn sync_setup_reconnect(id: String) -> AppResult<SetupStatus> {
+    let (port, key, _) = running().ok_or("Syncing isn't running.")?;
+    let name = load().paired.get(&id).cloned().ok_or("That computer isn't paired.")?;
+    if !redial(port, &key, &id).await? {
+        return Err(
+            format!("Couldn't reach {name}. Check that it's turned on, online, and has Taurscribe open.").into(),
+        );
+    }
+    crate::meeting_sync::request_sync();
+    Ok(status().await)
+}
+
+/// Refresh: look over the folder again, try every paired computer that
+/// isn't connected, and run a meeting sync pass.
+#[tauri::command]
+pub async fn sync_setup_refresh() -> AppResult<SetupStatus> {
+    let (port, key, _) = running().ok_or("Syncing isn't running.")?;
+    api(
+        port,
+        &key,
+        reqwest::Method::POST,
+        &format!("/rest/db/scan?folder={FOLDER_ID}"),
+        None,
+    )
+    .await?;
+    let ids: Vec<String> = load().paired.into_keys().collect();
+    let tries = ids.iter().map(|id| redial(port, &key, id));
+    let _ = futures_util::future::join_all(tries).await;
+    crate::meeting_sync::request_sync();
+    Ok(status().await)
+}
+
 /// Turn down a request; it isn't shown again.
 #[tauri::command]
 pub async fn sync_setup_ignore(id: String) -> AppResult<SetupStatus> {
@@ -613,7 +878,8 @@ pub async fn sync_setup_ignore(id: String) -> AppResult<SetupStatus> {
 }
 
 /// At launch: starts the helper again if one-click syncing is on.
-pub fn resume_at_launch() {
+pub fn resume_at_launch(app: AppHandle) {
+    let _ = APP.set(app);
     if !load().enabled {
         return;
     }
@@ -631,13 +897,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_our_own_syncthing_binary_counts_as_a_leftover() {
+        let dir = std::env::temp_dir().join(format!("taurscribe-st-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("syncthing");
+        std::fs::write(&bin, b"").unwrap();
+        assert!(is_our_helper(Some(&bin), &bin));
+        // The same file reached through a different spelling of its path.
+        assert!(is_our_helper(Some(&dir.join(".").join("syncthing")), &bin));
+        // A Syncthing the user installed themselves is left alone.
+        assert!(!is_our_helper(Some(Path::new("/opt/homebrew/bin/syncthing")), &bin));
+        assert!(!is_our_helper(None, &bin));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_helper_is_stopped_before_a_new_one_starts() {
+        let dir = std::env::temp_dir().join(format!("taurscribe-st-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("syncthing");
+        std::fs::copy("/bin/sleep", &bin).unwrap();
+        let mut leftover = Command::new(&bin).arg("30").spawn().unwrap();
+        let mut other = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        stop_leftovers(&bin);
+        assert!(
+            leftover.try_wait().unwrap().is_some(),
+            "the leftover helper should be stopped"
+        );
+        assert!(other.try_wait().unwrap().is_none(), "other processes are left alone");
+        let _ = other.kill();
+        let _ = other.wait();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_download_that_doesnt_match_its_checksum_is_refused() {
         let dir = std::env::temp_dir().join(format!("taurscribe-st-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut zip_bytes = Vec::new();
         {
             let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
-            w.start_file("pkg/syncthing", zip::write::FileOptions::default())
+            w.start_file("pkg/syncthing", zip::write::SimpleFileOptions::default())
                 .unwrap();
             std::io::Write::write_all(&mut w, b"#!/bin/sh\necho ok\n").unwrap();
             w.finish().unwrap();
@@ -678,6 +980,121 @@ mod tests {
         let names: Vec<_> = beacon::nearby().into_iter().map(|h| h.name).collect();
         assert_eq!(names, ["Windows laptop"]);
         beacon::reset();
+    }
+
+    #[test]
+    fn a_paired_computer_reads_as_what_it_is_doing() {
+        use serde_json::json;
+        let on = json!({ "connected": true, "paused": false });
+        let off = json!({ "connected": false, "paused": false });
+        let seen = Some("2026-11-23T16:10:07+00:00");
+        let done = json!({ "remoteState": "valid", "needItems": 0 });
+        assert_eq!(peer_state(&on, &done, seen), "up_to_date");
+        assert_eq!(
+            peer_state(&on, &json!({ "remoteState": "valid", "needItems": 12 }), seen),
+            "sending"
+        );
+        // Connected, but it hasn't accepted the folder on its side yet.
+        assert_eq!(
+            peer_state(&on, &json!({ "remoteState": "notSharing", "needItems": 40 }), seen),
+            "waiting"
+        );
+        assert_eq!(peer_state(&off, &serde_json::Value::Null, seen), "unreachable");
+        assert_eq!(peer_state(&off, &serde_json::Value::Null, None), "never");
+        assert_eq!(
+            peer_state(
+                &json!({ "connected": false, "paused": true }),
+                &serde_json::Value::Null,
+                seen
+            ),
+            "paused"
+        );
+        // No answer for it at all (Syncthing restarting): not reachable, not a crash.
+        assert_eq!(
+            peer_state(&serde_json::Value::Null, &serde_json::Value::Null, None),
+            "never"
+        );
+    }
+
+    #[test]
+    fn syncthings_never_seen_date_reads_as_never() {
+        use serde_json::json;
+        assert_eq!(seen_at(&json!({ "lastSeen": "1969-12-31T19:00:00-05:00" })), None);
+        assert_eq!(
+            seen_at(&json!({ "lastSeen": "2026-11-23T16:10:07-05:00" })).as_deref(),
+            Some("2026-11-23T21:10:07+00:00")
+        );
+        assert_eq!(seen_at(&serde_json::Value::Null), None);
+    }
+
+    #[test]
+    fn folder_errors_name_the_file_and_the_reason() {
+        use serde_json::json;
+        let db = json!({ "state": "error", "error": "folder marker missing" });
+        let errors = json!({ "errors": [
+            { "path": "meetings/m1/audio.ogg", "error": "permission denied" },
+            { "path": "", "error": "disk full" },
+        ] });
+        assert_eq!(
+            folder_errors(&db, &errors),
+            [
+                "folder marker missing",
+                "meetings/m1/audio.ogg: permission denied",
+                "disk full"
+            ]
+        );
+        assert!(folder_errors(&json!({ "error": "" }), &json!({ "errors": null })).is_empty());
+    }
+
+    #[test]
+    fn pair_requests_leave_out_paired_and_turned_down_computers() {
+        let id = |c: char| std::iter::repeat_n(c, 56).collect::<String>();
+        let pending = serde_json::json!({
+            id('A'): { "name": "Abdullah's MacBook Air", "address": "10.0.0.72:22000" },
+            id('B'): { "name": "Already paired" },
+            id('C'): { "name": "Turned down" },
+            id('D'): { "name": "" },
+        });
+        let mut config = HelperConfig::default();
+        config.paired.insert(id('B'), "Desk".into());
+        config.ignored.push(id('C'));
+        let nearby = [beacon::Hello {
+            taurscribe: 1,
+            st: id('D'),
+            name: "Windows laptop".into(),
+            platform: "windows".into(),
+        }];
+        let mut got: Vec<(String, String)> = requests_from(&pending, &config, &nearby)
+            .into_iter()
+            .map(|p| (p.name, p.platform))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("Abdullah's MacBook Air".to_string(), String::new()),
+                ("Windows laptop".to_string(), "windows".to_string()),
+            ]
+        );
+        assert!(requests_from(&serde_json::Value::Null, &config, &nearby).is_empty());
+    }
+
+    #[test]
+    fn each_pair_request_is_announced_once() {
+        let peer = |id: &str| Peer {
+            id: id.into(),
+            name: id.into(),
+            ..Default::default()
+        };
+        let mut seen = std::collections::HashSet::new();
+        let ids = |v: Vec<Peer>| v.into_iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(newly_asking(&mut seen, &[peer("air")])), ["air"]);
+        // Still asking a few seconds later: not announced again.
+        assert!(newly_asking(&mut seen, &[peer("air")]).is_empty());
+        assert_eq!(ids(newly_asking(&mut seen, &[peer("air"), peer("pc")])), ["pc"]);
+        // Once a request goes away (accepted or withdrawn), asking again is news.
+        assert!(newly_asking(&mut seen, &[]).is_empty());
+        assert_eq!(ids(newly_asking(&mut seen, &[peer("air")])), ["air"]);
     }
 
     #[test]
@@ -734,6 +1151,13 @@ mod tests {
             assert!(add_peer(&my_id, "me").await.is_err());
             let s = status().await;
             assert!(s.running && s.installed);
+            // The folder's health comes from Syncthing's own answers.
+            assert!(!s.folder_state.is_empty(), "no folder state");
+            assert!(s.folder_errors.is_empty(), "{:?}", s.folder_errors);
+            // Refresh with no paired computers just looks the folder over again.
+            let s = sync_setup_refresh().await.unwrap();
+            assert!(s.running && s.paired.is_empty());
+            assert!(sync_setup_reconnect("X".repeat(56)).await.is_err());
         });
         stop();
         assert!(running().is_none());

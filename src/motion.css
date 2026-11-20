@@ -25,6 +25,7 @@
 @keyframes ts-pop-in { from { opacity: 0; transform: scale(0.96); } }
 @keyframes ts-pop-out { to { opacity: 0; transform: scale(0.96); } }
 @keyframes ts-slide-up-in { from { opacity: 0; transform: translateY(8px); } }
+@keyframes ts-sync-beat { 50% { box-shadow: 0 0 0 4px rgba(var(--brand-rgb), 0.18); } }
 
 /* ── Dialogs: the backdrop fades, only the box grows; both reverse on close ── */
 :root {
@@ -145,6 +146,15 @@ html .copy-swap-icon { display: inline-flex; }
   html [id^="meetings-speaker-rename-input-"],
   html .vault-rename-input,
   html [data-testid="sync-device-name"] { animation: ts-fade-in var(--motion-quick) var(--motion-ease) both; }
+  /* Sync: a computer that turns up (nearby, paired, asking) rises in; its
+     state line fades when it changes; a busy dot breathes. */
+  html .sync-peer-row,
+  html .sync-request { animation: ts-rise-in var(--motion-in) var(--motion-ease) both; }
+  html .sync-peer-state,
+  html .sync-peer-error,
+  html .sync-folder-health,
+  html .sync-checked { animation: ts-fade-in var(--motion-quick) var(--motion-ease) both; }
+  html .sync-peer-dot--busy { animation: ts-sync-beat 1.4s ease-in-out infinite; }
   html .meeting-search-clear { animation: ts-pop-in var(--motion-quick) var(--motion-ease) both; }
 }
 
