@@ -11,6 +11,8 @@ export { VOICE_PASSAGE, type MyVoiceStatus } from "./VoiceEnrollment";
 
 /** Settings key: the voice setup was offered once (set up or skipped). */
 export const VOICE_PROMPTED_KEY = "in_person_voice_prompted";
+/** Settings key: the last "who's talking" choice (1 = just one person). */
+export const SPEAKERS_KEY = "in_person_speakers";
 
 interface Props {
     isRecording: boolean;
@@ -20,7 +22,8 @@ interface Props {
     isProcessing: boolean;
     /** Speaker separation (Nemotron) is downloaded. */
     separatorInstalled: boolean;
-    onStart: () => void;
+    /** `speakers` is 1 when the user said only one person talks. */
+    onStart: (speakers?: number) => void;
     onStop: () => void;
     onPause: () => void;
     onResume: () => void;
@@ -35,6 +38,11 @@ interface Props {
     getSetting: (key: string) => Promise<unknown>;
     setSetting: (key: string, value: unknown) => Promise<void>;
 }
+
+/** Below this microphone level the room counts as quiet. */
+const QUIET_LEVEL = 0.08;
+/** How long it must stay quiet before the hint says so. */
+const QUIET_AFTER_MS = 4000;
 
 function formatClock(ms: number) {
     const s = Math.floor(ms / 1000);
@@ -58,6 +66,8 @@ export function InPersonPanel({
     const [setupOpen, setSetupOpen] = useState(false);
     const [lines, setLines] = useState<{ text: string; atMs: number }[]>([]);
     const [level, setLevel] = useState(0);
+    const [quiet, setQuiet] = useState(false);
+    const [onePerson, setOnePerson] = useState(false);
     const [elapsedMs, setElapsedMs] = useState(0);
     const feedRef = useRef<HTMLDivElement>(null);
     const recording = isRecording && isInPersonRecording;
@@ -65,7 +75,14 @@ export function InPersonPanel({
 
     useEffect(() => {
         invoke<MyVoiceStatus>("get_my_voice").then(setVoice).catch(() => setVoice(null));
+        getSetting(SPEAKERS_KEY).then((v) => setOnePerson(v === 1)).catch(() => {});
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- read once when the section opens
     }, []);
+    const chooseOnePerson = (one: boolean) => {
+        setOnePerson(one);
+        void setSetting(SPEAKERS_KEY, one ? 1 : null).catch(() => {});
+    };
+    const speakers = onePerson ? 1 : undefined;
 
     // Live transcript and level of this recording only.
     // The parent passes new getter functions each render; read the latest through refs
@@ -80,11 +97,20 @@ export function InPersonPanel({
             const text = e.payload.text?.trim();
             if (text) setLines((prev) => [...prev, { text, atMs: recordingMsRef.current() }]);
         });
-        const offLevel = listen<number>(EVENTS.audioLevel, (e) => setLevel(e.payload));
+        // "Quiet" only after a few seconds without sound: pauses between words
+        // dip below the threshold many times a second, and the hint flickered.
+        let lastHeard = Date.now();
+        const offLevel = listen<number>(EVENTS.audioLevel, (e) => {
+            setLevel(e.payload);
+            const now = Date.now();
+            if (e.payload >= QUIET_LEVEL) lastHeard = now;
+            setQuiet(now - lastHeard >= QUIET_AFTER_MS);
+        });
         return () => {
             offChunk.then((f) => f());
             offLevel.then((f) => f());
             setLevel(0);
+            setQuiet(false);
         };
     }, [recording, liveTranscriptRef, recordingMsRef]);
 
@@ -97,8 +123,14 @@ export function InPersonPanel({
         // eslint-disable-next-line react-hooks/exhaustive-deps -- getRecordingMs is read fresh on every tick
     }, [recording]);
 
+    // The feed fits what's been said; once it's full it scrolls, and only then
+    // fades its top edge.
+    const [feedScrolls, setFeedScrolls] = useState(false);
     useEffect(() => {
-        feedRef.current?.scrollTo({ top: feedRef.current.scrollHeight, behavior: "smooth" });
+        const feed = feedRef.current;
+        if (!feed) return;
+        setFeedScrolls(feed.scrollHeight > feed.clientHeight + 1);
+        feed.scrollTo({ top: feed.scrollHeight, behavior: "smooth" });
     }, [lines]);
 
     const stop = () => {
@@ -108,7 +140,7 @@ export function InPersonPanel({
     const closeSetup = async (startAfter: boolean) => {
         setSetupOpen(false);
         await setSetting(VOICE_PROMPTED_KEY, true);
-        if (startAfter) onStart();
+        if (startAfter) onStart(speakers);
     };
     // The voice setup is offered once, the first time this records.
     const start = async () => {
@@ -116,7 +148,7 @@ export function InPersonPanel({
             setSetupOpen(true);
             return;
         }
-        onStart();
+        onStart(speakers);
     };
 
     if (setupOpen) {
@@ -182,6 +214,20 @@ export function InPersonPanel({
                     </div>
                 </div>
 
+                {!recording && (
+                    <div className="inperson-people" role="radiogroup" aria-label="Who's talking">
+                        <span className="inperson-people-label">Who's talking</span>
+                        <button type="button" role="radio" aria-checked={!onePerson} id="inperson-people-several" data-testid="inperson-people-several"
+                            className={`inperson-people-opt${!onePerson ? " is-on" : ""}`} onClick={() => chooseOnePerson(false)}>
+                            Several people
+                        </button>
+                        <button type="button" role="radio" aria-checked={onePerson} id="inperson-people-one" data-testid="inperson-people-one"
+                            className={`inperson-people-opt${onePerson ? " is-on" : ""}`} onClick={() => chooseOnePerson(true)}>
+                            Just one person
+                        </button>
+                    </div>
+                )}
+
                 {recording && (
                     <div className="inperson-meter" aria-label="Microphone level">
                         <IconMic size={12} />
@@ -189,13 +235,13 @@ export function InPersonPanel({
                             <span className="inperson-meter-fill" style={{ width: `${Math.round(Math.min(1, level) * 100)}%` }} />
                         </span>
                         <span className="inperson-meter-hint">
-                            {isPaused ? "Paused" : level < 0.08 ? "Quiet — put the laptop near the middle of the table" : "Hearing the room"}
+                            {isPaused ? "Paused" : quiet ? "Quiet — move the microphone closer to whoever's talking" : "Hearing the room"}
                         </span>
                     </div>
                 )}
 
                 {recording ? (
-                    <div className="inperson-feed" ref={feedRef} data-testid="inperson-feed">
+                    <div className={`inperson-feed${feedScrolls ? " inperson-feed--scrolls" : ""}`} ref={feedRef} data-testid="inperson-feed">
                         {lines.length === 0 && <p className="inperson-placeholder">Listening… the transcript appears here as people talk.</p>}
                         {lines.map((line, i) => (
                             <p key={i} className="inperson-line">
@@ -206,8 +252,9 @@ export function InPersonPanel({
                     </div>
                 ) : (
                     <p className="inperson-intro">
-                        Records everyone in the room on this computer's microphone; put it where everyone can be heard.
-                        When you stop, Taurscribe works out who said what (up to about 5 people work best) and the meeting appears below.
+                        {onePerson
+                            ? "Records one person on this computer's microphone, such as a talk, a lecture or a voice memo. When you stop, the whole recording is kept as one speaker and appears below."
+                            : "Records everyone in the room on this computer's microphone; put it where everyone can be heard. When you stop, Taurscribe works out who said what (up to about 5 people work best) and the meeting appears below."}
                     </p>
                 )}
             </div>

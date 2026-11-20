@@ -95,7 +95,7 @@
 .inperson-meter-hint { white-space: nowrap; }
 
 .inperson-feed {
-  height: clamp(110px, 24vh, 220px);
+  max-height: clamp(110px, 24vh, 220px);
   overflow-y: auto;
   overscroll-behavior: contain;
   display: flex;
@@ -158,16 +158,16 @@
 .inperson-setup .venroll { padding: 0; border: 0; background: none; }
 .inperson-setup-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
-/* While recording, the live view takes the whole Meetings area: the saved
-   meetings below can wait, the transcript being made can't. */
-.meetings-panel:has(.inperson-stage--live) > :not(.inperson-panel):not(.meeting-workspace-header) { display: none; }
-.inperson-panel:has(.inperson-stage--live) { flex: 1; min-height: 0; }
-.inperson-stage--live { flex: 1; min-height: 0; padding: 16px 20px; }
+/* While recording, the live view sits above the saved meetings: they stay
+   in view and usable. The transcript grows with what's said, up to a
+   steady, scrollable height, and fades at the top only once it scrolls. */
+.inperson-stage--live { padding: 16px 20px; }
+.meetings-panel:has(.inperson-stage--live) > .meeting-workspace-header { order: -1; }
 .inperson-stage--live .inperson-feed {
-  flex: 1; height: auto; min-height: 160px;
-  gap: 14px; padding: 6px 2px 12px;
-  mask-image: linear-gradient(transparent, var(--black) 28px);
+  max-height: clamp(96px, 22vh, 280px);
+  gap: 14px; padding: 2px 2px 4px;
 }
+.inperson-stage--live .inperson-feed--scrolls { padding-top: 6px; mask-image: linear-gradient(transparent, var(--black) 28px); }
 .inperson-line { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 12px; max-width: 75ch; }
 .inperson-line-time {
   padding-top: 3px; font-family: var(--font-mono, ui-monospace, monospace);
@@ -176,9 +176,19 @@
 .inperson-stage--live .inperson-line { font-size: 15px; line-height: 1.65; }
 .inperson-stage--live .inperson-line:last-child { color: var(--text-primary); }
 .inperson-stage--live .inperson-line:not(:last-child) { color: var(--text-secondary); }
-.meetings-panel:has(.inperson-stage--live) > .meeting-workspace-header { order: -1; }
 
 .inperson-actions { flex-wrap: wrap; }
 .inperson-title, .inperson-line > span { min-width: 0; overflow-wrap: anywhere; }
 .inperson-meter-hint { white-space: normal; }
-@media (max-height: 600px) { .inperson-stage--live .inperson-feed { min-height: 60px; } }
+@media (max-height: 600px) { .inperson-stage--live .inperson-feed { max-height: 72px; } }
+
+/* "Who's talking": several people (separated) or just one (kept as one). */
+.inperson-people { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: var(--font-sm); }
+.inperson-people-label { color: var(--text-secondary); margin-right: 4px; }
+.inperson-people-opt {
+  padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border-color);
+  background: transparent; color: var(--text-secondary); font: inherit; cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.inperson-people-opt:hover { border-color: var(--border-hover); color: var(--text-primary); }
+.inperson-people-opt.is-on { border-color: var(--accent, var(--text-primary)); color: var(--text-primary); background: rgba(var(--ink-rgb), 0.06); font-weight: 600; }
