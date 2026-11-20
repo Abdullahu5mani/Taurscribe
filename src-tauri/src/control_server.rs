@@ -305,6 +305,7 @@ async fn capture_start_handler(
         engine,
         Some(false),
         None,
+        None,
     )
     .await
     {

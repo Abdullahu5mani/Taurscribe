@@ -37,6 +37,8 @@ export interface MeetingMenuProps {
     reveal: () => void;
     moveToFiles?: () => void;
     retranscribe?: () => void;
+    /** Opens Tools at the trim card (meetings with a recording). */
+    trim?: () => void;
     remove: () => void;
   };
 }
@@ -115,6 +117,7 @@ export function MeetingMenu({ variant, page, onPage, disabled, isOpen, hasAudio,
     {reveal}
     {canMoveToFiles && on.moveToFiles && <Item id="meetings-menu-move-to-files" label="Move to Files…" title="For a recording imported into Meetings by mistake" disabled={disabled} onClick={run(on.moveToFiles)} />}
     <Separator />
+    {on.trim && <Item id="meetings-menu-trim" icon={icon(IconEdit)} label="Trim recording…" disabled={disabled} onClick={run(on.trim)} />}
     {on.retranscribe && <Item id="meetings-tab-tools" icon={icon(IconRefresh)} label="Re-transcribe…" disabled={disabled} onClick={run(on.retranscribe)} />}
     {remove}
   </>;

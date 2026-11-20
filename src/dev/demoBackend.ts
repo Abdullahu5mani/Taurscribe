@@ -81,7 +81,7 @@ let demoFilesPaused = false;
 let demoMeetingModel: string | null = null;
 const demoFileCancels = new Set<string>();
 let cancelDemoImport: (() => void) | null = null;
-const history: (FileHistoryRecord & {original_transcript?:string;cleaned_transcript?:string;profile_name?:string;job_id?:string|null})[] = [
+const history: (FileHistoryRecord & {original_transcript?:string;cleaned_transcript?:string;profile_name?:string;job_id?:string|null;origin_device?:string|null})[] = [
     { text: "Can you move the design review to Thursday at 3? Friday is packed with the launch prep.", engine: "granite", model: "granite-speech-5-nc", ago: 0.2 * HOUR, dur: 5200, proc: 410, llm: true },
     { text: "Remind me to send Priya the updated pricing sheet before the call tomorrow.", engine: "granite", model: "granite-speech-5-nc", ago: 1.1 * HOUR, dur: 3900, proc: 380, llm: true },
     { text: "The onboarding flow should skip the hardware step when the machine has already been checked. Let's cache that result and only rerun it if the user changes GPUs.", engine: "qwen3", model: "qwen3-asr-0.6b", ago: 2.4 * HOUR, dur: 9800, proc: 920, llm: true },
@@ -371,18 +371,41 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
         case "sync_setup_status": return { ...demoSetup };
         case "sync_setup_enable": return (async () => {
             await new Promise(resolve => setTimeout(resolve, 900));
-            demoSetup = { ...demoSetup, installed: true, running: true,
+            demoSetup = { ...demoSetup, installed: true, running: true, folder_state: "idle", receiving: 0, folder_errors: [],
+                paired: [
+                    { id: "M".repeat(56), name: "Mac mini", platform: "macos", paired: true, connected: true, state: "up_to_date", need_items: 0, last_seen: new Date().toISOString() },
+                    { id: "A".repeat(56), name: "Abdullah's Windows Desktop With A Long Name (RTX 5070)", platform: "windows", paired: true, connected: false, state: "unreachable", need_items: 0, last_seen: new Date(Date.now() - 3 * 3600_000).toISOString() },
+                    { id: "O".repeat(56), name: "Old desktop", platform: "windows", paired: true, connected: false, state: "never", need_items: 0, last_seen: null },
+                ],
                 nearby: [{ id: "W".repeat(56), name: "Windows laptop", platform: "windows", paired: false, connected: false }],
                 requests: [{ id: "M".repeat(56), name: "Mac mini", platform: "macos", paired: false, connected: false }] };
             demoSync = { ...demoSync, folder: "/Users/me/Taurscribe Sync" };
+            // The Mac mini asks to pair a moment later, as the real watcher would say.
+            setTimeout(() => emitDemo("sync-pair-requests", demoSetup.requests), 1500);
             return { ...demoSetup };
         })();
         case "sync_setup_pair": case "sync_setup_accept": {
             const peer = [...demoSetup.nearby, ...demoSetup.requests].find(p => p.id === args.id);
             demoSetup = { ...demoSetup, nearby: demoSetup.nearby.filter(p => p.id !== args.id), requests: demoSetup.requests.filter(p => p.id !== args.id),
-                paired: peer ? [...demoSetup.paired, { ...peer, paired: true, connected: true }] : demoSetup.paired };
+                paired: peer ? [...demoSetup.paired, { ...peer, paired: true, connected: true, state: "waiting", need_items: 12, last_seen: new Date().toISOString() }] : demoSetup.paired };
+            emitDemo("sync-pair-requests", demoSetup.requests);
             return { ...demoSetup };
         }
+        // The Air comes back when asked; the old PC never answers.
+        case "sync_setup_reconnect": return (async () => {
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            const peer = demoSetup.paired.find(p => p.id === args.id);
+            if (!peer || peer.name === "Old desktop") throw `Couldn't reach ${peer?.name ?? "that computer"}. Check that it's turned on, online, and has Taurscribe open.`;
+            demoSetup = { ...demoSetup, paired: demoSetup.paired.map(p => p.id === args.id ? { ...p, connected: true, state: "sending", need_items: 4, last_seen: new Date().toISOString() } : p) };
+            setTimeout(() => { demoSetup = { ...demoSetup, paired: demoSetup.paired.map(p => p.id === args.id ? { ...p, state: "up_to_date", need_items: 0 } : p) }; }, 5000);
+            return { ...demoSetup };
+        })();
+        case "sync_setup_refresh": return (async () => {
+            demoSetup = { ...demoSetup, folder_state: "scanning" };
+            await new Promise(resolve => setTimeout(resolve, 1200));
+            demoSetup = { ...demoSetup, folder_state: "idle" };
+            return { ...demoSetup };
+        })();
         case "sync_setup_ignore": demoSetup = { ...demoSetup, requests: demoSetup.requests.filter(p => p.id !== args.id) }; return { ...demoSetup };
         case "sync_setup_disable": demoSetup = { ...demoSetup, running: false }; return { ...demoSetup };
         case "request_meeting_wait_for_others": return null;
@@ -402,14 +425,44 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
             emitDemo("meeting-sync-status", { ...demoSync });
             return { ...demoSync };
         }
+        case "backup_estimate": return { meetings: meetings.length, dictations: history.length, speakers: 4, audio_files: 212, audio_bytes: 470e6, data_bytes: 7.1e6 };
+        case "backup_create": return (async () => {
+            const total = 477e6;
+            for (let done = 0; done <= total; done += total / 12) { emitDemo("backup-progress", { done, total }); await new Promise(r => setTimeout(r, 160)); }
+            return { created_at: new Date().toISOString(), device_name: "Abdullah's MacBook Air", platform: "macos", app_version: "0.2.0", includes_audio: !!args.includeAudio,
+                includes_voices: !!args.includeVoices, includes_settings: true, meetings: meetings.length, dictations: history.length, speakers: args.includeVoices ? 4 : 0, audio_files: 212, audio_bytes: args.includeAudio ? 470e6 : 0 };
+        })();
+        case "backup_inspect": return { created_at: "2026-11-20T21:14:00Z", device_name: "Mac mini", platform: "macos", app_version: "0.2.0", includes_audio: true, includes_voices: true,
+            includes_settings: true, meetings: 96, dictations: 64, speakers: 3, audio_files: 190, audio_bytes: 431e6 };
+        case "backup_restore": return (async () => {
+            const total = 431e6;
+            for (let done = 0; done <= total; done += total / 8) { emitDemo("backup-progress", { done, total }); await new Promise(r => setTimeout(r, 150)); }
+            return args.mode === "replace"
+                ? { meetings_added: 96, meetings_skipped: 0, dictations_added: 64, dictations_skipped: 0, speakers_added: 3, files_copied: 12, safety_backup: "/Users/me/Library/Application Support/Taurscribe/backups/Before restoring.taurscribe", restart: true, meeting_ids: [] }
+                : { meetings_added: 3, meetings_skipped: 93, dictations_added: 5, dictations_skipped: 59, speakers_added: 0, files_copied: 12, safety_backup: null, restart: false, meeting_ids: [] };
+        })();
+        case "set_sync_device_color": {
+            demoSync = { ...demoSync, devices: demoSync.devices.map(d => d.id === args.id ? { ...d, color: (args.color as string | null) ?? null } : d) };
+            emitDemo("meeting-sync-status", { ...demoSync });
+            return { ...demoSync };
+        }
         case "set_meeting_sync": {
             demoSync = { ...demoSync, folder: (args.folder as string | null) ?? null, include_audio: !!args.includeAudio, last_sync: null, last_report: null, last_error: null };
             return { ...demoSync };
         }
         case "sync_meetings_now": return (async () => {
             await new Promise(resolve => setTimeout(resolve, 900));
-            demoSync = { ...demoSync, running: false, last_sync: new Date().toISOString(), last_error: null,
-                last_report: { exported: 2, imported: 3, updated: 1, removed: 0, conflicts: 0, problems: ["broken: couldn't read meeting.json (EOF while parsing)"] } };
+            // A meeting recorded on the Mac mini and a dictation from the desktop arrive.
+            const ids = meetings.map(m => m.id);
+            let id = Math.max(...ids) + 1;
+            while (id % 3 !== 2) id++;
+            meetings.unshift({ ...meetings[0], id, session_id: `demo-synced-${id}`, title: "Design sync (from the Mac mini)", created_at: new Date().toISOString() });
+            const did = Math.max(...history.map(h => h.id)) + 1;
+            history.unshift({ ...history[0], id: did, created_at: new Date().toISOString(), transcript: "Synced from the desktop: remember to book the room for Thursday.", origin_device: "d-win" });
+            const report = { exported: 2, imported: 1, updated: 0, removed: 0, conflicts: 0, problems: [] as string[], changed_ids: [id], removed_ids: [], dictations_received: 1, changed_dictations: true };
+            emitDemo("meetings-synced", report);
+            demoSync = { ...demoSync, running: false, last_sync: new Date().toISOString(), last_error: null, last_report: report };
+            emitDemo("meeting-sync-status", { ...demoSync });
             return { ...demoSync };
         })();
         // A passage's audio for the video clip: a soft, speech-like hum.
@@ -464,12 +517,14 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
         }
         case "plugin:dialog|save": {
             const options = args.options as { title?: string; defaultPath?: string } | undefined;
+            if (options?.defaultPath?.endsWith(".taurscribe")) return `/Users/me/Documents/${options.defaultPath}`;
             return options?.title?.includes("clip") ? `/Users/me/Desktop/${options.defaultPath}` : null;
         }
         case "plugin:dialog|open": {
             if ((args.options as { directory?: boolean } | undefined)?.directory) return "/Users/me/Sync/Taurscribe";
             // Files asks for "Audio"; Meetings import asks for "Meeting recordings".
             const filter = (args.options as { filters?: { name: string }[] } | undefined)?.filters?.[0]?.name;
+            if (filter === "Taurscribe backup") return "/Users/me/Documents/Taurscribe backup 2026-11-20.taurscribe";
             if (filter === "Audio") return [
                 "/Users/me/Downloads/Customer interview — Dana.m4a", "/Users/me/Downloads/Lecture 07 Distributed systems.mp3",
                 "/Users/me/Voice Memos/Grocery and errands.m4a", "/Users/me/Downloads/Podcast ep 112 raw.wav",
@@ -562,6 +617,20 @@ function handle(cmd: string, args: Record<string, unknown> = {}): unknown {
             meeting.turns.forEach(turn => { if (turn.speaker_id === args.speakerId) turn.speaker_name = name; });
             return null;
         }
+        case "play_ui_sound": return null;
+        case "trim_meeting": {
+            const meeting = meetings.find(m => m.id === args.meetingId);
+            if (!meeting) throw new Error("That meeting no longer exists");
+            const start = Math.max(0, Number(args.startMs)), end = Math.min(meeting.duration_ms, Number(args.endMs));
+            if (end - start < 1000) throw new Error("Keep at least a second of the meeting");
+            const before = meeting.turns.length;
+            meeting.turns = meeting.turns
+                .filter(t => { const o = Math.min(t.end_ms, end) - Math.max(t.start_ms, start); return o > 0 && o * 2 >= Math.max(1, t.end_ms - t.start_ms); })
+                .map(t => ({ ...t, start_ms: Math.max(t.start_ms, start) - start, end_ms: Math.min(t.end_ms, end) - start }));
+            const removed = meeting.duration_ms - (end - start);
+            meeting.duration_ms = end - start;
+            return { duration_ms: meeting.duration_ms, removed_ms: removed, removed_turns: before - meeting.turns.length, original_kept: "/demo/meetings/audio/before-trim/meeting.webm" };
+        }
         case "rename_vault_speaker": {
             const person = vault.find(person => person.id === args.speakerId);
             if (!person) throw new Error("Speaker not found");
@@ -630,12 +699,13 @@ let demoSync = { folder: null as string | null, include_audio: true, running: fa
     devices: [
         { id: "d-air", name: "Abdullah's MacBook Air", platform: "macos" },
         { id: "d-mini", name: "Mac mini", platform: "macos" },
-        { id: "d-win", name: "WIN-SK4CHL0VTH7", platform: "windows" },
-    ] };
+        { id: "d-win", name: "Abdullah's Windows Desktop With A Long Name (RTX 5070)", platform: "windows" },
+    ] as { id: string; name: string; platform: string; color?: string | null }[] };
 
-type DemoPeer = { id: string; name: string; platform: string; paired: boolean; connected: boolean };
+type DemoPeer = { id: string; name: string; platform: string; paired: boolean; connected: boolean; state?: string; need_items?: number; last_seen?: string | null };
 let demoSetup = { available: true, installed: false, running: false, folder: "/Users/me/Taurscribe Sync" as string | null,
-    paired: [] as DemoPeer[], nearby: [] as DemoPeer[], requests: [] as DemoPeer[], error: null as string | null };
+    paired: [] as DemoPeer[], nearby: [] as DemoPeer[], requests: [] as DemoPeer[], error: null as string | null,
+    folder_state: "idle", receiving: 0, folder_errors: [] as string[] };
 
 /** Which demo computer recorded a meeting, for the device chips. */
 function demoMeetingOrigin(id: number): string | null {

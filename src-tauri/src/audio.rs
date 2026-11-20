@@ -57,6 +57,8 @@ pub struct RecordingHandle {
     pub level_stop: Arc<AtomicBool>, // Signal the level-emitter thread to exit
     pub level_thread: std::thread::JoinHandle<()>,
     pub mode: CaptureMode,
+    /// In person, "just one person": the speaker count to separate into.
+    pub speakers: Option<usize>,
     pub dual_channel_stop: Option<Arc<AtomicBool>>,
     pub dual_channel_thread: Option<std::thread::JoinHandle<()>>,
 }

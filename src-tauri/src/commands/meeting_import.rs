@@ -234,7 +234,7 @@ pub async fn import_meeting_recordings(
                         log::warn!("[IMPORT] First transcript chunk: {:.2}s", began.elapsed().as_secs_f64());
                         if overlap && crate::meeting_transcript::can_overlap_diarization() {
                             let audio = &pcm;
-                            worker = Some(scope.spawn(move || crate::neural_diarizer::diarize_16k(audio)));
+                            worker = Some(scope.spawn(move || crate::neural_diarizer::diarize_16k_with_raw(audio)));
                         }
                     }
                 }
@@ -290,7 +290,7 @@ pub(crate) fn after_import_model_use(app: &AppHandle, state: &AudioState) {
     super::file_transcription::maybe_unload_after_file_batch(app, state);
 }
 
-fn validate_speaker_hint(count: Option<usize>) -> Result<(), String> {
+pub(crate) fn validate_speaker_hint(count: Option<usize>) -> Result<(), String> {
     if count.is_some_and(|n| !(1..=32).contains(&n)) {
         return Err("Choose about 1–32 people, or leave the hint blank".into());
     }
@@ -741,7 +741,8 @@ mod pipeline_audio_tests {
                     },
                     transcribe.as_mut(),
                     None,
-                    neural,
+                    // The probe measures labelling without overlap separation.
+                    neural.map(|r| r.map(|turns| (turns, Vec::new()))),
                 )
                 .unwrap()
             };

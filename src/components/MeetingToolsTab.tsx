@@ -3,6 +3,7 @@ import type { MeetingDetailRecord } from "../types/meetings";
 import { isSmallModel, type SpeechModelChoice } from "../utils/meetingModel";
 import { recordingDate } from "./MeetingRecordingImport";
 import { formatDurationMs } from "../utils/formatTime";
+import { MeetingTrimCard, type TrimReport } from "./MeetingTrimCard";
 
 export type RerunCommand = "reseparate_meeting_speakers" | "reprocess_meeting";
 
@@ -29,13 +30,16 @@ interface MeetingToolsTabProps {
   /** False once the recording failed to load. */
   canPlay: boolean;
   onPlayFrom: (seconds: number) => void;
+  /** The player's position in ms, for the trim card (null when it can't play). */
+  positionMs: number | null;
+  onTrim: (startMs: number, endMs: number) => Promise<TrimReport>;
 }
 
 /** The meeting's Tools tab: delete, re-transcribe, rerun the cleanup pipeline, imported sources. */
 export function MeetingToolsTab({
   meeting, hidden, onBack, onDelete,
   speechModels, meetingModelId, recommendedModelId, onChooseModel,
-  busy, blocked, speakerHint, onSpeakerHint, confirmRerun, onConfirmRerun, onRerun, canPlay, onPlayFrom,
+  busy, blocked, speakerHint, onSpeakerHint, confirmRerun, onConfirmRerun, onRerun, canPlay, onPlayFrom, positionMs, onTrim,
 }: MeetingToolsTabProps) {
   const confirmPipeline = confirmRerun === "reprocess_meeting";
   const confirmReseparate = confirmRerun === "reseparate_meeting_speakers";
@@ -103,6 +107,11 @@ export function MeetingToolsTab({
           {confirmReseparate && <><span>Transcribes the recording again and rebuilds speaker turns; manual labels and merge undo are replaced after success. Notes and original recording are kept.</span><button id="meetings-reseparate-cancel-btn" data-testid="meetings-reseparate-cancel-btn" type="button" className="turn-clip-btn" onClick={() => onConfirmRerun(null)}>Cancel</button></>}
         </div>
       </div>
+
+      {!noAudio && (
+        <MeetingTrimCard meetingId={meeting.id} durationMs={meeting.duration_ms} turns={meeting.turns}
+          positionMs={canPlay ? positionMs : null} disabled={busy || blocked} onTrim={onTrim} />
+      )}
 
       {sources.length > 0 && (
         <details className="meeting-import-sources" data-testid="meeting-recording-sources">

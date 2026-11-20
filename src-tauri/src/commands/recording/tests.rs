@@ -124,6 +124,7 @@ fn worker_panics_are_reported_or_recovered_after_drain() {
             } else {
                 CaptureMode::Dictation
             },
+            speakers: None,
             dual_channel_stop: None,
             dual_channel_thread: if capture_panics {
                 Some(std::thread::spawn(|| panic!("simulated capture failure")))
@@ -193,6 +194,7 @@ fn dual_channel_tail_is_drained_before_writer_exits() {
             level_stop,
             level_thread,
             mode: CaptureMode::Call,
+            speakers: None,
             dual_channel_stop: Some(stop),
             dual_channel_thread: Some(capture_thread),
         },
@@ -221,6 +223,7 @@ fn recording_writer_failure_reaches_stop_result() {
         level_stop: Arc::new(AtomicBool::new(false)),
         level_thread: std::thread::spawn(|| {}),
         mode: CaptureMode::Dictation,
+        speakers: None,
         dual_channel_stop: None,
         dual_channel_thread: None,
     };
@@ -247,6 +250,7 @@ fn vm_writer_panic_reports_failure_after_other_workers_exit() {
         level_stop: Arc::new(AtomicBool::new(false)),
         level_thread: std::thread::spawn(|| {}),
         mode: CaptureMode::Dictation,
+        speakers: None,
         dual_channel_stop: None,
         dual_channel_thread: None,
     };
@@ -339,6 +343,7 @@ fn failed_meeting_processing_keeps_only_the_original_recovery_audio() {
         &conn,
         RecordedMeeting {
             in_person: false,
+            speakers: None,
             recording_path: source.to_str(),
             final_text: "live text",
             meeting_info: None,
@@ -428,6 +433,7 @@ fn finish_dictation_with_warnings(
         warnings,
         kind: RecordingKind::Dictation,
         mode: CaptureMode::Dictation,
+        speakers: None,
         meeting_info: None,
         path: path.to_str(),
         active_engine: ASREngine::Granite,

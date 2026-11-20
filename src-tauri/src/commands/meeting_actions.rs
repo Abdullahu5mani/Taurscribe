@@ -30,7 +30,9 @@ pub struct ActionModelStatus {
 /// NuExtract3 needs about 3 GB. On Macs and PCs with 16 GB or less, drop the
 /// speech model first (as idle auto-unload does) instead of holding both.
 fn make_room(app: &tauri::AppHandle, state: &AudioState, operation: &crate::state::ModelOperationGuard) {
-    let mut sys = sysinfo::System::new();
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return;
+    };
     sys.refresh_memory();
     let total = sys.total_memory();
     if total == 0 || total > 16 * 1024 * 1024 * 1024 {
@@ -54,6 +56,28 @@ fn make_room(app: &tauri::AppHandle, state: &AudioState, operation: &crate::stat
     );
     log::warn!("[NuExtract] Unloaded {unloaded:?} to make room");
 }
+/// A recording comes before NuExtract work (action items, a suggested name,
+/// a summary): stops it and waits up to `timeout` for it to let go of the
+/// recorder and the models. True when something was stopped. The meeting's
+/// saved items are kept; the drafting can be run again from the meeting.
+pub fn yield_to_recording(timeout: std::time::Duration) -> bool {
+    if !ACTIVE.lock().map(|a| a.is_some()).unwrap_or(false) {
+        return false;
+    }
+    CANCEL.store(true, Ordering::Release);
+    log::warn!("[NuExtract] Stopping for a recording");
+    let until = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < until {
+        if !ACTIVE.lock().map(|a| a.is_some()).unwrap_or(false) {
+            // Its recorder and model guards drop right after.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    true
+}
+
 #[tauri::command]
 pub fn get_meeting_action_model_status() -> ActionModelStatus {
     ActionModelStatus {
@@ -443,6 +467,29 @@ pub async fn set_action_item_status(meeting_id: i64, item_id: String, status: St
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_recording_stops_nuextract_and_waits_for_it_to_let_go() {
+        use super::{ActiveJob, ACTIVE, CANCEL};
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        // Nothing running: nothing to wait for.
+        assert!(!super::yield_to_recording(Duration::from_secs(1)));
+        *ACTIVE.lock().unwrap() = Some("draft".into());
+        CANCEL.store(false, Ordering::Release);
+        let worker = std::thread::spawn(|| {
+            let job = ActiveJob;
+            while !CANCEL.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(job);
+        });
+        let began = Instant::now();
+        assert!(super::yield_to_recording(Duration::from_secs(5)));
+        assert!(ACTIVE.lock().unwrap().is_none());
+        assert!(began.elapsed() < Duration::from_secs(2));
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn my_items_come_from_every_meeting_and_one_can_be_ticked() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(r#"CREATE TABLE meetings(id INTEGER PRIMARY KEY,title TEXT,created_at TEXT,action_items TEXT);
@@ -521,6 +568,74 @@ mod tests {
             .unwrap();
         reanchor_actions(&conn, 1, &mut items).unwrap();
         assert!(items[0].evidence.as_ref().unwrap().needs_review);
+    }
+
+    #[test]
+    fn accepted_items_are_kept_after_their_source_changes_and_new_drafts_still_need_their_source() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE meetings(id INTEGER PRIMARY KEY,action_items TEXT);CREATE TABLE meeting_turns(id INTEGER,meeting_id INTEGER,speaker_name TEXT,start_ms INTEGER,text TEXT);INSERT INTO meetings VALUES(1,'[]');INSERT INTO meeting_turns VALUES(9,1,'Sam',500,'I will send the  proposal tomorrow.'),(10,1,'Ana',900,'I can book the room.');").unwrap();
+        let item = |id: &str, turn: i64, start: i64, quote: &str| -> ActionItem {
+            serde_json::from_value(serde_json::json!({"id":id,"task":format!("Task {id}"),"assignee":"Sam","status":"todo",
+                "evidence":{"model":"nuextract3-4b-q4","turn_id":turn,"start_ms":start,"quote":quote,"deadline":null,"kind":"committed","needs_review":true}}))
+            .unwrap()
+        };
+        // Whitespace in the transcript does not stop a quote matching.
+        let accepted = item("a", 9, 500, "I will send the proposal");
+        save_actions(&mut conn, 1, &[], std::slice::from_ref(&accepted)).unwrap();
+        // The transcript is corrected after the item was accepted.
+        conn.execute("UPDATE meeting_turns SET text='Corrected text' WHERE id=9", [])
+            .unwrap();
+        let mut done = accepted.clone();
+        done.status = "done".into();
+        // Ticking the accepted item (same evidence) still saves; a new draft cited correctly is added with it.
+        let fresh = item("b", 10, 900, "book the room");
+        save_actions(
+            &mut conn,
+            1,
+            std::slice::from_ref(&accepted),
+            &[done.clone(), fresh.clone()],
+        )
+        .unwrap();
+        let saved: Vec<ActionItem> = serde_json::from_str(
+            &conn
+                .query_row("SELECT action_items FROM meetings WHERE id=1", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved, vec![done.clone(), fresh.clone()]);
+        // Changing the accepted item's evidence makes it new: its source must hold the quote again.
+        let moved = item("a", 9, 500, "I will send the proposal tomorrow");
+        assert!(save_actions(&mut conn, 1, &saved, &[moved, fresh.clone()]).is_err());
+        // A draft whose start time does not match its passage is refused too.
+        assert!(save_actions(
+            &mut conn,
+            1,
+            &saved,
+            &[done.clone(), item("c", 10, 901, "book the room")]
+        )
+        .is_err());
+        // Saving against an outdated copy is refused whatever it holds.
+        assert!(save_actions(&mut conn, 1, std::slice::from_ref(&accepted), &[done]).is_err());
+    }
+
+    #[test]
+    fn invalid_action_lists_are_refused_before_anything_is_read() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE meetings(id INTEGER PRIMARY KEY,action_items TEXT);CREATE TABLE meeting_turns(id INTEGER,meeting_id INTEGER,speaker_name TEXT,start_ms INTEGER,text TEXT);INSERT INTO meetings VALUES(1,'[]');").unwrap();
+        let plain = |id: &str, task: &str, status: &str| ActionItem {
+            id: id.into(),
+            task: task.into(),
+            assignee: "Sam".into(),
+            status: status.into(),
+            evidence: None,
+        };
+        assert!(save_actions(&mut conn, 1, &[], &[plain("a", "  ", "todo")]).is_err());
+        assert!(save_actions(&mut conn, 1, &[], &[plain("a", "Send it", "archived")]).is_err());
+        assert!(save_actions(&mut conn, 1, &[], &[plain("", "Send it", "todo")]).is_err());
+        assert!(save_actions(&mut conn, 1, &[], &[plain("a", &"x".repeat(2001), "todo")]).is_err());
+        assert!(save_actions(&mut conn, 1, &[], &[plain("a", "Send it", "in_progress")]).is_ok());
     }
 
     #[test]

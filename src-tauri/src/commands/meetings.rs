@@ -629,7 +629,7 @@ fn drop_missing_clips(snippet: &mut Option<String>, candidates: &mut Vec<String>
 
 // ── Meeting Insertion & Turn Processing ────────────────────────────────────
 
-fn insert_turns(tx: &Connection, meeting_id: i64, turns: &[DiarizedTurn]) -> AppResult<()> {
+pub(crate) fn insert_turns(tx: &Connection, meeting_id: i64, turns: &[DiarizedTurn]) -> AppResult<()> {
     for t in turns {
         let cand_json = serde_json::to_string(&t.candidate_snippets).unwrap_or_default();
         tx.execute(
@@ -2551,7 +2551,7 @@ fn duplicate_meetings_in(conn: &Connection) -> AppResult<MeetingDuplicateReport>
                 if before.len() != after.len() || before.modified()? != after.modified()? || after.len() == 0 {
                     return Err(std::io::Error::other("Recording changed or is empty"));
                 }
-                Ok(format!("{:x}", hash.finalize()))
+                Ok(hex::encode(hash.finalize()))
             })();
             match hash {
                 Ok(key) => audio_groups.entry(key).or_default().push(*id),
@@ -2567,7 +2567,7 @@ fn duplicate_meetings_in(conn: &Connection) -> AppResult<MeetingDuplicateReport>
             .to_lowercase();
         if normalized.chars().count() >= 80 {
             text_groups
-                .entry(format!("{:x}", Sha256::digest(normalized.as_bytes())))
+                .entry(hex::encode(Sha256::digest(normalized.as_bytes())))
                 .or_default()
                 .push((*id, *duration));
         }

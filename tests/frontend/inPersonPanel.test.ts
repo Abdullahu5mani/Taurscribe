@@ -125,6 +125,36 @@ test("while recording it shows the time and live transcript; Stop stops and clos
     expect(events).toEqual(["pause", "stop", "close"]);
 });
 
+test("the level hint says quiet only after a few seconds of silence, and never mentions a laptop", async () => {
+    const realNow = Date.now;
+    let now = 1_000_000;
+    Date.now = () => now;
+    try {
+        props = { ...props, isRecording: true, isInPersonRecording: true };
+        const { handle, settle } = render();
+        await settle();
+        const hint = () => textOf(nodes(handle.current).find((n) => n.props?.className === "inperson-meter-hint"));
+        const level = (v: number, afterMs: number) => { now += afterMs; listeners.get("audio-level")!({ payload: v }); };
+        // Speech with short gaps between words stays "hearing".
+        for (let i = 0; i < 20; i++) level(i % 3 === 0 ? 0 : 0.4, 150);
+        await settle();
+        expect(hint()).toBe("Hearing the room");
+        level(0, 2000);
+        await settle();
+        expect(hint()).toBe("Hearing the room");
+        // A few seconds of real silence.
+        level(0, 2500);
+        await settle();
+        expect(hint()).toContain("Quiet");
+        expect(hint()).not.toContain("laptop");
+        level(0.3, 50);
+        await settle();
+        expect(hint()).toBe("Hearing the room");
+    } finally {
+        Date.now = realNow;
+    }
+});
+
 test("reopened mid-recording, it shows the transcript so far", async () => {
     props = { ...props, isRecording: true, isInPersonRecording: true, getLiveTranscript: () => "Earlier we agreed on the twelfth." };
     const { handle, settle } = render();

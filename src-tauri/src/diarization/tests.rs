@@ -944,3 +944,38 @@ fn live_text_heard_over_typing_does_not_come_back_as_an_unassigned_turn() {
         .any(|t| t.text.contains("Thank you") && t.speaker_id == "speaker_unassigned"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn just_one_person_puts_every_turn_on_the_speaker_heard_longest() {
+    let segment = |start_ms: u64, end_ms: u64, cluster_id| AudioTurnSegment {
+        channel: 1,
+        start_sample: start_ms as usize,
+        end_sample: end_ms as usize,
+        start_ms,
+        end_ms,
+        features: AcousticFeatures::default(),
+        cluster_id,
+    };
+    let mut quiet = profile("speaker_2", vec![0.0, 1.0]);
+    quiet.total_duration_ms = 400;
+    let mut main = profile("speaker_1", vec![1.0, 0.0]);
+    main.total_duration_ms = 9_000;
+    main.turn_count = 3;
+    let turns = vec![
+        segment(0, 3_000, 1),
+        segment(3_500, 3_900, 0),
+        segment(4_000, 10_000, 1),
+    ];
+    let (turns, profiles) = as_one_speaker(turns, vec![quiet, main]);
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].speaker_id, "speaker_1");
+    assert_eq!((profiles[0].turn_count, profiles[0].total_duration_ms), (4, 9_400));
+    assert!(turns.iter().all(|t| t.cluster_id == 0));
+    // Times are untouched.
+    assert_eq!(
+        turns.iter().map(|t| (t.start_ms, t.end_ms)).collect::<Vec<_>>(),
+        vec![(0, 3_000), (3_500, 3_900), (4_000, 10_000)]
+    );
+    // Nothing heard: nothing to merge.
+    assert_eq!(as_one_speaker(Vec::new(), Vec::new()).1.len(), 0);
+}

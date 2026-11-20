@@ -11,6 +11,7 @@ import { isEngineModelLoaded } from "../utils/engineLoader";
 import { ensureMeetingPermissions, permissionNotice } from "../utils/meetingPermissions";
 import type { DictEntry, SnippetEntry } from "./usePersonalization";
 import type { CommandResult, RecordingOutcome, SessionNotice } from "../types/session";
+import { isMac } from "../utils/hotkey";
 import { log } from "../utils/log";
 import { afterTextNotice, pasteFailure, preview, storeFinalText } from "../utils/dictationOutcome";
 import { EVENTS } from "../events";
@@ -83,6 +84,22 @@ const TERMINAL_OVERLAY_PHASES = new Set<OverlayPhase>([
  * Manages recording state and the start/stop recording handlers,
  * including post-processing (grammar LM).
  */
+/** A microphone that hasn't opened by now is waiting on a stuck audio system. */
+export const SLOW_START_MS = 12_000;
+export const AUDIO_STUCK_NOTICE: SessionNotice = isMac ? {
+    level: "warning",
+    code: "audio_system_stuck",
+    title: "macOS audio isn't responding",
+    message: "The microphone is taking unusually long to open. If this keeps up, macOS's audio service is stuck: other apps' sound will be stuck too. Restart it in Terminal with \"sudo killall coreaudiod\" (it asks for your password), then try again.",
+    sticky: true,
+} : {
+    level: "warning",
+    code: "audio_system_stuck",
+    title: "Windows audio isn't responding",
+    message: "The microphone is taking unusually long to open. If this keeps up, restart the Windows Audio service (Services → Windows Audio → Restart) or unplug and replug the microphone, then try again.",
+    sticky: true,
+};
+
 export function useRecording({
     profilesRef,
     activeEngineRef,
@@ -450,7 +467,8 @@ export function useRecording({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- subscribed once; the handlers read current state through refs
     }, []);
 
-    const startRecordingOnce = async (generation: number, fromHotkey = false, audioSource?: string) => {
+    /** `speakers`: in person, the number of people the user said are in the room. */
+    const startRecordingOnce = async (generation: number, fromHotkey = false, audioSource?: string, speakers?: number) => {
         // `generation` can move forward below: a start adopts the generation of
         // its own "recording started" event.
         const isCurrent = () => generation === recordingGenerationRef.current;
@@ -608,18 +626,31 @@ export function useRecording({
                     engine: currentEngine, backgroundLoad,
                     profileVocabulary: activeProfileRef.current?.vocabulary,
                     audioSource: isDual ? "dual_channel" : isInPerson ? "in_person" : "mic",
+                    speakers: isInPerson ? speakers : undefined,
                 };
                 // Pressed again right after a stop: the last dictation's
                 // microphone takes a moment to close. Wait for it (its
                 // transcription carries on alongside) rather than failing.
-                for (let attempt = 0; ; attempt++) {
-                    try {
-                        result = await invoke<CommandResult<string>>("start_recording", startArgs);
-                        break;
-                    } catch (error) {
-                        if (attempt >= 30 || !String(error).includes("starting or finishing") || !isCurrent()) throw error;
-                        await new Promise((resolve) => setTimeout(resolve, 50));
+                // Opening the microphone waits on macOS's audio service. When
+                // that hangs (it has: only `sudo killall coreaudiod` helped),
+                // say so instead of looking stuck.
+                const slowStart = setTimeout(() => {
+                    if (!isCurrent()) return;
+                    setHeaderStatus("Still opening the microphone…", 60_000);
+                    showNotice(AUDIO_STUCK_NOTICE);
+                }, SLOW_START_MS);
+                try {
+                    for (let attempt = 0; ; attempt++) {
+                        try {
+                            result = await invoke<CommandResult<string>>("start_recording", startArgs);
+                            break;
+                        } catch (error) {
+                            if (attempt >= 30 || !String(error).includes("starting or finishing") || !isCurrent()) throw error;
+                            await new Promise((resolve) => setTimeout(resolve, 50));
+                        }
                     }
+                } finally {
+                    clearTimeout(slowStart);
                 }
             } finally {
                 if (startInFlightGenerationRef.current === generation) startInFlightGenerationRef.current = null;
@@ -780,7 +811,7 @@ export function useRecording({
     // arriving while the first is still loading a model or opening devices) used
     // to start overlapping recordings.
     const startingRef = useRef(false);
-    const handleStartRecording = async (fromHotkey = false, audioSource?: string) => {
+    const handleStartRecording = async (fromHotkey = false, audioSource?: string, speakers?: number) => {
         if (isVoiceEnrollingRef.current) {
             setHeaderStatus("Finish setting up your voice before recording", 4000);
             return;
@@ -791,7 +822,7 @@ export function useRecording({
         startingRef.current = true;
         recordingGenerationRef.current += 1;
         try {
-            await startRecordingOnce(recordingGenerationRef.current, fromHotkey, audioSource);
+            await startRecordingOnce(recordingGenerationRef.current, fromHotkey, audioSource, speakers);
         } finally {
             startingRef.current = false;
         }

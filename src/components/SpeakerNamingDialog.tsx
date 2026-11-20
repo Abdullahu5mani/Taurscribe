@@ -86,7 +86,8 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
     people?: NamingSpeaker[];
     /** Speaker to begin with (default: the first). */
     startAt?: string;
-    onRename: (speakerId: string, name: string) => Promise<void>;
+    /** `oneOff`: name them in this meeting only; their voice isn't remembered. */
+    onRename: (speakerId: string, name: string, oneOff?: boolean) => Promise<void>;
     /** "Same person as …": this speaker's lines join theirs. */
     onMerge?: (speakerId: string, intoSpeakerId: string) => Promise<void>;
     onBackground: (speakerId: string) => Promise<void>;
@@ -99,6 +100,7 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
     const [index, setIndex] = useState(() => Math.max(0, queue.findIndex(s => s.speaker_id === startAt)));
     const [sampleIndex, setSampleIndex] = useState(0);
     const [name, setName] = useState("");
+    const [oneOff, setOneOff] = useState(false);
     const [saving, setSaving] = useState(false), [error, setError] = useState("");
     const [guesses, setGuesses] = useState<Record<string, SpeakerNameSuggestion>>({});
     const [handled, setHandled] = useState<Record<string, string>>({});
@@ -119,6 +121,11 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
     const others = speaker ? named.filter(p => p.speaker_id !== speaker.speaker_id) : [];
     const sameAs = (value: string) => others.find(p => p.name.trim().toLowerCase() === value.trim().toLowerCase()
         || (isYouName(p.name) && !!myName && value.trim().toLowerCase() === myName.toLowerCase()));
+    // "Guest", then "Guest 2", … so two one-off people in a meeting stay apart.
+    const guestNames = new Set(named.map(p => p.name.trim().toLowerCase()));
+    let guestN = 1;
+    while (guestNames.has((guestN === 1 ? "guest" : `guest ${guestN}`))) guestN++;
+    const nextGuest = guestN === 1 ? "Guest" : `Guest ${guestN}`;
     const pastNames = names.filter(n => !named.some(p => p.name.trim().toLowerCase() === n.toLowerCase())).slice(0, 8);
 
     useEffect(() => {
@@ -139,7 +146,7 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
         const [start, end] = clipRange(sample);
         player.play(start, end);
     }, [sampleKey]); // eslint-disable-line react-hooks/exhaustive-deps -- plays once per sample, not on every render of the player
-    useEffect(() => { setName(""); setError(""); setSampleIndex(0); inputRef.current?.focus(); }, [index]);
+    useEffect(() => { setName(""); setOneOff(false); setError(""); setSampleIndex(0); inputRef.current?.focus(); }, [index]);
     useEffect(() => () => player.stop(), []); // eslint-disable-line react-hooks/exhaustive-deps -- stops playback on close only
 
     useEffect(() => {
@@ -165,10 +172,10 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
     const save = () => {
         const value = name.trim();
         if (!value) return;
-        const existing = onMerge ? sameAs(value) : undefined;
+        const existing = onMerge && !oneOff ? sameAs(value) : undefined;
         if (existing) { merge(existing); return; }
-        void act(value, async () => {
-            await onRename(speaker.speaker_id, value);
+        void act(oneOff ? `${value} (this meeting only)` : value, async () => {
+            await onRename(speaker.speaker_id, value, oneOff);
             setNamed(old => [...old.filter(p => p.speaker_id !== speaker.speaker_id), { speaker_id: speaker.speaker_id, name: value }]);
         });
     };
@@ -211,6 +218,11 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
                     <button type="button" className="speaker-naming-btn speaker-naming-btn--primary" id="speaker-naming-save" data-testid="speaker-naming-save"
                         disabled={saving || !name.trim()} onClick={save}>{saving ? "Saving…" : onMerge && sameAs(name) ? `Merge with ${label(sameAs(name)!.name)}` : index + 1 < queue.length ? "Save & next" : "Save"}</button>
                 </div>
+                <label className="speaker-naming-oneoff" htmlFor="speaker-naming-oneoff">
+                    <input type="checkbox" id="speaker-naming-oneoff" data-testid="speaker-naming-oneoff" checked={oneOff} disabled={saving}
+                        onChange={e => setOneOff(e.target.checked)} />
+                    <span>One-off speaker: name them in this meeting only, and don't remember their voice</span>
+                </label>
                 {onMerge && others.length > 0 && (
                     <div className="speaker-naming-group" data-testid="speaker-naming-same-as">
                         <span className="speaker-naming-group-label">Same person as</span>
@@ -227,6 +239,8 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
                     <div className="speaker-naming-chips">
                         {guess && <button type="button" className="speaker-naming-chip speaker-naming-chip--guess" id="speaker-naming-guess" data-testid="speaker-naming-guess" disabled={saving}
                             onClick={() => setName(guess.person_name)} title={`Sounds like ${guess.person_name} (${Math.round(guess.similarity * 100)}% match)`}>{guess.person_name}?</button>}
+                        <button type="button" className="speaker-naming-chip" id="speaker-naming-guest" data-testid="speaker-naming-guest" disabled={saving}
+                            onClick={() => { setName(nextGuest); setOneOff(true); }} title="Someone who joined just this once">{nextGuest}</button>
                         {!named.some(p => isYouName(p.name)) && <button type="button" className="speaker-naming-chip" id="speaker-naming-me" data-testid="speaker-naming-me" disabled={saving} onClick={() => setName("You")}>{label("You")}</button>}
                         {pastNames.filter(n => n !== guess?.person_name).map(n => (
                             <button key={n} type="button" className="speaker-naming-chip" data-testid={`speaker-naming-name-${n}`} disabled={saving} onClick={() => setName(n)}>{n}</button>

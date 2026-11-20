@@ -98,3 +98,5 @@
 @media (prefers-reduced-motion: reduce) {
     .speaker-naming-overlay, .speaker-naming-play--on { animation: none; }
 }
+.speaker-naming-oneoff { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--text-secondary); cursor: pointer; line-height: 1.4; }
+.speaker-naming-oneoff input { margin: 2px 0 0; flex: none; }

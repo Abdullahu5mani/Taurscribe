@@ -1081,25 +1081,119 @@ fn split_remote_speakers_hint(
 
 /// Splits a room recording into speakers: like [`split_remote_speakers`], but
 /// with the voiceprint check ([`crate::neural_diarizer::split_mixed_speakers`])
-/// that separates similar voices the separator heard as one person.
+/// that separates similar voices the separator heard as one person. Also
+/// returns the diarizer's raw segments (empty without the neural model), which
+/// keep overlapping speech for [`add_overlap_lines`].
 fn split_room_speakers(
     samples: &[f32],
     sample_rate: u32,
     expected: Option<usize>,
-) -> (Vec<AudioTurnSegment>, Vec<SpeakerProfile>) {
+) -> (
+    Vec<AudioTurnSegment>,
+    Vec<SpeakerProfile>,
+    Vec<crate::neural_diarizer::SpeakerTurn>,
+) {
+    let fallback = |samples, sample_rate| {
+        let (turns, profiles) = split_remote_speakers(samples, sample_rate);
+        (turns, profiles, Vec::new())
+    };
     if crate::meeting_job::check_current().is_err() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     if samples.is_empty() || crate::neural_diarizer::model_path().is_none() {
-        return split_remote_speakers(samples, sample_rate);
+        return fallback(samples, sample_rate);
     }
     let pcm = match crate::audio_preprocess::mono_16k(samples, sample_rate) {
         Ok(pcm) => pcm,
-        Err(_) => return split_remote_speakers(samples, sample_rate),
+        Err(_) => return fallback(samples, sample_rate),
     };
-    match crate::neural_diarizer::diarize_and_refine_16k(&pcm, true, expected) {
-        Ok(turns) if !turns.is_empty() => turns_to_segments(&turns, samples, sample_rate),
-        _ => split_remote_speakers(samples, sample_rate),
+    match crate::neural_diarizer::diarize_and_refine_16k_with_raw(&pcm, true, expected) {
+        Ok((turns, raw)) if !turns.is_empty() => {
+            let (turns, profiles) = turns_to_segments(&turns, samples, sample_rate);
+            (turns, profiles, raw)
+        }
+        _ => fallback(samples, sample_rate),
+    }
+}
+
+/// "Just one person": every turn is the same speaker. The count hint alone is
+/// soft (it never fuses voices that sound clearly different), but the user
+/// said so, and a mic moved or a cough still splits one voice into several.
+/// The speaker heard longest names the merged one; overlap lines are dropped.
+pub(crate) fn as_one_speaker(
+    mut turns: Vec<AudioTurnSegment>,
+    profiles: Vec<SpeakerProfile>,
+) -> (Vec<AudioTurnSegment>, Vec<SpeakerProfile>) {
+    let Some(mut keep) = profiles.iter().max_by_key(|p| p.total_duration_ms).cloned() else {
+        return (turns, profiles);
+    };
+    keep.turn_count = profiles.iter().map(|p| p.turn_count).sum();
+    keep.total_duration_ms = profiles.iter().map(|p| p.total_duration_ms).sum();
+    for t in &mut turns {
+        t.cluster_id = 0;
+    }
+    (turns, vec![keep])
+}
+
+/// settings.json key: give each speaker in a two-speaker overlap their own line
+/// (on unless turned off in Settings → Meetings).
+pub const SEPARATE_OVERLAPS_KEY: &str = "meeting_separate_overlaps";
+
+fn separate_overlaps_enabled() -> bool {
+    crate::mcp_server::read_settings()
+        .and_then(|v| v.get(SEPARATE_OVERLAPS_KEY)?.as_bool())
+        .unwrap_or(true)
+}
+
+/// Rewrites a room recording's turns so two people talking at once read as
+/// each one's own line ([`crate::overlap_separation::add_overlap_lines`]).
+/// Needs the diarizer's raw segments and the speaker recognition model. Any
+/// failure keeps the turns as they were: a meeting never fails over this.
+fn add_overlap_lines(
+    turns: Vec<DiarizedTurn>,
+    samples: &[f32],
+    sample_rate: u32,
+    raw: &[crate::neural_diarizer::SpeakerTurn],
+    transcriber: TurnTranscriber<'_>,
+) -> Vec<DiarizedTurn> {
+    if raw.is_empty() || turns.is_empty() || !separate_overlaps_enabled() {
+        return turns;
+    }
+    let engine = crate::speaker_embedding::get_speaker_engine();
+    if !engine.lock().map(|e| e.uses_neural_model()).unwrap_or(false) {
+        return turns;
+    }
+    let started = std::time::Instant::now();
+    let result = crate::audio_preprocess::mono_16k(samples, sample_rate).and_then(|pcm| {
+        let mut separator = crate::voice_separation::Separator::new()?;
+        let mut separate = |audio: &[f32]| separator.separate(audio);
+        let mut embed = |audio: &[f32]| {
+            crate::meeting_job::check_current().ok()?;
+            engine.lock().ok()?.compute_embedding(audio, 16_000).ok()
+        };
+        let mut transcribe = |audio: &[f32]| transcriber(audio, 16_000);
+        let mut tools = crate::overlap_separation::OverlapTools {
+            separate: &mut separate,
+            embed: &mut embed,
+            transcribe: &mut transcribe,
+        };
+        crate::overlap_separation::add_overlap_lines(turns.clone(), &pcm, raw, &mut tools)
+    });
+    match result {
+        Ok((out, report)) => {
+            log::info!(
+                "[OVERLAP] {} two-speaker overlaps, {} given per-speaker lines ({} lines) in {:.1}s",
+                report.regions,
+                report.used,
+                report.lines,
+                started.elapsed().as_secs_f64()
+            );
+            out
+        }
+        Err(e) => {
+            log::warn!("[OVERLAP] Overlapping speech left as it was: {e}");
+            turns
+        }
     }
 }
 
@@ -1412,7 +1506,14 @@ fn diarize_in_person_recording_hint(
 ) -> Result<Vec<DiarizedTurn>, String> {
     let (samples, _, sample_rate) = read_capture_channels(wav_path, true)?;
     let samples = &samples[..];
-    let (turns, mut profiles) = split_room_speakers(samples, sample_rate, expected);
+    let (turns, profiles, raw) = split_room_speakers(samples, sample_rate, expected);
+    let (turns, mut profiles, raw) = if expected == Some(1) {
+        let (turns, profiles) = as_one_speaker(turns, profiles);
+        (turns, profiles, Vec::new())
+    } else {
+        (turns, profiles, raw)
+    };
+    let mut transcriber = transcriber;
     // One track: no other channel to check clips against for crosstalk.
     identify_speakers(
         &mut profiles,
@@ -1440,7 +1541,7 @@ fn diarize_in_person_recording_hint(
     for t in &mut you_turns {
         t.channel = 0;
     }
-    align_turns(
+    let aligned = align_turns(
         &TurnAlignment {
             mic_noise: &[],
             mic_turns: &you_turns,
@@ -1455,8 +1556,12 @@ fn diarize_in_person_recording_hint(
             two_channels: false,
             cached: None,
         },
-        transcriber,
-    )
+        transcriber.as_mut().map(|t| &mut **t as TurnTranscriber<'_>),
+    )?;
+    Ok(match transcriber {
+        Some(transcriber) => add_overlap_lines(aligned, samples, sample_rate, &raw, transcriber),
+        None => aligned,
+    })
 }
 
 /// A decoded room recording being imported.
@@ -1472,12 +1577,14 @@ pub struct RoomRecording<'a> {
 }
 
 /// Finalize a transcript-first import using an already decoded room recording.
-/// A concurrent neural run is reused; ambiguous text is still decoded per speaker.
+/// A concurrent neural run (its tidy turns and raw segments, as
+/// `diarize_16k_with_raw` returns them) is reused; ambiguous text is still
+/// decoded per speaker.
 pub fn finish_room_import(
     room: &RoomRecording,
     transcriber: TurnTranscriber<'_>,
     expected: Option<usize>,
-    neural: Option<Result<Vec<crate::neural_diarizer::SpeakerTurn>, String>>,
+    neural: Option<Result<crate::neural_diarizer::TurnsAndRaw, String>>,
 ) -> Result<Vec<DiarizedTurn>, String> {
     let RoomRecording {
         samples, sample_rate, ..
@@ -1485,16 +1592,21 @@ pub fn finish_room_import(
     crate::meeting_job::check_current()?;
     let memory = |step: &str| crate::memory::maybe_log_process_memory_with_sizes(&format!("room import: {step}"), &[]);
     memory("start");
-    let (turns, mut profiles) = if let Some(Ok(turns)) = neural.filter(|r| r.as_ref().is_ok_and(|t| !t.is_empty())) {
-        let pcm = crate::audio_preprocess::mono_16k(samples, sample_rate)?;
-        let turns = refine_with_voiceprints(turns, &pcm, true, expected);
-        memory("voiceprints refined");
-        turns_to_segments(&turns, samples, sample_rate)
-    } else {
-        split_room_speakers(samples, sample_rate, expected)
-    };
+    let (turns, mut profiles, raw) =
+        if let Some(Ok((turns, raw))) = neural.filter(|r| r.as_ref().is_ok_and(|(t, _)| !t.is_empty())) {
+            let pcm = crate::audio_preprocess::mono_16k(samples, sample_rate)?;
+            let turns = refine_with_voiceprints(turns, &pcm, true, expected);
+            memory("voiceprints refined");
+            let (turns, profiles) = turns_to_segments(&turns, samples, sample_rate);
+            (turns, profiles, raw)
+        } else {
+            split_room_speakers(samples, sample_rate, expected)
+        };
     memory("segments");
-    finish_room_segments(room, transcriber, turns, &mut profiles)
+    let turns = finish_room_segments(room, &mut *transcriber, turns, &mut profiles)?;
+    let turns = add_overlap_lines(turns, samples, sample_rate, &raw, transcriber);
+    memory("overlaps");
+    Ok(turns)
 }
 
 /// [`finish_room_import`] with speaker turns already refined (as the worker

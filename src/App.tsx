@@ -32,6 +32,7 @@ import { DictationStatus } from "./components/DictationStatus";
 import { TranscriptFeed } from "./components/TranscriptFeed";
 import { FileTranscriptionPanel } from "./components/FileTranscriptionPanel";
 import { QuickSettings } from "./components/QuickSettings";
+import { SyncButton } from "./components/SyncButton";
 import { EnginePicker } from "./components/EnginePicker";
 import { MeetingBanner } from "./components/MeetingBanner";
 import { MeetingsPanel } from "./components/MeetingsPanel";
@@ -40,6 +41,7 @@ import { useWindowLayout } from "./hooks/useWindowLayout";
 import { levelToPercent } from "./utils/audioLevel";
 import { useDualLevels } from "./hooks/useDualLevels";
 import { SessionNoticeCard } from "./components/SessionNoticeCard";
+import { SyncPairRequestCard } from "./components/SyncPairRequestCard";
 import { useDownloads } from "./hooks/useDownloads";
 import { useInitialLoad } from "./hooks/useInitialLoad";
 import { useHotkeyListeners } from "./hooks/useHotkeyListeners";
@@ -574,8 +576,9 @@ function App() {
   // Tray "Load Model" runs the same load as the Load button.
   const loadActiveEngineRef = useRef<() => void>(() => {});
   useEffect(() => {
+    const unlistenClose = listen(EVENTS.closeSettings, () => setIsSettingsOpen(false));
     const unlisten = listen(EVENTS.trayLoadModel, () => loadActiveEngineRef.current());
-    return () => { unlisten.then(fn => fn()); };
+    return () => { unlisten.then(fn => fn()); unlistenClose.then(fn => fn()); };
   }, []);
 
   // Window restored from the tray
@@ -1478,6 +1481,7 @@ function App() {
                 <span>Search</span>
                 <kbd aria-hidden="true">{isMac ? "⌘K" : "Ctrl K"}</kbd>
               </button>
+              <SyncButton onOpenSettings={() => handleOpenSettingsTab("sync")} />
               <button
                 type="button"
                 id="quick-settings-btn"
@@ -1534,6 +1538,8 @@ function App() {
           {sessionState.notice && (
             <SessionNoticeCard notice={sessionState.notice} />
           )}
+
+          <SyncPairRequestCard />
 
           {loadingPresence.render && (
             <div className={`loading-overlay-backdrop${leavingClass(loadingPresence.leaving)}`} aria-busy={isInitialLoading} aria-live="polite">
@@ -1610,7 +1616,7 @@ function App() {
                     isPaused={isPaused}
                     isProcessing={isVoiceEnrolling}
                     separatorInstalled={settingsModels.some((m) => m.id === DIARIZATION_MODEL_ID && m.downloaded)}
-                    onStart={() => handleStartRecording(false, "in_person")}
+                    onStart={(speakers) => handleStartRecording(false, "in_person", speakers)}
                     onStop={handleStopRecording}
                     onPause={handlePauseRecording}
                     onResume={handleResumeRecording}
