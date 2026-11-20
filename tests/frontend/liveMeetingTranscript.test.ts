@@ -62,7 +62,7 @@ test("the bar above the meeting list stays one line until opened", async () => {
     v.unmount();
 });
 
-test("with a meeting open, the bar's title goes back to the full transcript", async () => {
+test("with a meeting open, the bar's View live transcript button goes back to the full transcript", async () => {
     let opened = 0;
     const v = renderHook(() => LiveMeetingTranscript({ variant: "bar", onOpen: () => { opened++; } })); await v.settle();
     by(v, "live-transcript-toggle").props.onClick(); await v.settle();

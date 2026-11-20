@@ -119,13 +119,19 @@ export function LiveMeetingTranscript({ variant = "bar", onOpen, className = "" 
     return (
         <section className={`live-transcript live-transcript--${variant} ${className}`.trim()} id={pane ? "live-transcript" : "live-transcript-bar"} data-testid={pane ? "live-transcript" : "live-transcript-bar"} aria-label="Live transcript">
             <div className="live-transcript-head">
-                {pane ? <h3 className="live-transcript-title">Transcript so far</h3> : (
-                    <button type="button" className="live-transcript-title" aria-expanded={onOpen ? undefined : open}
-                        onClick={() => onOpen ? onOpen() : setOpenBar(o => !o)} data-testid="live-transcript-toggle">
-                        Transcript so far{onOpen ? " ›" : ""}
+                {pane ? <h3 className="live-transcript-title">Transcript so far</h3> : onOpen ? (
+                    // Another meeting is open: a plain button back to the live transcript.
+                    <button type="button" className="live-transcript-btn live-transcript-btn--open" id="live-transcript-open"
+                        onClick={onOpen} data-testid="live-transcript-toggle">
+                        View live transcript
+                    </button>
+                ) : (
+                    <button type="button" className="live-transcript-title" aria-expanded={open}
+                        onClick={() => setOpenBar(o => !o)} data-testid="live-transcript-toggle">
+                        Transcript so far
                     </button>
                 )}
-                {!pane && !onOpen && status.pieces.length > 0 && !open && <span className="live-transcript-last">{status.pieces[status.pieces.length - 1].text}</span>}
+                {!pane && status.pieces.length > 0 && !open && <span className="live-transcript-last">{status.pieces[status.pieces.length - 1].text}</span>}
                 <span className={`live-transcript-state${status.paused ? " live-transcript-state--paused" : ""}`} role="status" data-testid="live-transcript-state">
                     {!status.paused && <i aria-hidden="true" />}{state}
                 </span>
