@@ -9,6 +9,9 @@
 .live-transcript-btn + .live-transcript-btn { margin-left: 0; }
 .live-transcript-btn:hover:not(:disabled) { background: rgba(var(--ink-rgb), 0.08); }
 .live-transcript-btn:disabled { opacity: 0.5; cursor: default; }
+/* First in the row, so it doesn't push right like the others. */
+.live-transcript-btn--open { margin-left: 0; flex: none; border-color: transparent; background: var(--brand); color: var(--brand-ink); font-weight: 600; }
+.live-transcript-btn--open:hover:not(:disabled) { background: var(--brand-hover); }
 .live-transcript-progress { display: block; height: 3px; border-radius: 999px; background: rgba(var(--ink-rgb), 0.08); overflow: hidden; }
 .live-transcript-progress > span { display: block; height: 100%; background: var(--brand); transition: width 0.3s linear; }
 .live-transcript-list { position: relative; overflow-anchor: none; list-style: none; margin: 0; padding: 0; max-height: 240px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
@@ -29,4 +32,5 @@
 .live-transcript--pane .live-transcript-list { flex: 1; max-height: none; }
 /* Wide windows show the pane, so the bar would repeat it. */
 @media (min-width: 761px) { .live-transcript--redundant { display: none; } }
+.live-transcript--hidden { display: none; }
 .live-transcript-progress--idle { visibility: hidden; }

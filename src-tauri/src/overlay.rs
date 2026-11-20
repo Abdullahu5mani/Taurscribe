@@ -488,10 +488,18 @@ mod mac {
     const STATIONARY: u64 = 1 << 4;
     const IGNORES_CYCLE: u64 = 1 << 6;
     const FULL_SCREEN_AUXILIARY: u64 = 1 << 8;
+    /// macOS 13+: may join other apps' full-screen Spaces. Apple's header:
+    /// "should commonly be used for floating windows and system overlays".
+    const CAN_JOIN_ALL_APPLICATIONS: u64 = 1 << 18;
+    /// On every Space, other apps' full-screen ones included; untouched by
+    /// Mission Control and window cycling.
+    const BEHAVIOR: u64 =
+        CAN_JOIN_ALL_SPACES | CAN_JOIN_ALL_APPLICATIONS | STATIONARY | IGNORES_CYCLE | FULL_SCREEN_AUXILIARY;
 
     /// AppKit objects, stored as raw pointers and only touched on the main thread.
     struct Ui {
-        panel: usize,
+        /// The capsule and everything in it; moved into each new window.
+        effect: usize,
         dot: usize,
         spinner: usize,
         icon: usize,
@@ -506,6 +514,15 @@ mod mac {
     }
 
     static UI: OnceLock<Ui> = OnceLock::new();
+    /// The window the capsule is in now. A fresh one is made for each
+    /// dictation (see `replace_panel`), so it lives apart from `UI`.
+    static PANEL: AtomicUsize = AtomicUsize::new(0);
+
+    /// The current window, on the main thread.
+    fn panel() -> Option<&'static AnyObject> {
+        let ptr = PANEL.load(Ordering::SeqCst);
+        (ptr != 0).then(|| unsafe { obj(ptr) })
+    }
     /// Bumped on every show/hide so a delayed orderOut can't hide a newer session.
     static SHOW_GEN: AtomicU64 = AtomicU64::new(0);
     static LAST_TIME_SECS: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -546,20 +563,153 @@ mod mac {
     }
 
     pub fn show(app: &AppHandle) {
+        // Counted here, not when the main thread gets to it: a hide waiting
+        // to order the panel out must see this show even while the main
+        // thread is busy starting the recording.
+        SHOW_GEN.fetch_add(1, Ordering::SeqCst);
+        let gen = SHOW_GEN.load(Ordering::SeqCst);
         let _ = app.run_on_main_thread(show_panel);
+        // Checked shortly after: should it still land on a Space you aren't
+        // looking at, it gets one more new window. Then what macOS made of it
+        // goes in the log.
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = app.run_on_main_thread(move || {
+                if SHOW_GEN.load(Ordering::SeqCst) == gen && !panel_on_active_space() {
+                    log_panel("on another Space; showing it again");
+                    unsafe {
+                        let Some(old) = panel() else { return };
+                        let frame: NSRect = msg_send![old, frame];
+                        replace_panel();
+                        if let Some(panel) = panel() {
+                            let _: () = msg_send![panel, setFrame: frame, display: true];
+                            let _: () = msg_send![panel, setAlphaValue: 1.0_f64];
+                            let _: () = msg_send![panel, orderFrontRegardless];
+                        }
+                    }
+                }
+            });
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = app.run_on_main_thread(|| log_panel("shown"));
+        });
     }
 
     pub fn hide(app: &AppHandle) {
         let gen = SHOW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = app.run_on_main_thread(fade_out);
-        // Order the panel out once the fade has finished, unless it was shown again.
+        // Order the panel out once the fade has finished, unless it was shown
+        // again. Checked again on the main thread, where a show queued
+        // meanwhile has already run.
         let app = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(220));
             if SHOW_GEN.load(Ordering::SeqCst) == gen {
-                let _ = app.run_on_main_thread(order_out);
+                let _ = app.run_on_main_thread(move || {
+                    if SHOW_GEN.load(Ordering::SeqCst) == gen {
+                        order_out();
+                    }
+                });
             }
         });
+    }
+
+    fn panel_on_active_space() -> bool {
+        let Some(panel) = panel() else { return true };
+        unsafe { msg_send![panel, isOnActiveSpace] }
+    }
+
+    /// A borderless, non-activating panel: never takes focus from the app
+    /// being dictated into, and stays up when Taurscribe is inactive.
+    unsafe fn new_panel() -> *mut AnyObject {
+        let panel: *mut AnyObject = msg_send![class("NSPanel"), alloc];
+        let style: u64 = 1 << 7; // NonactivatingPanel | Borderless
+        let panel: *mut AnyObject = msg_send![
+            panel,
+            initWithContentRect: rect(-2000.0, -2000.0, W, H),
+            styleMask: style,
+            backing: 2_u64,
+            defer: false
+        ];
+        // Released by `replace_panel`, not by closing.
+        let _: () = msg_send![panel, setReleasedWhenClosed: false];
+        let _: () = msg_send![panel, setFloatingPanel: true];
+        let _: () = msg_send![panel, setBecomesKeyOnlyIfNeeded: true];
+        let _: () = msg_send![panel, setHidesOnDeactivate: false];
+        let _: () = msg_send![panel, setLevel: STATUS_WINDOW_LEVEL];
+        let _: () = msg_send![panel, setCollectionBehavior: BEHAVIOR];
+        let _: () = msg_send![panel, setOpaque: false];
+        let _: () = msg_send![panel, setBackgroundColor: rgba(0.0, 0.0, 0.0, 0.0)];
+        let _: () = msg_send![panel, setIgnoresMouseEvents: true];
+        let _: () = msg_send![panel, setHasShadow: false];
+        // Hiding Taurscribe (⌘H, "Hide Others") hides every window it owns,
+        // this panel too, unless told otherwise; it must still show while you
+        // dictate into another app.
+        let _: () = msg_send![panel, setCanHide: false];
+        let _: () = msg_send![panel, setAlphaValue: 0.0_f64];
+        let dark = NSString::from_str("NSAppearanceNameDarkAqua");
+        let appearance: *mut AnyObject = msg_send![class("NSAppearance"), appearanceNamed: &*dark];
+        let _: () = msg_send![panel, setAppearance: appearance];
+        panel
+    }
+
+    /// Moves the capsule into a new window and drops the old one.
+    ///
+    /// One long-lived window, made at launch on the desktop, kept being placed
+    /// on the desktop's Space while another app was full screen: it reported
+    /// itself visible, but on a Space you weren't looking at (Jump Desktop
+    /// full screen on a MacBook Air, two shows in three). VoiceInk, a dictation
+    /// app with the same kind of panel, found a reused panel "swallowing" later
+    /// shows the same way and makes a new one for each; so does this.
+    unsafe fn replace_panel() {
+        let Some(ui) = UI.get() else { return };
+        let fresh = new_panel();
+        let old = PANEL.swap(fresh as usize, Ordering::SeqCst);
+        if old != 0 {
+            let old = obj(old);
+            let _: () = msg_send![old, orderOut: std::ptr::null::<AnyObject>()];
+            // Hand the capsule over: a view lives in one window at a time.
+            let spare = new_view("NSView", rect(0.0, 0.0, W, H));
+            let _: () = msg_send![old, setContentView: spare];
+            let _: () = msg_send![spare, release];
+            let _: () = msg_send![old, close];
+            // After this turn of the run loop: an animation may still hold it.
+            let _: *mut AnyObject = msg_send![old, autorelease];
+        }
+        let _: () = msg_send![fresh, setContentView: obj(ui.effect)];
+    }
+
+    /// One log line on the panel's state as macOS sees it.
+    fn log_panel(when: &str) {
+        let Some(panel) = panel() else {
+            log::warn!("[OVERLAY] {when}: the panel was never created");
+            return;
+        };
+        unsafe {
+            let visible: bool = msg_send![panel, isVisible];
+            let alpha: f64 = msg_send![panel, alphaValue];
+            let on_space: bool = msg_send![panel, isOnActiveSpace];
+            let occlusion: u64 = msg_send![panel, occlusionState];
+            let app: *mut AnyObject = msg_send![class("NSApplication"), sharedApplication];
+            let app_hidden: bool = msg_send![app, isHidden];
+            let frame: NSRect = msg_send![panel, frame];
+            let level = if visible && on_space && occlusion & 2 != 0 {
+                "info"
+            } else {
+                "warn"
+            };
+            let line = format!(
+                "[OVERLAY] {when}: visible={visible} alpha={alpha:.2} on_active_space={on_space} drawn={} app_hidden={app_hidden} at=({:.0},{:.0})",
+                occlusion & 2 != 0,
+                frame.origin.x,
+                frame.origin.y
+            );
+            if level == "info" {
+                log::info!("{line}");
+            } else {
+                log::warn!("{line}");
+            }
+        }
     }
 
     pub fn set_state(app: &AppHandle, payload: OverlayStatePayload) {
@@ -697,32 +847,6 @@ mod mac {
             return;
         }
         unsafe {
-            // Borderless, non-activating panel: never takes focus from the app
-            // being dictated into, and stays up when Taurscribe is inactive.
-            let panel: *mut AnyObject = msg_send![class("NSPanel"), alloc];
-            let style: u64 = 1 << 7; // NonactivatingPanel | Borderless
-            let panel: *mut AnyObject = msg_send![
-                panel,
-                initWithContentRect: rect(-2000.0, -2000.0, W, H),
-                styleMask: style,
-                backing: 2_u64,
-                defer: false
-            ];
-            let _: () = msg_send![panel, setFloatingPanel: true];
-            let _: () = msg_send![panel, setBecomesKeyOnlyIfNeeded: true];
-            let _: () = msg_send![panel, setHidesOnDeactivate: false];
-            let _: () = msg_send![panel, setLevel: STATUS_WINDOW_LEVEL];
-            let behavior = CAN_JOIN_ALL_SPACES | STATIONARY | IGNORES_CYCLE | FULL_SCREEN_AUXILIARY;
-            let _: () = msg_send![panel, setCollectionBehavior: behavior];
-            let _: () = msg_send![panel, setOpaque: false];
-            let _: () = msg_send![panel, setBackgroundColor: rgba(0.0, 0.0, 0.0, 0.0)];
-            let _: () = msg_send![panel, setIgnoresMouseEvents: true];
-            let _: () = msg_send![panel, setHasShadow: false];
-            let _: () = msg_send![panel, setAlphaValue: 0.0_f64];
-            let dark = NSString::from_str("NSAppearanceNameDarkAqua");
-            let appearance: *mut AnyObject = msg_send![class("NSAppearance"), appearanceNamed: &*dark];
-            let _: () = msg_send![panel, setAppearance: appearance];
-
             // Frosted capsule (HUD material) with a dark tint and a hairline edge.
             let effect = new_view("NSVisualEffectView", rect(0.0, 0.0, W, H));
             let _: () = msg_send![effect, setMaterial: 13_i64]; // HUDWindow
@@ -734,7 +858,6 @@ mod mac {
             let _: () = msg_send![layer, setMasksToBounds: true];
             let _: () = msg_send![layer, setBorderWidth: 0.5_f64];
             let _: () = msg_send![layer, setBorderColor: cg(rgba(1.0, 1.0, 1.0, 0.14))];
-            let _: () = msg_send![panel, setContentView: effect];
 
             let tint = new_view("NSView", rect(0.0, 0.0, W, H));
             let _: () = msg_send![tint, setWantsLayer: true];
@@ -828,7 +951,7 @@ mod mac {
             let _: () = msg_send![queue_label, setHidden: true];
             let _: () = msg_send![effect, addSubview: queue_label];
             let _ = UI.set(Ui {
-                panel: panel as usize,
+                effect: effect as usize,
                 dot: dot as usize,
                 spinner: spinner as usize,
                 icon: icon as usize,
@@ -840,6 +963,7 @@ mod mac {
                 queue_spinner: queue_spinner as usize,
                 queue_label: queue_label as usize,
             });
+            replace_panel();
         }
     }
 
@@ -873,16 +997,21 @@ mod mac {
     }
 
     fn show_panel() {
-        let Some(ui) = UI.get() else { return };
-        SHOW_GEN.fetch_add(1, Ordering::SeqCst);
+        let Some(current) = panel() else {
+            log::warn!("[OVERLAY] show: the panel was never created");
+            return;
+        };
         unsafe {
-            let panel = obj(ui.panel);
             let frame = destination_screen_frame();
             let x = frame.origin.x + (frame.size.width - W) / 2.0;
             let y = frame.origin.y + BOTTOM_OFFSET;
-            let visible: bool = msg_send![panel, isVisible];
-            let alpha: f64 = msg_send![panel, alphaValue];
+            let visible: bool = msg_send![current, isVisible];
+            let alpha: f64 = msg_send![current, alphaValue];
             if !visible || alpha < 0.01 {
+                // A new window for each dictation, made while the Space you're
+                // on is in front (see `replace_panel`).
+                replace_panel();
+                let Some(panel) = panel() else { return };
                 // Rise in from slightly below while fading in.
                 let _: () = msg_send![panel, setFrame: rect(x, y - 8.0, W, H), display: false];
                 let _: () = msg_send![panel, setAlphaValue: 0.0_f64];
@@ -895,9 +1024,9 @@ mod mac {
                 let _: () = msg_send![animator, setAlphaValue: 1.0_f64];
                 let _: () = msg_send![class("NSAnimationContext"), endGrouping];
             } else {
-                let _: () = msg_send![panel, setFrame: rect(x, y, W, H), display: true];
-                let _: () = msg_send![panel, setAlphaValue: 1.0_f64];
-                let _: () = msg_send![panel, orderFrontRegardless];
+                let _: () = msg_send![current, setFrame: rect(x, y, W, H), display: true];
+                let _: () = msg_send![current, setAlphaValue: 1.0_f64];
+                let _: () = msg_send![current, orderFrontRegardless];
             }
         }
         apply_phase();
@@ -909,8 +1038,10 @@ mod mac {
             let _: () = msg_send![class("NSAnimationContext"), beginGrouping];
             let ctx: *mut AnyObject = msg_send![class("NSAnimationContext"), currentContext];
             let _: () = msg_send![ctx, setDuration: 0.18_f64];
-            let animator: *mut AnyObject = msg_send![obj(ui.panel), animator];
-            let _: () = msg_send![animator, setAlphaValue: 0.0_f64];
+            if let Some(panel) = panel() {
+                let animator: *mut AnyObject = msg_send![panel, animator];
+                let _: () = msg_send![animator, setAlphaValue: 0.0_f64];
+            }
             let _: () = msg_send![class("NSAnimationContext"), endGrouping];
             let _: () = msg_send![obj(ui.spinner), stopAnimation: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![obj(ui.queue_spinner), stopAnimation: std::ptr::null::<AnyObject>()];
@@ -920,7 +1051,9 @@ mod mac {
     fn order_out() {
         let Some(ui) = UI.get() else { return };
         unsafe {
-            let _: () = msg_send![obj(ui.panel), orderOut: std::ptr::null::<AnyObject>()];
+            if let Some(panel) = panel() {
+                let _: () = msg_send![panel, orderOut: std::ptr::null::<AnyObject>()];
+            }
             // Start blank next time: the panel fades in as soon as a dictation
             // starts, before its state arrives, and showed the last one's check.
             for view in [

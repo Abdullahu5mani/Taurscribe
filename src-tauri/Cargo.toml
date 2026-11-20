@@ -71,13 +71,14 @@ cc = "1"
 
 [dependencies]
 log = "0.4"
+flate2 = "1"
 tauri = { version = "2", features = ["tray-icon", "image-png", "devtools", "protocol-asset"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"                                           # Prevent multiple instances
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 cpal = "0.15"
 crossbeam-channel = "0.5"
 hound = "3.5"
@@ -87,15 +88,15 @@ chrono = "0.4"
 # --- General Dependencies (Required on ALL platforms) ---
 rubato = "0.14"
 half = "2"
-dirs = "6.0.0"
+dirs = "7"
 rdev = { git = "https://github.com/rustdesk-org/rdev.git" }
 regex = "1.12.2"
 tauri-plugin-store = "2.4.2"
 enigo = "0.6.1"
 arboard = { version = "3", features = ["image-data"] }
-sysinfo = "0.32"
+sysinfo = "0.40"
 libc = "0.2"
-sonora = "0.2"                                                               # WebRTC AEC3 (pure Rust) for meeting echo cancellation
+sonora = "0.3"                                                               # WebRTC AEC3 (pure Rust) for meeting echo cancellation
 # llama-cpp-2: llama.cpp bindings for Rust (replaces Candle)
 # dynamic-link builds ggml/llama as shared libs (DLLs) to avoid LNK2005
 # diamond-dependency with whisper-rs which also statically links ggml.
@@ -112,14 +113,14 @@ ndarray = "0.17"
 # FFT for the speaker-embedding fbank front-end
 rustfft = "6.2"
 # Random ids for speaker profiles and meetings
-rand = "0.9"
+rand = "0.10"
 
 
 # RNNoise noise suppression (pure Rust, no C deps, CPU-only, cross-platform)
 nnnoiseless = "0.5"
 
 # File system watcher - Detect model changes
-notify = "6.1"
+notify = "8"
 
 # Audio file decoding for drag-and-drop file transcription (pure Rust, no binary deps)
 symphonia = { version = "0.5", features = ["mp3", "aac", "flac", "ogg", "wav", "isomp4"] }
@@ -130,7 +131,7 @@ symphonia = { version = "0.5", features = ["mp3", "aac", "flac", "ogg", "wav", "
 # 1. Base / CPU Fallback (ARM Windows/Linux)
 # -------------------------------------------------------------------------
 whisper-rs = { git = "https://codeberg.org/tazz4843/whisper-rs.git" }
-ort = { version = "2.0.0-rc.12", default-features = false, features = [
+ort = { version = "=2.0.0-rc.12", default-features = false, features = [
     "std",
     "ndarray",
     "half",
@@ -145,12 +146,12 @@ reqwest = { version = "0.13.1", default-features = false, features = [
     "json",
     "multipart",
 ] }
-sha2 = "0.10.9"
+sha2 = "0.11"
 hex = "0.4.3"
-zip = { version = "0.6", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 axum = "0.8"
 tokio = { version = "1", features = ["net", "rt", "sync", "macros", "time", "io-util"] }
-opus = "0.3"
+opus = "0.4"
 # transcribe.cpp: GGUF speech models (Granite Speech 5, Qwen3-ASR, Nemotron-3
 # Diarization) on CPU, Metal, Vulkan, CUDA and ROCm. Pinned to the Glimpse fork:
 # upstream main at ed3468f plus Nemotron-3 Diarization, which upstream lacks.
@@ -178,9 +179,9 @@ llama-cpp-2 = { version = "=0.1.157", default-features = false, features = [
 llama-cpp-sys-2 = "=0.1.157"
 # macOS Accessibility API for native text insertion (kAXSelectedTextAttribute)
 accessibility-sys = "0.1"
-core-foundation = "0.9"
+core-foundation = "0.10"
 # CGEvent-based key simulation (thread-safe, unlike enigo's TSM calls)
-core-graphics = "0.23"
+core-graphics = "0.25"
 # objc2: safe Rust bindings to Objective-C + AppKit for NSWindow level/behavior
 # Required to pierce fullscreen spaces (kCGScreenSaverWindowLevel + canJoinAllSpaces)
 objc2 = "0.6"
@@ -205,9 +206,9 @@ meeting-record = "0.1"
 # (transcribe.cpp). The linker keeps ggml's copy (verified with `nm`: neighbours are
 # ggml's gguf_find_key/gguf_kv), which is the one Granite/Qwen3 need. Never load a
 # .gguf through MLX: it would call ggml's functions with MLX's argument types.
-mlx-rs = "0.32.0"
+mlx-rs = "0.34"
 transcribe-cpp = { git = "https://github.com/LegendarySpy/transcribe.cpp", rev = "b893ed29480ea6392fb9859e64aaefaaa475230b", default-features = false, features = ["metal"] }
-ort = { version = "2.0.0-rc.12", features = [
+ort = { version = "=2.0.0-rc.12", features = [
     "download-binaries",
     "coreml",
     "xnnpack",
@@ -219,7 +220,7 @@ ort = { version = "2.0.0-rc.12", features = [
 [target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
 # Metal is used only when the Mac has a discrete (AMD) GPU; see gpu::gpu_worth_using.
 transcribe-cpp = { git = "https://github.com/LegendarySpy/transcribe.cpp", rev = "b893ed29480ea6392fb9859e64aaefaaa475230b", default-features = false, features = ["metal"] }
-ort = { version = "2.0.0-rc.12", default-features = false, features = [
+ort = { version = "=2.0.0-rc.12", default-features = false, features = [
     "load-dynamic",
     "api-20",
 ] }
@@ -253,7 +254,7 @@ windows = { version = "0.58", features = [
 ] }
 
 whisper-rs = { git = "https://codeberg.org/tazz4843/whisper-rs.git" }
-ort = { version = "2.0.0-rc.12", features = [
+ort = { version = "=2.0.0-rc.12", features = [
     "download-binaries",
     "directml",
     "xnnpack",
@@ -274,7 +275,7 @@ llama-cpp-sys-2 = "=0.1.157"
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 transcribe-cpp = { git = "https://github.com/LegendarySpy/transcribe.cpp", rev = "b893ed29480ea6392fb9859e64aaefaaa475230b", default-features = false }
 whisper-rs = { git = "https://codeberg.org/tazz4843/whisper-rs.git" }
-ort = { version = "2.0.0-rc.12", features = [
+ort = { version = "=2.0.0-rc.12", features = [
     "download-binaries",
     "xnnpack",
     "half",
@@ -295,7 +296,7 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
-ort = { version = "2.0.0-rc.12", features = [
+ort = { version = "=2.0.0-rc.12", features = [
     "download-binaries",
     "directml",
     "xnnpack",
@@ -307,7 +308,7 @@ ort = { version = "2.0.0-rc.12", features = [
 # -------------------------------------------------------------------------
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
 whisper-rs = { git = "https://codeberg.org/tazz4843/whisper-rs.git" }
-ort = { version = "2.0.0-rc.12", features = ["download-binaries", "xnnpack", "half"] }
+ort = { version = "=2.0.0-rc.12", features = ["download-binaries", "xnnpack", "half"] }
 
 [dev-dependencies]
 proptest = "1"

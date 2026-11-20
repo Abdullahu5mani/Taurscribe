@@ -360,7 +360,15 @@ pub async fn start_recording(
     engine: Option<String>,
     background_load: Option<bool>,
     profile_vocabulary: Option<Vec<String>>,
+    speakers: Option<usize>,
 ) -> Result<CommandResult<String>, String> {
+    super::meeting_import::validate_speaker_hint(speakers)?;
+    // Drafting a meeting's action items holds the recorder and the models for
+    // minutes after a meeting; pressing the hotkey then failed to start.
+    let _ = tauri::async_runtime::spawn_blocking(|| {
+        super::meeting_actions::yield_to_recording(std::time::Duration::from_secs(10))
+    })
+    .await;
     let _recording_transition = Arc::new(state.begin_recording_session_transition()?);
     let _model_operation = Arc::new(state.begin_model_operation()?);
     // Guard: reject if already recording (e.g. spam hotkey)
@@ -404,7 +412,10 @@ pub async fn start_recording(
         crate::meeting_continuation::claim_for_recording(&key);
     }
     // Auto-record on Discord or Slack keeps the call only if someone else talks (meeting_wait.rs).
-    crate::meeting_wait::begin(meeting_at_start.as_ref().map(|m| m.platform.as_str()), mode == CaptureMode::Call);
+    crate::meeting_wait::begin(
+        meeting_at_start.as_ref().map(|m| m.platform.as_str()),
+        mode == CaptureMode::Call,
+    );
     crate::meeting_wait::emit(&app_handle);
     *state.recording_meeting.lock_or_recover() = meeting_at_start;
 
@@ -475,7 +486,7 @@ pub async fn start_recording(
             if engine.is_some() {
                 *state.active_engine.lock_or_recover() = target_engine;
             }
-            start_recording_blocking(app_handle.clone(), state.clone(), denoise, audio_source)
+            start_recording_blocking(app_handle.clone(), state.clone(), denoise, audio_source, speakers)
         })();
         if result.is_ok() {
             *worker_state.recording_file_priority.lock_or_recover() = Some(file_priority);
@@ -1703,8 +1714,11 @@ fn start_recording_blocking(
     state: AudioState,
     denoise: Option<bool>,
     audio_source: Option<String>,
+    speakers: Option<usize>,
 ) -> Result<String, String> {
     let mode = capture_mode(&state, audio_source.as_deref());
+    // The count only means something for a room recording.
+    let speakers = speakers.filter(|_| mode == CaptureMode::InPerson);
     let is_dual_channel = mode.is_dual_channel();
     if is_dual_channel {
         super::permissions::require_meeting_permissions()?;
@@ -1858,6 +1872,7 @@ fn start_recording_blocking(
         level_stop,
         level_thread,
         mode,
+        speakers,
         dual_channel_stop: dual.as_ref().map(|d| d.stop_signal.clone()),
         dual_channel_thread: dual.map(|d| d.capture_thread),
     });
@@ -1950,6 +1965,7 @@ fn close_recording(recording: RecordingHandle, tail_capture_ms: u64) -> (Result<
         level_stop,
         level_thread,
         mode: _,
+        speakers: _,
         dual_channel_stop,
         dual_channel_thread,
     } = recording;
@@ -2139,13 +2155,32 @@ pub async fn type_text(app: AppHandle, text: String) -> Result<CommandResult<()>
 
 /// Builds the per-turn transcriber for meeting diarization from the loaded engine.
 /// Each turn is transcribed on its own, without the streaming context of the live
-/// session, so earlier speech cannot bias it.
+/// session, so earlier speech cannot bias it. Names the app already knows (see
+/// `known_names`) are Whisper's hint, and each turn's text spells them right.
 pub(crate) fn meeting_turn_transcriber<'a>(
     active_engine: ASREngine,
     whisper_arc: &'a Arc<std::sync::Mutex<crate::whisper::WhisperManager>>,
     gguf: Option<&'a Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
 ) -> Option<crate::diarization::BoxedTurnTranscriber<'a>> {
+    let known = crate::known_names::KnownNames::load();
+    if !known.is_empty() {
+        log::info!("[MEETING] Listening for {} known names", known.names.len());
+    }
+    let prompt = known.prompt();
+    let mut inner = meeting_turn_transcriber_with(active_engine, whisper_arc, gguf, prompt);
     Some(Box::new(move |samples: &[f32], rate: u32| {
+        inner(samples, rate).map(|text| known.correct(&text))
+    }))
+}
+
+fn meeting_turn_transcriber_with<'a>(
+    active_engine: ASREngine,
+    whisper_arc: &'a Arc<std::sync::Mutex<crate::whisper::WhisperManager>>,
+    gguf: Option<&'a Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
+    prompt: Option<String>,
+) -> crate::diarization::BoxedTurnTranscriber<'a> {
+    Box::new(move |samples: &[f32], rate: u32| {
+        let prompt = prompt.as_deref();
         crate::meeting_job::check_current()?;
         let audio = audio_preprocess::resample_mono_to_16k(samples, rate)?;
         if let Some(cancel) = crate::meeting_job::current_cancel() {
@@ -2155,7 +2190,7 @@ pub(crate) fn meeting_turn_transcriber<'a>(
                     whisper_arc
                         .lock()
                         .map_err(|e| e.to_string())?
-                        .transcribe_audio_data_timed_cancellable(&audio, None, Some(cancel))?
+                        .transcribe_audio_data_timed_cancellable(&audio, prompt, Some(cancel))?
                         .text
                 }
                 _ => gguf
@@ -2172,7 +2207,7 @@ pub(crate) fn meeting_turn_transcriber<'a>(
             ASREngine::Whisper => whisper_arc
                 .lock()
                 .map_err(|e| e.to_string())?
-                .transcribe_audio_data(&audio, None)?,
+                .transcribe_audio_data(&audio, prompt)?,
             ASREngine::Granite | ASREngine::Qwen3 | ASREngine::Parakeet => gguf
                 .ok_or("Meeting's ASR engine is unavailable")?
                 .lock()
@@ -2180,7 +2215,7 @@ pub(crate) fn meeting_turn_transcriber<'a>(
                 .transcribe_chunk(&audio, 16000, None)?,
         };
         Ok(clean_transcript(&text))
-    }))
+    })
 }
 
 /// The model the user picked in Settings → Meetings for transcribing meetings
@@ -2341,6 +2376,7 @@ struct Finishing<'a> {
     warnings: Vec<String>,
     kind: RecordingKind,
     mode: CaptureMode,
+    speakers: Option<usize>,
     meeting_info: Option<crate::meeting_detector::MeetingInfo>,
     path: Option<&'a str>,
     active_engine: ASREngine,
@@ -2388,6 +2424,7 @@ impl Finishing<'_> {
             RecordingKind::Meeting => {
                 let id = process_and_save_meeting(RecordedMeeting {
                     in_person: self.mode == CaptureMode::InPerson,
+                    speakers: self.speakers,
                     recording_path: self.path,
                     final_text: &transcript,
                     meeting_info: self.meeting_info,
@@ -2452,6 +2489,8 @@ impl Drop for UncommittedMeetingAudio {
 /// A stopped call recording and what to transcribe it with.
 struct RecordedMeeting<'a> {
     in_person: bool,
+    /// The number of people the user said were in the room.
+    speakers: Option<usize>,
     recording_path: Option<&'a str>,
     /// The live preview's text, used when the final pass can't run.
     final_text: &'a str,
@@ -2477,6 +2516,7 @@ fn process_meeting_at(
 ) -> Result<Option<i64>, String> {
     let RecordedMeeting {
         in_person,
+        speakers,
         recording_path: last_recording_path,
         final_text,
         meeting_info,
@@ -2535,7 +2575,7 @@ fn process_meeting_at(
     let snippets_dir = meetings_dir.join("snippets");
     let mut turn_transcriber = meeting_turn_transcriber(active_engine, whisper_arc, gguf);
     let per_turn = turn_transcriber.is_some();
-    let mut turns = crate::diarization::diarize_meeting_recording_with(
+    let mut turns = crate::diarization::diarize_meeting_recording_with_hint(
         &dest_path,
         final_text,
         &snippets_dir,
@@ -2544,6 +2584,7 @@ fn process_meeting_at(
             .as_mut()
             .map(|t| t.as_mut() as crate::diarization::TurnTranscriber<'_>),
         in_person,
+        speakers.filter(|_| in_person),
     )
     .map_err(|e| {
         format!(
@@ -2758,6 +2799,7 @@ fn stop_recording_blocking(
     // transcriber thread handles the actual word-boundary safety margin.
     let capture_loss = recording.capture_loss.clone();
     let mode = recording.mode;
+    let speakers = recording.speakers;
     log_stop_step(started, "stop accepted");
     let (teardown, mut tail) = close_recording(recording, 80);
     log_stop_step(started, "microphone closed");
@@ -2804,6 +2846,7 @@ fn stop_recording_blocking(
         warnings: capture_loss.warnings(),
         kind,
         mode,
+        speakers,
         meeting_info,
         path: last_recording_path.as_deref(),
         active_engine,

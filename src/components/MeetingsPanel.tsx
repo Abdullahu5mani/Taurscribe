@@ -64,6 +64,7 @@ import { shownName, useMyName } from "../utils/myName";
 import { clipFileName, clipPathHeader, renderClipVideo } from "../utils/clipVideo";
 import { MeetingAudioDock } from "./MeetingAudioDock";
 import { MeetingToolsTab, type RerunCommand } from "./MeetingToolsTab";
+import type { TrimReport } from "./MeetingTrimCard";
 import { TranscriptPassage, type AssignForm, type PassageActions } from "./TranscriptPassage";
 import { formatDurationMs, formatSeconds } from "../utils/formatTime";
 import { AlignMeetingTiming } from "./AlignMeetingTiming";
@@ -79,6 +80,9 @@ import { EVENTS } from "../events";
 import { log } from "../utils/log";
 import { copyText as copyToClipboard } from "../utils/clipboard";
 import { Presence } from "./Presence";
+import { useSyncArrivals } from "../hooks/useSyncArrivals";
+import { originOf as deviceOrigin, useSyncDevices } from "../utils/syncDevices";
+import { deviceColorVar } from "../utils/deviceColors";
 import { useSlidingIndicator } from "../hooks/useSlidingIndicator";
 
 export { dayBucket, exportFileName, speakerInitials };
@@ -156,6 +160,9 @@ export function MeetingsPanel({
   visibleRef.current = isVisible;
   // Meetings Catalog
   const [meetings, setMeetings] = useState<MeetingSummaryRecord[]>([]);
+  // Meetings a sync just brought in slide in with their computer's color.
+  const arrivals = useSyncArrivals(meetings, m => m.id, m => m.origin_device, "meetings");
+  const syncDeviceState = useSyncDevices();
   const meetingDropTargetRef = useRef<HTMLDivElement>(null);
   const [selectedMeetingId, setSelectedMeetingId] = useState<number | null>(null);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingDetailRecord | null>(null);
@@ -472,6 +479,8 @@ export function MeetingsPanel({
     if (menuMeetingRef.current !== selectedMeetingId) setMoreOpen(false);
   }, [selectedMeetingId, isVisible]);
   const [speakerNewName, setSpeakerNewName] = useState("");
+  /** The speaker being renamed joined just this once: don't remember their voice. */
+  const [speakerOneOff, setSpeakerOneOff] = useState(false);
   const [copiedTranscript, setCopiedTranscript] = useState(false);
   const [copiedTurn, setCopiedTurn] = useState<number | null>(null);
   const [exportedNotes, setExportedNotes] = useState(false);
@@ -484,8 +493,11 @@ export function MeetingsPanel({
 
   /** The user went back to the list; reloads must not open a meeting again. */
   const listChosen = useRef(false);
+  /** The live transcript is open. A small window shows the list or one pane,
+   *  so this, not "no meeting chosen", is what puts the live view on screen. */
+  const [liveOpen, setLiveOpen] = useState(false);
   const selectMeeting = (id: number | null) => {
-    if (id !== null) listChosen.current = false;
+    if (id !== null) { listChosen.current = false; setLiveOpen(false); }
     previewOpenRef.current = false; setShowImportPreview(false);
     if (selectedMeetingIdRef.current !== id) {
       detailRequestRef.current += 1;
@@ -1015,7 +1027,7 @@ export function MeetingsPanel({
         meetingId,
         speakerId,
         newName: speakerNewName.trim(),
-        updateVault: true,
+        updateVault: !speakerOneOff,
       });
       if (selectedMeetingIdRef.current === meetingId) {
         setRenamingSpeakerId(null);
@@ -1030,18 +1042,38 @@ export function MeetingsPanel({
   };
 
   /** Name several speakers at once (the quick "who's who" form). "You" is not added to the Speaker Vault. */
-  const renameSpeakers = async (names: { speakerId: string; name: string }[]) => {
+  const renameSpeakers = async (names: { speakerId: string; name: string; oneOff?: boolean }[]) => {
     if (!selectedMeeting) return;
     if (speakerMutation.current) throw new Error("Speakers are still being updated. Try again in a moment.");
     const meetingId = selectedMeeting.id;
     speakerMutation.current = true;
     setSpeakerBusy(true);
     try {
-      for (const { speakerId, name } of names) {
-        await invoke("rename_speaker", { meetingId, speakerId, newName: name, updateVault: name.toLowerCase() !== "you" });
+      for (const { speakerId, name, oneOff } of names) {
+        // A one-off speaker is named here only: no voice saved to the Speaker Vault.
+        await invoke("rename_speaker", { meetingId, speakerId, newName: name, updateVault: !oneOff && name.toLowerCase() !== "you" });
       }
       if (selectedMeetingIdRef.current === meetingId) await loadMeetingDetail(meetingId);
       void loadMeetings();
+    } finally {
+      speakerMutation.current = false;
+      setSpeakerBusy(false);
+    }
+  };
+
+  /** Keeps only [startMs, endMs] of the selected meeting's recording. */
+  const trimMeeting = async (startMs: number, endMs: number): Promise<TrimReport> => {
+    if (!selectedMeeting) throw new Error("No meeting is open");
+    if (speakerMutation.current) throw new Error("Still saving the last change. Try again in a moment.");
+    const meetingId = selectedMeeting.id;
+    speakerMutation.current = true;
+    setSpeakerBusy(true);
+    stopFullAudio();
+    try {
+      const report = await invoke<TrimReport>("trim_meeting", { meetingId, startMs, endMs });
+      if (selectedMeetingIdRef.current === meetingId) await loadMeetingDetail(meetingId);
+      void loadMeetings();
+      return report;
     } finally {
       speakerMutation.current = false;
       setSpeakerBusy(false);
@@ -1250,7 +1282,20 @@ export function MeetingsPanel({
 
 
   const isRecordingCall = isRecording && isDualChannelRecording;
+  /** Shows the call being recorded in the detail pane; list reloads leave it there. */
+  const openLive = () => { listChosen.current = true; selectMeeting(null); setLiveOpen(true); };
+  const closeLive = () => { listChosen.current = true; setLiveOpen(false); };
+  // A call that starts recording opens on its live transcript, not on the last meeting you read.
+  const wasRecordingCall = useRef(false);
+  useEffect(() => {
+    if (isRecordingCall && !wasRecordingCall.current) openLive();
+    if (!isRecordingCall) setLiveOpen(false);
+    wasRecordingCall.current = isRecordingCall;
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- openLive is recreated every render; only the start of a call should run this
+  }, [isRecordingCall]);
   const waitingForOthers = useMeetingWaiting(isRecordingCall) && isRecordingCall;
+  /** The live transcript is what the detail pane shows (beside the list when wide). */
+  const liveInPane = isRecordingCall && !selectedMeetingId && !showImportPreview;
 
 
   /** "31 min", "1 h 4 min", "40 s": short enough for a list row. */
@@ -1278,7 +1323,8 @@ export function MeetingsPanel({
     return (
       <div id={`meetings-card-${m.id}`} data-testid={`meetings-card-${m.id}`}
         key={m.id}
-        className={`meeting-list-card meeting-list-row ${selectedMeetingId === m.id ? "selected" : ""}`}
+        className={`meeting-list-card meeting-list-row ${selectedMeetingId === m.id ? "selected" : ""}${arrivals.has(m.id) ? ` synced-${arrivals.get(m.id)}` : ""}`}
+        style={arrivals.has(m.id) ? { "--dot": deviceColorVar(deviceOrigin(m.origin_device, syncDeviceState)?.color ?? "blue") } as React.CSSProperties : undefined}
         role="button" tabIndex={0} aria-label={`Open meeting ${m.title}`}
         onKeyDown={e => {
           if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectMeeting(m.id); }
@@ -1458,9 +1504,11 @@ export function MeetingsPanel({
           </div>
         </div>
       )}
+      {/* A wide window shows the live pane beside the list whenever no meeting is
+          open, so the bar there would repeat it; a small window shows it once opened. */}
       {isRecordingCall && <LiveMeetingTranscript variant="bar"
-        className={!selectedMeetingId && !showImportPreview ? "live-transcript--redundant" : ""}
-        onOpen={selectedMeetingId || showImportPreview ? () => selectMeeting(null) : undefined} />}
+        className={liveInPane ? (liveOpen ? "live-transcript--hidden" : "live-transcript--redundant") : ""}
+        onOpen={liveInPane && liveOpen ? undefined : openLive} />}
 
 
 
@@ -1475,7 +1523,7 @@ export function MeetingsPanel({
           audioUrl={playable ? convertFileSrc(selectedMeeting.audio_path!) : null}
           knownNames={meetingSpeakers.map(person => person.speaker_name)}
           people={meetingSpeakers.map(person => ({ speaker_id: person.speaker_id, name: person.speaker_name }))}
-          onRename={(speakerId, name) => renameSpeakers([{ speakerId, name }])}
+          onRename={(speakerId, name, oneOff) => renameSpeakers([{ speakerId, name, oneOff }])}
           onMerge={(fromSpeakerId, intoSpeakerId) => changeSpeakers("merge_meeting_speakers", { fromSpeakerId, intoSpeakerId })}
           onBackground={fileSpeakerUnderBackground}
           onClose={() => { setSpeakerNaming(null); }} />;
@@ -1484,7 +1532,7 @@ export function MeetingsPanel({
 
 
       {/* ── 2-Column Master-Detail Catalog Layout ─────────────── */}
-      <div className={`meeting-catalog-layout ${selectedMeetingId || showImportPreview ? "has-selected-meeting" : ""}`}>
+      <div className={`meeting-catalog-layout ${selectedMeetingId || showImportPreview || (liveInPane && liveOpen) ? "has-selected-meeting" : ""}`}>
         <aside className="meeting-library" aria-label="Meeting library">
 <div className="meeting-filter-bar">
           <div className="meeting-search-input-wrap">
@@ -1526,6 +1574,23 @@ export function MeetingsPanel({
           </div>
         </div>
         <div className="meeting-cards-list">
+          {/* The call being recorded, first in the list, so its transcript is always one click away. */}
+          {isRecordingCall && (
+            <button type="button" id="meetings-live-row" data-testid="meetings-live-row"
+              className={`meeting-list-card meeting-list-row meeting-live-row${!selectedMeetingId && !showImportPreview ? " selected" : ""}`}
+              aria-current={!selectedMeetingId && !showImportPreview ? "true" : undefined}
+              aria-label="Open the live transcript of the call being recorded"
+              onClick={openLive}>
+              <h3 className="meeting-card-title">
+                {activeMeeting?.title.trim() || (activeMeeting ? `${activeMeeting.platform} Call` : "Call recording")}
+              </h3>
+              <div className="meeting-row-meta">
+                <span className="meeting-live-row-now"><i aria-hidden="true" />Recording now</span>
+                <span>{recordingClock}</span>
+                <span>Live transcript</span>
+              </div>
+            </button>
+          )}
           {queuedRecordings.map(job => (
             <div id={`meetings-panel-div-2-${job.job_id}`} key={job.job_id} className="meeting-processing-card" role="status" data-testid="meeting-recording-queued">
               <div className="meeting-processing-body">
@@ -1725,7 +1790,16 @@ export function MeetingsPanel({
           ) : loadingDetail ? (
             <div className="meeting-detail-empty">Loading meeting transcript...</div>
           ) : !selectedMeeting && isRecordingCall ? (
-            <LiveMeetingTranscript variant="pane" />
+            <>
+              <div className="detail-top-row">
+                <button id="meetings-live-back-btn" data-testid="meetings-live-back-btn" type="button" className="detail-back-btn"
+                  onClick={closeLive} title="Back to all meetings">
+                  <IconChevronDown style={{ transform: "rotate(90deg)" }} size={13} />
+                  <span>Meetings</span>
+                </button>
+              </div>
+              <LiveMeetingTranscript variant="pane" />
+            </>
           ) : !selectedMeeting ? (
             <div className="meeting-detail-empty">
               <IconVideo size={36} style={{ opacity: 0.2 }} />
@@ -2136,6 +2210,13 @@ export function MeetingsPanel({
                             )}
 
 
+                        {isRenaming && (
+                          <label className="meeting-speaker-oneoff" htmlFor={`meetings-speaker-oneoff-${idx}`}>
+                            <input type="checkbox" id={`meetings-speaker-oneoff-${idx}`} data-testid={`meetings-speaker-oneoff-${idx}`}
+                              checked={speakerOneOff} onChange={e => setSpeakerOneOff(e.target.checked)} />
+                            <span>One-off: this meeting only, don't remember their voice</span>
+                          </label>
+                        )}
                         <span>{selectedMeeting.turns.filter(turn => turn.speaker_id === t.speaker_id).length} segments{stat ? ` · ${formatDurationMs(stat.talkMs)}` : ""}</span>
                       </div>
                       {stat && <div className="meeting-speaker-share" aria-label={`${Math.round(stat.share * 100)}% of talk time`}><span style={{ width: `${Math.max(2, stat.share * 100)}%` }} /></div>}
@@ -2186,6 +2267,7 @@ export function MeetingsPanel({
                                   } else {
                                     setRenamingSpeakerId(t.speaker_id);
                                     setSpeakerNewName(t.speaker_name);
+                                    setSpeakerOneOff(false);
                                   }
                                 }}
                                 title="Rename speaker"
@@ -2206,7 +2288,8 @@ export function MeetingsPanel({
                 busy={speakerBusy} blocked={importBlocked || isRecording} speakerHint={speakerHint} onSpeakerHint={setSpeakerHint}
                 confirmRerun={confirmRerun} onConfirmRerun={setConfirmRerun}
                 onRerun={command => void changeSpeakers(command, { expectedSpeakers: speakerHint ? Number(speakerHint) : null, modelId: meetingModelId, useGpu })}
-                canPlay={!audioFailed} onPlayFrom={seconds => handleToggleFullAudio(seconds, true)} />
+                canPlay={!audioFailed} onPlayFrom={seconds => handleToggleFullAudio(seconds, true)}
+                positionMs={Math.round(audioCurrentTime * 1000)} onTrim={trimMeeting} />
               </div>
               {/* Audio Scrubber Bar (if recording audio exists) */}
               {selectedMeeting.audio_path && !selectedMeeting.audio_missing && !audioFailed && (
@@ -2263,6 +2346,10 @@ export function MeetingsPanel({
               reveal: () => reveal(meeting?.audio_path),
               moveToFiles: () => meeting && void moveMeetingToFiles(meeting),
               retranscribe: () => setDetailView("tools"),
+              trim: meeting?.audio_path && !meeting.audio_missing ? () => {
+                setDetailView("tools");
+                requestAnimationFrame(() => document.getElementById("meeting-trim-card")?.scrollIntoView({ block: "center", behavior: "smooth" }));
+              } : undefined,
               remove: () => openDeleteDialog(),
             }} />;
         })()}
