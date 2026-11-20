@@ -15,7 +15,15 @@ pub struct DeviceInfo {
     pub platform: String,
     #[serde(default)]
     pub updated_at: String,
+    /// One of [`COLORS`], picked by the user; none means the app picks one
+    /// from the id. Older computers leave it out and keep their files as is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
+
+/// The colors a computer can be given. Names, not hex, so each theme draws
+/// them in its own shade.
+pub const COLORS: [&str; 8] = ["blue", "green", "orange", "purple", "pink", "teal", "yellow", "red"];
 
 #[derive(Serialize, Deserialize)]
 struct DeviceFile {
@@ -41,6 +49,7 @@ fn default_name() -> String {
         }
     }
     sysinfo::System::host_name()
+        .ok()
         .map(|n| n.trim_end_matches(".local").to_string())
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| "This computer".into())
@@ -72,6 +81,7 @@ pub fn this_device() -> DeviceInfo {
             name: default_name(),
             platform: std::env::consts::OS.to_string(),
             updated_at: String::new(),
+            color: None,
         }
     })
     .clone()
@@ -85,6 +95,8 @@ fn ensure_schema(conn: &Connection) -> AppResult<()> {
             platform TEXT NOT NULL
         );",
     )?;
+    // Added later; the error just means it's already there.
+    let _ = conn.execute("ALTER TABLE sync_devices ADD COLUMN color TEXT", []);
     Ok(())
 }
 
@@ -128,9 +140,9 @@ pub(super) fn sync_devices(
     let tx = conn.unchecked_transaction()?;
     for d in &found {
         tx.execute(
-            "INSERT INTO sync_devices(id,name,platform) VALUES(?1,?2,?3)
-             ON CONFLICT(id) DO UPDATE SET name=?2, platform=?3",
-            params![d.id, d.name.trim(), d.platform],
+            "INSERT INTO sync_devices(id,name,platform,color) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET name=?2, platform=?3, color=?4",
+            params![d.id, d.name.trim(), d.platform, valid_color(d.color.as_deref())],
         )?;
     }
     tx.commit()?;
@@ -140,7 +152,7 @@ pub(super) fn sync_devices(
 /// The computers known here, this one first.
 pub fn known_devices(conn: &Connection, me: &DeviceInfo) -> AppResult<Vec<DeviceInfo>> {
     ensure_schema(conn)?;
-    let mut stmt = conn.prepare("SELECT id,name,platform FROM sync_devices ORDER BY name COLLATE NOCASE")?;
+    let mut stmt = conn.prepare("SELECT id,name,platform,color FROM sync_devices ORDER BY name COLLATE NOCASE")?;
     let mut out: Vec<DeviceInfo> = stmt
         .query_map([], |r| {
             Ok(DeviceInfo {
@@ -148,6 +160,7 @@ pub fn known_devices(conn: &Connection, me: &DeviceInfo) -> AppResult<Vec<Device
                 name: r.get(1)?,
                 platform: r.get(2)?,
                 updated_at: String::new(),
+                color: r.get(3)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -161,29 +174,61 @@ pub fn known_devices(conn: &Connection, me: &DeviceInfo) -> AppResult<Vec<Device
     Ok(out)
 }
 
+/// A color this app knows, or none (a newer app may offer more; those fall
+/// back to the automatic color until this one is updated).
+fn valid_color(color: Option<&str>) -> Option<&str> {
+    color.filter(|c| COLORS.contains(c))
+}
+
 /// Renames a computer everywhere: its file in the folder, and the copy here.
 pub(super) fn rename_device(conn: &Connection, root: &Path, id: &str, name: &str, me: &DeviceInfo) -> AppResult<()> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 60 {
         return Err("Give the computer a name of up to 60 characters.".into());
     }
+    edit_device(conn, root, id, me, |d| d.name = name.to_string())
+}
+
+/// Gives a computer a color everywhere; `None` goes back to the automatic one.
+pub(super) fn color_device(
+    conn: &Connection,
+    root: &Path,
+    id: &str,
+    color: Option<&str>,
+    me: &DeviceInfo,
+) -> AppResult<()> {
+    if color.is_some() && valid_color(color).is_none() {
+        return Err("That color isn't one of the choices.".into());
+    }
+    edit_device(conn, root, id, me, |d| d.color = color.map(str::to_string))
+}
+
+fn edit_device(
+    conn: &Connection,
+    root: &Path,
+    id: &str,
+    me: &DeviceInfo,
+    change: impl FnOnce(&mut DeviceInfo),
+) -> AppResult<()> {
     ensure_schema(conn)?;
     let path = device_path(root, id);
-    let current = std::fs::read(&path)
+    let mut edited = std::fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice::<DeviceInfo>(&b).ok())
         .or_else(|| (id == me.id).then(|| me.clone()))
         .ok_or("That computer isn't in the sync folder.")?;
-    let renamed = DeviceInfo {
-        name: name.to_string(),
-        updated_at: chrono::Utc::now().to_rfc3339(),
-        ..current
-    };
-    write_atomic(&path, &serde_json::to_vec_pretty(&renamed).map_err(|e| e.to_string())?)?;
+    change(&mut edited);
+    edited.updated_at = chrono::Utc::now().to_rfc3339();
+    write_atomic(&path, &serde_json::to_vec_pretty(&edited).map_err(|e| e.to_string())?)?;
     conn.execute(
-        "INSERT INTO sync_devices(id,name,platform) VALUES(?1,?2,?3)
-         ON CONFLICT(id) DO UPDATE SET name=?2, platform=?3",
-        params![renamed.id, renamed.name, renamed.platform],
+        "INSERT INTO sync_devices(id,name,platform,color) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(id) DO UPDATE SET name=?2, platform=?3, color=?4",
+        params![
+            edited.id,
+            edited.name,
+            edited.platform,
+            valid_color(edited.color.as_deref())
+        ],
     )?;
     Ok(())
 }

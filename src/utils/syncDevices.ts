@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { EVENTS } from "../events";
+import { deviceColor, type DeviceColor } from "./deviceColors";
 
 /** A computer sharing the sync folder (meeting_sync_devices.rs). */
-export interface SyncDevice { id: string; name: string; platform: string }
+export interface SyncDevice { id: string; name: string; platform: string; color?: string | null }
 
 interface DeviceState {
     /** Syncing is on: only then is "which computer" worth showing. */
@@ -14,6 +15,23 @@ interface DeviceState {
 }
 
 let state: DeviceState = { enabled: false, myId: "", devices: [] };
+
+/** What the latest sync pass changed here, so lists can show it arriving. */
+export interface SyncArrival { at: number; meetingIds: Set<number>; dictations: boolean }
+let arrival: SyncArrival | null = null;
+const arrivalListeners = new Set<() => void>();
+/** How long rows that came from a pass are shown as arrivals. */
+export const ARRIVAL_MS = 6000;
+
+/** A pass changed things here (`meetings-synced`, sent before the lists reload). */
+export function noteArrival(r: { changed_ids?: number[]; changed_dictations?: boolean; dictations_received?: number } | null | undefined) {
+    if (!r) return;
+    const meetingIds = new Set(r.changed_ids ?? []);
+    const dictations = !!r.changed_dictations && (r.dictations_received ?? 0) > 0;
+    if (!meetingIds.size && !dictations) return;
+    arrival = { at: Date.now(), meetingIds, dictations };
+    arrivalListeners.forEach(l => l());
+}
 const listeners = new Set<() => void>();
 let started = false;
 
@@ -28,10 +46,30 @@ function start() {
     started = true;
     invoke<Parameters<typeof set>[0]>("get_meeting_sync").then(set).catch(() => {});
     listen<Parameters<typeof set>[0]>(EVENTS.meetingSyncStatus, e => set(e.payload)).catch(() => {});
+    listen<Parameters<typeof noteArrival>[0]>(EVENTS.meetingsSynced, e => noteArrival(e.payload)).catch(() => {});
 }
 
 /** For tests: start over. */
-export function resetSyncDevices() { state = { enabled: false, myId: "", devices: [] }; started = false; listeners.clear(); }
+export function resetSyncDevices() { state = { enabled: false, myId: "", devices: [] }; started = false; listeners.clear(); arrival = null; arrivalListeners.clear(); }
+
+/** The latest pass's changes while they're fresh, else null. */
+export function useSyncArrival(): SyncArrival | null {
+    start();
+    const fresh = () => (arrival && Date.now() - arrival.at < ARRIVAL_MS ? arrival : null);
+    const [value, setValue] = useState(fresh);
+    useEffect(() => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const update = () => {
+            setValue(fresh());
+            clearTimeout(timer);
+            if (arrival) timer = setTimeout(() => setValue(fresh()), Math.max(0, ARRIVAL_MS - (Date.now() - arrival.at)) + 20);
+        };
+        arrivalListeners.add(update);
+        update();
+        return () => { arrivalListeners.delete(update); clearTimeout(timer); };
+    }, []);
+    return value;
+}
 /** Lets the settings card share what it already loaded. */
 export function updateSyncDevices(status: Parameters<typeof set>[0]) { set(status); }
 
@@ -48,10 +86,10 @@ export function useSyncDevices(): DeviceState {
 }
 
 /** Where an item was made: null while syncing is off (everything is from here). */
-export function originOf(origin: string | null | undefined, s: DeviceState): { name: string; platform: string; here: boolean } | null {
+export function originOf(origin: string | null | undefined, s: DeviceState): { name: string; platform: string; here: boolean; color: DeviceColor } | null {
     if (!s.enabled) return null;
     const id = origin || s.myId;
     const here = !origin || origin === s.myId;
     const device = s.devices.find(d => d.id === id);
-    return { name: device?.name ?? (here ? "This computer" : "Another computer"), platform: device?.platform ?? "", here };
+    return { name: device?.name ?? (here ? "This computer" : "Another computer"), platform: device?.platform ?? "", here, color: deviceColor(device ?? { id }) };
 }

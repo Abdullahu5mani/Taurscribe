@@ -26,6 +26,7 @@ impl Device {
             name: self.name.to_string(),
             platform: "macos".into(),
             updated_at: String::new(),
+            color: None,
         };
         sync_pass_as(&self.conn, folder, self.include_audio, &self.recordings, &me).unwrap()
     }
@@ -392,6 +393,7 @@ fn me(d: &Device) -> DeviceInfo {
         name: d.name.to_string(),
         platform: "macos".into(),
         updated_at: String::new(),
+        color: None,
     }
 }
 
@@ -518,5 +520,130 @@ fn computers_list_each_other_and_a_rename_reaches_every_one() {
     assert_eq!(names(&b), ["Windows laptop", "a"]);
     assert!(devices::rename_device(&a.conn, &shared, "dev-b", "  ", &me(&a)).is_err());
     assert!(devices::rename_device(&a.conn, &shared, "dev-nobody", "Ghost", &me(&a)).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_computers_color_reaches_every_one_and_survives_a_rename() {
+    let root = folder("device-colors");
+    let shared = root.join("shared");
+    let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    a.sync(&shared);
+    b.sync(&shared);
+    let color_of = |d: &Device, id: &str| {
+        devices::known_devices(&d.conn, &me(d))
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == id)
+            .and_then(|x| x.color)
+    };
+    assert_eq!(color_of(&a, "dev-b"), None);
+    devices::color_device(&a.conn, &shared, "dev-b", Some("teal"), &me(&a)).unwrap();
+    assert_eq!(color_of(&a, "dev-b").as_deref(), Some("teal"));
+    b.sync(&shared);
+    assert_eq!(color_of(&b, "dev-b").as_deref(), Some("teal"));
+    // Renaming keeps the color; clearing it goes back to automatic.
+    devices::rename_device(
+        &b.conn,
+        &shared,
+        "dev-b",
+        "A computer with a very long name indeed",
+        &me(&b),
+    )
+    .unwrap();
+    a.sync(&shared);
+    assert_eq!(color_of(&a, "dev-b").as_deref(), Some("teal"));
+    devices::color_device(&a.conn, &shared, "dev-b", None, &me(&a)).unwrap();
+    b.sync(&shared);
+    assert_eq!(color_of(&b, "dev-b"), None);
+    assert!(devices::color_device(&a.conn, &shared, "dev-b", Some("#ff0000"), &me(&a)).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_unknown_color_from_a_newer_app_falls_back_to_automatic() {
+    let root = folder("device-colors-newer");
+    let shared = root.join("shared");
+    let a = Device::new(&root, "a");
+    a.sync(&shared);
+    std::fs::write(
+        shared.join("devices").join("dev-z.json"),
+        r#"{"id":"dev-z","name":"z","platform":"linux","color":"chartreuse"}"#,
+    )
+    .unwrap();
+    a.sync(&shared);
+    let z = devices::known_devices(&a.conn, &me(&a))
+        .unwrap()
+        .into_iter()
+        .find(|x| x.id == "dev-z")
+        .unwrap();
+    assert_eq!(z.color, None);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn set_dictation(d: &Device, from: &str, to: &str) {
+    d.conn
+        .execute(
+            "UPDATE transcriptions SET transcript=?2 WHERE transcript=?1",
+            params![from, to],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_dictation_edited_on_both_computers_keeps_this_computers_and_saves_the_other() {
+    let root = folder("dictation-conflict");
+    let shared = root.join("shared");
+    let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    add_dictation(&a, "Draft");
+    a.sync(&shared);
+    b.sync(&shared);
+    set_dictation(&a, "Draft", "Draft (A)");
+    set_dictation(&b, "Draft", "Draft (B)");
+    a.sync(&shared);
+    // B syncs second, sees A's edit in the folder and its own: B's wins here.
+    let r = b.sync(&shared);
+    assert_eq!((r.conflicts, r.dictations_sent), (1, 1));
+    assert_eq!(dictations(&b)[0].0, "Draft (B)");
+    a.sync(&shared);
+    assert_eq!(dictations(&a)[0].0, "Draft (B)");
+    // A's version is kept under conflicts/, not lost.
+    let kept: Vec<_> = std::fs::read_dir(shared.join("conflicts")).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].file_name().to_string_lossy().starts_with("dictation-"));
+    let saved: dictations::DictationBundle = serde_json::from_slice(&std::fs::read(kept[0].path()).unwrap()).unwrap();
+    assert_eq!(saved.dictation.transcript, "Draft (A)");
+    assert!(quiet(&a.sync(&shared)) && quiet(&b.sync(&shared)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_deleted_dictation_leaves_a_tombstone_and_an_edit_elsewhere_brings_it_back() {
+    let root = folder("dictation-tombstone");
+    let shared = root.join("shared");
+    let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    let id = add_dictation(&a, "Reminder");
+    a.sync(&shared);
+    b.sync(&shared);
+    let files = |suffix: &str| -> usize {
+        std::fs::read_dir(shared.join("dictations"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(suffix))
+            .count()
+    };
+    assert_eq!((files(".deleted.json"), files(".json")), (0, 1));
+    a.conn.execute("DELETE FROM transcriptions WHERE id=?1", [id]).unwrap();
+    a.sync(&shared);
+    // The file is replaced by a tombstone, so other computers delete it too.
+    assert_eq!((files(".deleted.json"), files(".json")), (1, 1));
+    // B edited it before hearing of the deletion: the edit wins and it returns.
+    set_dictation(&b, "Reminder", "Reminder: call at 3");
+    let r = b.sync(&shared);
+    assert_eq!((r.dictations_sent, r.dictations_removed), (1, 0));
+    assert_eq!(files(".deleted.json"), 0);
+    assert_eq!(a.sync(&shared).dictations_received, 1);
+    let back: Vec<_> = dictations(&a).into_iter().map(|(t, _)| t).collect();
+    assert_eq!(back, ["Reminder: call at 3"]);
     std::fs::remove_dir_all(root).unwrap();
 }

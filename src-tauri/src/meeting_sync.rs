@@ -1248,6 +1248,26 @@ pub async fn rename_sync_device(id: String, name: String) -> AppResult<SyncStatu
     .await?
 }
 
+/// Gives a computer a color for every computer sharing the folder, so you can
+/// tell where something was made at a glance; `None` uses the automatic one.
+#[tauri::command]
+pub async fn set_sync_device_color(id: String, color: Option<String>) -> AppResult<SyncStatus> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = load_config()
+            .folder
+            .ok_or("Turn on syncing to give computers colors.")?;
+        devices::color_device(
+            &crate::commands::meetings::open_connection()?,
+            Path::new(&folder),
+            &id,
+            color.as_deref(),
+            &this_device(),
+        )?;
+        Ok::<_, AppError>(status())
+    })
+    .await?
+}
+
 /// Points syncing at `folder` (one-click setup's shared folder), keeping the
 /// recordings choice. A different folder starts fresh, as with the picker.
 pub fn use_folder(folder: &Path) -> AppResult<()> {
