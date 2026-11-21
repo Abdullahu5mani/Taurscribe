@@ -109,8 +109,14 @@ pub fn set_hotkey(state: State<AudioState>, binding: HotkeyBinding) -> Result<()
 /// Called by the frontend when the Settings modal opens (suppress) and closes (unsuppress)
 /// so accidental key combos don't trigger recording while the user is rebinding.
 #[tauri::command]
-pub fn set_hotkey_suppressed(state: State<AudioState>, suppressed: bool) {
-    state.hotkey_suppressed.store(suppressed, Ordering::SeqCst);
+pub fn set_hotkey_suppressed(app: AppHandle, state: State<AudioState>, suppressed: bool) {
+    let was = state.hotkey_suppressed.swap(suppressed, Ordering::SeqCst);
+    if was == suppressed {
+        return;
+    }
+    // The tray shows the hotkey is off (menu line, icon badge, tooltip).
+    tray::update_tray_model_item(&app, state.model_loaded.load(Ordering::Relaxed));
+    let _ = tray::render_status(&app);
 }
 
 /// Set the preferred input device. Pass None to revert to the system default.
@@ -132,6 +138,11 @@ pub fn set_close_behavior(state: State<AudioState>, behavior: String) -> Result<
 /// frontend as `show_tray_icon` and re-applied at startup.
 #[tauri::command]
 pub fn set_tray_icon_visible(app: tauri::AppHandle, visible: bool) -> Result<(), String> {
+    super::window::TRAY_ICON_SHOWN.store(visible, std::sync::atomic::Ordering::Relaxed);
+    if !visible {
+        // The Dock icon is then the only way back to the window.
+        super::window::set_dock_icon(&app, true);
+    }
     match app.tray_by_id("main-tray") {
         Some(tray) => tray.set_visible(visible).map_err(|e| e.to_string()),
         None => Err("Tray icon not found".to_string()),

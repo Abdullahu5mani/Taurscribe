@@ -69,6 +69,32 @@ pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&st
         return;
     };
 
+    // Settings is open: the hotkey does nothing until it closes. People leave
+    // Settings open and forget, so say so first, with a way to close it.
+    if super::status::hotkey_off(app) {
+        if let Ok(item) = MenuItem::with_id(
+            app,
+            "hotkey_off",
+            "⏸ Hotkey off while Settings is open",
+            false,
+            None::<&str>,
+        ) {
+            let _ = menu.append(&item);
+        }
+        if let Ok(item) = MenuItem::with_id(
+            app,
+            "close_settings",
+            "Close Settings (turns the hotkey back on)",
+            true,
+            None::<&str>,
+        ) {
+            let _ = menu.append(&item);
+        }
+        if let Ok(sep) = PredefinedMenuItem::separator(app) {
+            let _ = menu.append(&sep);
+        }
+    }
+
     // What went wrong, while an error-like state is showing.
     if let Some(line) = super::status::menu_status_line() {
         if let Ok(item) = MenuItem::with_id(app, "status_line", line, false, None::<&str>) {
@@ -170,10 +196,7 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let _tray = builder
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+                crate::commands::window::reveal_main_window(app);
             }
             "unload" => {
                 use crate::state::AudioState;
@@ -182,20 +205,22 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 let loaded = app.state::<AudioState>().model_loaded.load(Ordering::Relaxed);
                 if loaded {
                     do_unload(app);
-                } else if let Some(window) = app.get_webview_window("main") {
+                } else if let Some(window) = crate::commands::window::reveal_main_window(app) {
                     // "Load Model" loads (the window runs the same load as its
                     // Load button); it used to only open the window.
                     use tauri::Emitter;
-                    let _ = window.show();
-                    let _ = window.set_focus();
                     let _ = window.emit(crate::events::TRAY_LOAD_MODEL, ());
+                }
+            }
+            "close_settings" => {
+                use tauri::Emitter;
+                if let Some(window) = crate::commands::window::reveal_main_window(app) {
+                    let _ = window.emit(crate::events::CLOSE_SETTINGS, ());
                 }
             }
             "meeting_record" => {
                 use tauri::Emitter;
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
+                if let Some(window) = crate::commands::window::reveal_main_window(app) {
                     let _ = window.emit(crate::events::START_MEETING_RECORDING, ());
                 }
             }
@@ -215,9 +240,7 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } = event
             {
-                if let Some(window) = tray.app_handle().get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
+                if let Some(window) = crate::commands::window::reveal_main_window(tray.app_handle()) {
                     let _ = window.emit(crate::events::WINDOW_RESTORED, ());
                 }
             }
