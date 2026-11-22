@@ -372,7 +372,7 @@ pub struct WordAligner {
 impl WordAligner {
     pub fn load() -> Result<Self, String> {
         let path = model_path().ok_or("word alignment model not installed")?;
-        let session = ort::session::Session::builder()
+        let session = crate::ort_session::session_builder()
             .map_err(|e| format!("ort builder: {e}"))?
             .commit_from_file(&path)
             .map_err(|e| format!("load {}: {e}", path.display()))?;

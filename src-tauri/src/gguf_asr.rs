@@ -739,6 +739,43 @@ mod tests {
     }
 
     #[test]
+    fn parakeet_sections_are_cut_inside_a_pause_and_joined_in_order() {
+        // A minute of continuous sound with one 0.2 s pause at 33 s, away from
+        // the midpoint: the first cut lands in the pause, not through a word.
+        let rate = 16_000;
+        let mut pcm: Vec<f32> = (0..60 * rate).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let pause = 33 * rate..33 * rate + 3200;
+        pcm[pause.clone()].fill(0.0);
+        let base = pcm.as_ptr() as usize;
+        let mut starts = Vec::new();
+        let mut sections = 0;
+        let text = recover_decode_limits(&pcm, section_limit("parakeet"), &mut |audio| {
+            starts.push((audio.as_ptr() as usize - base) / std::mem::size_of::<f32>());
+            assert!(audio.len() <= 30 * rate);
+            sections += 1;
+            Ok(format!("s{}", sections))
+        })
+        .unwrap();
+        // Every section in order, and one boundary inside the pause.
+        assert_eq!(
+            text,
+            (1..=sections).map(|n| format!("s{n}")).collect::<Vec<_>>().join(" ")
+        );
+        assert!(starts.windows(2).all(|w| w[0] < w[1]), "{starts:?}");
+        assert!(starts.iter().any(|s| pause.contains(s)), "{starts:?}");
+        // Audio under the limit is one section, untouched.
+        let short = &pcm[..29 * rate];
+        let mut calls = 0;
+        recover_decode_limits(short, section_limit("parakeet"), &mut |audio| {
+            calls += 1;
+            assert_eq!(audio.len(), short.len());
+            Ok(String::new())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn model_ids_are_unique_folders() {
         let ids: std::collections::HashSet<_> = GRANITE_MODELS
             .iter()

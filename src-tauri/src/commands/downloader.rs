@@ -211,7 +211,7 @@ fn verify_archive_hash(
         processed += count as u64;
         progress(processed);
     }
-    if format!("{:x}", hash.finalize()) != expected {
+    if hex::encode(hash.finalize()) != expected {
         return Err("Download failed — archive hash mismatch".into());
     }
     Ok(())
@@ -1599,7 +1599,7 @@ mod tests {
     #[test]
     fn a_real_zip_entry_is_cancellable_before_it_finishes_extracting() {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        zip.start_file("weights.bin", zip::write::FileOptions::default())
+        zip.start_file("weights.bin", zip::write::SimpleFileOptions::default())
             .unwrap();
         zip.write_all(&vec![17u8; 65536 * 5]).unwrap();
         let archive = zip.finish().unwrap();
@@ -1628,7 +1628,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("archive-hash-{}", rand::random::<u64>()));
         let bytes = vec![3u8; 65536 * 3];
         std::fs::write(&path, &bytes).unwrap();
-        let expected = format!("{:x}", Sha256::digest(&bytes));
+        let expected = hex::encode(Sha256::digest(&bytes));
         let cancel = AtomicBool::new(false);
         let mut progress = Vec::new();
         verify_archive_hash(&path, &expected, &cancel, |bytes| progress.push(bytes)).unwrap();
@@ -1849,7 +1849,7 @@ mod download_integrity_tests {
         let root = root();
         let archive = root.join("encoder.zip");
         let bytes = b"approved archive bytes";
-        let expected = format!("{:x}", Sha256::digest(bytes));
+        let expected = hex::encode(Sha256::digest(bytes));
         std::fs::write(&archive, bytes).unwrap();
         verify_archive_hash(&archive, &expected, &AtomicBool::new(false), |_| {}).unwrap();
         std::fs::write(&archive, b"truncated or corrupted archive").unwrap();

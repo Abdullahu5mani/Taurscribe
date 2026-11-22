@@ -6,7 +6,7 @@ mod audio;
 pub mod audio_decode;
 pub mod audio_dual_channel;
 pub mod audio_preprocess;
-pub mod tick;
+pub mod backup;
 pub mod cli;
 pub mod cli_server;
 pub mod commands;
@@ -26,6 +26,7 @@ pub mod gguf_asr;
 pub mod gpu;
 pub mod gpu_ready;
 mod hotkeys;
+pub mod known_names;
 pub mod librispeech_wer;
 pub mod live_chunks;
 pub mod llm;
@@ -38,15 +39,16 @@ pub mod meeting_detector;
 pub mod meeting_dictation;
 pub mod meeting_job;
 pub mod meeting_live;
-pub mod meeting_wait;
 pub mod meeting_summary;
 pub mod meeting_sync;
 pub mod meeting_transcript;
+pub mod meeting_wait;
 pub mod memory;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nemotron_diar_mlx;
 pub mod neural_diarizer;
 mod ort_session;
+pub mod overlap_separation;
 mod overlay;
 pub mod platform_tuning;
 pub mod recording_import;
@@ -55,14 +57,15 @@ pub mod speaker_embedding;
 mod state;
 pub mod storage;
 pub mod sync_setup;
-pub mod overlap_separation;
 mod system_audio;
 mod test_profile;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod text_injection;
+pub mod tick;
 mod tray;
 pub mod types;
+pub mod ui_sounds;
 pub mod utils;
 pub mod vad;
 pub mod voice_separation;
@@ -119,9 +122,11 @@ fn fitted_size(window: (u32, u32), area: (u32, u32)) -> (u32, u32) {
 }
 
 fn focus_main_window(app_handle: &tauri::AppHandle) {
-    let windows = app_handle.webview_windows();
-    // Prefer "main": on Windows/Linux the overlay is a webview window too.
-    if let Some(window) = windows.get("main").or_else(|| windows.values().next()) {
+    if commands::window::reveal_main_window(app_handle).is_some() {
+        return;
+    }
+    // On Windows/Linux the overlay is a webview window too.
+    if let Some(window) = app_handle.webview_windows().values().next() {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -171,6 +176,8 @@ pub(crate) fn startup_step(step: &str) {
 pub fn run() {
     STARTED.get_or_init(std::time::Instant::now);
     log_file::init_logger();
+    // A "Replace" restore swaps its files in before anything opens them.
+    backup::apply_pending_restore();
     // Set the identifier before creating plugins: Store.load("settings.json")
     // and the single-instance lock then belong to this disposable profile too.
     let mut context = tauri::generate_context!();
@@ -218,7 +225,8 @@ pub fn run() {
     let qwen3 = GgufAsrManager::qwen3();
 
     // 4. Build the Tauri App
-    tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // This callback is called when a second instance tries to launch.
             // Instead of allowing it, we bring the existing window to the front.
@@ -290,6 +298,11 @@ pub fn run() {
             meeting_sync::set_meeting_sync,
             meeting_sync::sync_meetings_now,
             meeting_sync::rename_sync_device,
+            meeting_sync::set_sync_device_color,
+            backup::backup_estimate,
+            backup::backup_create,
+            backup::backup_inspect,
+            backup::backup_restore,
             meeting_live::get_meeting_live_transcript,
             meeting_live::set_meeting_live_paused,
             meeting_live::set_meeting_live_default,
@@ -302,6 +315,8 @@ pub fn run() {
             sync_setup::sync_setup_pair,
             sync_setup::sync_setup_accept,
             sync_setup::sync_setup_ignore,
+            sync_setup::sync_setup_reconnect,
+            sync_setup::sync_setup_refresh,
             // commands/llm.rs
             commands::llm::check_grammar_llm_available,
             commands::llm::init_llm,
@@ -323,6 +338,8 @@ pub fn run() {
             commands::meeting_import::get_meeting_import_status,
             commands::meeting_import::cancel_meeting_processing,
             commands::meeting_import::reseparate_meeting_speakers,
+            commands::meeting_trim::trim_meeting,
+            ui_sounds::play_ui_sound,
             commands::meeting_import::reprocess_meeting,
             // commands/meeting_video.rs
             commands::meeting_video::get_meeting_video_sources,
@@ -462,23 +479,31 @@ pub fn run() {
             crate::context::get_active_context_preview,
         ])
         .build(context)
-        .expect("error while building tauri application")
-        .run(|app_handle, event| {
-            match event {
-                #[cfg(target_os = "macos")]
-                tauri::RunEvent::Reopen { .. } => {
-                    // macOS: clicking the Dock icon when all windows are hidden should
-                    // show the main window.
-                    focus_main_window(app_handle);
-                }
-                tauri::RunEvent::Exit => {
-                    cli_server::remove_endpoint();
-                    sync_setup::stop();
-                    cleanup_before_exit(app_handle)
-                }
-                _ => {}
+        .expect("error while building tauri application");
+    // Launching hidden to the menu bar: start without a Dock icon (see
+    // `set_dock_icon`). Set here, before launch finishes: switching a running
+    // app from a Dock icon to none is less reliable.
+    #[cfg(target_os = "macos")]
+    if saved_setting("start_hidden") == Some(true) && saved_setting("show_tray_icon") != Some(false) {
+        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        commands::window::dock_icon_hidden_at_launch();
+    }
+    app.run(|app_handle, event| {
+        match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                // macOS: clicking the Dock icon when all windows are hidden should
+                // show the main window.
+                focus_main_window(app_handle);
             }
-        });
+            tauri::RunEvent::Exit => {
+                cli_server::remove_endpoint();
+                sync_setup::stop();
+                cleanup_before_exit(app_handle)
+            }
+            _ => {}
+        }
+    });
 }
 
 /// Everything that runs once the app object exists: maintenance, tray,
@@ -515,7 +540,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     start_background_services(app);
     start_auto_unload_watchdog(app.handle().clone());
     meeting_sync::start_background_sync(app.handle().clone());
-    sync_setup::resume_at_launch();
+    sync_setup::resume_at_launch(app.handle().clone());
 
     Ok(())
 }
@@ -613,6 +638,7 @@ fn setup_tray_and_window(app: &mut tauri::App) -> Result<(), Box<dyn std::error:
     tray::setup_tray(app)?;
     startup_step("tray ready");
     if saved_setting("show_tray_icon") == Some(false) {
+        commands::window::TRAY_ICON_SHOWN.store(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(tray) = app.tray_by_id("main-tray") {
             let _ = tray.set_visible(false);
         }
@@ -750,6 +776,7 @@ fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         } else {
             let _ = window.hide();
             api.prevent_close();
+            commands::window::set_dock_icon(window.app_handle(), false);
             // Notify the frontend so it can close the settings modal before the
             // window is hidden (hotkey won't work while settings is open).
             use tauri::Emitter;
