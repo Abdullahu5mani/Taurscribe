@@ -71,7 +71,6 @@ pub mod vad;
 pub mod voice_separation;
 mod watcher;
 pub mod whisper;
-pub mod word_align;
 
 pub use commands::devices::sort_audio_devices_by_priority;
 
@@ -599,12 +598,14 @@ fn start_meeting_maintenance() {
 }
 
 /// Deletes downloads of models the app now bundles: the 29 MB SepFormer voice
-/// separator (replaced by the built-in Duet) and Desert Ant Align's
-/// models and helper (replaced by the built-in Tick).
+/// separator (replaced by the built-in Duet), Desert Ant Align's models and
+/// helper, and the 95 MB wav2vec2 word aligner (both replaced by the built-in
+/// Tick).
 fn remove_retired_models() {
     let mut dirs = Vec::new();
     if let Ok(models) = utils::get_models_dir() {
         dirs.push(models.join("voice-separation"));
+        dirs.push(models.join("word-aligner"));
     }
     if let Ok(root) = storage::app_data_root() {
         dirs.push(root.join("align").join("models"));

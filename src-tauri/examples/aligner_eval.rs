@@ -1,14 +1,17 @@
-//! Word-boundary accuracy of the bundled refiner and the wav2vec2 aligner on the
-//! same simulated turns (written by `scripts/aligner/evaluate.py --manifest`).
-//! usage: aligner_eval <turns.jsonl> [--no-wav2vec2]
+//! Word-boundary accuracy of the bundled refiner (Tick) on simulated turns
+//! (written by `scripts/aligner/evaluate.py --manifest`).
+//! usage: aligner_eval <turns.jsonl> [--no-rescue] [--dump words.jsonl]
 //! Prints a JSON summary: mean / median absolute error and the share within
-//! 20/50/100 ms of the MFA reference, for the proportional estimates, the
-//! refiner and wav2vec2, plus the time each took.
+//! 20/50/100 ms of the MFA reference, for the proportional estimates and the
+//! refiner, plus the time it took; per group too when turns carry a `group`.
+//! `--dump` writes every word's reference, estimate and result as JSON lines.
 use serde::Deserialize;
 use std::io::{BufRead, Read, Seek, SeekFrom};
 
 #[derive(Deserialize)]
 struct Turn {
+    #[serde(default)]
+    id: String,
     audio: String,
     offset: u64,
     samples: u64,
@@ -17,6 +20,27 @@ struct Turn {
     words: Vec<String>,
     #[serde(rename = "ref")]
     reference: Vec<(f64, f64)>,
+    /// Optional label (e.g. turn length and overlap); errors are also summarised per group.
+    #[serde(default)]
+    group: String,
+}
+
+/// Errors of each method on one group of turns.
+#[derive(Default)]
+struct Errors {
+    turns: usize,
+    estimate: Vec<f64>,
+    refiner: Vec<f64>,
+}
+
+impl Errors {
+    fn json(&mut self) -> serde_json::Value {
+        serde_json::json!({
+            "turns": self.turns,
+            "estimate": summary(&mut self.estimate),
+            "refiner": summary(&mut self.refiner),
+        })
+    }
 }
 
 fn estimates(words: &[String], start_ms: u64, end_ms: u64) -> Vec<(u64, u64)> {
@@ -54,14 +78,19 @@ fn summary(errs: &mut [f64]) -> serde_json::Value {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let use_w2v = !args.iter().any(|a| a == "--no-wav2vec2");
     let mut refiner = taurscribe_lib::tick::Refiner::load().unwrap();
-    let mut w2v =
-        use_w2v.then(|| taurscribe_lib::word_align::WordAligner::load().expect("wav2vec2 word-aligner model"));
-    let (mut e_est, mut e_ref, mut e_w2v, mut e_w2v_est) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut t_ref, mut t_w2v) = (0f64, 0f64);
-    let (mut turns, mut w2v_failed, mut refined_words, mut words_total) = (0, 0, 0, 0);
+    if args.iter().any(|a| a == "--no-rescue") {
+        refiner = refiner.without_rescue();
+    }
+    let (mut e_est, mut e_ref) = (Vec::new(), Vec::new());
+    let mut t_ref = 0f64;
+    let (mut turns, mut refined_words, mut words_total) = (0, 0, 0);
     let mut files = std::collections::HashMap::new();
+    let mut dump = args
+        .iter()
+        .position(|a| a == "--dump")
+        .map(|i| std::io::BufWriter::new(std::fs::File::create(&args[i + 1]).unwrap()));
+    let mut groups: std::collections::BTreeMap<String, Errors> = Default::default();
     for line in std::io::BufReader::new(std::fs::File::open(&args[1]).unwrap()).lines() {
         let t: Turn = serde_json::from_str(&line.unwrap()).unwrap();
         let file = files
@@ -78,6 +107,8 @@ fn main() {
         let (s, e) = ((t.start * 1000.0).round() as u64, (t.end * 1000.0).round() as u64);
         let words: Vec<&str> = t.words.iter().map(String::as_str).collect();
         let est = estimates(&t.words, s, e);
+        let group = groups.entry(t.group.clone()).or_default();
+        group.turns += 1;
         let err = |got: &[(u64, u64)], into: &mut Vec<f64>| {
             for ((gs, ge), (rs, re)) in got.iter().zip(&t.reference) {
                 into.push((*gs as f64 - rs * 1000.0).abs());
@@ -85,6 +116,7 @@ fn main() {
             }
         };
         err(&est, &mut e_est);
+        err(&est, &mut group.estimate);
         let clock = std::time::Instant::now();
         let refined = refiner.refine_turn(&mut pcm.as_slice(), s, e, &words).unwrap();
         t_ref += clock.elapsed().as_secs_f64();
@@ -97,21 +129,21 @@ fn main() {
         };
         words_total += words.len();
         err(&got, &mut e_ref);
-        if let Some(w2v) = w2v.as_mut() {
-            let a = ((s * 16) as usize).min(pcm.len());
-            let b = ((e * 16) as usize).min(pcm.len());
-            let clock = std::time::Instant::now();
-            let aligned = w2v.align(&pcm[a..b], &t.words.join(" "));
-            t_w2v += clock.elapsed().as_secs_f64();
-            let got: Vec<(u64, u64)> = match aligned {
-                Some(ws) if ws.len() == words.len() => ws.iter().map(|w| (s + w.start_ms, s + w.end_ms)).collect(),
-                _ => {
-                    w2v_failed += 1;
-                    est.clone()
-                }
-            };
-            err(&got, &mut e_w2v);
-            err(&est, &mut e_w2v_est);
+        err(&got, &mut group.refiner);
+        if let Some(f) = dump.as_mut() {
+            use std::io::Write;
+            for (i, w) in t.words.iter().enumerate() {
+                let r = t.reference[i];
+                let seen = refined.as_ref().is_some_and(|ws| ws[i].refined);
+                writeln!(
+                    f,
+                    "{}",
+                    serde_json::json!({"turn": t.id, "group": t.group, "i": i, "n": t.words.len(),
+                    "word": w, "ref": [(r.0 * 1000.0).round(), (r.1 * 1000.0).round()], "est": [est[i].0, est[i].1],
+                    "tick": [got[i].0, got[i].1], "seen": seen, "turn_ms": [s, e]})
+                )
+                .unwrap();
+            }
         }
         turns += 1;
     }
@@ -123,10 +155,10 @@ fn main() {
         "refined_word_share": (refined_words as f64 / words_total.max(1) as f64 * 1000.0).round() / 1000.0,
         "model_bytes": taurscribe_lib::tick::MODEL_BYTES,
     });
-    if use_w2v {
-        out["wav2vec2"] = summary(&mut e_w2v);
-        out["wav2vec2_seconds"] = serde_json::json!((t_w2v * 10.0).round() / 10.0);
-        out["wav2vec2_failed_turns_kept_estimates"] = serde_json::json!(w2v_failed);
+    if groups.len() > 1 || !groups.contains_key("") {
+        let by_group: serde_json::Map<String, serde_json::Value> =
+            groups.iter_mut().map(|(name, g)| (name.clone(), g.json())).collect();
+        out["by_group"] = serde_json::Value::Object(by_group);
     }
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
 }

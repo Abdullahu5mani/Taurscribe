@@ -79,12 +79,6 @@ pub struct OverlapLine {
 /// Regions where three or more speakers overlap are skipped: the separator only
 /// splits two voices.
 pub fn find_overlaps(raw: &[SpeakerTurn]) -> Vec<OverlapRegion> {
-    find_overlaps_min(raw, MIN_OVERLAP_MS)
-}
-
-/// [`find_overlaps`] keeping overlaps of at least `min_ms` (for measuring
-/// other minimums; the app uses [`MIN_OVERLAP_MS`]).
-pub fn find_overlaps_min(raw: &[SpeakerTurn], min_ms: u64) -> Vec<OverlapRegion> {
     // Sweep over segment boundaries, tracking who is talking.
     let mut events: Vec<(u64, bool, usize)> = Vec::new();
     for turn in raw.iter().filter(|t| t.end_ms > t.start_ms) {
@@ -121,7 +115,7 @@ pub fn find_overlaps_min(raw: &[SpeakerTurn], min_ms: u64) -> Vec<OverlapRegion>
         }
         previous_time = time;
     }
-    regions.retain(|r| r.end_ms - r.start_ms >= min_ms);
+    regions.retain(|r| r.end_ms - r.start_ms >= MIN_OVERLAP_MS);
     regions
 }
 

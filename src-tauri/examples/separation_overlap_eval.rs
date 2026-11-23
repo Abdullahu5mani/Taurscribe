@@ -20,14 +20,22 @@ fn si_sdr(estimated: &[f32], reference: &[f32]) -> f32 {
     let dot: f32 = estimated.iter().zip(reference).map(|(a, b)| a * b).sum();
     let energy: f32 = reference.iter().map(|v| v * v).sum::<f32>().max(1e-12);
     let scale = dot / energy;
-    let noise: f32 = estimated.iter().zip(reference).map(|(a, b)| (a - scale * b).powi(2)).sum();
+    let noise: f32 = estimated
+        .iter()
+        .zip(reference)
+        .map(|(a, b)| (a - scale * b).powi(2))
+        .sum();
     10.0 * ((scale * scale * energy).max(1e-12) / noise.max(1e-12)).log10()
 }
 
 /// Up to 20 s of a speaker's utterances whose transcript is not `exclude`.
 fn speaker_audio(libri: &Path, speaker: &str, exclude: &[&str]) -> Vec<f32> {
     let mut audio = Vec::new();
-    let mut chapters: Vec<PathBuf> = std::fs::read_dir(libri.join(speaker)).unwrap().flatten().map(|e| e.path()).collect();
+    let mut chapters: Vec<PathBuf> = std::fs::read_dir(libri.join(speaker))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
     chapters.sort();
     for chapter in chapters {
         let name = chapter.file_name().unwrap().to_string_lossy().into_owned();
@@ -47,7 +55,12 @@ fn speaker_audio(libri: &Path, speaker: &str, exclude: &[&str]) -> Vec<f32> {
 }
 
 fn write(path: &Path, pcm: &[f32]) {
-    let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
     let mut writer = hound::WavWriter::create(path, spec).unwrap();
     for sample in pcm {
         writer.write_sample(*sample).unwrap();
@@ -57,17 +70,32 @@ fn write(path: &Path, pcm: &[f32]) {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let (set, libri, campplus, out) = (Path::new(&a[1]), Path::new(&a[2]), PathBuf::from(&a[3]), Path::new(&a[4]));
+    let (set, libri, campplus, out) = (
+        Path::new(&a[1]),
+        Path::new(&a[2]),
+        PathBuf::from(&a[3]),
+        Path::new(&a[4]),
+    );
     let mut separator = Separator::new().unwrap();
     let mut engine = SpeakerEmbeddingEngine::new();
     engine.set_model_path(campplus);
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(set).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(set)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
     dirs.sort();
     let (mut audio_s, mut compute_s, mut gains) = (0.0f64, 0.0f64, Vec::new());
     let (mut right, mut wrong, mut skipped) = (0, 0, 0);
     for dir in dirs {
-        let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
-        let (mix, s1, s2) = (read(&dir.join("mix.wav")), read(&dir.join("s1.wav")), read(&dir.join("s2.wav")));
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+        let (mix, s1, s2) = (
+            read(&dir.join("mix.wav")),
+            read(&dir.join("s1.wav")),
+            read(&dir.join("s2.wav")),
+        );
         let start = std::time::Instant::now();
         let mut est = separator.separate(&mix).unwrap();
         compute_s += start.elapsed().as_secs_f64();
@@ -81,12 +109,25 @@ fn main() {
         let refs = [meta["ref1"].as_str().unwrap(), meta["ref2"].as_str().unwrap()];
         let prints: Vec<Vec<f32>> = ["spk1", "spk2"]
             .iter()
-            .map(|k| engine.compute_embedding(&speaker_audio(libri, meta[k].as_str().unwrap(), &refs), 16_000).unwrap())
+            .map(|k| {
+                engine
+                    .compute_embedding(&speaker_audio(libri, meta[k].as_str().unwrap(), &refs), 16_000)
+                    .unwrap()
+            })
             .collect();
-        let streams: Vec<Vec<f32>> = est.iter().map(|s| engine.compute_embedding(s, 16_000).unwrap()).collect();
+        let streams: Vec<Vec<f32>> = est
+            .iter()
+            .map(|s| engine.compute_embedding(s, 16_000).unwrap())
+            .collect();
         let similarity = [
-            [cosine_similarity(&streams[0], &prints[0]), cosine_similarity(&streams[0], &prints[1])],
-            [cosine_similarity(&streams[1], &prints[0]), cosine_similarity(&streams[1], &prints[1])],
+            [
+                cosine_similarity(&streams[0], &prints[0]),
+                cosine_similarity(&streams[0], &prints[1]),
+            ],
+            [
+                cosine_similarity(&streams[1], &prints[0]),
+                cosine_similarity(&streams[1], &prints[1]),
+            ],
         ];
         match assign_streams(similarity) {
             Some(k) if k == oracle_keep => right += 1,

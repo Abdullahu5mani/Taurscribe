@@ -47,13 +47,15 @@ pub struct Separator {
 
 impl Separator {
     pub fn new() -> Result<Self, String> {
-        let session = ort::session::Session::builder()
-            .map_err(|e| e.to_string())?
+        let session = crate::ort_session::session_builder()?
             .with_intra_threads(4)
             .map_err(|e| e.to_string())?
             .commit_from_memory(MODEL)
             .map_err(|e| format!("Voice separation model could not load: {e}"))?;
-        Ok(Self { session, stft: Stft::new() })
+        Ok(Self {
+            session,
+            stft: Stft::new(),
+        })
     }
 
     /// Separate 16 kHz mono audio of any length into two voices, each as long as
@@ -69,7 +71,9 @@ fn run_window(session: &mut ort::session::Session, stft: &Stft, window: &[f32]) 
     debug_assert_eq!(window.len(), WINDOW);
     let spec = stft.forward(window);
     let input = ort::value::Value::from_array((vec![1usize, 2, FRAMES, BINS], spec)).map_err(|e| e.to_string())?;
-    let outputs = session.run(ort::inputs![input]).map_err(|e| format!("Voice separation failed: {e}"))?;
+    let outputs = session
+        .run(ort::inputs![input])
+        .map_err(|e| format!("Voice separation failed: {e}"))?;
     let (_, value) = outputs.iter().next().ok_or("No separated audio returned")?;
     let (shape, data) = value.try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
     let expected = [1i64, 2, 2, FRAMES as i64, BINS as i64];
@@ -80,7 +84,10 @@ fn run_window(session: &mut ort::session::Session, stft: &Stft, window: &[f32]) 
         return Err("The separator produced invalid audio; the original is unchanged".into());
     }
     let per_source = 2 * BINS * FRAMES;
-    Ok([stft.inverse(&data[..per_source], WINDOW), stft.inverse(&data[per_source..2 * per_source], WINDOW)])
+    Ok([
+        stft.inverse(&data[..per_source], WINDOW),
+        stft.inverse(&data[per_source..2 * per_source], WINDOW),
+    ])
 }
 
 /// Window plan: start of each `WINDOW`-long window. The last window is moved
@@ -91,7 +98,10 @@ fn window_starts(len: usize) -> Vec<usize> {
         return vec![0];
     }
     let step = WINDOW - OVERLAP;
-    let mut starts: Vec<usize> = (0..).map(|i| i * step).take_while(|start| start + WINDOW < len).collect();
+    let mut starts: Vec<usize> = (0..)
+        .map(|i| i * step)
+        .take_while(|start| start + WINDOW < len)
+        .collect();
     starts.push(len - WINDOW);
     starts
 }
@@ -121,7 +131,11 @@ fn separate_windows(
         if overlap > 0 {
             // Keep the order that agrees best with what is already written.
             let dot = |source: &[f32], estimate: &[f32]| -> f32 {
-                source[..overlap].iter().zip(&estimate[start..start + overlap]).map(|(x, y)| x * y).sum()
+                source[..overlap]
+                    .iter()
+                    .zip(&estimate[start..start + overlap])
+                    .map(|(x, y)| x * y)
+                    .sum()
             };
             let keep = dot(&a, &out[0]) + dot(&b, &out[1]);
             let swap = dot(&b, &out[0]) + dot(&a, &out[1]);
@@ -156,7 +170,11 @@ fn separate_windows(
 /// Apply one common gain so the louder stream peaks like the input (at most
 /// 0.95); clipping each stream separately would change relative levels.
 pub fn match_preview_gain(sources: &mut [Vec<f32>; 2], input: &[f32]) {
-    let output_peak = sources.iter().flatten().map(|sample| sample.abs()).fold(0.0f32, f32::max);
+    let output_peak = sources
+        .iter()
+        .flatten()
+        .map(|sample| sample.abs())
+        .fold(0.0f32, f32::max);
     let target_peak = input.iter().map(|sample| sample.abs()).fold(0.0f32, f32::max).min(0.95);
     if output_peak > 0.0 {
         let gain = (target_peak / output_peak).min(1.0);
@@ -191,7 +209,11 @@ impl Stft {
             .map(|n| (0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / N_FFT as f64).cos()) as f32)
             .collect();
         let mut planner = FftPlanner::new();
-        Self { window, forward: planner.plan_fft_forward(N_FFT), inverse: planner.plan_fft_inverse(N_FFT) }
+        Self {
+            window,
+            forward: planner.plan_fft_forward(N_FFT),
+            inverse: planner.plan_fft_inverse(N_FFT),
+        }
     }
 
     /// Returns `[2 (re, im), FRAMES, BINS]`, row-major, for a `WINDOW`-sample input.
@@ -252,7 +274,11 @@ impl Stft {
         (0..length)
             .map(|i| {
                 let j = i + pad;
-                if j < total && norm[j] > 1e-8 { signal[j] / norm[j] } else { 0.0 }
+                if j < total && norm[j] > 1e-8 {
+                    signal[j] / norm[j]
+                } else {
+                    0.0
+                }
             })
             .collect()
     }
@@ -262,7 +288,9 @@ impl Stft {
 pub async fn separate_meeting_sample(path: String) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         static SEPARATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _operation = SEPARATION.try_lock().map_err(|_| "Voice separation is already running")?;
+        let _operation = SEPARATION
+            .try_lock()
+            .map_err(|_| "Voice separation is already running")?;
         // Read app-managed clips only; do not accept arbitrary large uploads.
         let root = crate::commands::meetings::get_meetings_dir()?;
         let file = Path::new(&path);
@@ -289,12 +317,17 @@ pub async fn separate_meeting_sample(path: String) -> Result<Vec<String>, String
         for sample in &pcm {
             hash.update(sample.to_le_bytes());
         }
-        let key = format!("{:x}", hash.finalize());
+        let key = hex::encode(hash.finalize());
         let mut written = Vec::new();
         for (index, source) in sources.iter().enumerate() {
             let destination = dir.join(format!("sample-separated-{key}-{index}.wav"));
             let result = (|| {
-                let spec = hound::WavSpec { channels: 1, sample_rate: 16000, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+                let spec = hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 16000,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                };
                 let mut writer = hound::WavWriter::create(&destination, spec).map_err(|e| e.to_string())?;
                 for sample in source {
                     writer.write_sample(*sample).map_err(|e| e.to_string())?;
@@ -325,7 +358,11 @@ mod tests {
         let ref_energy = reference.iter().map(|v| v * v).sum::<f32>().max(1e-12);
         let scale = dot / ref_energy;
         let signal = scale * scale * ref_energy;
-        let noise = estimated.iter().zip(reference).map(|(a, b)| (a - scale * b).powi(2)).sum::<f32>();
+        let noise = estimated
+            .iter()
+            .zip(reference)
+            .map(|(a, b)| (a - scale * b).powi(2))
+            .sum::<f32>();
         10.0 * (signal.max(1e-12) / noise.max(1e-12)).log10()
     }
 
@@ -342,7 +379,9 @@ mod tests {
     #[test]
     fn invalid_or_unbounded_preview_is_rejected_before_model_loading() {
         assert!(separate_pcm(&[]).unwrap_err().contains("15 seconds"));
-        assert!(separate_pcm(&vec![0.0; SAMPLE_RATE * 16]).unwrap_err().contains("15 seconds"));
+        assert!(separate_pcm(&vec![0.0; SAMPLE_RATE * 16])
+            .unwrap_err()
+            .contains("15 seconds"));
     }
 
     #[test]
@@ -352,7 +391,11 @@ mod tests {
         let spec = stft.forward(&signal);
         assert_eq!(spec.len(), 2 * BINS * FRAMES);
         let back = stft.inverse(&spec, WINDOW);
-        let worst = signal.iter().zip(&back).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let worst = signal
+            .iter()
+            .zip(&back)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         assert!(worst < 1e-4, "round-trip error {worst}");
     }
 
@@ -384,7 +427,10 @@ mod tests {
             assert_eq!(starts[0], 0);
             assert_eq!(*starts.last().unwrap() + WINDOW, len);
             for pair in starts.windows(2) {
-                assert!(pair[1] > pair[0] && pair[1] + OVERLAP <= pair[0] + WINDOW, "{pair:?} leaves no overlap");
+                assert!(
+                    pair[1] > pair[0] && pair[1] + OVERLAP <= pair[0] + WINDOW,
+                    "{pair:?} leaves no overlap"
+                );
             }
         }
     }
@@ -408,7 +454,11 @@ mod tests {
             second.resize(WINDOW, 0.0);
             assert_eq!(window.len(), WINDOW);
             call += 1;
-            Ok(if call.is_multiple_of(2) { [second, first] } else { [first, second] })
+            Ok(if call.is_multiple_of(2) {
+                [second, first]
+            } else {
+                [first, second]
+            })
         })
         .unwrap();
         assert_eq!(call, starts.len());
@@ -449,7 +499,13 @@ mod tests {
         let swapped = (si_sdr(&sources[1], a) + si_sdr(&sources[0], b)) / 2.0;
         let baseline = (si_sdr(&mixture, a) + si_sdr(&mixture, b)) / 2.0;
         let improvement = direct.max(swapped) - baseline;
-        println!("NATIVE_SEPARATION improvement_db={improvement} seconds={} elapsed={elapsed}", length as f32 / 16000.0);
-        assert!(improvement > 6.0, "separation did not improve the two-voice fixture: {improvement} dB");
+        println!(
+            "NATIVE_SEPARATION improvement_db={improvement} seconds={} elapsed={elapsed}",
+            length as f32 / 16000.0
+        );
+        assert!(
+            improvement > 6.0,
+            "separation did not improve the two-voice fixture: {improvement} dB"
+        );
     }
 }

@@ -555,8 +555,8 @@ mod tests {
         assert!(!CANCEL.load(Ordering::SeqCst));
         drop(next);
     }
-    /// Word times of the JFK sample from the 91 MB wav2vec2 aligner
-    /// (`crate::word_align`), an independent rough reference for the bundled model.
+    /// Word times of the JFK sample from the 91 MB wav2vec2 aligner the app
+    /// used before Tick, an independent rough reference for the bundled model.
     const JFK_REFERENCE_MS: &[(u64, u64)] = &[
         (420, 500),
         (640, 800),

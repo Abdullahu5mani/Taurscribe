@@ -652,22 +652,24 @@ pub fn gguf_in(dir: &Path) -> Option<PathBuf> {
     found.next().is_none().then_some(first)
 }
 
-/// These decoders return one span for a whole clip, not word times. Align the
-/// transcript to the audio with the CTC word aligner so speakers can be assigned
-/// word by word; without the model (or when the audio and text do not line up)
-/// the units stay empty and the caller keeps its per-speaker decode path.
+/// These decoders return one span for a whole clip, not word times. Tick (the
+/// bundled word-timing model) places the transcript's words on the audio so
+/// speakers can be assigned word by word; when it can't place enough of them
+/// (the audio and text don't line up) the units stay empty and the caller
+/// keeps its per-speaker decode path.
 fn fill_word_times(result: &mut crate::meeting_transcript::TimedTranscript, pcm: &[f32]) {
     if result.covers_text() {
         return;
     }
     result.units.clear();
-    // Opt-in: measured on Granite, alignment costs ~1.4 s per 30 s chunk (several
-    // times the decoder) and does not improve the transcript, because re-decoding
-    // a speaker's turn is already cheap. Kept for decoders that are slow per turn.
+    // Opt-in: re-decoding a speaker's turn is already cheap on Granite, so word
+    // times are only worked out for decoders that are slow per turn. (Measured
+    // with the wav2vec2 aligner Tick replaced: ~1.4 s per 30 s chunk, several
+    // times the decoder, with no better transcript.)
     if result.text.trim().is_empty() || std::env::var("TAURSCRIBE_WORD_ALIGN").as_deref() != Ok("1") {
         return;
     }
-    if let Some(units) = crate::word_align::align_transcript(pcm, &result.text) {
+    if let Some(units) = crate::tick::time_clip(pcm, &result.text) {
         result.units = units;
         if !result.covers_text() {
             result.units.clear();
