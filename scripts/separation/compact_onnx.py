@@ -40,6 +40,7 @@ for node in g.node:
 del g.value_info[:]
 m.doc_string = ''; g.doc_string = ''
 onnx.checker.check_model(m); onnx.save(m, dst)
-x = np.random.randn(*[d.dim_value for d in g.input[0].type.tensor_type.shape.dim]).astype(np.float32)
+# A dynamic axis (dim_value 0) is checked at 251 frames (4 s).
+x = np.random.randn(*[d.dim_value or 251 for d in g.input[0].type.tensor_type.shape.dim]).astype(np.float32)
 a = ort.InferenceSession(src).run(None, {g.input[0].name: x})[0]; b = ort.InferenceSession(dst).run(None, {g.input[0].name: x})[0]
 import os; print('max diff', np.abs(a - b).max(), os.path.getsize(src), '->', os.path.getsize(dst))

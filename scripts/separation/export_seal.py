@@ -1,5 +1,8 @@
-"""Export SEAL-small's core (mixture STFT -> source STFTs) to ONNX; fixed T frames.
-input spec [1, 2, T, 257] (re, im; torch.stft n_fft 512 hop 256 hann centred)."""
+"""Export SEAL-small's core (mixture STFT -> source STFTs) to ONNX.
+input spec [1, 2, T, 257] (re, im; torch.stft n_fft 512 hop 256 hann centred).
+T is fixed by the trace (argv[2] samples, default 4 s) unless SEAL_DYNAMIC=1,
+which makes T a dynamic axis and checks the export against PyTorch at several
+lengths (1-15 s)."""
 import sys, os, pathlib, torch, numpy as np
 ROOT = pathlib.Path(os.environ.get('SEPARATION_ROOT', '/Volumes/ExternalSSD/TaurscribeData/separation')); sys.path.insert(0, str(ROOT / 'dl/seal'))
 from omegaconf import OmegaConf
@@ -52,7 +55,23 @@ with torch.no_grad():
     ri = torch.stack([spec.real.permute(0, 2, 1), spec.imag.permute(0, 2, 1)], 1)
     g = core(ri); print('grouped', g.shape, g.dtype)
     full = m(x)
-    torch.onnx.export(core, (ri,), out, input_names=['spec'], output_names=['sources'], opset_version=17, dynamo=False, do_constant_folding=False)
+    dynamic = os.environ.get('SEAL_DYNAMIC') == '1'
+    axes = {'spec': {2: 'frames'}, 'sources': {3: 'frames'}} if dynamic else None
+    torch.onnx.export(core, (ri,), out, input_names=['spec'], output_names=['sources'], opset_version=17,
+                      dynamo=False, do_constant_folding=False, dynamic_axes=axes)
 import onnxruntime as ort
-y = ort.InferenceSession(out).run(None, {'spec': ri.numpy()})[0]
+sess = ort.InferenceSession(out)
+y = sess.run(None, {'spec': ri.numpy()})[0]
 print('onnx vs torch', np.abs(y - g.numpy()).max(), 'size', pathlib.Path(out).stat().st_size)
+if dynamic:
+    # Other lengths, from real speech: agreement in dB (signal over difference).
+    audio = torch.from_numpy(sf.read(f, dtype='float32')[0])
+    for seconds in (0.5, 1, 2, 3, 4, 6, 8, 10, 15):
+        n = int(seconds * 16000)
+        clip = torch.cat([audio, audio])[:n][None] if len(audio) < n else audio[:n][None]
+        r = spec_of(clip)
+        with torch.no_grad():
+            want = core(r).numpy()
+        got = sess.run(None, {'spec': r.numpy()})[0]
+        db = 10 * np.log10(np.sum(want ** 2) / max(np.sum((got - want) ** 2), 1e-30))
+        print(f'{seconds:5.1f}s frames={r.shape[2]:4d} shape_ok={got.shape == want.shape} agreement_db={db:.1f}')

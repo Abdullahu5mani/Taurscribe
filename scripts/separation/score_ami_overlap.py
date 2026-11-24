@@ -131,12 +131,16 @@ def main():
     counts = {"regions": 0, "used": 0, "unclear": 0, "no_voiceprint": 0, "true_regions": 0,
               "assign_right": 0, "assign_wrong": 0, "assign_na": 0}
     det_ms = det_true_ms = ref_ov_ms = audio_s = 0
+    all_words = 0
+    path_s = 0.0
     rows = []
     for meeting in meetings:
         lines = [json.loads(l) for l in (evals / f"{meeting}.jsonl").read_text().splitlines()]
         head = lines[0]
         regions = [l for l in lines if l["kind"] == "region"]
         ref = reference(ann, meeting)
+        all_words += sum(len(v) for v in ref.values())
+        path_s += sum(l.get("overlap_path_s", 0.0) for l in lines if l["kind"] == "done")
         mapping = speaker_map(head["turns"], ref)
         grid, step = true_overlap_ms(ref)
         ref_ov_ms += len(grid) * step
@@ -213,6 +217,10 @@ def main():
         t, tt = totals[("sep", g)], totals[("sep_true", g)]
         print(f"{name:<26}{pct(t[0], totals['ref']):>12}{pct(t[1], totals['ref']):>13}   | "
               f"{'':20}{pct(tt[0], totals['ref_true']):>10}{pct(tt[1], totals['ref_true']):>13}")
+    removed = totals["today"][0] - totals[("sep", -20)][0]
+    print(f"\nword errors removed (gate -20 dB): {removed} of {all_words} reference words in the meetings "
+          f"= {pct(removed, all_words)}; overlap path run time {path_s:.0f} s "
+          f"({100 * path_s / max(audio_s, 1):.2f}% of audio time)")
     print("\nper meeting (attributed WER over detected spans; separated at -20 dB gate):")
     for meeting, a_s, nreg, n, today, sep in rows:
         print(f"  {meeting:<9} {a_s / 60:5.1f} min  regions={nreg:4d}  ref_words={n:5d}  today={pct(today, n)}  separated={pct(sep, n)}")

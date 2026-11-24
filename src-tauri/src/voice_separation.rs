@@ -38,55 +38,77 @@ pub const WINDOW: usize = (FRAMES - 1) * HOP;
 const OVERLAP: usize = SAMPLE_RATE;
 /// Longest preview the listening aid accepts.
 const PREVIEW_LIMIT: usize = SAMPLE_RATE * 15;
+/// Whether the bundled model takes any number of frames (else exactly [`FRAMES`]).
+const MODEL_DYNAMIC: bool = true;
+/// Longest audio a variable-length model separates in one pass (one window, so
+/// short clips are not zero-padded); longer audio is separated in windows and
+/// stitched. One pass over 8-15 s clips was measured worse than stitching.
+const ONE_PASS_LIMIT: usize = WINDOW;
 
 /// The loaded separator. Create once and reuse; loading takes a few ms.
 pub struct Separator {
     session: ort::session::Session,
     stft: Stft,
+    dynamic: bool,
 }
 
 impl Separator {
     pub fn new() -> Result<Self, String> {
+        Self::from_bytes(MODEL, MODEL_DYNAMIC)
+    }
+
+    /// A separator from another export of the model, for evaluation.
+    /// `dynamic`: the export takes any number of frames.
+    pub fn from_file(path: &Path, dynamic: bool) -> Result<Self, String> {
+        Self::from_bytes(&std::fs::read(path).map_err(|e| e.to_string())?, dynamic)
+    }
+
+    fn from_bytes(model: &[u8], dynamic: bool) -> Result<Self, String> {
         let session = crate::ort_session::session_builder()?
             .with_intra_threads(4)
             .map_err(|e| e.to_string())?
-            .commit_from_memory(MODEL)
+            .commit_from_memory(model)
             .map_err(|e| format!("Voice separation model could not load: {e}"))?;
         Ok(Self {
             session,
             stft: Stft::new(),
+            dynamic,
         })
     }
 
     /// Separate 16 kHz mono audio of any length into two voices, each as long as
     /// the input. Output levels are raw model output (see [`match_preview_gain`]).
     pub fn separate(&mut self, pcm: &[f32]) -> Result<[Vec<f32>; 2], String> {
-        let Self { session, stft } = self;
+        let Self { session, stft, dynamic } = self;
+        if *dynamic && !pcm.is_empty() && pcm.len() <= ONE_PASS_LIMIT {
+            return run_window(session, stft, pcm);
+        }
         separate_windows(pcm, |window| run_window(session, stft, window))
     }
 }
 
-/// Run one exactly-`WINDOW`-sample window through the model.
+/// Run audio through the model in one pass: exactly `WINDOW` samples for the
+/// fixed-shape model, any length for a variable-length one.
 fn run_window(session: &mut ort::session::Session, stft: &Stft, window: &[f32]) -> Result<[Vec<f32>; 2], String> {
-    debug_assert_eq!(window.len(), WINDOW);
+    let frames = 1 + window.len() / HOP;
     let spec = stft.forward(window);
-    let input = ort::value::Value::from_array((vec![1usize, 2, FRAMES, BINS], spec)).map_err(|e| e.to_string())?;
+    let input = ort::value::Value::from_array((vec![1usize, 2, frames, BINS], spec)).map_err(|e| e.to_string())?;
     let outputs = session
         .run(ort::inputs![input])
         .map_err(|e| format!("Voice separation failed: {e}"))?;
     let (_, value) = outputs.iter().next().ok_or("No separated audio returned")?;
     let (shape, data) = value.try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
-    let expected = [1i64, 2, 2, FRAMES as i64, BINS as i64];
+    let expected = [1i64, 2, 2, frames as i64, BINS as i64];
     if shape.len() != expected.len() || shape.iter().zip(expected).any(|(a, b)| *a != b) {
         return Err("Unexpected voice-separation output shape".into());
     }
     if data.iter().any(|value| !value.is_finite()) {
         return Err("The separator produced invalid audio; the original is unchanged".into());
     }
-    let per_source = 2 * BINS * FRAMES;
+    let per_source = 2 * BINS * frames;
     Ok([
-        stft.inverse(&data[..per_source], WINDOW),
-        stft.inverse(&data[per_source..2 * per_source], WINDOW),
+        stft.inverse(&data[..per_source], window.len()),
+        stft.inverse(&data[per_source..2 * per_source], window.len()),
     ])
 }
 
