@@ -82,3 +82,14 @@ test("the call coming back within the grace period cancels the automatic stop", 
     await wait(120); expect(stops).toBe(0);
     expect(h.handle.current.callEnded).toBe(false);
 });
+
+test("the call's tab hidden for a moment (seen as a generic browser call) doesn't start the stop countdown", async () => {
+    const original = call(); let active: MeetingInfo = original;
+    const h = renderHook(() => useRecordingMeeting(active, true)); await h.settle();
+    active = call({ platform: "browser", title: "Google Chrome", url: "" }); h.rerender(); await h.settle();
+    expect(h.handle.current.callEnded).toBe(false);
+    expect(h.handle.current.needsDecision).toBe(false);
+    // A generic call in another process is still a different call.
+    active = call({ pid: 7, platform: "browser", title: "Google Chrome", url: "" }); h.rerender(); await h.settle();
+    expect(h.handle.current.needsDecision).toBe(true);
+});

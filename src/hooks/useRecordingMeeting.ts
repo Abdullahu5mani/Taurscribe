@@ -20,9 +20,14 @@ export function callIdentity(m: MeetingInfo): { key: string; byRoom: boolean } {
     return r ? { key: `${m.platform}:room:${r}`, byRoom: true } : { key: `${m.platform}:pid:${m.pid}`, byRoom: false };
 }
 
-// Prefer the room identity over a PID when both observations have a URL.
-function sameCall(a: MeetingInfo | null, b: MeetingInfo | null): boolean {
-    if (!a || !b || a.platform !== b.platform) return false;
+const GENERIC = new Set(["browser", "other", "unknown", ""]);
+
+// Prefer the room identity over a PID when both observations have a URL. The
+// same process seen for a moment as a generic browser call (its tab hidden
+// while other tabs close) is still the same call.
+export function sameCall(a: MeetingInfo | null, b: MeetingInfo | null): boolean {
+    if (!a || !b) return false;
+    if (a.platform !== b.platform) return a.pid === b.pid && (GENERIC.has(a.platform) || GENERIC.has(b.platform));
     const left = room(a), right = room(b);
     return left && right ? left === right : a.pid === b.pid;
 }
