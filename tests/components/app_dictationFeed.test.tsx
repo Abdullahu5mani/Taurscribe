@@ -9,7 +9,7 @@ const { render, fireEvent, screen, cleanup, waitFor, act } = await import("@test
 const { TranscriptFeed, dictationDay } = await import("../../src/components/TranscriptFeed");
 const { EXIT_MS } = await import("../../src/hooks/usePresence");
 
-type Row = { id: number; created_at: string; transcript: string; original_transcript?: string | null };
+type Row = { id: number; created_at: string; transcript: string; original_transcript?: string | null; archived?: boolean };
 let rows: Row[];
 const record = (r: Row) => ({
     engine: "granite", duration_ms: 1000, grammar_llm_used: false, processing_time_ms: 10,
@@ -27,7 +27,12 @@ const originalMatchMedia = globalThis.matchMedia;
 beforeEach(() => {
     backend.reset();
     rows = [];
-    backend.handlers.set("list_transcript_history", (args) => rows.slice(args.offset, args.offset + args.limit).map(record));
+    backend.handlers.set("list_transcript_history", (args) =>
+        rows.filter((r) => !!r.archived === !!args.archived).slice(args.offset, args.offset + args.limit).map(record));
+    backend.handlers.set("set_transcript_archived", (args) => {
+        rows = rows.map((r) => (r.id === args.id ? { ...r, archived: args.archived } : r));
+        return null;
+    });
     backend.handlers.set("delete_transcript_history", (args) => { rows = rows.filter((r) => r.id !== args.id); return null; });
 });
 afterEach(() => { cleanup(); globalThis.matchMedia = originalMatchMedia; });
@@ -64,7 +69,7 @@ test("Load older fetches 50 more each time and disappears once fewer come back",
     const { container } = render(<TranscriptFeed refreshKey={0} />);
     await waitFor(() => expect(screen.getByTestId("feed-load-older")).toBeDefined());
     expect(container.querySelectorAll("[role=article]")).toHaveLength(50);
-    expect(backend.called("list_transcript_history")[0].args).toEqual({ limit: 50, offset: 0, kind: "dictation" });
+    expect(backend.called("list_transcript_history")[0].args).toEqual({ limit: 50, offset: 0, kind: "dictation", archived: false });
 
     fireEvent.click(screen.getByTestId("feed-load-older"));
     await waitFor(() => expect(container.querySelectorAll("[role=article]")).toHaveLength(100));
@@ -94,7 +99,7 @@ test("right-click opens the row's menu; Copy and Copy original go through the ap
     fireEvent.contextMenu(screen.getByTestId("transcript-card-2"), { clientX: 40, clientY: 50 });
     const menu = await screen.findByRole("menu", { name: "Dictation actions" });
     const items = [...menu.querySelectorAll("[role=menuitem]")].map((i) => i.textContent);
-    expect(items).toEqual(["Copy", "Copy original (before cleanup)", "Review and edit…", "Delete"]);
+    expect(items).toEqual(["Copy", "Copy original (before cleanup)", "Review and edit…", "Archive", "Delete"]);
     fireEvent.click(screen.getByRole("menuitem", { name: "Copy original (before cleanup)" }));
     await waitFor(() => expect(backend.called("copy_text_to_clipboard")).toHaveLength(1));
     expect(backend.called("copy_text_to_clipboard")[0].args).toEqual({ text: "um cleaned text" });
@@ -147,4 +152,36 @@ test("the first load appears without animation; a new dictation fades in alone",
     expect(screen.getByTestId("transcript-card-2").className).toContain("feed-item--entering");
     expect(screen.getByTestId("transcript-card-2").className).toContain("feed-item--latest");
     expect(screen.getByTestId("transcript-card-1").className).not.toContain("feed-item--entering");
+});
+
+test("Archive moves a dictation out of the feed into the Archived view, and Unarchive brings it back", async () => {
+    rows = [
+        { id: 2, created_at: at(0, 10), transcript: "keep" },
+        { id: 1, created_at: at(0, 9), transcript: "put away" },
+    ];
+    render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    fireEvent.click(screen.getByTestId("transcript-archive-1"));
+    await waitFor(() => expect(backend.called("set_transcript_archived")).toHaveLength(1));
+    expect(backend.called("set_transcript_archived")[0].args).toEqual({ id: 1, archived: true });
+    await act(() => wait(EXIT_MS + 40));
+    expect(screen.queryByTestId("transcript-card-1")).toBeNull();
+
+    // The Archived view asks for archived rows only.
+    fireEvent.click(screen.getByTestId("feed-archive-view"));
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    expect(backend.called("list_transcript_history").at(-1)!.args.archived).toBe(true);
+    expect(screen.queryByTestId("transcript-card-2")).toBeNull();
+    expect(screen.getByText("Archived dictations")).toBeDefined();
+
+    fireEvent.contextMenu(screen.getByTestId("transcript-card-1"), { clientX: 10, clientY: 10 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Unarchive" }));
+    await waitFor(() => expect(backend.called("set_transcript_archived")).toHaveLength(2));
+    expect(backend.called("set_transcript_archived")[1].args).toEqual({ id: 1, archived: false });
+    await act(() => wait(EXIT_MS + 40));
+    expect(screen.getByText("Nothing archived")).toBeDefined();
+
+    fireEvent.click(screen.getByTestId("feed-archive-view"));
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    expect(screen.getByTestId("transcript-card-2")).toBeDefined();
 });

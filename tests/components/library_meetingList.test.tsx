@@ -428,3 +428,41 @@ test("no Recording now row without a call being recorded", async () => {
     await renderPanel();
     expect(screen.queryByTestId("meetings-live-row")).toBeNull();
 });
+
+test("Archive in a row menu moves the meeting to the Archived view, where Unarchive brings it back", async () => {
+    let archived = new Set<number>();
+    const all = [summary(1), summary(2)];
+    backend.handlers.set("list_meetings", ({ archived: wantArchived }) =>
+        all.filter(m => archived.has(m.id) === !!wantArchived).map(m => ({ ...m, archived: archived.has(m.id) })));
+    backend.handlers.set("set_meeting_archived", ({ meetingId, archived: on }) => {
+        archived = new Set(archived); if (on) archived.add(meetingId); else archived.delete(meetingId);
+        return null;
+    });
+    render(<MeetingsPanel {...props} />);
+    await waitFor(() => expect(card(2)).toBeDefined());
+    expect(backend.called("list_meetings")[0].args.archived).toBe(false);
+
+    fireEvent.contextMenu(card(2), { clientX: 30, clientY: 40 });
+    fireEvent.click(await waitFor(() => screen.getByTestId("meetings-menu-archive")));
+    await waitFor(() => expect(backend.called("set_meeting_archived")[0]?.args).toEqual({ meetingId: 2, archived: true }));
+    await until(() => expect(screen.queryByTestId("meetings-card-2")).toBeNull());
+    expect(card(1)).toBeDefined();
+
+    fireEvent.click(screen.getByTestId("meetings-filter-btn"));
+    fireEvent.change(screen.getByTestId("meetings-archive-view"), { target: { value: "archived" } });
+    await until(() => expect(card(2)).toBeDefined());
+    expect(screen.queryByTestId("meetings-card-1")).toBeNull();
+    expect(screen.getByTestId("meetings-archive-banner")).toBeDefined();
+    expect(screen.getByTestId("meetings-filter-btn").className).toContain("is-active");
+
+    fireEvent.contextMenu(card(2), { clientX: 30, clientY: 40 });
+    const item = await waitFor(() => screen.getByTestId("meetings-menu-archive"));
+    expect(item.textContent).toBe("Unarchive");
+    fireEvent.click(item);
+    await waitFor(() => expect(backend.called("set_meeting_archived")[1]?.args).toEqual({ meetingId: 2, archived: false }));
+    await until(() => expect(screen.queryByTestId("meetings-card-2")).toBeNull());
+
+    fireEvent.click(screen.getByTestId("meetings-archive-back"));
+    await until(() => expect(card(2)).toBeDefined());
+    expect(card(1)).toBeDefined();
+});

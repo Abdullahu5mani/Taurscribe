@@ -150,6 +150,12 @@
 
 /* ── Recent dictations ─────────────────────────────────── */
 .feed-section-title { margin: 0 20px 2px; font-size: 13px; font-weight: 600; color: var(--text-secondary); }
+.feed-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding-right: 20px; }
+.feed-view-toggle {
+  border: none; background: none; padding: 0; font: inherit; font-size: 12px; color: var(--text-muted); cursor: pointer;
+}
+.feed-view-toggle:hover { color: var(--brand); text-decoration: underline; }
+.feed-empty .feed-view-toggle { margin-top: 8px; }
 .feed-day-heading {
   margin: 14px 20px 2px; color: var(--text-muted); font-size: 11px; font-weight: 600; text-transform: none; letter-spacing: 0;
 }
@@ -204,3 +210,19 @@
 }
 .feed-load-older:hover:not(:disabled) { background: rgba(var(--ink-rgb), 0.08); color: var(--text-primary); }
 .feed-load-older:disabled { opacity: 0.6; cursor: default; }
+
+/* A dictation whose transcription failed: its audio is kept for a retry. */
+.feed-failed {
+  margin: 0;
+  color: var(--warning-text);
+  font-size: 13px;
+}
+.feed-failed-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}

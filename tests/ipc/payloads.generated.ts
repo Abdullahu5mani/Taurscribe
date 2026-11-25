@@ -51,6 +51,7 @@ export const engineSelection = {
 } satisfies EngineSelectionState;
 
 export const historyRecord = {
+  "archived": false,
   "audio_source": "file",
   "cleaned_transcript": null,
   "created_at": "2026-10-22T18:00:00+00:00",
@@ -75,6 +76,7 @@ export const historyRecord = {
 export const meetingSummary = {
   "action_item_count": 0,
   "app_name": "zoom.us",
+  "archived": false,
   "audio_missing": false,
   "category": "General",
   "created_at": "2026-10-22T15:00:00+00:00",
