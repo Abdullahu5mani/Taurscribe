@@ -137,6 +137,14 @@ pub fn check(flag: &AtomicBool) -> Result<(), String> {
 pub fn check_current() -> Result<(), String> {
     current_cancel().map_or(Ok(()), |flag| check(&flag))
 }
+/// Recorded meetings stopped and waiting for their turn to process.
+pub fn recorded_jobs_waiting() -> bool {
+    !RECORDED_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+/// No meeting job is running, finishing, or waiting.
+pub fn idle() -> bool {
+    current_cancel().is_none() && !PROCESSING_BUSY.load(Ordering::Acquire) && !recorded_jobs_waiting()
+}
 
 /// Bridge the app flag to the native runtime, with a watcher that always joins.
 pub struct NativeCancelWatch {

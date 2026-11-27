@@ -46,6 +46,9 @@ test("settings describe the bundled model honestly and never offer a download", 
   const v=renderHook(() => AlignSettings());await v.settle();
   const text=JSON.stringify(nodes(v.handle.current).map(n => n.props?.children));
   expect(text).toContain("1.0 MB");expect(text).toContain("English only");
+  // Named as Taurscribe's own model, with its size, in the card's header.
+  expect(JSON.stringify(by(v,"align-tick-badge")?.props.children)).toContain("Tick");
+  expect(text).toContain("Taurscribe’s own word timing model");
   expect(text).not.toMatch(/Desert ?Ant|Download|[Ll]icens/);
   expect(by(v,"align-download")).toBeUndefined();
   expect(calls.every(c => c.cmd === "get_align_status")).toBe(true);
@@ -67,7 +70,7 @@ test("refinement reports real refined counts and refreshes the meeting only on s
   handlers.get("align-word-timing-progress")?.({payload:{request_id:job.args.requestId,stage:"Refining word timing 1/3"}});await v.settle();
   expect(by(v,"align-refine").props.children).toBe("Refining word timing 1/3");
   work.resolve([{turn_id:1,words:[{refined:true},{refined:false}]}]);await v.settle();
-  expect(complete).toBe(1);expect(by(v,"align-result").props.children).toContain("1 of 2");
+  expect(complete).toBe(1);expect(by(v,"align-result").props.children).toContain("Tick refined 1 of 2");
 });
 test("leaving a meeting cancels its exact job and ignores a late success", async () => {
   let complete=0;
@@ -92,4 +95,9 @@ test("a meeting offers a one-click turn-on when refinement is switched off, with
   expect(calls.filter(c=>c.cmd==="set_align_enabled").length).toBe(1);
   expect(calls.some(c=>c.cmd==="download_align_model")).toBe(false);
   expect(by(v,"align-refine")).toBeDefined();
+});
+test("the bundled Tick model's size reads in KB below a megabyte", async () => {
+  const { alignModelSize } = await import("../../src/components/AlignSettings");
+  expect(alignModelSize({ supported: true, enabled: true, downloaded: true, model_bytes: 100_352 })).toBe("100 KB");
+  expect(alignModelSize({ supported: true, enabled: true, downloaded: true, model_bytes: 1_007_616 })).toBe("1.0 MB");
 });

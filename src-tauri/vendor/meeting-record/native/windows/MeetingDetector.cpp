@@ -7,8 +7,9 @@
  * conferencing process is the equivalent signal.
  *
  * Window titles come from EnumWindows + GetWindowTextW, which needs no permission.
- * Full UI Automation would also yield browser URLs but is not used, so titles
- * carry the URL matching.
+ * Titles carry the platform matching. A browser holding the microphone also
+ * has its address bar read over UI Automation, so a call's site is known (a
+ * site the user ignores, a call on an unrecognised site).
  */
 #include "meeting-record-detect.h"
 
@@ -16,6 +17,8 @@
 #include <mmdeviceapi.h>
 #include <psapi.h>
 #include <windows.h>
+#include <UIAutomation.h>
+#include <oleauto.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -220,6 +223,7 @@ struct VisibleWindow {
   std::string executable_lower;
   std::string title;
   uint64_t area = 0;
+  HWND hwnd = nullptr;
 };
 
 std::string ExecutableName(DWORD pid);
@@ -250,7 +254,7 @@ BOOL CALLBACK CollectWindowProc(HWND window, LPARAM param) {
            static_cast<uint64_t>(rect.bottom - rect.top);
   }
   windows->push_back(
-      {pid, executable, ToLower(executable), std::move(title), area});
+      {pid, executable, ToLower(executable), std::move(title), area, window});
   return TRUE;
 }
 
@@ -273,6 +277,91 @@ std::string ExecutableName(DWORD pid) {
   }
   CloseHandle(process);
   return name;
+}
+
+/*
+ * What an address bar shows, as a web address: the bar hides "https://", so
+ * a bare host gets it back. Anything else (a search being typed, chrome://,
+ * about:, file://) is no web address and comes back empty.
+ */
+std::string NormaliseAddress(const std::string &raw) {
+  const size_t first = raw.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) return {};
+  const size_t last = raw.find_last_not_of(" \t\r\n");
+  const std::string text = raw.substr(first, last - first + 1);
+  if (text.find_first_of(" \t") != std::string::npos) return {};
+  const std::string lower = ToLower(text);
+  if (lower.rfind("https://", 0) == 0 || lower.rfind("http://", 0) == 0) return text;
+  const std::string host = lower.substr(0, lower.find_first_of("/?#"));
+  if (host.empty() || host.find('.') == std::string::npos || host.front() == '.') return {};
+  for (const char c : host) {
+    if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == ':')) {
+      return {};
+    }
+  }
+  return "https://" + text;
+}
+
+/*
+ * The address shown in a browser window's address bar, read over UI
+ * Automation; empty when it can't be read. Firefox names its bar
+ * "urlbar-input"; in Chromium browsers (Chrome, Edge, Brave, Vivaldi, Opera,
+ * Arc) it is the window's first edit field. The bar shows the window's active
+ * tab, which is the tab whose title the window has.
+ */
+std::string BrowserUrl(HWND window, const std::string &exe_lower) {
+  if (!window || !IsWindow(window)) return {};
+  ScopedComApartment apartment;
+  ComPtr<IUIAutomation> automation;
+  if (FAILED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                              __uuidof(IUIAutomation),
+                              reinterpret_cast<void **>(automation.GetAddressOf()))) ||
+      !automation) {
+    return {};
+  }
+  /* A browser that stops responding must not stall detection. */
+  ComPtr<IUIAutomation2> automation2;
+  if (SUCCEEDED(automation.As(&automation2))) {
+    automation2->put_ConnectionTimeout(1000);
+    automation2->put_TransactionTimeout(500);
+  }
+  ComPtr<IUIAutomationElement> root;
+  if (FAILED(automation->ElementFromHandle(window, root.GetAddressOf())) || !root) return {};
+
+  ComPtr<IUIAutomationCondition> condition;
+  VARIANT match;
+  VariantInit(&match);
+  if (exe_lower == "firefox.exe") {
+    match.vt = VT_BSTR;
+    match.bstrVal = SysAllocString(L"urlbar-input");
+    if (!match.bstrVal) return {};
+    const HRESULT made = automation->CreatePropertyCondition(UIA_AutomationIdPropertyId, match,
+                                                             condition.GetAddressOf());
+    VariantClear(&match);
+    if (FAILED(made) || !condition) return {};
+  } else {
+    match.vt = VT_I4;
+    match.lVal = UIA_EditControlTypeId;
+    if (FAILED(automation->CreatePropertyCondition(UIA_ControlTypePropertyId, match,
+                                                   condition.GetAddressOf())) ||
+        !condition) {
+      return {};
+    }
+  }
+  ComPtr<IUIAutomationElement> bar;
+  if (FAILED(root->FindFirst(TreeScope_Descendants, condition.Get(), bar.GetAddressOf())) ||
+      !bar) {
+    return {};
+  }
+  VARIANT value;
+  VariantInit(&value);
+  if (FAILED(bar->GetCurrentPropertyValue(UIA_ValueValuePropertyId, &value))) return {};
+  std::wstring wide;
+  if (value.vt == VT_BSTR && value.bstrVal) {
+    wide.assign(value.bstrVal, SysStringLen(value.bstrVal));
+  }
+  VariantClear(&value);
+  return NormaliseAddress(Narrow(wide));
 }
 
 struct Detected {
@@ -366,6 +455,10 @@ std::vector<Detected> Scan() {
       entry.pid = window->pid;
       entry.app_name = window->executable;
       entry.title = window->title;
+      /* Only for a browser holding the mic: reading the bar is the slow part
+       * of a scan, and the site only matters for telling a call apart from
+       * dictation into a site the user ignores. */
+      if (entry.mic) entry.url = BrowserUrl(window->hwnd, exe);
     }
     /*
      * A video tab and a call tab are indistinguishable at the process level, so

@@ -135,6 +135,21 @@
   color: var(--ink-35, rgba(var(--ink-rgb), 0.42));
 }
 .ep-row-badge--active { color: var(--engine-color); }
+/* Not on this computer yet: the row downloads it in place. */
+.ep-row-badge--get {
+  padding: 2px 8px;
+  border: 1px solid var(--border-hover, rgba(var(--ink-rgb), 0.2));
+  border-radius: 4px;
+  color: var(--ink-80, rgba(var(--ink-rgb), 0.88));
+}
+.ep-row:disabled { cursor: default; opacity: 0.7; }
+.ep-row:disabled:hover { background: none; }
+.ep-row-pick {
+  margin-left: 6px;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--ink-35, rgba(var(--ink-rgb), 0.42));
+}
 
 .ep-row-caret {
   flex-shrink: 0;
@@ -281,45 +296,10 @@
 .ep-unload-section {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 2px;
   margin: 0 6px 6px;
-  padding: 10px 8px 4px;
+  padding: 6px 0 0;
   border-top: 1px solid var(--border-color);
-}
-
-.ep-auto-unload-row {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.ep-auto-unload-label {
-  font-size: 11px;
-  color: var(--ink-35, rgba(var(--ink-rgb), 0.42));
-}
-
-.ep-auto-unload-chips {
-  display: flex;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-
-.ep-auto-unload-chip {
-  appearance: none;
-  padding: 3px 8px;
-  border-radius: 999px;
-  border: 1px solid rgba(var(--ink-rgb), 0.1);
-  background: transparent;
-  color: var(--ink-60, rgba(var(--ink-rgb), 0.7));
-  font: 500 11px/1.4 var(--font-sans);
-  cursor: pointer;
-  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
-}
-.ep-auto-unload-chip:hover { background: rgba(var(--ink-rgb), 0.07); color: var(--white); }
-.ep-auto-unload-chip--selected {
-  background: var(--brand);
-  border-color: var(--brand);
-  color: var(--brand-ink);
 }
 
 .ep-unload {
@@ -335,6 +315,9 @@
   transition: background 140ms ease;
 }
 .ep-unload:hover { background: rgba(248, 113, 113, 0.1); }
+.ep-unload:disabled { opacity: 0.5; cursor: not-allowed; }
+.ep-manage { color: var(--ink-60, rgba(var(--ink-rgb), 0.7)); }
+.ep-manage:hover { background: rgba(var(--ink-rgb), 0.055); }
 
 @media (prefers-reduced-motion: reduce) {
   .engine-picker, .engine-picker--closing, .ep-view, .ep-row, .ep-model-row, .ep-model-check { animation: none !important; }

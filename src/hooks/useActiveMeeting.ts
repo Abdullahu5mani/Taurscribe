@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { MeetingInfo } from "../components/MeetingHeaderPill";
 import { EVENTS } from "../events";
+import { sameCall } from "./useRecordingMeeting";
 
 /** A call the detector is sure enough of to offer recording it. */
 const isLive = (m: MeetingInfo) => m.should_record || m.confidence >= 70;
@@ -10,9 +11,17 @@ const isLive = (m: MeetingInfo) => m.should_record || m.confidence >= 70;
 /**
  * The call the meeting detector currently reports, or null: an initial scan,
  * then its detected/changed/ended events, with a slow poll as a safety net.
+ *
+ * While a call is being recorded (`isRecordingCall`) it stays the active call
+ * until it ends: the recording follows the active call, so another call being
+ * detected (or then ending) would otherwise stop it.
  */
-export function useActiveMeeting(): MeetingInfo | null {
+export function useActiveMeeting(isRecordingCall = false): MeetingInfo | null {
   const [activeMeeting, setActiveMeeting] = useState<MeetingInfo | null>(null);
+  const holdRef = useRef(isRecordingCall);
+  holdRef.current = isRecordingCall;
+  const refreshRef = useRef<() => void>(() => {});
+  const wasHoldingRef = useRef(isRecordingCall);
 
   useEffect(() => {
     let isSubscribed = true;
@@ -30,7 +39,10 @@ export function useActiveMeeting(): MeetingInfo | null {
     const unlistenDetectedPromise = listen<MeetingInfo>(EVENTS.meetingDetected, (event) => {
       const m = event.payload;
       if (isLive(m)) {
-        setActiveMeeting(curr => curr?.should_record && !m.should_record ? curr : m);
+        setActiveMeeting(curr => {
+          if (curr && holdRef.current && !sameCall(curr, m)) return curr;
+          return curr?.should_record && !m.should_record ? curr : m;
+        });
       }
     });
 
@@ -52,13 +64,16 @@ export function useActiveMeeting(): MeetingInfo | null {
     // 3. Safety-net reconciliation in case an event was missed. The events above
     // carry every change, so this runs rarely; it keeps running while the window
     // is hidden because auto-record depends on it.
-    const pollInterval = setInterval(() => {
+    const refresh = () => {
       if (!isSubscribed) return;
       invoke<{ active_meetings: MeetingInfo[] }>("get_meeting_detection_status")
         .then((status) => {
           if (!isSubscribed) return;
-          const live = status.active_meetings?.find((m) => isLive(m));
+          const meetings = status.active_meetings ?? [];
           setActiveMeeting((curr) => {
+            // The recorded call while it is still detected, else the first live one.
+            const held = holdRef.current && curr ? meetings.find((m) => isLive(m) && sameCall(curr, m)) : undefined;
+            const live = held ?? meetings.find((m) => isLive(m));
             if (!live && curr !== null) {
               return null;
             } else if (live && (!curr || curr.pid !== live.pid || curr.title !== live.title)) {
@@ -68,7 +83,9 @@ export function useActiveMeeting(): MeetingInfo | null {
           });
         })
         .catch(() => {});
-    }, 10_000);
+    };
+    refreshRef.current = refresh;
+    const pollInterval = setInterval(refresh, 10_000);
 
     return () => {
       isSubscribed = false;
@@ -79,6 +96,11 @@ export function useActiveMeeting(): MeetingInfo | null {
     };
   }, []);
 
+  // A call detected while another was recorded shows once the recording stops.
+  useEffect(() => {
+    if (wasHoldingRef.current && !isRecordingCall) refreshRef.current();
+    wasHoldingRef.current = isRecordingCall;
+  }, [isRecordingCall]);
 
   return activeMeeting;
 }

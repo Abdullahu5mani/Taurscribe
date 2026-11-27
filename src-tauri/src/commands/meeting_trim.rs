@@ -224,7 +224,12 @@ pub async fn trim_meeting(meeting_id: i64, start_ms: i64, end_ms: i64) -> AppRes
         let _job = job;
         let conn = super::meetings::open_connection()?;
         let dir = super::meetings::get_meetings_dir()?.join("audio");
-        trim_in(&conn, &dir, meeting_id, start_ms, end_ms)
+        let report = trim_in(&conn, &dir, meeting_id, start_ms, end_ms)?;
+        // The stereo copy kept for continuing this call is the untrimmed
+        // recording. Joining onto it would bring the cut audio back and time
+        // the carried-over names against the wrong recording.
+        crate::meeting_continuation::forget_meeting(meeting_id);
+        Ok::<_, AppError>(report)
     })
     .await
     .map_err(|e| format!("Trim failed: {e}"))??;

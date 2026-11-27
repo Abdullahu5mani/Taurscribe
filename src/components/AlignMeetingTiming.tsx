@@ -39,7 +39,7 @@ export function AlignMeetingTiming({ meetingId, blocked, hasTimings, onComplete 
       if (!alive.current) return;
       const total = timings.reduce((sum, turn) => sum + turn.words.length, 0);
       const refined = timings.reduce((sum, turn) => sum + turn.words.filter(word => word.refined).length, 0);
-      setNotice(`${refined} of ${total} word times refined. Other words keep their estimates.`);
+      setNotice(`Tick refined ${refined} of ${total} word times. Other words keep their estimates.`);
       onComplete();
     } catch (e) { if (alive.current) setError(String(e)); }
     finally { request.current = null; pending.current = false; if (alive.current) setBusy(false); }
@@ -55,9 +55,9 @@ export function AlignMeetingTiming({ meetingId, blocked, hasTimings, onComplete 
     finally { pending.current = false; if (alive.current) setBusy(false); }
   };
   return <div className="meeting-word-timing" data-testid="meeting-word-timing">
-    <small>{hasTimings ? "Refined word timing" : "Estimated word timing"}</small>{" "}
+    <small>{hasTimings ? "Word timing refined by Tick" : "Estimated word timing"}</small>{" "}
     {status.enabled ? <>
-      <button id="align-refine" type="button" className="turn-clip-btn" data-testid="align-refine" disabled={busy || blocked} title="English speech. Runs on this device." onClick={() => void refine()}>{busy ? stage : "Refine word timing · English"}</button>
+      <button id="align-refine" type="button" className="turn-clip-btn" data-testid="align-refine" disabled={busy || blocked} title="Tick, Taurscribe’s own word timing model. English speech; runs on this device." onClick={() => void refine()}>{busy ? stage : "Refine with Tick · English"}</button>
       {busy && <button id="align-cancel" type="button" className="turn-clip-btn" data-testid="align-cancel" onClick={() => void invoke("cancel_align_word_timing", { requestId: request.current }).catch(e => setError(String(e)))}>Cancel</button>}
     </> : <button id="align-meeting-enable" type="button" className="turn-clip-btn" data-testid="align-meeting-enable" disabled={busy} onClick={() => void enable()}>Turn on word timing refinement</button>}
     {notice && <p id="align-result" role="status" data-testid="align-result">{notice}</p>}

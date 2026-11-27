@@ -39,6 +39,9 @@ export function AppTab({
     const [startHidden, setStartHidden] = useState(false);
     const [showTrayIcon, setShowTrayIcon] = useState(true);
     const [startupError, setStartupError] = useState<string | null>(null);
+    // Without a tray icon, Windows and Linux have no way back to a hidden
+    // window (macOS keeps its Dock icon), so the app never hides it then.
+    const noWayBack = !isMac && !showTrayIcon;
 
     useEffect(() => {
         isAutostartEnabled().then(setLaunchAtLogin).catch(() => {});
@@ -130,10 +133,12 @@ export function AppTab({
                 '',
                 launchAtLogin, toggleLaunchAtLogin)}
             {switchRow('app-start-hidden-toggle', 'Start hidden',
-                'Open in the background, without the window.',
+                noWayBack
+                    ? `Needs the ${trayName}: without it the window opens, as it's the only way back to Taurscribe.`
+                    : 'Open in the background, without the window.',
                 startHidden, toggleStartHidden)}
             {switchRow('app-show-tray-icon-toggle', `Show ${trayName}`,
-                '',
+                noWayBack ? 'Off: closing the window minimises it instead of hiding it.' : '',
                 showTrayIcon, toggleTrayIcon)}
             {startupError && <p id="app-startup-error" data-testid="app-startup-error" className="storage-warning storage-warning--error" role="alert">{startupError}</p>}
 

@@ -138,7 +138,8 @@ fn build_windows(native: &Path) {
         .file(native.join("windows/MeetingDetector.cpp"))
         .compile("meetingrecord_win");
 
-    for library in ["ole32", "mmdevapi", "user32"] {
+    // oleaut32: VARIANT and BSTR helpers for the address bar read over UI Automation.
+    for library in ["ole32", "oleaut32", "mmdevapi", "user32"] {
         println!("cargo:rustc-link-lib=dylib={library}");
     }
 }

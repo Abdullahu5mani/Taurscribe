@@ -202,25 +202,6 @@
   color: var(--s-text-2);
 }
 
-.settings-hotkey-paused {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  margin: 3px 8px 0 auto;
-  padding: 6px 12px;
-  border-radius: 999px;
-  /* Loud on purpose: people leave Settings open and wonder why dictation is dead. */
-  border: 1px solid rgba(245, 165, 36, 0.6);
-  background: rgba(245, 165, 36, 0.2);
-  color: var(--warning-text);
-  font: 600 12.5px/1 var(--font-sans);
-  white-space: nowrap;
-  cursor: help;
-}
-.settings-hotkey-paused svg { animation: settings-hotkey-paused-beat 1.6s ease-in-out infinite; }
-@keyframes settings-hotkey-paused-beat { 50% { opacity: 0.35; } }
-@media (prefers-reduced-motion: reduce) { .settings-hotkey-paused svg { animation: none; } }
-
 .settings-close {
   display: grid;
   place-items: center;
@@ -516,8 +497,6 @@
   .settings-side-brand span,
   .settings-nav-btn span { display: none; }
 
-  .settings-hotkey-paused { padding: 5px 9px; font-size: 11px; }
-
   .settings-nav-btn { justify-content: center; padding: 8px 0; }
 
   .settings-page-header { padding: 16px 18px 4px; }
@@ -709,6 +688,58 @@
 .settings-sheet .model-memory-card { margin-bottom: 0; }
 .settings-sheet .model-group-header { margin-bottom: 10px; }
 
+/* Models: three choices first, everything else behind "More models" and "Advanced". */
+.settings-sheet .model-meta { flex-wrap: wrap; row-gap: 2px; margin-top: 8px; }
+.settings-sheet .model-meta-name { color: var(--text-secondary); }
+.settings-sheet .model-details-toggle svg { transition: transform 0.15s ease; }
+.settings-sheet .model-details-toggle svg.is-open { transform: rotate(180deg); }
+.settings-sheet .model-details-toggle:hover svg { transform: none; }
+.settings-sheet .model-details-toggle:hover svg.is-open { transform: rotate(180deg); }
+.settings-sheet .model-details { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-color); }
+.settings-sheet .model-details .model-meta { margin-top: 0; }
+.settings-sheet .model-title-row { flex-wrap: wrap; row-gap: 4px; }
+.settings-sheet .model-in-use { display: inline-flex; align-items: center; gap: 5px; padding: 8px 4px; font-size: var(--font-sm); font-weight: 600; color: var(--text-primary); white-space: nowrap; }
+.settings-sheet .model-buttons-row { flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+.settings-sheet .model-use-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.settings-sheet #models-speech .setting-card { margin-top: 12px; }
+.settings-sheet .models-disclosure { margin-top: 12px; }
+.settings-sheet .models-disclosure--advanced { margin-top: 0; }
+.settings-sheet .models-disclosure-toggle {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; width: 100%;
+  padding: 8px 0; border: 0; background: none; color: var(--text-primary);
+  font: inherit; font-weight: 600; text-align: left; cursor: pointer;
+}
+.settings-sheet .models-disclosure-toggle .model-group-sub { font-weight: 400; }
+.settings-sheet .models-disclosure-toggle svg { align-self: center; flex-shrink: 0; color: var(--text-muted); transition: transform 0.15s ease; }
+.settings-sheet .models-disclosure-toggle svg.is-open { transform: rotate(90deg); }
+.settings-sheet .models-disclosure-toggle:hover svg { color: var(--text-primary); }
+.settings-sheet .models-disclosure-toggle:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 2px; border-radius: 4px; }
+.settings-sheet .models-disclosure-body { display: flex; flex-direction: column; gap: 22px; margin-top: 10px; }
+.settings-sheet .builtin-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.settings-sheet .builtin-list li {
+  display: grid; grid-template-columns: 84px 1fr auto; gap: 4px 14px; align-items: baseline;
+  padding: 9px 0; border-top: 1px solid var(--border-color); font-size: var(--font-sm);
+}
+.settings-sheet .builtin-list li:first-child { border-top: 0; padding-top: 0; }
+.settings-sheet .builtin-what a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.settings-sheet .builtin-what a:hover { color: var(--text-primary); }
+/* Rows now stack several to a list: a hairline card, no drop shadow between them. */
+.settings-sheet .model-item { box-shadow: none; }
+.settings-sheet .model-list { gap: 8px; }
+.settings-sheet .builtin-name { font-weight: 600; color: var(--text-primary); }
+.settings-sheet .builtin-what { color: var(--text-secondary); line-height: 1.45; min-width: 0; }
+.settings-sheet .builtin-size { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+@media (max-width: 700px) {
+  .settings-sheet .model-item { flex-direction: column; gap: 12px; }
+  .settings-sheet .model-row-actions { margin-left: 0; min-width: 0; width: 100%; align-items: stretch; }
+  .settings-sheet .model-buttons-row { justify-content: flex-start; }
+  .settings-sheet .builtin-list li { grid-template-columns: 1fr auto; }
+  .settings-sheet .builtin-what { grid-column: 1 / -1; grid-row: 2; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-sheet .models-disclosure-toggle svg, .settings-sheet .model-details-toggle svg { transition: none; }
+}
+
 /* The sheet uses the full window; only its body scrolls, and rows wrap. */
 .settings-modal.settings-sheet, .settings-main, .settings-sheet .settings-content { min-height: 0; min-width: 0; }
 .settings-page-heading { min-width: 0; overflow-wrap: anywhere; }
@@ -726,7 +757,6 @@
   .settings-sheet .settings-page-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 12px 14px 6px; }
   .settings-page-heading { grid-column: 1; grid-row: 1; }
   .settings-sheet .settings-close { grid-column: 2; grid-row: 1; }
-  .settings-sheet .settings-hotkey-paused { grid-column: 1 / -1; grid-row: 2; margin: 0; justify-self: start; white-space: normal; line-height: 1.4; }
 }
 @media (max-height: 600px) {
   .settings-overlay { padding: 6px; }

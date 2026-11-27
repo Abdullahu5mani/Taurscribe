@@ -35,6 +35,11 @@ export function meetingSpeakersModel(models: DownloadableModel[]): DownloadableM
             (partly ? `Partly installed: the ${missing.map((m) => PART_NAMES[m.id]).join(" and ")} model is missing. ` : "") +
             "Tells the people in a meeting apart (up to 8) and recognises them by voice across meetings, for the Speaker Vault. " +
             "Two models: Nemotron 3 speaker separation (OpenMDW licence) and CAM++ voiceprints.",
+        tagline:
+            (partly ? `Partly installed: the ${missing.map((m) => PART_NAMES[m.id]).join(" and ")} model is missing. ` : "") +
+            "Shows who said what in a meeting (up to 8 people) and recognises them by voice next time.",
+        details:
+            "Two models, installed together: Nemotron 3 speaker separation (OpenMDW licence) and CAM++ voiceprints, used by the Speaker Vault.",
         downloaded: installed,
         verified: installed && found.every((m) => m.verified),
     };
