@@ -5,6 +5,8 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { clearWebStorage } from '../../utils/webStorage';
 import { settingsStore } from "../../settings";
 import { log } from "../../utils/log";
+import { alignModelSize, type AlignStatus } from "../AlignSettings";
+import { StorageUsageCard } from "./StorageUsageCard";
 
 const RELEASES_URL = 'https://github.com/Abdullahu5mani/Taurscribe/releases/latest';
 
@@ -78,12 +80,14 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
     const [confirmReset, setConfirmReset] = useState(false);
     const [resetting, setResetting] = useState(false);
     const [resetError, setResetError] = useState('');
+    const [tickSize, setTickSize] = useState('');
 
     useEffect(() => {
         invoke<string>('get_platform').then(setPlatform).catch(() => setPlatform('unknown'));
         getVersion().then(setVersion).catch(() => setVersion('0.1.0'));
 
         invoke<GpuReport>('get_gpu_report').then(setGpu).catch(() => setGpu(null));
+        invoke<AlignStatus>('get_align_status').then(s => setTickSize(s?.supported ? alignModelSize(s) : '')).catch(() => {});
 
         setHwLoading(true);
         invoke<HardwareDiagnostics>('get_hardware_diagnostics')
@@ -195,6 +199,10 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                 <div className="about-row">
                     <span className="about-row-label">Engine</span>
                     <span className="about-row-value">Tauri 2 · React · Rust</span>
+                </div>
+                <div className="about-row" data-testid="about-tick">
+                    <span className="about-row-label">Own model</span>
+                    <span className="about-row-value" title="Places each word on the recording for word-by-word playback. Built into the app; runs on this device.">Tick · word timing{tickSize ? ` · ${tickSize}` : ''}</span>
                 </div>
             </div>
 
@@ -334,6 +342,8 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                     <div className="about-hw-error">Hardware diagnostics unavailable</div>
                 )}
             </div>
+
+            <StorageUsageCard />
 
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <h4 className="setting-card-label-plain">Storage locations</h4>

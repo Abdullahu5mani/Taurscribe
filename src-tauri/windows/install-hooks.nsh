@@ -46,6 +46,12 @@
     ${EndIf}
   !endif
 
+  ; Libraries of an older CUDA version that an earlier Taurscribe installed:
+  ; never loaded, they only take disk space (build-windows.ts lists them).
+  !ifmacrodef TAURSCRIBE_DELETE_STALE_CUDA
+    !insertmacro TAURSCRIBE_DELETE_STALE_CUDA
+  !endif
+
   ; Windows 10/11 transparently decompresses these immutable program files.
   ; Best effort: installation still succeeds on a filesystem without support.
   ; Only the app's root EXE/DLL files are touched, never models or user data.
