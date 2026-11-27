@@ -153,3 +153,34 @@ test("a desktop app's call is known by its process, so a dismissal ends with tha
     await view.update({ meeting: zoomApp });
     expect(banner()).not.toBeNull();
 });
+
+const chatTab: MeetingInfo = { pid: 600, app_name: "Google Chrome", title: "ChatGPT - Microphone recording", url: "https://chatgpt.com/c/123", platform: "browser", confidence: 95, should_record: true, is_using_mic: true, is_playing_audio: false };
+
+test("an unrecognised website's call can be ignored from the banner, which also discards its auto-recording", async () => {
+    backend.handlers.set("set_ignored_meeting_sites", ({ sites }: { sites: string[] }) => sites);
+    let discards = 0;
+    const el = (isRecording: boolean) => (
+        <MeetingBanner meeting={chatTab} isRecording={isRecording} onStartDualRecording={() => { starts.push(1); }} onDiscardRecording={() => { discards++; }} />
+    );
+    const view = render(el(false));
+    await flush();
+    view.rerender(el(true));
+    await flush();
+    const ignore = screen.getByTestId("meeting-banner-ignore-site-btn");
+    expect(ignore.textContent).toBe("Ignore chatgpt.com");
+    fireEvent.click(ignore);
+    await flush();
+    expect(discards).toBe(1);
+    expect(backend.called("set_ignored_meeting_sites").at(-1)?.args).toEqual({ sites: ["chatgpt.com"] });
+    expect(backend.settings[MEETING_KEYS.ignoredSites]).toEqual(["chatgpt.com"]);
+});
+
+test("a recognised call service such as Meet is never offered to be ignored", async () => {
+    mount({ meeting: meetTab });
+    await flush();
+    expect(screen.queryByTestId("meeting-banner-ignore-site-btn")).toBeNull();
+    cleanup();
+    mount({ meeting: zoomApp });
+    await flush();
+    expect(screen.queryByTestId("meeting-banner-ignore-site-btn")).toBeNull();
+});

@@ -73,6 +73,22 @@ export const IconDownloadOff = ({ size = 16, ...props }: IconProps) => (
     </svg>
 );
 
+export const IconArchive = ({ size = 16, ...props }: IconProps) => (
+    <svg {...defaultProps(size)} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" {...props}>
+        <rect x="2" y="3" width="20" height="5" rx="1" />
+        <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
+        <line x1="10" y1="12" x2="14" y2="12" />
+    </svg>
+);
+
+/** A circle with a slash: "never" (an ignored website). */
+export const IconBan = ({ size = 16, ...props }: IconProps) => (
+    <svg {...defaultProps(size)} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" {...props}>
+        <circle cx="12" cy="12" r="9" />
+        <line x1="5.6" y1="5.6" x2="18.4" y2="18.4" />
+    </svg>
+);
+
 export const IconTrash = ({ size = 16, ...props }: IconProps) => (
     <svg {...defaultProps(size)} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" {...props}>
         <polyline points="3 6 5 6 21 6" />

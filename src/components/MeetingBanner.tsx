@@ -9,6 +9,8 @@ import { EVENTS } from "../events";
 import { callIdentity } from "../hooks/useRecordingMeeting";
 import { useMeetingWaiting, waitsForOthers, WAITING_TEXT } from "../hooks/useMeetingWaiting";
 import { EXIT_MS, usePresence } from "../hooks/usePresence";
+import { ignorableSite, ignoreSite } from "../utils/ignoredSites";
+import { log } from "../utils/log";
 
 /** How long a dismissed call stays dismissed after its room stops being detected. */
 export const CALL_RESTART_GRACE_MS = 30_000;
@@ -58,6 +60,15 @@ export function MeetingBanner({ meeting, isRecording, isProcessing = false, onSt
         cancelAutoRecordRef.current?.();
         cancelAutoRecordRef.current = null;
         setAutoRecordCountdown(null);
+    };
+
+    /** ✕: hides the banner; within auto-record's window, also throws the recording away. */
+    const dismiss = (discarding: boolean) => {
+        cancelAutoRecord();
+        setDismissedMeetingKey(meetingKey);
+        if (!discarding) return;
+        if (isRecordingRef.current) onDiscardRecordingRef.current?.();
+        else discardWhenRecordingRef.current = true;
     };
 
     // Identifies the call by its room, or by its process when it has no URL;
@@ -218,6 +229,8 @@ export function MeetingBanner({ meeting, isRecording, isProcessing = false, onSt
             ? "Cisco Webex"
             : shownMeeting?.app_name || "Meeting";
 
+    // A website that holds the mic without being a call (dictating into ChatGPT).
+    const site = ignorableSite(shownMeeting);
     const titleStr = (shownMeeting?.title || "").trim();
     const displayTitle = titleStr || `${platformDisplayName} Call`;
 
@@ -276,18 +289,26 @@ export function MeetingBanner({ meeting, isRecording, isProcessing = false, onSt
                     <span>Record Call</span>
                 </button>}
 
+                {site && <button
+                    type="button"
+                    id="meeting-banner-ignore-site-btn"
+                    data-testid="meeting-banner-ignore-site-btn"
+                    className="meeting-banner-btn-ignore"
+                    onClick={() => {
+                        dismiss(discarding);
+                        void ignoreSite(site).catch(err => log.error("Failed to ignore the site:", err));
+                    }}
+                    title={`Not a call: never detect or record ${site} again${discarding ? ", and discard this recording" : ""}. Undo in Settings → Meetings.`}
+                >
+                    Ignore {site}
+                </button>}
+
                 <button
                     type="button"
                     id="meeting-banner-dismiss-btn"
                     data-testid="meeting-banner-dismiss-btn"
                     className="meeting-banner-btn-dismiss"
-                    onClick={() => {
-                        cancelAutoRecord();
-                        setDismissedMeetingKey(meetingKey);
-                        if (!discarding) return;
-                        if (isRecordingRef.current) onDiscardRecordingRef.current?.();
-                        else discardWhenRecordingRef.current = true;
-                    }}
+                    onClick={() => dismiss(discarding)}
                     title={discarding ? "Discard this recording" : "Dismiss notification"}
                     aria-label={discarding ? "Discard the call recording" : "Dismiss meeting notification"}
                 >

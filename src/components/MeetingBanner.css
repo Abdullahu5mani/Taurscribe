@@ -146,6 +146,28 @@
     box-shadow: 0 4px 12px rgba(var(--recording-rgb), 0.4);
 }
 
+.meeting-banner-btn-ignore {
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: transparent;
+    border: 1px solid rgba(var(--ink-rgb), 0.2);
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: all 0.15s ease;
+}
+
+.meeting-banner-btn-ignore:hover {
+    background: rgba(var(--ink-rgb), 0.08);
+    color: var(--text-primary);
+    border-color: rgba(var(--ink-rgb), 0.4);
+}
+
 .meeting-banner-btn-dismiss {
     display: flex;
     align-items: center;

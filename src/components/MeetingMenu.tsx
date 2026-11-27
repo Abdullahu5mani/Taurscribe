@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import {
-  IconChevronRight, IconCopy, IconDownloadFile, IconEdit, IconExternalLink, IconFileText, IconRefresh, IconSearch, IconTrash,
+  IconArchive, IconBan, IconChevronRight, IconCopy, IconDownloadFile, IconEdit, IconExternalLink, IconFileText, IconRefresh, IconSearch, IconTrash,
 } from "./Icons";
 
 export type MeetingMenuPage = "main" | "copy" | "export";
@@ -21,6 +21,12 @@ export interface MeetingMenuProps {
   /** The open meeting has a summary or action items to copy. */
   hasSummary: boolean;
   canMoveToFiles?: boolean;
+  /** The meeting is archived, so the archive item brings it back instead. */
+  archived?: boolean;
+  /** The website this meeting was detected on, when it can be ignored (an unrecognised web call). */
+  site?: string | null;
+  /** That site is ignored already, so its item detects it again instead. */
+  siteIgnored?: boolean;
   /** "Finder" or "Explorer". */
   fileManager: string;
   /** Each item closes the menu, then runs. */
@@ -39,6 +45,10 @@ export interface MeetingMenuProps {
     retranscribe?: () => void;
     /** Opens Tools at the trim card (meetings with a recording). */
     trim?: () => void;
+    /** Archives the meeting, or unarchives it when `archived`. */
+    archive?: () => void;
+    /** Ignores `site` (never a call again), or stops ignoring it when `siteIgnored`. */
+    ignoreSite?: () => void;
     remove: () => void;
   };
 }
@@ -67,7 +77,7 @@ const Separator = () => <div className="app-menu-separator" role="separator" />;
  * The actions for one meeting, in pages: the main page holds what is used most,
  * and "Copy" and "Export" open their own short pages instead of lengthening it.
  */
-export function MeetingMenu({ variant, page, onPage, disabled, isOpen, hasAudio, hasLink, hasSummary, canMoveToFiles, fileManager, run, on }: MeetingMenuProps) {
+export function MeetingMenu({ variant, page, onPage, disabled, isOpen, hasAudio, hasLink, hasSummary, canMoveToFiles, archived, site, siteIgnored, fileManager, run, on }: MeetingMenuProps) {
   const back = (label: string) => (
     <button type="button" role="menuitem" id="meetings-menu-back" data-testid="meetings-menu-back" className="app-menu-back"
       onClick={() => onPage("main")} aria-label={`Back from ${label}`}>
@@ -93,6 +103,12 @@ export function MeetingMenu({ variant, page, onPage, disabled, isOpen, hasAudio,
   </>;
 
   const reveal = hasAudio && <Item id="meetings-panel-button-15" icon={icon(IconExternalLink)} label={`Show recording in ${fileManager}`} disabled={disabled} onClick={run(on.reveal)} />;
+  const archive = on.archive && <Item id="meetings-menu-archive" icon={icon(IconArchive)} label={archived ? "Unarchive" : "Archive"}
+    title={archived ? "Back to the meeting list" : "Hide from the meeting list; nothing is deleted"} disabled={disabled} onClick={run(on.archive)} />;
+  const ignore = site && on.ignoreSite && <Item id="meetings-menu-ignore-site" icon={icon(IconBan)}
+    label={siteIgnored ? `Record meetings from ${site} again` : `Don't record meetings from ${site}`}
+    title={siteIgnored ? `Detect calls on ${site} again` : `Not a call (like dictating into a chatbot): never detect or record ${site} again. This meeting is kept.`}
+    disabled={disabled} onClick={run(on.ignoreSite)} />;
   const remove = <Item id="meetings-panel-button-17" icon={icon(IconTrash)} label="Delete meeting…" danger disabled={disabled} onClick={run(on.remove)} />;
   const pages = <>
     <Item id="meetings-menu-copy-page" icon={icon(IconCopy)} label="Copy" opens disabled={disabled} onClick={() => onPage("copy")} />
@@ -105,6 +121,8 @@ export function MeetingMenu({ variant, page, onPage, disabled, isOpen, hasAudio,
     {pages}
     {reveal}
     <Separator />
+    {ignore}
+    {archive}
     {remove}
   </>;
 
@@ -119,6 +137,8 @@ export function MeetingMenu({ variant, page, onPage, disabled, isOpen, hasAudio,
     <Separator />
     {on.trim && <Item id="meetings-menu-trim" icon={icon(IconEdit)} label="Trim recording…" disabled={disabled} onClick={run(on.trim)} />}
     {on.retranscribe && <Item id="meetings-tab-tools" icon={icon(IconRefresh)} label="Re-transcribe…" disabled={disabled} onClick={run(on.retranscribe)} />}
+    {ignore}
+    {archive}
     {remove}
   </>;
 }
