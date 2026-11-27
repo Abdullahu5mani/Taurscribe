@@ -30,6 +30,16 @@ test("switching the hotkey to Press to toggle tells the backend and saves the bi
     expect(screen.getByTestId("hotkey-mode-toggle-btn").getAttribute("aria-checked")).toBe("true");
 });
 
+test("the hotkey is off only while you press a new one", async () => {
+    render(<RecordingTab {...props()} />);
+    await waitFor(() => expect(backend.called("get_hotkey").length).toBe(1));
+    expect(backend.called("set_hotkey_suppressed")).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("hotkey-change-btn"));
+    expect(backend.called("set_hotkey_suppressed").map((c) => c.args)).toEqual([{ suppressed: true }]);
+    fireEvent.click(screen.getByTestId("hotkey-cancel-btn"));
+    expect(backend.called("set_hotkey_suppressed").map((c) => c.args)).toEqual([{ suppressed: true }, { suppressed: false }]);
+});
+
 test("without a saved binding the backend's hotkey is shown", async () => {
     render(<RecordingTab {...props()} />);
     await waitFor(() => expect(backend.called("get_hotkey").length).toBe(1));

@@ -1,4 +1,4 @@
-// The Settings window's "Hotkey off" notice and the Quick settings popover
+// Settings keeps the hotkey on, and the Quick settings popover
 // closing on Escape or a press outside it.
 import "./dom";
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -12,36 +12,17 @@ const { QuickSettings } = await import("../../src/components/QuickSettings");
 beforeEach(() => backend.reset());
 afterEach(() => cleanup());
 
-test("open Settings says, on every tab, that the hotkey is off until Settings closes", () => {
-    for (const tab of ["text", "app"]) {
-        render(<SettingsModal {...({
-            isOpen: true, onClose: () => {}, initialTab: tab,
-            dictionary: [], addDictEntry: () => {}, updateDictEntry: () => {}, removeDictEntry: () => {},
-            snippets: [], addSnippet: () => {}, updateSnippet: () => {}, removeSnippet: () => {},
-            settingsModels: [], downloadProgress: {}, onDownload: () => {}, onDelete: () => {}, onCancelDownload: () => {},
-            closeBehavior: "tray", setCloseBehavior: () => {}, soundVolume: 0.5, soundMuted: false, setSoundVolume: () => {}, setSoundMuted: () => {},
-        } as any)} />);
-        const notice = screen.getByTestId("settings-hotkey-paused");
-        expect(notice.getAttribute("role")).toBe("status");
-        expect(notice.textContent?.trim()).toBe("Hotkey off while Settings is open");
-        expect(notice.title).toContain("turns back on when you close Settings");
-        cleanup();
-    }
-});
-
-test("opening Settings turns the hotkey off and closing it turns it back on", () => {
+test("open Settings leaves the hotkey on and shows no 'Hotkey off' notice", () => {
     const props = {
         onClose: () => {}, initialTab: "text",
         dictionary: [], addDictEntry: () => {}, updateDictEntry: () => {}, removeDictEntry: () => {},
         snippets: [], addSnippet: () => {}, updateSnippet: () => {}, removeSnippet: () => {},
         settingsModels: [], downloadProgress: {}, onDownload: () => {}, onDelete: () => {}, onCancelDownload: () => {},
     } as any;
-    const view = render(<SettingsModal {...props} isOpen={false} />);
-    expect(backend.called("set_hotkey_suppressed")).toHaveLength(0);
-    view.rerender(<SettingsModal {...props} isOpen />);
-    expect(backend.called("set_hotkey_suppressed").map((c) => c.args)).toEqual([{ suppressed: true }]);
+    const view = render(<SettingsModal {...props} isOpen />);
+    expect(screen.queryByTestId("settings-hotkey-paused")).toBeNull();
     view.rerender(<SettingsModal {...props} isOpen={false} />);
-    expect(backend.called("set_hotkey_suppressed").map((c) => c.args)).toEqual([{ suppressed: true }, { suppressed: false }]);
+    expect(backend.called("set_hotkey_suppressed")).toHaveLength(0);
 });
 
 const quickProps =(over: Record<string, unknown> = {}) => ({
