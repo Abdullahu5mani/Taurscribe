@@ -149,6 +149,20 @@ test("processing dismisses the modal immediately and does not reopen it at compl
   expect(view.busy).toEqual([true, false]);
 });
 
+test("separate recordings are imported with their file titles, the chosen model, and no speaker hint", async () => {
+  const view = renderHook(() => MeetingRecordingImport({ modelId: "granite-speech-5-nc", useGpu: true, onComplete: () => {} }));
+  await view.settle();
+  byTest(view.handle.current, "meeting-import-open").props.onClick(); await view.settle();
+  await byTest(view.handle.current, "meeting-import-browse").props.onClick(); await view.settle();
+  expect(byTest(view.handle.current, "meeting-import-submit").props.disabled).toBe(false);
+  await byTest(view.handle.current, "meeting-import-submit").props.onClick(); await view.settle();
+  expect(calls.filter(call => call.cmd === "import_meeting_recordings").map(call => call.args)).toEqual([
+    { paths: ["/audio/earlier.wav"], title: "earlier", expectedSpeakers: null, modelId: "granite-speech-5-nc", useGpu: true },
+    { paths: ["/audio/later.wav"], title: "later", expectedSpeakers: null, modelId: "granite-speech-5-nc", useGpu: true },
+  ]);
+  view.unmount();
+});
+
 test("import sends optional people hint and invalid counts preserve the draft", async () => {
   const view=fixture(); await view.settle(); byTest(view.handle.current,"meeting-import-open").props.onClick(); await view.settle();
   await byTest(view.handle.current,"meeting-import-browse").props.onClick();await view.settle();

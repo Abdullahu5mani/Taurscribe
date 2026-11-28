@@ -4,7 +4,38 @@ use crate::{
     meeting_summary::ActionItem,
     state::AudioState,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// Status written onto one action item. Anything else is rejected with the
+/// same message the status check already returns.
+#[derive(Debug, Clone, Copy)]
+pub enum ActionItemStatus {
+    Todo,
+    Done,
+    InProgress,
+}
+
+impl ActionItemStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::Done => "done",
+            Self::InProgress => "in_progress",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ActionItemStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let status = String::deserialize(deserializer)?;
+        match status.as_str() {
+            "todo" => Ok(Self::Todo),
+            "done" => Ok(Self::Done),
+            "in_progress" => Ok(Self::InProgress),
+            _ => Err(serde::de::Error::custom(format!("Unknown status: {status}"))),
+        }
+    }
+}
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -457,9 +488,14 @@ pub(super) fn set_action_item_status_in(
 
 /// Tick one action item done (or not) without touching the rest of the meeting.
 #[tauri::command]
-pub async fn set_action_item_status(meeting_id: i64, item_id: String, status: String) -> AppResult<()> {
+pub async fn set_action_item_status(meeting_id: i64, item_id: String, status: ActionItemStatus) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
-        set_action_item_status_in(&mut super::meetings::open_connection()?, meeting_id, &item_id, &status)
+        set_action_item_status_in(
+            &mut super::meetings::open_connection()?,
+            meeting_id,
+            &item_id,
+            status.as_str(),
+        )
     })
     .await?
 }

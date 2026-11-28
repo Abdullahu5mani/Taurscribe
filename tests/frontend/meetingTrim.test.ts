@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { clockOf, droppedTurns, parseClock, runawayEnd } from "../../src/components/MeetingTrimCard";
+import { renderHook } from "./hookHarness";
+import { clockOf, droppedTurns, MeetingTrimCard, parseClock, runawayEnd } from "../../src/components/MeetingTrimCard";
 
 const turn = (start_ms: number, end_ms: number, text = "words", speaker_id = "speaker_1") =>
     ({ speaker_id, speaker_name: speaker_id, start_ms, end_ms, channel: 1, text, snippet_path: null }) as any;
@@ -28,4 +29,94 @@ test("a long quiet tail after the last words is offered as the end", () => {
     // Under a minute of quiet: nothing to suggest.
     expect(runawayEnd(turns, 640_000)).toBeNull();
     expect(runawayEnd([], 60_000)).toBeNull();
+});
+
+const nodes = (root: any): any[] => root == null || typeof root !== "object" ? [] : Array.isArray(root) ? root.flatMap(nodes) : [root, ...nodes(root.props?.children)];
+const byTest = (root: any, id: string) => nodes(root).find(node => node.props?.["data-testid"] === id);
+const textOf = (root: any): string => root == null || typeof root === "boolean" ? "" : typeof root !== "object" ? String(root) : Array.isArray(root) ? root.map(textOf).join("") : textOf(root.props?.children);
+
+test("trim asks once, then cuts that range, and another meeting starts over", async () => {
+    const cuts: [number, number][] = [];
+    let meetingId = 4;
+    let durationMs = 120_000;
+    const view = renderHook(() => MeetingTrimCard({
+        meetingId, durationMs, turns: [turn(0, 4_000), turn(10_000, 40_000)], positionMs: 15_000, disabled: false,
+        onTrim: async (start, end) => {
+            cuts.push([start, end]);
+            return { duration_ms: end - start, removed_ms: durationMs - (end - start), removed_turns: 1, original_kept: "/before.wav" };
+        },
+    }));
+    await view.settle();
+    expect(byTest(view.handle.current, "meeting-trim-start").props.value).toBe("0:00");
+    expect(byTest(view.handle.current, "meeting-trim-end").props.value).toBe("2:00");
+    expect(byTest(view.handle.current, "meeting-trim-btn").props.disabled).toBe(true);
+    byTest(view.handle.current, "meeting-trim-start-here").props.onClick();
+    await view.settle();
+    expect(byTest(view.handle.current, "meeting-trim-start").props.value).toBe("0:15");
+    expect(textOf(byTest(view.handle.current, "meeting-trim-summary"))).toBe("Removes 15s from the start; 1 transcript line go with it.");
+    byTest(view.handle.current, "meeting-trim-btn").props.onClick();
+    await view.settle();
+    expect(cuts).toEqual([]);
+    expect(textOf(byTest(view.handle.current, "meeting-trim-btn"))).toContain("Trim for good");
+    byTest(view.handle.current, "meeting-trim-cancel").props.onClick();
+    await view.settle();
+    expect(cuts).toEqual([]);
+    expect(byTest(view.handle.current, "meeting-trim-cancel")).toBeUndefined();
+    byTest(view.handle.current, "meeting-trim-btn").props.onClick();
+    await view.settle();
+    await byTest(view.handle.current, "meeting-trim-btn").props.onClick();
+    await view.settle();
+    expect(cuts).toEqual([[15_000, 120_000]]);
+    expect(textOf(byTest(view.handle.current, "meeting-trim-done"))).toContain("Trimmed to 1:45.");
+    expect(textOf(byTest(view.handle.current, "meeting-trim-done"))).toContain("before-trim");
+    meetingId = 9;
+    durationMs = 60_000;
+    view.rerender();
+    await view.settle();
+    expect(byTest(view.handle.current, "meeting-trim-start").props.value).toBe("0:00");
+    expect(byTest(view.handle.current, "meeting-trim-end").props.value).toBe("1:00");
+    expect(byTest(view.handle.current, "meeting-trim-done")).toBeUndefined();
+    expect(byTest(view.handle.current, "meeting-trim-btn").props.disabled).toBe(true);
+    view.unmount();
+});
+
+test("a bad time or a failed trim does not cut, and the quiet-tail suggestion replaces a pending confirm", async () => {
+    const turns = [turn(0, 4_000), turn(5_000, 600_000), turn(700_000, 3_000_000, "", "background")];
+    let fail = false;
+    const cuts: [number, number][] = [];
+    const view = renderHook(() => MeetingTrimCard({
+        meetingId: 3, durationMs: 3_600_000, turns, positionMs: null, disabled: false,
+        onTrim: async (start, end) => {
+            cuts.push([start, end]);
+            if (fail) throw "disk full";
+            return { duration_ms: end - start, removed_ms: 0, removed_turns: 0, original_kept: null };
+        },
+    }));
+    await view.settle();
+    byTest(view.handle.current, "meeting-trim-start").props.onChange({ target: { value: "nope" } });
+    await view.settle();
+    expect(textOf(byTest(view.handle.current, "meeting-trim-summary"))).toBe("Use a time like 1:05 or 1:02:30.");
+    expect(byTest(view.handle.current, "meeting-trim-btn").props.disabled).toBe(true);
+    byTest(view.handle.current, "meeting-trim-suggest").props.onClick();
+    await view.settle();
+    expect(byTest(view.handle.current, "meeting-trim-end").props.value).toBe("10:05");
+    byTest(view.handle.current, "meeting-trim-start").props.onChange({ target: { value: "0:00" } });
+    await view.settle();
+    byTest(view.handle.current, "meeting-trim-btn").props.onClick();
+    await view.settle();
+    expect(textOf(byTest(view.handle.current, "meeting-trim-btn"))).toContain("Trim for good");
+    byTest(view.handle.current, "meeting-trim-suggest").props.onClick();
+    await view.settle();
+    expect(byTest(view.handle.current, "meeting-trim-cancel")).toBeUndefined();
+    expect(cuts).toEqual([]);
+    fail = true;
+    byTest(view.handle.current, "meeting-trim-btn").props.onClick();
+    await view.settle();
+    await byTest(view.handle.current, "meeting-trim-btn").props.onClick();
+    await view.settle();
+    expect(cuts).toEqual([[0, 605_000]]);
+    expect(textOf(view.handle.current)).toContain("disk full");
+    expect(byTest(view.handle.current, "meeting-trim-done")).toBeUndefined();
+    expect(textOf(byTest(view.handle.current, "meeting-trim-btn"))).toContain("Trim for good");
+    view.unmount();
 });

@@ -113,8 +113,8 @@ test("the find control sits on the Action items heading, with no empty card and 
 test("each per-meeting box in the meetings panel has its own key", () => {
   // Siblings sharing a key make React leave old copies on screen (the action
   // items box multiplied every redraw when it shared one with bookmarks).
-  const source = require("node:fs").readFileSync(require("node:path").join(import.meta.dir, "../../src/components/MeetingsPanel.tsx"), "utf8") as string;
-  const keys = [...source.matchAll(/key=\{([^}]*selectedMeeting\.id[^}]*)\}/g)].map(m => m[1]);
+  const source = require("node:fs").readFileSync(require("node:path").join(import.meta.dir, "../../src/components/MeetingDetail.tsx"), "utf8") as string;
+  const keys = [...source.matchAll(/key=\{([^}]*selected\.id[^}]*)\}/g)].map(m => m[1]);
   expect(keys.length).toBeGreaterThanOrEqual(5);
   expect(new Set(keys).size).toBe(keys.length);
 });

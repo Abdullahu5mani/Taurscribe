@@ -55,3 +55,15 @@ test("progress adds the parts' bytes and counts parts as files; cancel stops bot
     cancelMeetingSpeakers((id) => cancelled.push(id), progress);
     expect(cancelled).toEqual([DIARIZATION_MODEL_ID, SPEAKER_MODEL_ID]);
 });
+
+test("a download status of done is not the in-progress part", () => {
+    const done = { bytes: 10, total: 10, status: "done" };
+    expect(meetingSpeakersProgress(models(true, true), {
+        [DIARIZATION_MODEL_ID]: done,
+        [SPEAKER_MODEL_ID]: done,
+    })?.status).toBe("done");
+    expect(meetingSpeakersProgress(models(false, false), {
+        [DIARIZATION_MODEL_ID]: { bytes: 1, total: 10, status: "verifying" },
+        [SPEAKER_MODEL_ID]: done,
+    })?.status).toBe("verifying");
+});

@@ -1,4 +1,6 @@
-import type { DiarizedTurn } from "../types/meetings";
+import type { DiarizedTurn, TimedWord } from "../types/meetings";
+
+export type { TimedWord };
 
 /** Display grouping only: database turns stay separate for exact merge undo. */
 export function conversationBlocks(turns: DiarizedTurn[]) {
@@ -25,9 +27,6 @@ export function speakerCountHint(value: string): number | null {
   if (!Number.isInteger(count) || count < 1 || count > 32) throw new Error("Choose about 1–32 people, or leave the hint blank.");
   return count;
 }
-
-/** One word of a turn with an estimated time span. */
-export interface TimedWord { text: string; start_ms: number; end_ms: number; refined?: boolean }
 
 /** Silence between real word spans must not keep the last word highlighted. */
 export function wordAt(words: TimedWord[], ms: number): number {

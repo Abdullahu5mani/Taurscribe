@@ -12,7 +12,7 @@
 //!   cargo test --test in_person_meeting -- --ignored --nocapture
 
 use std::collections::HashMap;
-use taurscribe_lib::diarization::{diarize_in_person_recording, DiarizedTurn};
+use taurscribe_lib::diarization::{diarize_in_person_recording_hint, DiarizedTurn};
 use taurscribe_lib::gguf_asr::GgufAsrManager;
 
 #[derive(serde::Deserialize)]
@@ -46,13 +46,14 @@ fn a_room_meeting_is_split_into_its_speakers_and_finds_you() {
 
     let snippets = std::env::temp_dir().join(format!("in-person-{}", std::process::id()));
     std::fs::create_dir_all(&snippets).unwrap();
-    let turns = diarize_in_person_recording(
+    let turns = diarize_in_person_recording_hint(
         std::path::Path::new(&env("IN_PERSON_WAV")),
         "",
         &snippets,
         1,
         Some(&mut transcribe),
         Some(&me),
+        None,
     )
     .expect("diarize");
     let _ = std::fs::remove_dir_all(&snippets);

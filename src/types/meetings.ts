@@ -1,10 +1,35 @@
+export type ActionItemStatus = "todo" | "done" | "in_progress";
+
+export interface ActionItemEvidence {
+    model: string;
+    turn_id: number;
+    start_ms: number;
+    quote: string;
+    deadline: string | null;
+    kind: string;
+    needs_review: boolean;
+    speaker?: string | null;
+}
+
+/**
+ * Known statuses stay the three-value union. Anything else the backend sent
+ * is kept, so the UI still shows it. A missing value stays "todo".
+ */
+export function parseActionItemStatus(value: unknown): ActionItemStatus | (string & {}) {
+    if (value === "todo" || value === "done" || value === "in_progress") return value;
+    return typeof value === "string" ? value : "todo";
+}
+
 export interface ActionItem {
     id: string;
     task: string;
     assignee: string;
-    status: "todo" | "done" | "in_progress" | string;
-    evidence?: { model: string; turn_id: number; start_ms: number; quote: string; deadline: string | null; kind: string; needs_review: boolean; speaker?: string | null };
+    status: ActionItemStatus | (string & {});
+    evidence?: ActionItemEvidence;
 }
+
+/** One word of a turn with an estimated time span. */
+export interface TimedWord { text: string; start_ms: number; end_ms: number; refined?: boolean }
 
 export interface DiarizedTurn {
     speaker_id: string;
@@ -40,6 +65,8 @@ export interface MeetingSummaryRecord {
     match_speaker?: string;
     /** The computer that recorded it (sync folder device id); null = this computer. */
     origin_device?: string | null;
+    /** Kept, but listed only in the Archived view. */
+    archived?: boolean;
 }
 
 export interface SpeakerMergeRecord {
@@ -52,7 +79,7 @@ export interface SpeakerMergeRecord {
 }
 
 export interface MeetingDetailRecord {
-    word_timings?: { turn_id: number; words: import("../utils/meetingTimeline").TimedWord[] }[];
+    word_timings?: { turn_id: number; words: TimedWord[] }[];
     turn_ids?: number[];
     transcription_model?: string | null;
     merges?: SpeakerMergeRecord[];

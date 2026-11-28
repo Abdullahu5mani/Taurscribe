@@ -44,7 +44,7 @@ pub fn get_meeting_waiting() -> bool {
 
 /// Platforms where joining alone looks like a call.
 pub fn waits_for_others(platform: &str) -> bool {
-    matches!(platform, "discord" | "slack")
+    crate::meeting_detector::waits_for_others(platform)
 }
 
 /// Called when a recording starts: arms waiting if auto-record asked for it

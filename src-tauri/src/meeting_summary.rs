@@ -1,13 +1,5 @@
-//! Meeting Summarization, Categorization & Action Item Extraction
-//!
-//! Generates structured executive intelligence from diarized meeting turns:
-//! - Descriptive title
-//! - Meeting category ("Engineering", "Standup", "Planning", "1-on-1", "Client Sync", "General")
-//! - Bulleted executive summary
-//! - Action items with identified assignees and status
-//!
-//! Saved summaries currently use heuristics. NuExtract3 action-item drafts are
-//! generated separately by action_extraction and reviewed before acceptance.
+//! Saved notes are heuristic. NuExtract drafts are generated separately and
+//! reviewed before acceptance.
 
 use crate::diarization::DiarizedTurn;
 use serde::{Deserialize, Serialize};
@@ -60,16 +52,10 @@ pub fn saved_meeting_title(
     if !is_placeholder_title(&title, app_name) {
         return title;
     }
-    let label = match platform {
-        "meet" => "Google Meet",
-        "zoom" => "Zoom",
-        "teams" => "Teams",
-        "slack" => "Slack",
-        "webex" => "Webex",
-        "discord" => "Discord",
-        "facetime" => "FaceTime",
-        _ if !app_name.trim().is_empty() && app_name != "Taurscribe" => app_name.trim(),
-        _ => "Meeting",
+    let label: &str = match crate::meeting_detector::display_name(platform) {
+        Some(name) => name,
+        None if !app_name.trim().is_empty() && app_name != "Taurscribe" => app_name.trim(),
+        None => "Meeting",
     };
     let mut people: Vec<&str> = Vec::new();
     for t in turns {
@@ -176,19 +162,22 @@ fn is_placeholder_title(title: &str, app_name: &str) -> bool {
 
 /// Metadata remains immediate; action items are generated with NuExtract3 and reviewed.
 pub fn extract_summary_metadata(turns: &[DiarizedTurn], title: &str) -> MeetingSummaryOutput {
-    let mut output = extract_summary_heuristics(turns, title);
-    output.action_items.clear();
-    output
+    let notes = extract_summary_heuristics(turns, title);
+    MeetingSummaryOutput {
+        title: notes.title,
+        category: notes.category,
+        summary: notes.summary,
+        action_items: Vec::new(),
+    }
 }
 
-/// Fallback heuristic extractor that parses diarized turns when local LLM is offline
-pub fn extract_summary_heuristics(turns: &[DiarizedTurn], default_title: &str) -> MeetingSummaryOutput {
+/// Saved title, category, and summary from the transcript.
+pub fn extract_summary_heuristics(turns: &[DiarizedTurn], default_title: &str) -> HeuristicNotes {
     if turns.is_empty() {
-        return MeetingSummaryOutput {
+        return HeuristicNotes {
             title: default_title.to_string(),
             category: "General".to_string(),
             summary: vec!["No audio transcript recorded for this session.".to_string()],
-            action_items: Vec::new(),
         };
     }
 
@@ -207,8 +196,8 @@ pub fn extract_summary_heuristics(turns: &[DiarizedTurn], default_title: &str) -
 
     let lower = full_text.to_lowercase();
 
-    // 1. Categorization, by whole words and their plural/verb forms: "trust"
-    // is not "rust", "rapid capital" is not "api", "democracy" is not "demo".
+    // Whole words and their plural/verb forms: "trust" is not "rust",
+    // "rapid capital" is not "api", "democracy" is not "demo".
     let words: std::collections::HashSet<&str> = lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -246,7 +235,6 @@ pub fn extract_summary_heuristics(turns: &[DiarizedTurn], default_title: &str) -
         "General".to_string()
     };
 
-    // 2. Title generation
     let title = if !default_title.is_empty() && default_title != "Meeting" && default_title != "Call" {
         default_title.to_string()
     } else if category == "Engineering" {
@@ -263,77 +251,6 @@ pub fn extract_summary_heuristics(turns: &[DiarizedTurn], default_title: &str) -
         "Recorded Discussion".to_string()
     };
 
-    // 3. Action item detection
-    let mut action_items = Vec::new();
-    let action_triggers = [
-        ("i will ", 0),
-        ("i'll ", 0),
-        ("let's ", 1),
-        ("we need to ", 1),
-        ("please ", 2),
-        ("can you ", 2),
-        ("make sure to ", 2),
-        ("follow up on ", 1),
-        ("action item: ", 1),
-        ("todo: ", 1),
-    ];
-
-    let mut action_idx = 1;
-    for turn in turns {
-        let _turn_lower = turn.text.to_lowercase();
-        let sentences: Vec<&str> = turn.text.split(['.', '?', '!', '\n']).collect();
-
-        for sent in sentences {
-            let sent_trim = sent.trim();
-            if sent_trim.len() < 10 {
-                continue;
-            }
-            // The triggers are ASCII. Full lowercasing changes the byte length of
-            // some letters ("İ", the Kelvin sign), and `pos` must index `sent_trim`.
-            let sent_lower = sent_trim.to_ascii_lowercase();
-
-            for (trigger, target_type) in &action_triggers {
-                // At a word start only: "i will" is not in "Hawaii will", nor
-                // "please" in "displease".
-                let at_word_start = sent_lower.match_indices(trigger).map(|(pos, _)| pos).find(|&pos| {
-                    !sent_lower[..pos]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_alphanumeric() || c == '\'')
-                });
-                if let Some(pos) = at_word_start {
-                    let task_text = sent_trim[pos..].trim();
-                    let assignee = match *target_type {
-                        0 => turn.speaker_name.clone(), // Speaker committed to it
-                        1 => "Team".to_string(),
-                        2 => {
-                            if turn.speaker_name == "You" {
-                                "Remote".to_string()
-                            } else {
-                                "You".to_string()
-                            }
-                        }
-                        _ => "Unassigned".to_string(),
-                    };
-
-                    action_items.push(ActionItem {
-                        id: format!("action_{}", action_idx),
-                        task: clean_action_task(task_text),
-                        assignee,
-                        status: "todo".to_string(),
-                        evidence: None,
-                    });
-                    action_idx += 1;
-                    break;
-                }
-            }
-        }
-    }
-
-    // No placeholder item when nothing was found: the review modal lists these
-    // as "Action items detected", and a stock task nobody said was misleading.
-
-    // 4. Executive summary points
     let mut summary = Vec::new();
     let mut current_speaker = "";
     let mut speaker_points = Vec::new();
@@ -359,22 +276,13 @@ pub fn extract_summary_heuristics(turns: &[DiarizedTurn], default_title: &str) -
         }
     }
 
-    MeetingSummaryOutput {
-        title,
-        category,
-        summary,
-        action_items,
-    }
+    HeuristicNotes { title, category, summary }
 }
 
-fn clean_action_task(raw: &str) -> String {
-    let task = raw.trim();
-    // Capitalize first letter
-    let mut chars = task.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(f) => f.to_uppercase().collect::<String>() + chars.as_str(),
-    }
+pub struct HeuristicNotes {
+    pub(super) title: String,
+    pub(super) category: String,
+    pub(super) summary: Vec<String>,
 }
 
 #[cfg(test)]
@@ -411,10 +319,6 @@ mod tests {
         let out = extract_summary_heuristics(&turns, "Architecture Call");
         assert_eq!(out.category, "Engineering");
         assert_eq!(out.title, "Architecture Call");
-        assert_eq!(out.action_items.len(), 2);
-        assert_eq!(out.action_items[0].assignee, "Team");
-        assert_eq!(out.action_items[1].assignee, "Alice");
-        assert!(out.action_items[1].task.contains("implement the SQLite"));
     }
 
     fn turn(speaker: &str, text: &str) -> DiarizedTurn {
@@ -429,33 +333,6 @@ mod tests {
             candidate_snippets: Vec::new(),
             current_snippet_idx: 0,
         }
-    }
-
-    #[test]
-    fn action_items_start_at_the_trigger_after_non_ascii_letters() {
-        // Lowercasing "İ" adds a byte, so a position found in the lowercased
-        // sentence is past the trigger in the original.
-        let out = extract_summary_heuristics(&[turn("Alice", "İrem, can you share the report today.")], "Call");
-        assert_eq!(out.action_items.len(), 1);
-        assert_eq!(out.action_items[0].task, "Can you share the report today");
-        // Lowercasing the Kelvin sign removes two bytes: the slice used to start
-        // inside "é" and panic, taking the whole meeting save with it.
-        let out = extract_summary_heuristics(&[turn("Alice", "\u{212A}é let's go over the slides")], "Call");
-        assert_eq!(out.action_items[0].task, "Let's go over the slides");
-    }
-
-    #[test]
-    fn action_triggers_only_match_at_the_start_of_a_word() {
-        let out = extract_summary_heuristics(
-            &[turn(
-                "Alice",
-                "We flew to Hawaii will be fun, nothing to displease anyone.",
-            )],
-            "Call",
-        );
-        assert!(out.action_items.is_empty(), "{:?}", out.action_items);
-        let out = extract_summary_heuristics(&[turn("Alice", "Ok, I will send the deck tomorrow.")], "Call");
-        assert_eq!(out.action_items[0].task, "I will send the deck tomorrow");
     }
 
     #[test]
@@ -565,11 +442,29 @@ mod tests {
     }
 
     #[test]
+    fn saved_metadata_keeps_the_engineering_title_and_clears_actions() {
+        let turns = [
+            turn("You", "Let's review the new database architecture and Rust backend."),
+            turn("Alice", "I will implement the SQLite migration for meeting turns."),
+        ];
+        let out = extract_summary_metadata(&turns, "Architecture Call");
+        assert_eq!(out.title, "Architecture Call");
+        assert_eq!(out.category, "Engineering");
+        assert!(out.action_items.is_empty());
+        assert_eq!(
+            out.summary,
+            vec![
+                "You: Let's review the new database architecture and Rust backend.".to_string(),
+                "Alice: I will implement the SQLite migration for meeting turns.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn heuristics_on_empty_meeting() {
         let out = extract_summary_heuristics(&[], "Call");
         assert_eq!(out.title, "Call");
         assert_eq!(out.category, "General");
-        assert!(out.action_items.is_empty());
         assert_eq!(out.summary.len(), 1);
     }
 }

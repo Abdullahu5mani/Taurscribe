@@ -87,7 +87,7 @@ fn two_public_speakers_preserve_words_and_attribution() {
     for (start, end) in chunk_ranges(&pcm) {
         cached.append(model.transcribe_timed(&pcm[start..end]).unwrap(), start as u64 / 16);
     }
-    let neural = taurscribe_lib::neural_diarizer::diarize_16k(&pcm).unwrap();
+    let neural = taurscribe_lib::neural_diarizer::diarize_16k_with_raw(&pcm).unwrap().0;
     let snippets = std::env::temp_dir().join(format!("meeting-import-quality-{}", std::process::id()));
     let mut calls = 0;
     let mut transcribe = |audio: &[f32], rate| {
@@ -172,7 +172,7 @@ fn gpu_overlap_preserves_transcription_and_diarization() {
     for (a, b) in chunk_ranges(&pcm) {
         sequential.append(model.transcribe_timed(&pcm[a..b]).unwrap(), a as u64 / 16);
     }
-    let serial_turns = taurscribe_lib::neural_diarizer::diarize_16k(&pcm).unwrap();
+    let serial_turns = taurscribe_lib::neural_diarizer::diarize_16k_with_raw(&pcm).unwrap().0;
     let serial_time = start.elapsed();
     let start = std::time::Instant::now();
     let (parallel, parallel_turns) = std::thread::scope(|scope| {
@@ -182,7 +182,9 @@ fn gpu_overlap_preserves_transcription_and_diarization() {
             result.append(model.transcribe_timed(&pcm[a..b]).unwrap(), a as u64 / 16);
             if index == 0 {
                 let audio = &pcm;
-                worker = Some(scope.spawn(move || taurscribe_lib::neural_diarizer::diarize_16k(audio)));
+                worker = Some(scope.spawn(move || {
+                    taurscribe_lib::neural_diarizer::diarize_16k_with_raw(audio).map(|(turns, _)| turns)
+                }));
             }
         }
         (result, worker.unwrap().join().unwrap().unwrap())
