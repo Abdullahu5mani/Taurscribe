@@ -35,3 +35,15 @@ test("a right-click menu starts at the pointer and flips left near the right edg
     expect(menuPosition(point(300, 200), menu, viewport, 2, "start").left).toBe(300);
     expect(menuPosition(point(950, 200), menu, viewport, 2, "start").left).toBe(1000 - 2 - 220);
 });
+
+test("a menu below its anchor keeps today's coordinates", () => {
+    expect(menuPosition({ top: 100, bottom: 130, left: 900, right: 930 }, menu, viewport)).toEqual({
+        top: 138, left: 710, maxHeight: 454, opensBelow: true,
+    });
+});
+
+test("a menu above its anchor keeps today's coordinates", () => {
+    expect(menuPosition({ top: 560, bottom: 590, left: 900, right: 930 }, menu, viewport)).toEqual({
+        top: 392, left: 710, maxHeight: 544, opensBelow: false,
+    });
+});

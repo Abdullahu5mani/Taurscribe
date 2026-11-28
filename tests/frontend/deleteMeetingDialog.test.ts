@@ -39,3 +39,46 @@ test("while deleting both buttons wait; a failure is shown", async () => {
   expect(textOf(byTest(root, "meetings-delete-dialog-error"))).toContain("database is locked");
   view.unmount();
 });
+
+test("Escape and a press outside cancel; Escape while deleting does not", async () => {
+  const keys = new Set<(event: any) => void>();
+  const previous = (globalThis as any).window;
+  (globalThis as any).window = {
+    addEventListener(type: string, fn: (event: any) => void) { if (type === "keydown") keys.add(fn); },
+    removeEventListener(_type: string, fn: (event: any) => void) { keys.delete(fn); },
+  };
+  const press = (key: string) => {
+    const event = { key, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    for (const fn of keys) fn(event);
+    return event;
+  };
+  try {
+    const { view, events } = render();
+    await view.settle();
+    const root = view.handle.current;
+    const backdrop = byTest(root, "meetings-delete-dialog-backdrop");
+    backdrop.props.onMouseDown({ target: byTest(root, "meetings-delete-dialog"), currentTarget: backdrop });
+    expect(events).toEqual([]);
+    backdrop.props.onMouseDown({ target: backdrop, currentTarget: backdrop });
+    expect(events).toEqual(["cancel"]);
+    const escape = press("Escape");
+    expect(escape.defaultPrevented).toBe(true);
+    expect(events).toEqual(["cancel", "cancel"]);
+    view.unmount();
+
+    const busy = render({ busy: true });
+    await busy.view.settle();
+    press("Escape");
+    expect(busy.events).toEqual([]);
+    busy.view.unmount();
+  } finally {
+    (globalThis as any).window = previous;
+  }
+});
+
+test("a meeting with no title is called Untitled meeting", async () => {
+  const { view } = render({ title: "" });
+  await view.settle();
+  expect(textOf(byTest(view.handle.current, "meetings-delete-dialog-name"))).toBe("Untitled meeting");
+  view.unmount();
+});

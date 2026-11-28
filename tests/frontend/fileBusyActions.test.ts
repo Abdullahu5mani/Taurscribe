@@ -102,3 +102,16 @@ test("model loading blocks Retry on an earlier failed file", async () => {
     if (jobs[1]) { jobs[1].resolve(result()); await h.settle(); }
     expect(jobCount).toBe(1);
 });
+
+test("a failed transcribe keeps its error text while model loading blocks retry", async () => {
+    const h = fixture(); drop("/failed.wav"); await h.settle();
+    jobs[0].reject("temporary inference failure"); await h.settle();
+    h.setProps({ isModelLoading: true }); await h.settle();
+    expect(cards(h.handle.current)).toHaveLength(1);
+    expect(cards(h.handle.current)[0].props.className).toContain("file-card--error");
+    expect(text(h.handle.current)).toContain("temporary inference failure");
+    const retry = byLabel(h.handle.current, "Retry transcribing failed.wav");
+    expect(retry.props.disabled).toBe(true);
+    await h.settle();
+    expect(jobs).toHaveLength(1);
+});

@@ -1,5 +1,6 @@
 import { beforeEach, expect, mock, test } from "bun:test";
 import type { RecordingOutcome } from "../../src/types/session";
+import type { SaveTranscriptHistoryArgs } from "../../src/types/transcript";
 
 const calls: [string, Record<string, unknown>][] = [];
 let failing = new Set<string>();
@@ -53,6 +54,22 @@ test("a row the backend could not save is saved once more, and a second failure 
   const failed = await storeFinalText(final({ status: "not_saved", error: "disk full", recording_path: "/r.wav" }));
   expect(failed.saved).toBe(false);
   expect(failed.error).toBe("It couldn't be saved to history (disk full). The recording is kept at /r.wav.");
+});
+
+test("a history retry sends the same save_transcript_history fields", async () => {
+  await storeFinalText(final({ status: "not_saved", error: "disk full", recording_path: "/r.wav" }));
+  const savedArgs = {
+    transcript: "Final text.",
+    originalTranscript: "raw text",
+    engine: "granite",
+    durationMs: 1200,
+    grammarLlmUsed: true,
+    processingTimeMs: 300,
+    modelId: "granite-speech-5",
+    audioSource: "microphone",
+  } satisfies SaveTranscriptHistoryArgs;
+  expect(calls[0]).toEqual(["save_transcript_history", savedArgs]);
+  expect(calls).toHaveLength(1);
 });
 
 test("skipped history writes nothing", async () => {

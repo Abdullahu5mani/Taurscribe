@@ -131,3 +131,34 @@ test("rerunning a finished file has a fresh identity and ignores progress from i
     expect(text(h.handle.current)).not.toContain("CPU");
     expect(text(cards(h.handle.current)[0])).toContain("Transcribing…");
 });
+
+test("cancelling the active file leaves it listed as Cancelled and still runs the file behind it", async () => {
+    const h = fixture(); drop("/long.wav", "/waiting.wav"); await h.settle();
+    nodes(h.handle.current).find(n => n.props?.["aria-label"]?.startsWith("Cancel transcription for")).props.onClick();
+    await h.settle();
+    jobs[0].reject("Transcription cancelled"); await h.settle();
+    expect(cards(h.handle.current).map(c => c.props.className.match(/file-card--\w+/)?.[0])).toEqual(["file-card--cancelled", "file-card--processing"]);
+    expect(nodes(h.handle.current).some(n => n.props?.role === "alert" && text(n).includes("Cancelled"))).toBe(true);
+    expect(jobs.map(job => job.args.path)).toEqual(["/long.wav", "/waiting.wav"]);
+    expect(calls.filter(c => c.cmd === "save_transcript_history")).toHaveLength(0);
+});
+
+test("a re-run is a new file and closes the steps that were open", async () => {
+    const h = fixture(); drop("/again.wav"); await h.settle();
+    const previousId = jobs[0].args.jobId;
+    jobs[0].resolve(result("Again words")); await h.settle();
+    byLabel(h.handle.current, "Transcription details for again.wav").props.onClick(); await h.settle();
+    expect(text(h.handle.current)).toContain("Hide steps");
+    expect(nodes(h.handle.current).some(n => n.props?.["data-state"] === "complete")).toBe(true);
+    nodes(h.handle.current).find(n => n.props?.["aria-label"]?.startsWith("Re-transcribe again.wav")).props.onClick();
+    await h.settle();
+    expect(jobs).toHaveLength(2);
+    expect(jobs[1].args.jobId).not.toBe(previousId);
+    expect(cards(h.handle.current)).toHaveLength(1);
+    expect(nodes(h.handle.current).find(n => n.props?.["data-testid"] === `file-select-${previousId}`)).toBeUndefined();
+    jobs[1].resolve(result("Again words")); await h.settle();
+    expect(text(h.handle.current)).toContain("Again words");
+    expect(text(h.handle.current)).toContain("Show steps");
+    expect(text(h.handle.current)).not.toContain("Hide steps");
+    expect(nodes(h.handle.current).some(n => n.props?.["data-step"])).toBe(false);
+});

@@ -32,3 +32,26 @@ test("busy errors are recognised", () => {
     expect(isBusyError("Wait for the speech model to finish loading")).toBe(true);
     expect(isBusyError("No such file")).toBe(false);
 });
+
+test("a payload code matches, and an unrelated code does not", () => {
+    expect(isBusyError({ code: "nuextract_busy" })).toBe(true);
+    expect(isBusyError({ code: "model_already_loading", message: "try again" })).toBe(true);
+    expect(isBusyError({ code: "recording_busy" })).toBe(true);
+    expect(isBusyError({ code: "model_switch_in_progress" })).toBe(true);
+    expect(isBusyError({ code: "action_items_running" })).toBe(true);
+    expect(isBusyError({ code: "speech_model_loading" })).toBe(true);
+    expect(isBusyError({ code: "disk_full", message: "disk full" })).toBe(false);
+    expect(isBusyError({ message: "NuExtract3 is busy" })).toBe(false);
+});
+
+test("the six busy sentences still match, and an unrelated error does not", () => {
+    for (const sentence of [
+        "A recording is starting or finishing",
+        "A model switch is in progress",
+        "NuExtract3 is busy",
+        "Action-item generation is already running",
+        "Wait for the speech model to finish loading",
+        "A model is already loading",
+    ]) expect(isBusyError(sentence)).toBe(true);
+    expect(isBusyError(new Error("disk full"))).toBe(false);
+});

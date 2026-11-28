@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 use taurscribe_lib::audio_decode::{decode_audio_interleaved_f32, decode_audio_mono_f32, decode_audio_mono_stream};
 use taurscribe_lib::audio_preprocess::{resample_mono_to_16k, StreamingResampler};
-use taurscribe_lib::neural_diarizer::{tidy_turns, SpeakerTurn};
+use taurscribe_lib::neural_diarizer::{tidy_turns_with_order, SpeakerTurn};
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -158,8 +158,8 @@ fn diarizer_cleanup_is_idempotent_ordered_and_uses_contiguous_speaker_ids() {
             })
             .collect();
         let maximum = raw.iter().map(|t| t.end_ms).max().unwrap();
-        let clean = tidy_turns(raw);
-        assert_eq!(tidy_turns(clean.clone()), clean);
+        let clean = tidy_turns_with_order(raw).0;
+        assert_eq!(tidy_turns_with_order(clean.clone()).0, clean);
         assert!(clean.iter().all(|t| t.end_ms > t.start_ms && t.end_ms <= maximum));
         assert!(clean.windows(2).all(|pair| pair[0].end_ms <= pair[1].start_ms));
         let mut ids: Vec<_> = clean.iter().map(|t| t.speaker).collect();

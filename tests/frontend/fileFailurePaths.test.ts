@@ -210,3 +210,13 @@ test("a late picker failure cannot replace a newer successful selection", async 
     expect(text(h.handle.current)).not.toContain("obsolete picker error");
     expect(jobs).toHaveLength(1); jobs[0].resolve(result()); await h.settle();
 });
+
+test("a failed transcribe stays listed with its error and the next file still starts", async () => {
+    const h = fixture(); drop("/bad.wav", "/next.wav"); await h.settle();
+    jobs[0].reject(new Error("corrupt audio")); await h.settle();
+    expect(cards(h.handle.current).map(c => c.props.className.match(/file-card--\w+/)?.[0])).toEqual(["file-card--error", "file-card--processing"]);
+    expect(text(cards(h.handle.current)[0])).toContain("Failed");
+    expect(nodes(h.handle.current).some(n => n.props?.role === "alert" && text(n).includes("corrupt audio"))).toBe(true);
+    expect(jobs.map(job => job.args.path)).toEqual(["/bad.wav", "/next.wav"]);
+    expect(calls.filter(c => c.cmd === "save_transcript_history")).toHaveLength(0);
+});

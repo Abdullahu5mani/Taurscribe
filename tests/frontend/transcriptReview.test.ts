@@ -8,6 +8,7 @@ const realCore={...(await import("@tauri-apps/api/core"))};
 mock.module("@tauri-apps/api/core",()=>({...realCore,convertFileSrc:(p:string)=>p,invoke:async(command:string,args:any)=>{
  calls.push({command,args});if(command==="get_transcript_history")return {...row};
  if(command==="revise_transcript_history"){if(fail)throw new Error("disk full");row.transcript=args.revision==="original"?row.original_transcript:args.revision==="cleaned"?row.cleaned_transcript:args.text;return row.transcript;}
+ if(command==="retranscribe_transcript_history"){if(fail)throw new Error("disk full");return {transcript:"Asked again.",engine:"test",model_id:"granite-speech-5-nc"};}
  throw new Error(command);
 }}));
 const {TranscriptReview}=await import("../../src/components/TranscriptReview");
@@ -44,4 +45,19 @@ test("remembering a name reports the vocabulary term it added",async()=>{
  expect(by(h.handle.current,"review-heard").props.value).toBe("Jinesh.");
  nodes(h.handle.current).find(n=>n.type==="form").props.onSubmit({preventDefault(){}});await h.settle();
  expect(nodes(h.handle.current).some(n=>typeof n.props?.children==="string"&&n.props.children.includes("added “Janesh” to your vocabulary"))).toBe(true);h.unmount();
+});
+test("restoring a version, saving an edit, and re-transcribing send those commands",async()=>{
+ row.review_audio_path="/clips/1.wav";
+ const h=renderHook(()=>TranscriptReview({id:1,onClose:()=>{}}));await h.settle();
+ by(h.handle.current,"review-original").props.onClick();await h.settle();
+ expect(calls.filter(c=>c.command==="revise_transcript_history").at(-1).args).toEqual({id:1,revision:"original",text:null});
+ by(h.handle.current,"review-cleaned").props.onClick();await h.settle();
+ expect(calls.filter(c=>c.command==="revise_transcript_history").at(-1).args).toEqual({id:1,revision:"cleaned",text:null});
+ by(h.handle.current,"review-edit").props.onChange({target:{value:"Buy pears."}});await h.settle();
+ by(h.handle.current,"review-save").props.onClick();await h.settle();
+ expect(calls.filter(c=>c.command==="revise_transcript_history").at(-1).args).toEqual({id:1,revision:"edited",text:"Buy pears."});
+ await by(h.handle.current,"review-retranscribe").props.onClick();await h.settle();
+ expect(calls.filter(c=>c.command==="retranscribe_transcript_history").map(c=>c.args)).toEqual([{id:1}]);
+ expect(by(h.handle.current,"review-edit").props.value).toBe("Asked again.");
+ h.unmount();
 });

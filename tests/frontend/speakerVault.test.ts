@@ -124,6 +124,66 @@ test("rename saves the trimmed name; a failure is shown", async () => {
     expect(textOf(byTest(handle.current, "speaker-vault-error"))).toBe("Couldn't rename Alicia: name taken");
 });
 
+test("an unchanged or blank name is not saved", async () => {
+    const { handle, settle } = await open();
+    byTest(handle.current, "speaker-vault-rename-p1").props.onClick();
+    await settle();
+    await byTest(handle.current, "speaker-vault-save-name-p1").props.onClick();
+    await settle();
+    expect(calls.filter(call => call.cmd === "rename_vault_speaker")).toHaveLength(0);
+    expect(textOf(handle.current)).toContain("Alice");
+    byTest(handle.current, "speaker-vault-rename-p1").props.onClick();
+    await settle();
+    byTest(handle.current, "speaker-vault-rename-input-p1").props.onChange({ target: { value: "   " } });
+    await settle();
+    await byTest(handle.current, "speaker-vault-save-name-p1").props.onClick();
+    await settle();
+    expect(calls.filter(call => call.cmd === "rename_vault_speaker")).toHaveLength(0);
+    expect(textOf(handle.current)).toContain("Alice");
+});
+
+test("closing the vault stops the clip it is playing", async () => {
+    const clips: { paused: boolean; pauses: number }[] = [];
+    const previousAudio = (globalThis as any).Audio;
+    class VaultAudio {
+        paused = true;
+        pauses = 0;
+        onended: (() => void) | undefined;
+        onerror: (() => void) | undefined;
+        onpause: ((event: unknown) => void) | undefined;
+        onplay: ((event: unknown) => void) | undefined;
+        constructor(public src: string) { clips.push(this); }
+        pause() { this.paused = true; this.pauses += 1; this.onpause?.({}); }
+        play() { this.paused = false; this.onplay?.({}); return Promise.resolve(); }
+    }
+    (globalThis as any).Audio = VaultAudio;
+    try {
+        let shown = true;
+        const view = renderHook(() => SpeakerVaultModal({ isOpen: shown, onClose: () => { shown = false; }, onSpeakerUpdated: () => {} }));
+        await view.settle();
+        byTest(view.handle.current, "speaker-vault-play-p1").props.onClick();
+        await view.settle();
+        expect(textOf(byTest(view.handle.current, "speaker-vault-play-p1"))).toContain("Playing");
+        expect(clips[0].src).toBe("/clips/alice-1.wav");
+        expect(clips[0].paused).toBe(false);
+        byTest(view.handle.current, "speaker-vault-play-p1").props.onClick();
+        await view.settle();
+        expect(clips[0].paused).toBe(true);
+        expect(textOf(byTest(view.handle.current, "speaker-vault-play-p1"))).toContain("3s Clip");
+        byTest(view.handle.current, "speaker-vault-play-p1").props.onClick();
+        await view.settle();
+        const pauses = clips.at(-1)!.pauses;
+        shown = false;
+        view.rerender();
+        await view.settle();
+        expect(clips.at(-1)!.paused).toBe(true);
+        expect(clips.at(-1)!.pauses).toBeGreaterThan(pauses);
+        view.unmount();
+    } finally {
+        (globalThis as any).Audio = previousAudio;
+    }
+});
+
 test("cycling the sample shows the next clip; running out of clips is explained", async () => {
     const { handle, settle } = await open();
     expect(flat(byTest(handle.current, "speaker-vault-cycle-sample-p1"))).toBe("Clip 1/2");

@@ -3,6 +3,7 @@ import { renderHook } from "./hookHarness";
 
 let status: any;
 let calls: { cmd: string; args: any }[] = [];
+let failPause = false;
 const handlers: Record<string, (e: any) => void> = {};
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: string, args: any) => {
@@ -10,6 +11,7 @@ mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: st
     if (cmd === "copy_text_to_clipboard") return navigator.clipboard.writeText(args.text);
     if (cmd === "get_meeting_live_transcript") return status;
     if (cmd === "set_meeting_live_paused") {
+        if (failPause) throw new Error("engine busy");
         status = { ...status, paused: args.paused, catch_up_done_ms: args.paused ? null : 0, catch_up_total_ms: args.paused ? null : 300_000 };
         return status;
     }
@@ -22,7 +24,7 @@ const nodes = (x: any): any[] => !x || typeof x !== "object" ? [] : Array.isArra
 const by = (v: any, id: string) => nodes(v.handle.current).find(n => n.props?.["data-testid"] === id);
 const text = (n: any): string => typeof n === "string" || typeof n === "number" ? String(n) : !n || typeof n !== "object" ? "" : Array.isArray(n) ? n.map(text).join("") : text(n.props?.children);
 const base = { active: true, paused: true, position_ms: 300_000, catch_up_done_ms: null, catch_up_total_ms: null, pieces: [] };
-beforeEach(() => { status = base; calls = []; });
+beforeEach(() => { status = base; calls = []; failPause = false; });
 
 test("nothing shows when no call is recording", async () => {
     status = { ...base, active: false };
@@ -91,5 +93,30 @@ test("Copy puts the latest lines on the clipboard as plain text with times", asy
 test("no Copy button before there's anything to copy", async () => {
     const v = renderHook(() => LiveMeetingTranscript({ variant: "pane" })); await v.settle();
     expect(by(v, "live-transcript-copy")).toBeUndefined();
+    v.unmount();
+});
+
+test("a failed pause stays paused and says why", async () => {
+    failPause = true;
+    const v = renderHook(() => LiveMeetingTranscript({ variant: "pane" })); await v.settle();
+    by(v, "live-transcript-pause").props.onClick(); await v.settle();
+    expect(calls.filter(call => call.cmd === "set_meeting_live_paused").map(call => call.args)).toEqual([{ paused: false }]);
+    expect(text(by(v, "live-transcript-state"))).toBe("Paused");
+    expect(text(v.handle.current)).toContain("engine busy");
+    expect(by(v, "live-transcript-pause").props.disabled).toBe(false);
+    v.unmount();
+});
+
+test("a repeated line is kept once, and an earlier position replaces the lines", async () => {
+    const v = renderHook(() => LiveMeetingTranscript({ variant: "pane" })); await v.settle();
+    const piece = { start_ms: 12_000, end_ms: 15_000, text: "From the start", catch_up: true };
+    handlers["meeting-live-piece"]({ payload: piece });
+    handlers["meeting-live-piece"]({ payload: { ...piece, end_ms: 16_000 } });
+    await v.settle();
+    expect(text(by(v, "live-transcript-list"))).toBe("0:12From the start");
+    handlers["meeting-live-status"]({ payload: { ...status, position_ms: 1_000, pieces: [] } });
+    await v.settle();
+    expect(by(v, "live-transcript-list")).toBeUndefined();
+    expect(text(v.handle.current)).toContain("Not transcribing yet");
     v.unmount();
 });

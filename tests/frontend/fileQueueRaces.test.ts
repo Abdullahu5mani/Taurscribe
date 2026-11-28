@@ -105,3 +105,18 @@ test("cancelling queued files while model loading is busy still finishes the nat
     expect(jobs).toHaveLength(1);
     expect(calls.filter(c => c.cmd === "finish_file_transcription_batch")).toHaveLength(1);
 });
+
+test("a picked path waits behind a dropped file, and the finished row keeps its transcript open", async () => {
+    const h = fixture();
+    drop("/dropped.wav"); await h.settle();
+    pickerResult = "/picked.wav";
+    await byLabel(h.handle.current, "Browse audio files").props.onClick(); await h.settle();
+    expect(jobs.map(job => job.args.path)).toEqual(["/dropped.wav"]);
+    expect(cards(h.handle.current)).toHaveLength(2);
+    expect(text(cards(h.handle.current)[1])).toContain("Queued");
+    jobs[0].resolve(result("Dropped file words")); await h.settle();
+    expect(jobs.map(job => job.args.path)).toEqual(["/dropped.wav", "/picked.wav"]);
+    const open = nodes(h.handle.current).find(n => n.props?.["data-testid"] === "files-detail");
+    expect(text(open)).toContain("Dropped file words");
+    expect(text(cards(h.handle.current)[0])).toContain("dropped");
+});
