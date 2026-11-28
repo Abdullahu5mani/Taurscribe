@@ -38,6 +38,7 @@ pub fn update_tray_model_item(app: &AppHandle, loaded: bool) {
     };
     let is_recording = state.recording_handle.lock().map(|h| h.is_some()).unwrap_or(false);
     let meeting = state.meeting_detector.get_status().active_meetings.into_iter().next();
+    crate::meeting_ignore::set_tray_call(meeting.as_ref());
     update_tray_menu(
         app,
         loaded,
@@ -69,25 +70,9 @@ pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&st
         return;
     };
 
-    // Settings is open: the hotkey does nothing until it closes. People leave
-    // Settings open and forget, so say so first, with a way to close it.
-    if super::status::hotkey_off(app) {
-        if let Ok(item) = MenuItem::with_id(
-            app,
-            "hotkey_off",
-            "⏸ Hotkey off while Settings is open",
-            false,
-            None::<&str>,
-        ) {
-            let _ = menu.append(&item);
-        }
-        if let Ok(item) = MenuItem::with_id(
-            app,
-            "close_settings",
-            "Close Settings (turns the hotkey back on)",
-            true,
-            None::<&str>,
-        ) {
+    // What went wrong, while an error-like state is showing.
+    if let Some(line) = super::status::menu_status_line() {
+        if let Ok(item) = MenuItem::with_id(app, "status_line", line, false, None::<&str>) {
             let _ = menu.append(&item);
         }
         if let Ok(sep) = PredefinedMenuItem::separator(app) {
@@ -95,10 +80,12 @@ pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&st
         }
     }
 
-    // What went wrong, while an error-like state is showing.
-    if let Some(line) = super::status::menu_status_line() {
-        if let Ok(item) = MenuItem::with_id(app, "status_line", line, false, None::<&str>) {
-            let _ = menu.append(&item);
+    // Memory is low (Windows): what's using it, until it frees up.
+    if let Some(lines) = crate::low_memory::tray_notice() {
+        for (i, line) in lines.into_iter().enumerate() {
+            if let Ok(item) = MenuItem::with_id(app, format!("low_memory_{i}"), line, false, None::<&str>) {
+                let _ = menu.append(&item);
+            }
         }
         if let Ok(sep) = PredefinedMenuItem::separator(app) {
             let _ = menu.append(&sep);
@@ -126,6 +113,19 @@ pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&st
                 let _ = menu.append(&item);
             }
         }
+        // A website that holds the mic without being a call (dictating into
+        // ChatGPT): never treat it as one again.
+        if let Some(site) = crate::meeting_ignore::tray_site(pid) {
+            if let Ok(item) = MenuItem::with_id(
+                app,
+                "meeting_ignore_site",
+                format!("Ignore Meetings from {site}"),
+                true,
+                None::<&str>,
+            ) {
+                let _ = menu.append(&item);
+            }
+        }
         if let Ok(sep) = PredefinedMenuItem::separator(app) {
             let _ = menu.append(&sep);
         }
@@ -133,6 +133,9 @@ pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&st
 
     if let Ok(show_item) = MenuItem::with_id(app, "show", "Show Taurscribe", true, None::<&str>) {
         let _ = menu.append(&show_item);
+    }
+    if let Ok(copy_item) = MenuItem::with_id(app, COPY_LAST_ID, COPY_LAST_LABEL, true, None::<&str>) {
+        let _ = menu.append(&copy_item);
     }
     if let Ok(unload_item) = MenuItem::with_id(app, "unload", model_action_label, model_action_enabled, None::<&str>) {
         let _ = menu.append(&unload_item);
@@ -161,6 +164,7 @@ pub fn reconcile_model_loaded_tray(app: &AppHandle, state: &AudioState) {
 fn do_unload(app: &AppHandle) {
     use tauri::Emitter;
     let state = app.state::<AudioState>();
+    crate::low_memory::clear_deferred_load();
 
     // Guard: refuse to unload while loading is in progress
     if state.engine_loading.load(Ordering::Relaxed) {
@@ -177,15 +181,57 @@ fn do_unload(app: &AppHandle) {
     let _ = crate::tray::update_tray_icon(app, AppState::Ready);
 }
 
+const COPY_LAST_ID: &str = "copy_last_transcript";
+const COPY_LAST_LABEL: &str = "Copy Last Transcript";
+
+/// Puts the newest dictation on the clipboard, for when its paste didn't land
+/// (or went to the wrong window). Off the main thread: it reads the database.
+fn copy_last_transcript(app: &tauri::AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let text = crate::commands::history::ensure_history_db()
+            .and_then(|conn| crate::commands::history::latest_dictation_text(&conn));
+        let (title, body) = match text {
+            Ok(Some(text)) => {
+                let _guard = crate::text_injection::CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.clone())) {
+                    Ok(()) => ("Last transcript copied".to_string(), copied_preview(&text)),
+                    Err(e) => {
+                        log::warn!("[TRAY] Couldn't copy the last transcript: {e}");
+                        ("Couldn't copy".to_string(), "The clipboard isn't available right now. Try again.".to_string())
+                    }
+                }
+            }
+            Ok(None) => ("Nothing to copy yet".to_string(), "Your dictations will show up here once you've made one.".to_string()),
+            Err(e) => {
+                log::warn!("[TRAY] Couldn't read the last transcript: {e}");
+                ("Couldn't copy".to_string(), "Couldn't read your history. Open Taurscribe to copy it.".to_string())
+            }
+        };
+        use tauri_plugin_notification::NotificationExt;
+        let _ = app.notification().builder().title(&title).body(&body).show();
+    });
+}
+
+/// The start of a copied transcript, for the notification ("Paste with Ctrl+V").
+fn copied_preview(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = flat.chars().take(80).collect();
+    let short = if flat.chars().count() > 80 { format!("{}…", short.trim_end()) } else { short };
+    let keys = if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" };
+    format!("\u{201c}{short}\u{201d} Paste it with {keys}.")
+}
+
 /// Setup the system tray icon and menu (called from `setup()` closure)
 pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 
     let show_item = MenuItem::with_id(app, "show", "Show Taurscribe", true, None::<&str>)?;
+    let copy_item = MenuItem::with_id(app, COPY_LAST_ID, COPY_LAST_LABEL, true, None::<&str>)?;
     let unload_item = MenuItem::with_id(app, "unload", "Unload Model", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Exit", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show_item, &unload_item, &separator, &quit_item])?;
+    let menu = Menu::with_items(app, &[&show_item, &copy_item, &unload_item, &separator, &quit_item])?;
 
     let builder = TrayIconBuilder::with_id("main-tray")
         .icon(tauri::include_image!("icons/tray/mac-ready.png"))
@@ -198,6 +244,7 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             "show" => {
                 crate::commands::window::reveal_main_window(app);
             }
+            COPY_LAST_ID => copy_last_transcript(app),
             "unload" => {
                 use crate::state::AudioState;
                 // If model is loaded → unload it; otherwise open the window so
@@ -212,16 +259,18 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = window.emit(crate::events::TRAY_LOAD_MODEL, ());
                 }
             }
-            "close_settings" => {
-                use tauri::Emitter;
-                if let Some(window) = crate::commands::window::reveal_main_window(app) {
-                    let _ = window.emit(crate::events::CLOSE_SETTINGS, ());
-                }
-            }
             "meeting_record" => {
                 use tauri::Emitter;
                 if let Some(window) = crate::commands::window::reveal_main_window(app) {
                     let _ = window.emit(crate::events::START_MEETING_RECORDING, ());
+                }
+            }
+            "meeting_ignore_site" => {
+                use tauri::Emitter;
+                // The window saves the list (settings.json is the frontend's)
+                // and pushes it back, which ends the call.
+                if let Some(site) = crate::meeting_ignore::tray_call_site() {
+                    let _ = app.emit(crate::events::IGNORE_MEETING_SITE, site);
                 }
             }
             "quit" => app.exit(0),
@@ -229,7 +278,6 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         })
         .on_tray_icon_event(|tray, event| {
             use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
-            use tauri::Emitter;
             // Only open the window on left-click. Right-click is handled by
             // the context menu (.show_menu_on_left_click(false) already gates
             // menu display, but we must not intercept right-click here or
@@ -240,9 +288,8 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } = event
             {
-                if let Some(window) = crate::commands::window::reveal_main_window(tray.app_handle()) {
-                    let _ = window.emit(crate::events::WINDOW_RESTORED, ());
-                }
+                // Also tells the frontend the window is back.
+                crate::commands::window::reveal_main_window(tray.app_handle());
             }
         })
         .build(app)?;
@@ -250,3 +297,19 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     log::info!("[INFO] System tray icon created");
     Ok(())
 }
+
+#[cfg(test)]
+mod copy_last_tests {
+    use super::copied_preview;
+
+    #[test]
+    fn the_copied_notice_shows_the_start_of_the_text_and_how_to_paste() {
+        let short = copied_preview("Hello  there\nworld");
+        assert!(short.starts_with("\u{201c}Hello there world\u{201d}"), "{short}");
+        assert!(short.contains("+V"));
+        let long = copied_preview(&"word ".repeat(40));
+        assert!(long.contains('\u{2026}'), "{long}");
+        assert!(long.chars().count() < 120, "{long}");
+    }
+}
+

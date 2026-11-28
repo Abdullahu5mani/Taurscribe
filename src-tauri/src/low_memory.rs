@@ -1,0 +1,407 @@
+//! Fallbacks for a computer that is nearly out of memory.
+//!
+//! When other programs hold almost all of the RAM, loading a model or even
+//! drawing the window makes the system page to disk for minutes and the app
+//! looks frozen. Two guards turn that into a clear message instead:
+//! - `ensure_room_for_model` refuses a model load that can't fit, with an
+//!   error that says how much memory is free and what to close.
+//! - `start_watcher` checks memory in the background and, while memory is
+//!   very low, says so at the top of the tray menu and in its tooltip (no
+//!   popup: a low spell during a game shouldn't interrupt it). The notice
+//!   goes away by itself when memory recovers.
+//!
+//! macOS compresses memory and reports little "available" memory on a
+//! healthy system, so there both guards only log.
+use std::time::{Duration, Instant};
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+/// Room left for the rest of the app (and the system) after a model loads.
+const HEADROOM: u64 = 512 * MIB;
+/// A GPU load streams weights through host memory; it doesn't keep them all there.
+const GPU_HOST_SHARE_CAP: u64 = GIB;
+/// The watcher warns below this much available RAM...
+const LOW_AVAILABLE: u64 = 700 * MIB;
+/// ...or (Windows) this much memory left to commit, where allocations start failing.
+const LOW_COMMIT: u64 = GIB;
+const CHECK_EVERY: Duration = Duration::from_secs(15);
+/// Readings in a row that must be low before warning (skips brief spikes).
+const LOW_READINGS: u32 = 2;
+/// How often the notice's numbers are refreshed while memory stays low.
+const UPDATE_NOTICE_EVERY: Duration = Duration::from_secs(60);
+
+/// The tray menu's low-memory lines while memory is low, else `None`.
+static NOTICE: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+/// Lines for the top of the tray menu while memory is low.
+pub fn tray_notice() -> Option<Vec<String>> {
+    NOTICE.lock().ok()?.clone()
+}
+
+/// A short line for the tray tooltip while memory is low.
+pub fn tooltip_notice() -> Option<String> {
+    NOTICE.lock().ok()?.as_ref()?.first().map(|l| l.trim_start_matches("⚠︎ ").to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemMemory {
+    pub total: u64,
+    /// RAM that can be handed out without paging (free + reclaimable cache).
+    pub available: u64,
+    /// Windows: memory left before the commit limit (RAM + page file).
+    pub commit_available: Option<u64>,
+}
+
+impl SystemMemory {
+    /// The smallest of available RAM and commit headroom.
+    fn usable(&self) -> u64 {
+        self.commit_available.map_or(self.available, |c| c.min(self.available))
+    }
+
+    fn is_low(&self) -> bool {
+        self.available < LOW_AVAILABLE || self.commit_available.is_some_and(|c| c < LOW_COMMIT)
+    }
+}
+
+fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / GIB as f64)
+}
+
+/// Current system memory, or None when it can't be read.
+pub fn read() -> Option<SystemMemory> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_memory()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut sys = sysinfo::System::new().ok()?;
+        sys.refresh_memory();
+        let total = sys.total_memory();
+        (total > 0).then(|| SystemMemory {
+            total,
+            available: sys.available_memory(),
+            commit_available: None,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_memory() -> Option<SystemMemory> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is a correctly sized MEMORYSTATUSEX with `length` set.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.total_phys == 0 {
+        return None;
+    }
+    Some(SystemMemory {
+        total: status.total_phys,
+        available: status.avail_phys,
+        // "Page file" here is the commit limit: RAM plus page files.
+        commit_available: Some(status.avail_page_file),
+    })
+}
+
+/// Memory a model load needs: the file for a CPU load, part of it for a GPU load.
+fn needed_for(file_bytes: u64, on_gpu: bool) -> u64 {
+    let resident = if on_gpu {
+        file_bytes.min(GPU_HOST_SHARE_CAP)
+    } else {
+        file_bytes
+    };
+    resident + HEADROOM
+}
+
+/// The error to show when `mem` can't fit a model of `file_bytes`, else None.
+fn room_error(name: &str, file_bytes: u64, on_gpu: bool, mem: SystemMemory) -> Option<String> {
+    let needed = needed_for(file_bytes, on_gpu);
+    let usable = mem.usable();
+    (usable < needed).then(|| {
+        format!(
+            "Not enough free memory to load {name}: {} free of {}, and it needs about {}. \
+             Close other programs that use a lot of memory, or choose a smaller model, then try again.",
+            gb(usable),
+            gb(mem.total),
+            gb(needed),
+        )
+    })
+}
+
+/// Refuses a model load that won't fit in memory, so it fails with a clear
+/// error instead of paging the computer to a standstill.
+pub fn ensure_room_for_model(name: &str, path: &std::path::Path, on_gpu: bool) -> Result<(), String> {
+    let Ok(file_bytes) = std::fs::metadata(path).map(|m| m.len()) else {
+        return Ok(());
+    };
+    let Some(mem) = read() else {
+        return Ok(());
+    };
+    match room_error(name, file_bytes, on_gpu, mem) {
+        None => Ok(()),
+        Some(message) if cfg!(target_os = "macos") => {
+            log::warn!("[MEMORY] {message} (loading anyway; macOS compresses memory)");
+            Ok(())
+        }
+        Some(message) => {
+            log::warn!("[MEMORY] Refused to load {name}: {message}");
+            if let Ok(mut deferred) = DEFERRED.lock() {
+                *deferred = Some(Deferred { file_bytes, on_gpu });
+            }
+            Err(message)
+        }
+    }
+}
+
+/// A speech model load refused for lack of memory (another program was using
+/// it, e.g. a game at launch). Without a retry the next dictation pays the
+/// whole load after the user has started speaking.
+#[derive(Clone, Copy)]
+struct Deferred {
+    file_bytes: u64,
+    on_gpu: bool,
+}
+
+static DEFERRED: std::sync::Mutex<Option<Deferred>> = std::sync::Mutex::new(None);
+
+/// Forgets a refused load: a model loaded, or the user unloaded on purpose.
+pub fn clear_deferred_load() {
+    if let Ok(mut deferred) = DEFERRED.lock() {
+        *deferred = None;
+    }
+}
+
+/// Whether a refused load now fits; takes it if so (it's retried once).
+pub fn take_deferred_load_if_room() -> bool {
+    let Ok(mut deferred) = DEFERRED.lock() else {
+        return false;
+    };
+    let Some(pending) = *deferred else {
+        return false;
+    };
+    let fits = read().is_some_and(|mem| room_error("", pending.file_bytes, pending.on_gpu, mem).is_none());
+    if fits {
+        *deferred = None;
+    }
+    fits
+}
+
+/// The programs using the most memory, for the warning text, and how much
+/// memory all the programs Taurscribe can inspect use together. Programs run
+/// as administrator (or by another user) can't be read and are left out.
+fn largest_programs(count: usize) -> (Vec<(String, u64)>, u64) {
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return (Vec::new(), 0);
+    };
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_memory(),
+    );
+    // Add up processes by name (a browser or Python runs many).
+    let mut by_name: std::collections::HashMap<String, u64> = Default::default();
+    for process in sys.processes().values() {
+        let name = process.name().to_string_lossy().trim_end_matches(".exe").to_string();
+        *by_name.entry(name).or_default() += process.memory();
+    }
+    let seen = by_name.values().sum();
+    let mut programs: Vec<_> = by_name.into_iter().collect();
+    programs.sort_by_key(|p| std::cmp::Reverse(p.1));
+    programs.truncate(count);
+    (programs, seen)
+}
+
+/// The tray menu lines for a low spell. `seen` is the memory of every
+/// program Taurscribe could inspect.
+fn notice_lines(mem: SystemMemory, programs: &[(String, u64)], seen: u64) -> Vec<String> {
+    let mut lines = vec![format!("⚠︎ Memory low: {} free of {}", gb(mem.usable()), gb(mem.total))];
+    if !programs.is_empty() {
+        let list: Vec<String> = programs
+            .iter()
+            .map(|(name, bytes)| format!("{name} ({})", gb(*bytes)))
+            .collect();
+        lines.push(format!("Using the most: {}", list.join(", ")));
+    }
+    // Most of the used memory is in programs that can't be inspected (run as
+    // administrator, or by another user): the list above would mislead.
+    let used = mem.total.saturating_sub(mem.available);
+    if seen < used / 2 {
+        lines.push(format!(
+            "{} used by programs Task Manager can show",
+            gb(used.saturating_sub(seen))
+        ));
+    }
+    lines.push("Taurscribe may be slow until memory frees up".to_string());
+    lines
+}
+
+fn set_notice(app: &tauri::AppHandle, lines: Option<Vec<String>>) {
+    if let Ok(mut n) = NOTICE.lock() {
+        if *n == lines {
+            return;
+        }
+        *n = lines;
+    }
+    crate::tray::refresh(app);
+}
+
+/// Watches system memory and shows the tray notice while it stays low.
+pub fn start_watcher(app: tauri::AppHandle) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("low-memory-watcher".into())
+        .spawn(move || {
+            let mut low_readings = 0u32;
+            let mut updated_at: Option<Instant> = None;
+            loop {
+                if let Some(mem) = read() {
+                    if mem.is_low() {
+                        low_readings += 1;
+                    } else {
+                        if updated_at.is_some() {
+                            log::info!(
+                                "[MEMORY] Memory recovered: {} free of {}",
+                                gb(mem.usable()),
+                                gb(mem.total)
+                            );
+                            updated_at = None;
+                            set_notice(&app, None);
+                        }
+                        low_readings = 0;
+                    }
+                    let due = updated_at.is_none_or(|t| t.elapsed() >= UPDATE_NOTICE_EVERY);
+                    if low_readings >= LOW_READINGS && due {
+                        let (programs, seen) = largest_programs(3);
+                        let lines = notice_lines(mem, &programs, seen);
+                        if updated_at.is_none() {
+                            log::warn!("[MEMORY] Low memory: {}", lines.join(" | "));
+                        }
+                        updated_at = Some(Instant::now());
+                        set_notice(&app, Some(lines));
+                    }
+                }
+                std::thread::sleep(CHECK_EVERY);
+            }
+        })
+        .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_load_is_retried_once_when_it_fits_and_not_after_an_unload() {
+        let set = |file_bytes| *DEFERRED.lock().unwrap() = Some(Deferred { file_bytes, on_gpu: false });
+        // Nothing refused: nothing to retry.
+        clear_deferred_load();
+        assert!(!take_deferred_load_if_room());
+        // Far bigger than any machine's memory: kept for later.
+        set(u64::MAX / 4);
+        assert!(!take_deferred_load_if_room());
+        assert!(DEFERRED.lock().unwrap().is_some());
+        // Fits now: retried, once.
+        set(1);
+        assert!(take_deferred_load_if_room());
+        assert!(!take_deferred_load_if_room());
+        // Unloaded on purpose: forgotten.
+        set(1);
+        clear_deferred_load();
+        assert!(!take_deferred_load_if_room());
+    }
+
+    fn mem(available_gb: f64, commit_gb: Option<f64>) -> SystemMemory {
+        let b = |g: f64| (g * GIB as f64) as u64;
+        SystemMemory {
+            total: b(15.3),
+            available: b(available_gb),
+            commit_available: commit_gb.map(b),
+        }
+    }
+
+    #[test]
+    fn a_model_that_fits_loads() {
+        assert_eq!(room_error("Granite", 900 * MIB, true, mem(4.0, Some(6.0))), None);
+        assert_eq!(room_error("Whisper", 1500 * MIB, false, mem(4.0, None)), None);
+    }
+
+    #[test]
+    fn a_nearly_full_computer_refuses_with_the_numbers() {
+        // The laptop that froze: 0.3 GB free, 0.9 GB left to commit.
+        let error = room_error("Granite Speech", 900 * MIB, true, mem(0.31, Some(0.87))).unwrap();
+        assert!(error.contains("Granite Speech"), "{error}");
+        assert!(error.contains("0.3 GB free of 15.3 GB"), "{error}");
+        assert!(error.contains("1.4 GB"), "{error}");
+    }
+
+    #[test]
+    fn little_commit_room_refuses_even_with_free_ram() {
+        assert!(room_error("Whisper", 500 * MIB, false, mem(3.0, Some(0.6))).is_some());
+    }
+
+    #[test]
+    fn gpu_loads_need_less_host_memory_than_cpu_loads() {
+        let big = 3 * GIB;
+        assert!(room_error("Big", big, true, mem(2.0, None)).is_none());
+        assert!(room_error("Big", big, false, mem(2.0, None)).is_some());
+    }
+
+    #[test]
+    fn low_means_little_ram_or_little_commit_room() {
+        assert!(mem(0.5, None).is_low());
+        assert!(mem(3.0, Some(0.8)).is_low());
+        assert!(!mem(3.0, Some(4.0)).is_low());
+    }
+
+    #[test]
+    fn the_notice_names_the_largest_programs() {
+        let text = notice_lines(
+            mem(0.3, Some(0.9)),
+            &[("python".into(), 9 * GIB), ("Code".into(), GIB)],
+            14 * GIB,
+        )
+        .join("\n");
+        assert!(text.starts_with("⚠︎ Memory low: 0.3 GB free of 15.3 GB"), "{text}");
+        assert!(text.contains("python (9.0 GB), Code (1.0 GB)"), "{text}");
+        assert!(!text.contains("Task Manager"), "{text}");
+    }
+
+    #[test]
+    fn the_notice_says_when_it_cannot_see_the_programs_using_memory() {
+        // The laptop: training run as administrator held 13 GB the app couldn't read.
+        let text = notice_lines(mem(0.4, Some(1.8)), &[("msedgewebview2".into(), GIB / 5)], GIB).join("\n");
+        assert!(text.contains("13.9 GB used by programs Task Manager can show"), "{text}");
+    }
+
+    #[test]
+    fn reads_this_computers_memory() {
+        let m = read().expect("memory readable");
+        assert!(m.total > 0 && m.available <= m.total);
+    }
+}
