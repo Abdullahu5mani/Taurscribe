@@ -56,6 +56,12 @@ impl log::Log for Logger {
         if !self.enabled(record.metadata()) {
             return;
         }
+        if record.target().starts_with("transcribe_cpp") {
+            if let Some(line) = crate::load_trace::native_line(record.level(), &record.args().to_string()) {
+                write_line(format_args!("{line}"), record.level() <= log::Level::Warn);
+            }
+            return;
+        }
         write_line(
             *record.args(),
             matches!(record.level(), log::Level::Error | log::Level::Warn),
