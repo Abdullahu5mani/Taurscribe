@@ -10,7 +10,10 @@ export interface IndicatorBox {
 /**
  * Tracks the position of the active item (matched by `activeSelector`) inside
  * `groupRef`, so a single indicator can slide between items instead of each
- * item drawing its own. Re-measures when the group or its items resize.
+ * item drawing its own. Re-measures when the group or its items resize, and
+ * when the group itself mounts later than the component (App shows a loading
+ * screen first, so the Mic tab's highlight never appeared until another tab
+ * was picked).
  */
 export function useSlidingIndicator(
     groupRef: RefObject<HTMLElement | null>,
@@ -18,9 +21,14 @@ export function useSlidingIndicator(
     activeKey: unknown,
 ): IndicatorBox {
     const [box, setBox] = useState<IndicatorBox>({ left: 0, width: 0, ready: false });
+    const [group, setGroup] = useState<HTMLElement | null>(null);
+
+    // A ref changing doesn't re-render, so check after every render.
+    useLayoutEffect(() => {
+        if (groupRef.current !== group) setGroup(groupRef.current);
+    });
 
     useLayoutEffect(() => {
-        const group = groupRef.current;
         if (!group) return;
         const measure = () => {
             const active = group.querySelector<HTMLElement>(activeSelector);
@@ -35,7 +43,7 @@ export function useSlidingIndicator(
         ro.observe(group);
         group.querySelectorAll<HTMLElement>(":scope > *").forEach((el) => ro.observe(el));
         return () => ro.disconnect();
-    }, [groupRef, activeSelector, activeKey]);
+    }, [group, activeSelector, activeKey]);
 
     return box;
 }
