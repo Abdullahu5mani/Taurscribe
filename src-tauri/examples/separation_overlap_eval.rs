@@ -1,6 +1,7 @@
 //! Evaluates the bundled separator end to end in Rust on a 2-speaker mix set
 //! made by `make_mixes.py` (dirs with mix.wav, s1.wav, s2.wav, meta.json):
-//! real-time factor, SI-SDR improvement, and whether CAM++ voiceprints from each
+//! real-time factor, no-mean SI-SDR (`si_sdr_no_mean`, not Python's mean-centered
+//! SI-SDRi), and whether CAM++ voiceprints from each
 //! speaker's other LibriSpeech utterances give each stream to the right speaker
 //! (the `overlap_separation` assignment rule). Writes est1/est2.wav per mix.
 //!
@@ -9,14 +10,15 @@
 use std::path::{Path, PathBuf};
 use taurscribe_lib::overlap_separation::assign_streams;
 use taurscribe_lib::speaker_embedding::{cosine_similarity, SpeakerEmbeddingEngine};
-use taurscribe_lib::voice_separation::Separator;
 
 fn read(path: &Path) -> Vec<f32> {
     let (pcm, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(path).unwrap();
     taurscribe_lib::audio_preprocess::resample_mono_to_16k(&pcm, rate).unwrap()
 }
 
-fn si_sdr(estimated: &[f32], reference: &[f32]) -> f32 {
+/// Scale-invariant SDR with no mean removal. Python `si_sdri_mean_centered`
+/// subtracts the mean first; these numbers are not that SI-SDRi.
+fn si_sdr_no_mean(estimated: &[f32], reference: &[f32]) -> f32 {
     let dot: f32 = estimated.iter().zip(reference).map(|(a, b)| a * b).sum();
     let energy: f32 = reference.iter().map(|v| v * v).sum::<f32>().max(1e-12);
     let scale = dot / energy;
@@ -76,7 +78,15 @@ fn main() {
         PathBuf::from(&a[3]),
         Path::new(&a[4]),
     );
-    let mut separator = Separator::new().unwrap();
+    let mut separator = match std::env::var("SEPARATOR_ONNX") {
+        // Another export of the separator (SEPARATOR_DYNAMIC=1: any length), for comparisons.
+        Ok(path) => taurscribe_lib::voice_separation::Separator::from_file(
+            Path::new(&path),
+            std::env::var("SEPARATOR_DYNAMIC").as_deref() == Ok("1"),
+        )
+        .unwrap(),
+        Err(_) => taurscribe_lib::voice_separation::Separator::new().unwrap(),
+    };
     let mut engine = SpeakerEmbeddingEngine::new();
     engine.set_model_path(campplus);
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(set)
@@ -100,9 +110,9 @@ fn main() {
         let mut est = separator.separate(&mix).unwrap();
         compute_s += start.elapsed().as_secs_f64();
         audio_s += mix.len() as f64 / 16_000.0;
-        let keep = si_sdr(&est[0], &s1) + si_sdr(&est[1], &s2);
-        let swap = si_sdr(&est[1], &s1) + si_sdr(&est[0], &s2);
-        let base = si_sdr(&mix, &s1) + si_sdr(&mix, &s2);
+        let keep = si_sdr_no_mean(&est[0], &s1) + si_sdr_no_mean(&est[1], &s2);
+        let swap = si_sdr_no_mean(&est[1], &s1) + si_sdr_no_mean(&est[0], &s2);
+        let base = si_sdr_no_mean(&mix, &s1) + si_sdr_no_mean(&mix, &s2);
         gains.push((keep.max(swap) - base) / 2.0);
         let oracle_keep = keep >= swap;
         // Voiceprints of the two speakers from their other utterances.
@@ -142,7 +152,7 @@ fn main() {
     }
     let mean = gains.iter().sum::<f32>() / gains.len() as f32;
     println!(
-        "SEPARATION_EVAL mixes={} si_sdri_db={mean:.2} rtf={:.3} assign_right={right} assign_wrong={wrong} assign_skipped={skipped}",
+        "SEPARATION_EVAL mixes={} si_sdr_no_mean_db={mean:.2} rtf={:.3} assign_right={right} assign_wrong={wrong} assign_skipped={skipped}",
         gains.len(),
         compute_s / audio_s
     );

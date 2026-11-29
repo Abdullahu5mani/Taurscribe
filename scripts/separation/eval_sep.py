@@ -6,7 +6,8 @@ torch.set_num_threads(4)
 ROOT = pathlib.Path(os.environ.get('SEPARATION_ROOT', '/Volumes/ExternalSSD/TaurscribeData/separation'))
 sys.path[:0] = [str(ROOT / 'dl/tigermin'), str(ROOT / 'dl/seal')]
 
-def si_sdr(est, ref):
+def si_sdri_mean_centered(est, ref):
+    """Mean-centered SI-SDRi. Not the example's no-mean `si_sdr_no_mean`."""
     est = est - est.mean(); ref = ref - ref.mean()
     a = (est @ ref) / (ref @ ref + 1e-12); t = a * ref; n = est - t
     return 10 * np.log10((t @ t + 1e-12) / (n @ n + 1e-12))
@@ -125,14 +126,14 @@ for name in sys.argv[1:]:
                 t = time.perf_counter(); est = sep(mix); dt = time.perf_counter() - t
                 est = est[:, :len(mix)]
                 if est.shape[1] < len(mix): est = np.pad(est, ((0, 0), (0, len(mix) - est.shape[1])))
-                p0 = si_sdr(est[0], s1) + si_sdr(est[1], s2); p1 = si_sdr(est[1], s1) + si_sdr(est[0], s2)
+                p0 = si_sdri_mean_centered(est[0], s1) + si_sdri_mean_centered(est[1], s2); p1 = si_sdri_mean_centered(est[1], s1) + si_sdri_mean_centered(est[0], s2)
                 if p1 > p0: est = est[::-1]
-                base = (si_sdr(mix, s1) + si_sdr(mix, s2)) / 2
+                base = (si_sdri_mean_centered(mix, s1) + si_sdri_mean_centered(mix, s2)) / 2
                 rows.append(dict(set=setname, id=d.name, sisdri=float(max(p0, p1) / 2 - base), rtf=float(dt / (len(mix) / 16000))))
                 out = ROOT / 'out' / (name.replace('/', '_').replace(':', '_') + os.environ.get('TAG', '')) / setname / d.name; out.mkdir(parents=True, exist_ok=True)
                 peak = np.abs(est).max() + 1e-9; g = min(1.0, 0.95 * np.abs(mix).max() / peak) if peak > 0 else 1
                 for k in range(2): sf.write(out / f'est{k+1}.wav', est[k] * g, 16000, subtype='FLOAT')
     for setname in ('clean', 'rev'):
         r = [x for x in rows if x['set'] == setname]
-        print(f"{name:14s} {setname:5s} SI-SDRi {np.mean([x['sisdri'] for x in r]):6.2f} dB  RTF {np.mean([x['rtf'] for x in r]):.3f}")
+        print(f"{name:14s} {setname:5s} SI-SDRi mean-centered {np.mean([x['sisdri'] for x in r]):6.2f} dB  RTF {np.mean([x['rtf'] for x in r]):.3f}")
     json.dump(rows, open(ROOT / 'out' / f"{name.replace('/', '_').replace(':', '_')}_sep.json", 'w'))
