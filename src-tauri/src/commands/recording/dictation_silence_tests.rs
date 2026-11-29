@@ -14,7 +14,8 @@ fn saved_quiet_recordings_are_rejected_before_any_final_engine_runs() {
             writer.write_sample(0_i16).unwrap();
         }
         writer.finalize().unwrap();
-        assert!(!dictation_recording_has_speech(path.to_str().unwrap()).unwrap());
+        let plan = capture_plan::CapturePlan::resolve(CaptureMode::Dictation, None, None);
+        assert!(plan.finish().dictation_lacks_speech(path.to_str().unwrap()).unwrap());
     }
     std::fs::remove_file(path).unwrap();
 }

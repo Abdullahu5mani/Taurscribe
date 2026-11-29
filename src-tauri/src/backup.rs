@@ -199,15 +199,6 @@ fn columns(conn: &Connection, table: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The computers table as meeting_sync_devices.rs makes it.
-fn ensure_devices_table(conn: &Connection) -> AppResult<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS sync_devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL);",
-    )?;
-    let _ = conn.execute("ALTER TABLE sync_devices ADD COLUMN color TEXT", []);
-    Ok(())
-}
-
 /// What a backup made now would hold.
 pub fn estimate() -> AppResult<Estimate> {
     let conn = crate::commands::meetings::open_connection()?;
@@ -235,27 +226,7 @@ fn snapshot(dst: &Path, include_voices: bool) -> AppResult<Manifest> {
     drop(conn);
     let snap = Connection::open(dst)?;
     let me = crate::meeting_sync::this_device();
-    // Rows made here leave the computer blank; name it so they still say
-    // where they were made on another computer.
-    for table in ["meetings", "transcriptions"] {
-        if columns(&snap, table).iter().any(|c| c == "origin_device") {
-            snap.execute(
-                &format!("UPDATE {table} SET origin_device=?1 WHERE origin_device IS NULL OR origin_device=''"),
-                [&me.id],
-            )?;
-        }
-    }
-    ensure_devices_table(&snap)?;
-    snap.execute(
-        "INSERT OR IGNORE INTO sync_devices(id,name,platform) VALUES(?1,?2,?3)",
-        [&me.id, &me.name, &me.platform],
-    )?;
-    // What was synced with which folder belongs to this computer.
-    for table in ["meeting_sync_state", "dictation_sync_state"] {
-        if table_exists(&snap, table) {
-            snap.execute(&format!("DELETE FROM {table}"), [])?;
-        }
-    }
+    crate::meeting_sync::prepare_snapshot(&snap)?;
     if !include_voices {
         for table in VOICE_TABLES {
             if table_exists(&snap, table) {
@@ -448,11 +419,12 @@ fn safe_relative(rel: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-/// Copies the backup's recordings into this computer's meetings folder,
-/// leaving any file that's already there alone.
-fn restore_recordings(
+/// Copies the backup's recordings into `dest`, skipping a file that is already
+/// in the live meetings folder. Nothing is published there yet.
+fn stage_recordings(
     zip: &mut zip::ZipArchive<std::fs::File>,
-    root: &Path,
+    dest: &Path,
+    live: &Path,
     progress: &dyn Fn(u64, u64),
 ) -> AppResult<u64> {
     let names: Vec<(usize, String, u64)> = (0..zip.len())
@@ -468,10 +440,10 @@ fn restore_recordings(
     for (i, rel, size) in names {
         done += size;
         let Some(rel) = safe_relative(&rel) else { continue };
-        let target = root.join(rel);
-        if target.exists() {
+        if live.join(&rel).exists() {
             continue;
         }
+        let target = dest.join(&rel);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -484,6 +456,44 @@ fn restore_recordings(
         progress(done, total);
     }
     Ok(copied)
+}
+
+/// Puts staged recordings into the live meetings folder. A file already there is left alone.
+fn publish_recordings(staged: &Path, live: &Path) -> AppResult<()> {
+    fn walk(dir: &Path, rel: &Path, live: &Path) -> AppResult<()> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let child = rel.join(&name);
+            if path.is_dir() {
+                walk(&path, &child, live)?;
+            } else if path.is_file() {
+                let target = live.join(&child);
+                if target.exists() {
+                    continue;
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let partial = target.with_extension("restoring");
+                let mut out = std::fs::File::create(&partial)?;
+                std::io::copy(&mut std::fs::File::open(&path)?, &mut out)?;
+                out.sync_all()?;
+                std::fs::rename(&partial, &target)?;
+            }
+        }
+        Ok(())
+    }
+    if staged.is_dir() {
+        walk(staged, Path::new(""), live)?;
+    }
+    Ok(())
 }
 
 /// Copies rows matching `filter` from `src` into `dst`, using the columns both
@@ -766,10 +776,7 @@ fn merge(src: &Connection, dst: &Connection, old_root: &str, new_root: &Path) ->
     }
 
     // The computers' names, so where each came from still reads right.
-    if table_exists(src, "sync_devices") {
-        ensure_devices_table(dst)?;
-        copy_rows(src, dst, "sync_devices", "1=?1", Value::Integer(1), &[], &[], re)?;
-    }
+    crate::meeting_sync::merge_device_rows(src, dst)?;
     tx.commit()?;
     Ok(report)
 }
@@ -780,12 +787,17 @@ fn merge(src: &Connection, dst: &Connection, old_root: &str, new_root: &Path) ->
 pub fn restore(path: &Path, replace: bool, progress: &dyn Fn(u64, u64)) -> AppResult<RestoreReport> {
     let manifest = inspect(path)?;
     let work = scratch_dir("restore")?;
+    let mut abandon_pending = false;
     let result = (|| -> AppResult<RestoreReport> {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
         let incoming = work.join("transcript_history.db");
         std::io::copy(&mut zip.by_name(DB_ENTRY)?, &mut std::fs::File::create(&incoming)?)?;
         let root = crate::storage::resolve_dir(crate::storage::Area::Recordings)?;
         let mut report = RestoreReport::default();
+        let staged_audio = work.join("recordings");
+        if !replace && manifest.includes_audio {
+            report.files_copied = stage_recordings(&mut zip, &staged_audio, &root, progress)?;
+        }
         if replace {
             let safety = safety_dir()?;
             std::fs::create_dir_all(&safety)?;
@@ -795,19 +807,16 @@ pub fn restore(path: &Path, replace: bool, progress: &dyn Fn(u64, u64)) -> AppRe
         }
         // Brings an older backup's tables up to this version.
         let src = crate::db::open_app_db(&incoming)?;
-        if manifest.includes_audio {
-            report.files_copied = restore_recordings(&mut zip, &root, progress)?;
-        }
         if replace {
             rehome_all(&src, &manifest.recordings_dir, &root)?;
-            for table in ["meeting_sync_state", "dictation_sync_state"] {
-                if table_exists(&src, table) {
-                    src.execute(&format!("DELETE FROM {table}"), [])?;
-                }
-            }
+            crate::meeting_sync::clear_sync_cursors(&src)?;
             let pending = pending_dir()?;
             let _ = std::fs::remove_dir_all(&pending);
             std::fs::create_dir_all(&pending)?;
+            abandon_pending = true;
+            if manifest.includes_audio {
+                report.files_copied = stage_recordings(&mut zip, &pending.join("recordings"), &root, progress)?;
+            }
             src.execute(
                 "VACUUM INTO ?1",
                 [pending.join("transcript_history.db").to_string_lossy()],
@@ -822,6 +831,9 @@ pub fn restore(path: &Path, replace: bool, progress: &dyn Fn(u64, u64)) -> AppRe
         } else {
             let dst = crate::commands::meetings::open_connection()?;
             let merged = merge(&src, &dst, &manifest.recordings_dir, &root)?;
+            if manifest.includes_audio {
+                publish_recordings(&staged_audio, &root)?;
+            }
             report = RestoreReport {
                 files_copied: report.files_copied,
                 ..merged
@@ -830,46 +842,144 @@ pub fn restore(path: &Path, replace: bool, progress: &dyn Fn(u64, u64)) -> AppRe
         Ok(report)
     })();
     let _ = std::fs::remove_dir_all(&work);
+    if result.is_err() && abandon_pending {
+        if let Ok(pending) = pending_dir() {
+            let _ = std::fs::remove_dir_all(pending);
+        }
+    }
     result
+}
+
+/// Written before the first rename of a replace, and removed once the live
+/// database and settings are in place. The next start finishes or undoes from it.
+#[derive(Serialize, Deserialize)]
+struct RestoreJournal {
+    aside: PathBuf,
+    live_db: PathBuf,
+    staged_db: PathBuf,
+    live_settings: Option<PathBuf>,
+    staged_settings: Option<PathBuf>,
+    staged_recordings: Option<PathBuf>,
+    recordings: PathBuf,
+    pending: PathBuf,
+}
+
+fn restore_journal_path() -> AppResult<PathBuf> {
+    Ok(crate::storage::app_data_root()?.join("restore-journal.json"))
+}
+
+fn write_restore_journal(path: &Path, journal: &RestoreJournal) -> AppResult<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(journal)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn remove_restore_file(path: &Path) -> AppResult<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn finish_restore(journal: &RestoreJournal) -> AppResult<()> {
+    std::fs::create_dir_all(&journal.aside)?;
+    if journal.staged_db.is_file() {
+        for suffix in ["", "-wal", "-shm"] {
+            let from = PathBuf::from(format!("{}{suffix}", journal.live_db.display()));
+            if from.exists() {
+                std::fs::rename(&from, journal.aside.join(format!("transcript_history.db{suffix}")))?;
+            }
+        }
+        std::fs::rename(&journal.staged_db, &journal.live_db)?;
+    } else if !journal.live_db.exists() {
+        // The live database was set aside and the staged one never landed.
+        let saved = journal.aside.join("transcript_history.db");
+        if !saved.is_file() {
+            return Err("The backup restore stopped before the database was in place.".into());
+        }
+        std::fs::rename(&saved, &journal.live_db)?;
+        for suffix in ["-wal", "-shm"] {
+            let from = journal.aside.join(format!("transcript_history.db{suffix}"));
+            if from.exists() {
+                let to = PathBuf::from(format!("{}{suffix}", journal.live_db.display()));
+                std::fs::rename(&from, &to)?;
+            }
+        }
+        return clear_restore_staging(journal);
+    }
+    if let (Some(staged), Some(live)) = (&journal.staged_settings, &journal.live_settings) {
+        if staged.is_file() {
+            if live.exists() {
+                std::fs::rename(live, journal.aside.join("settings.json"))?;
+            }
+            if let Some(parent) = live.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(staged, live)?;
+        }
+    }
+    if let Some(staged) = &journal.staged_recordings {
+        publish_recordings(staged, &journal.recordings)?;
+    }
+    clear_restore_staging(journal)
+}
+
+fn clear_restore_staging(journal: &RestoreJournal) -> AppResult<()> {
+    match std::fs::remove_dir_all(&journal.pending) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    remove_restore_file(&restore_journal_path()?)
 }
 
 /// At startup, before anything opens the database: swaps in a backup that
 /// "Replace" staged. What it replaces is kept under `backups/`.
 pub fn apply_pending_restore() {
-    let Ok(pending) = pending_dir() else { return };
-    let db = pending.join("transcript_history.db");
-    if !db.is_file() {
+    let journal_path = restore_journal_path().ok();
+    let pending = pending_dir().ok();
+    let have_journal = journal_path.as_ref().is_some_and(|p| p.is_file());
+    let have_pending = pending.as_ref().is_some_and(|p| p.join("transcript_history.db").is_file());
+    if !have_journal && !have_pending {
         return;
     }
     let result = (|| -> AppResult<()> {
-        let aside = safety_dir()?.join(format!("Replaced {}", stamp()));
-        std::fs::create_dir_all(&aside)?;
-        let live = db_path()?;
-        for suffix in ["", "-wal", "-shm"] {
-            let from = PathBuf::from(format!("{}{suffix}", live.display()));
-            if from.exists() {
-                std::fs::rename(&from, aside.join(format!("transcript_history.db{suffix}")))?;
-            }
+        if have_journal {
+            let path = journal_path.as_ref().unwrap();
+            let journal: RestoreJournal = serde_json::from_slice(&std::fs::read(path)?)?;
+            return finish_restore(&journal);
         }
-        std::fs::rename(&db, &live)?;
+        let pending = pending.unwrap();
         let settings = pending.join("settings.json");
-        if settings.is_file() {
-            let live = settings_path()?;
-            if live.exists() {
-                std::fs::rename(&live, aside.join("settings.json"))?;
-            }
-            if let Some(parent) = live.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::rename(&settings, &live)?;
-        }
-        Ok(())
+        let staged_settings = settings.is_file().then_some(settings);
+        let recordings_staged = pending.join("recordings");
+        let staged_recordings = recordings_staged.is_dir().then_some(recordings_staged);
+        let journal = RestoreJournal {
+            aside: safety_dir()?.join(format!("Replaced {}", stamp())),
+            live_db: db_path()?,
+            staged_db: pending.join("transcript_history.db"),
+            live_settings: staged_settings.as_ref().map(|_| settings_path()).transpose()?,
+            staged_settings,
+            staged_recordings: staged_recordings.clone(),
+            recordings: if staged_recordings.is_some() {
+                crate::storage::resolve_dir(crate::storage::Area::Recordings)?
+            } else {
+                PathBuf::new()
+            },
+            pending,
+        };
+        write_restore_journal(journal_path.as_ref().unwrap(), &journal)?;
+        finish_restore(&journal)
     })();
     match result {
         Ok(()) => log::info!("[BACKUP] Restored a backup; the replaced data is in backups/"),
         Err(e) => log::error!("[BACKUP] Could not finish restoring a backup: {e}"),
     }
-    let _ = std::fs::remove_dir_all(&pending);
 }
 
 fn emit_progress(app: &AppHandle) -> impl Fn(u64, u64) + '_ {
@@ -937,12 +1047,7 @@ pub async fn backup_restore(app: AppHandle, path: String, mode: String) -> AppRe
         // Lists reload and show what arrived; new meetings go to the sync folder.
         let _ = app.emit(
             crate::events::MEETINGS_SYNCED,
-            serde_json::json!({
-                "changed_ids": report.meeting_ids,
-                "removed_ids": [],
-                "changed_dictations": report.dictations_added > 0,
-                "dictations_received": report.dictations_added,
-            }),
+            crate::meeting_sync::restore_synced(report.meeting_ids.clone(), report.dictations_added as usize),
         );
         crate::meeting_sync::request_sync();
     }

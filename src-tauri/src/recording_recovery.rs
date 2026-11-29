@@ -297,15 +297,8 @@ fn wav_duration_ms(path: &Path) -> Result<u64, String> {
     Ok(reader.duration() as u64 * 1000 / rate)
 }
 
-/// A stereo room recording must not be treated as a call: reprocessing a call
-/// splits the channels into "you" and "the other people". An older marker that
-/// only says the file was open still uses the channel count.
 fn recovered_platform(kind: &str, channels: u16) -> &'static str {
-    if kind == "in_person" || (kind != "call" && channels <= 1) {
-        "In person"
-    } else {
-        "Direct Audio"
-    }
+    crate::commands::recording::capture_plan::recovered_platform(kind, channels)
 }
 
 #[cfg(test)]
@@ -507,6 +500,22 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Helper: `recovered_platform`. A quit still files an in-person recording
+    /// as "In person" and a call as "Direct Audio". An older marker that does
+    /// not say which uses the channel count.
+    #[test]
+    fn recovered_platform_labels_in_person_versus_direct_audio() {
+        let in_person = crate::commands::recording::IN_PERSON_PLATFORM;
+        assert_eq!(recovered_platform("in_person", 1), in_person);
+        assert_eq!(recovered_platform("in_person", 2), in_person);
+        assert_eq!(recovered_platform("call", 1), "Direct Audio");
+        assert_eq!(recovered_platform("call", 2), "Direct Audio");
+        assert_eq!(recovered_platform("open", 1), in_person);
+        assert_eq!(recovered_platform("open", 2), "Direct Audio");
+        assert_eq!(recovered_platform("", 1), in_person);
+        assert_eq!(recovered_platform("", 2), "Direct Audio");
     }
 
     #[test]

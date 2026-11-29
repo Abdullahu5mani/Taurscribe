@@ -1,4 +1,15 @@
 use crate::utils::strip_whitelisted_sound_captions;
+
+#[path = "speech_engine.rs"]
+pub(crate) mod speech_engine;
+
+#[path = "whisper_models.rs"]
+mod models;
+
+use models::{
+    decode_language, decode_language_with, retain_prompt_tail, system_language, whisper_language_of_locale,
+};
+use speech_engine::SpeechEngine;
 use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction}; // Import tools for resampling audio (changing sample rate)
 use std::borrow::Cow;
 use std::ffi::c_void; // Import raw pointer types for interacting with C code
@@ -9,6 +20,14 @@ use whisper_rs::{
 
 /// whisper.cpp exposes GGML capability flags. Older builds used `CUDA = 1`; newer builds
 /// often use `CUDA : ARCHS = …` when the CUDA backend is compiled in and active.
+
+/// whisper-rs's pinned safe wrapper casts a boxed trait object to the closure
+/// type. Pass a stable AtomicBool directly instead. The caller's Arc outlives
+/// the synchronous `full()` call.
+unsafe extern "C" fn aborted(user_data: *mut std::ffi::c_void) -> bool {
+    unsafe { &*(user_data as *const std::sync::atomic::AtomicBool) }.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn infer_whisper_backend_from_system_info(info: &str) -> Option<GpuBackend> {
     if info.contains("CUDA = 1") || info.contains("CUDA=1") {
         return Some(GpuBackend::Cuda);
@@ -30,90 +49,6 @@ fn infer_whisper_backend_from_system_info(info: &str) -> Option<GpuBackend> {
         return Some(GpuBackend::Vulkan);
     }
     None
-}
-
-/// Language passed to the decoder, from Settings → Models → Spoken language.
-fn decode_language(model_id: Option<&str>) -> Option<String> {
-    decode_language_with(model_id, language_setting().as_deref())
-}
-
-/// English-only models (`*.en`) are always told the speech is English. For
-/// multilingual models `setting` is a Whisper code ("de"), "system" (the OS
-/// language, detecting only when Whisper doesn't know it), or "auto"/unset:
-/// detect on every chunk. Unset means detect so existing installs keep the
-/// behaviour they had: someone who picked a multilingual model to dictate
-/// Spanish on an English computer must not suddenly get English output.
-fn decode_language_with(model_id: Option<&str>, setting: Option<&str>) -> Option<String> {
-    if model_id.is_some_and(|id| id.contains(".en")) {
-        return Some("en".into());
-    }
-    match setting.map(str::trim) {
-        Some("system") => system_language().map(str::to_string),
-        Some(code) if !code.is_empty() && code != "auto" => whisper_language_of_locale(code),
-        _ => None,
-    }
-}
-
-/// The `whisper_language` value the frontend saves in settings.json.
-fn language_setting() -> Option<String> {
-    crate::mcp_server::read_settings()?
-        .get("whisper_language")?
-        .as_str()
-        .map(str::to_string)
-}
-
-/// The system language as a Whisper language code, looked up once.
-fn system_language() -> Option<&'static str> {
-    static LANGUAGE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-    *LANGUAGE.get_or_init(|| {
-        let code = whisper_language_of_locale(&system_locale()?)?;
-        Some(Box::leak(code.into_boxed_str()))
-    })
-}
-
-/// "de-DE" / "pt_BR.UTF-8" / "zh-Hans-CN" → "de" / "pt" / "zh", if Whisper knows it.
-fn whisper_language_of_locale(locale: &str) -> Option<String> {
-    let code = locale.split(['-', '_', '.', '@']).next()?.trim().to_ascii_lowercase();
-    if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphabetic()) {
-        return None;
-    }
-    whisper_rs::get_lang_id(&code)?;
-    Some(code)
-}
-
-/// The user's preferred language/locale name from the OS.
-#[cfg(target_os = "macos")]
-fn system_locale() -> Option<String> {
-    use core_foundation::array::{CFArray, CFArrayRef};
-    use core_foundation::base::TCFType;
-    use core_foundation::string::CFString;
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFLocaleCopyPreferredLanguages() -> CFArrayRef;
-    }
-    let languages = unsafe { CFLocaleCopyPreferredLanguages() };
-    if languages.is_null() {
-        return None;
-    }
-    let languages: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(languages) };
-    let first = languages.get(0).map(|s| s.to_string());
-    first
-}
-
-#[cfg(windows)]
-fn system_locale() -> Option<String> {
-    use windows::Win32::Globalization::GetUserDefaultLocaleName;
-    let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
-    let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
-    (len > 1).then(|| String::from_utf16_lossy(&buf[..len as usize - 1]))
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn system_locale() -> Option<String> {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .find(|v| !v.trim().is_empty())
 }
 
 fn log_whisper_system_report(context: &str, info: &str) {
@@ -284,116 +219,6 @@ impl WhisperManager {
         *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }
 
-    /// Helper: Find the folder where models are stored (AppData/Local/Taurscribe/models)
-    fn get_models_dir() -> Result<std::path::PathBuf, String> {
-        crate::utils::get_models_dir()
-    }
-
-    /// List all the models found in the models folder
-    pub fn list_available_models() -> Result<Vec<ModelInfo>, String> {
-        let models_dir = Self::get_models_dir()?; // Find the directory
-        let mut models = Vec::new(); // List to hold our findings
-
-        // Read all files in that directory
-        let entries = std::fs::read_dir(&models_dir).map_err(|e| format!("Failed to read models directory: {}", e))?;
-
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-            let path = entry.path();
-
-            if path.is_file() {
-                // Get the filename (e.g. "ggml-tiny.bin")
-                if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-                    // Filter: Must start with ggml-, end with .bin, and NOT be silero (VAD)
-                    if file_name.starts_with("ggml-") && file_name.ends_with(".bin") && !file_name.contains("silero") {
-                        // Calculate file size in MB
-                        let size_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
-                        let size_mb = size_bytes as f32 / (1024.0 * 1024.0);
-
-                        // Extract the "ID" from the filename
-                        // e.g. "ggml-tiny.en.bin" -> "tiny.en"
-                        let id = file_name
-                            .trim_start_matches("ggml-")
-                            .trim_end_matches(".bin")
-                            .to_string();
-
-                        // Create a formatted nice name
-                        let display_name = Self::format_model_name(&id);
-
-                        // Check whether a matching CoreML encoder bundle is present.
-                        // Convention: ggml-{stem}-encoder.mlmodelc  (directory)
-                        // Strip any quantization suffix (e.g. "-q5_1", "-q5_0", "-q4_0")
-                        // so that "small.en-q5_1" looks for "ggml-small.en-encoder.mlmodelc",
-                        // not the non-existent "ggml-small.en-q5_1-encoder.mlmodelc".
-                        let base_id = if let Some(pos) = id.find("-q") { &id[..pos] } else { &id };
-                        let encoder_dir_name = format!("ggml-{}-encoder.mlmodelc", base_id);
-                        let has_coreml = models_dir.join(&encoder_dir_name).is_dir();
-
-                        // Add to our list
-                        models.push(ModelInfo {
-                            id,
-                            display_name,
-                            file_name: file_name.to_string(),
-                            size_mb,
-                            has_coreml,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Sort the list by size (smallest models first)
-        models.sort_by(|a, b| a.size_mb.total_cmp(&b.size_mb));
-
-        Ok(models)
-    }
-
-    /// Helper: Turn a kryptic ID like "tiny.en-q5_1" into "Tiny English (Q5_1)"
-    fn format_model_name(id: &str) -> String {
-        // 1. Determine size. Unknown files keep their raw ID: a language suffix
-        // alone (" Multilingual") would not tell the user which file it is.
-        let size = if id.contains("tiny") {
-            "Tiny"
-        } else if id.contains("base") {
-            "Base"
-        } else if id.contains("small") {
-            "Small"
-        } else if id.contains("medium") {
-            "Medium"
-        } else if id.contains("large-v3-turbo") {
-            "Large V3 Turbo"
-        } else if id.contains("large-v3") {
-            "Large V3"
-        } else if id.contains("large-v2") {
-            "Large V2"
-        } else if id.contains("large-v1") {
-            "Large V1"
-        } else if id.contains("large") {
-            "Large"
-        } else {
-            return id.to_string();
-        };
-        let mut name = size.to_string();
-
-        // 2. Determine Language
-        if id.contains(".en") {
-            name.push_str(" English");
-        } else {
-            name.push_str(" Multilingual");
-        }
-
-        // 3. Determine Quality/Compression (Quantization)
-        if id.contains("q5_0") {
-            name.push_str(" (Q5_0)");
-        } else if id.contains("q5_1") {
-            name.push_str(" (Q5_1)");
-        } else if id.contains("q8_0") {
-            name.push_str(" (Q8_0)");
-        }
-
-        name
-    }
-
     /// Get the name of the currently loaded model
     pub fn get_current_model(&self) -> Option<&String> {
         self.current_model.as_ref()
@@ -410,18 +235,20 @@ impl WhisperManager {
 
     /// The `gpu::Target` key the loaded model was loaded for.
     pub fn device_key(&self) -> &str {
-        &self.device_key
+        SpeechEngine::device_key(self)
     }
 
-    /// Wipe the "memory" of the conversation (clear context)
-    /// Used when starting a completely new recording session
+    /// Wipe the memory of the conversation. Used when a recording session starts.
     pub fn clear_context(&mut self) {
-        self.last_transcript.clear();
-        log::info!("[INFO] Context cleared - starting fresh");
+        SpeechEngine::clear_context(self)
     }
 
     /// Unload the model to free memory
     pub fn unload(&mut self) {
+        SpeechEngine::unload(self)
+    }
+
+    fn release_model(&mut self) {
         crate::memory::with_platform_pool(|| {
             if self.context.is_some() {
                 log::info!("[INFO] Unloading Whisper model...");
@@ -454,10 +281,12 @@ impl WhisperManager {
     /// Initialize (Load) the Whisper Brain
     /// This loads the model file from disk into memory (and GPU)
     pub fn initialize(&mut self, model_id: Option<&str>, force_cpu: bool) -> Result<String, String> {
+        SpeechEngine::initialize(self, model_id, force_cpu)
+    }
+
+    fn load_model(&mut self, model_id: Option<&str>, force_cpu: bool) -> Result<String, String> {
         crate::memory::with_platform_pool(|| {
-            // Disable noisy C++ logs
             unsafe {
-                // We explicitely define result type to satisfy the E0308 error.
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let callback: unsafe extern "C" fn(u32, *const c_char, *mut c_void) = null_log_callback;
 
@@ -467,10 +296,8 @@ impl WhisperManager {
                 set_log_callback(Some(callback), std::ptr::null_mut());
             }
 
-            // Find the folder
             let models_dir = Self::get_models_dir()?;
 
-            // Pick the model: Use argument if provided, or find a fallback
             let target_model = match model_id {
                 Some(id) => id.to_string(),
                 None => {
@@ -498,16 +325,10 @@ impl WhisperManager {
                     }
                 }
             };
-            let file_name = format!("ggml-{}.bin", target_model);
-            let absolute_path = models_dir.join(&file_name);
-
-            // Verify file exists
-            if !absolute_path.exists() {
-                return Err(format!(
-                    "The Whisper model file '{}' isn't downloaded. Download a speech model in Settings → Models.",
-                    file_name
-                ));
-            }
+            // The current model is reported by its list id, whichever form was asked for.
+            let target_model =
+                crate::commands::model_registry::whisper_list_id(&target_model).unwrap_or(target_model);
+            let absolute_path = Self::model_file_in(&models_dir, &target_model)?;
 
             // Drop any existing context first so GPU/CPU reload does not briefly hold two models in VRAM.
             if self.context.is_some() {
@@ -528,6 +349,12 @@ impl WhisperManager {
             } else {
                 crate::gpu::Target::Cpu
             };
+            crate::low_memory::ensure_room_for_model(
+                &format!("Whisper {target_model}"),
+                &absolute_path,
+                target != crate::gpu::Target::Cpu,
+            )?;
+            crate::load_trace::warm_file_cache(&absolute_path);
             let (ctx, backend) = if target == crate::gpu::Target::Cpu {
                 self.try_cpu(&absolute_path)?
             } else {
@@ -689,13 +516,12 @@ impl WhisperManager {
         }
     }
 
-    /// 🎤 Real-Time Transcription Function
-    /// Takes a small chunk of audio (e.g. 6 seconds) and transcribes it
-    pub fn transcribe_chunk(
-        &mut self,
-        samples: &[f32],        // Raw audio numbers
-        input_sample_rate: u32, // e.g. 48000 Hz
-    ) -> Result<String, String> {
+    /// Takes a small chunk of audio (e.g. 6 seconds) and transcribes it.
+    pub fn transcribe_chunk(&mut self, samples: &[f32], input_sample_rate: u32) -> Result<String, String> {
+        SpeechEngine::transcribe(self, samples, input_sample_rate, None, None)
+    }
+
+    fn transcribe_live(&mut self, samples: &[f32], input_sample_rate: u32) -> Result<String, String> {
         crate::memory::with_platform_pool(|| {
             crate::memory::maybe_log_process_memory_with_sizes(
                 "whisper before transcribe_chunk",
@@ -705,10 +531,8 @@ impl WhisperManager {
                     ("context_chars", self.last_transcript.len()),
                 ],
             );
-            // Get access to the loaded brain
             let ctx = self.context.as_mut().ok_or("Whisper context not initialized")?;
 
-            // 🔧 STEP 1: Resample Audio
             let audio_data: Cow<[f32]> = if input_sample_rate != 16000 {
                 // Check if we need to (re)create the resampler
                 let needs_new = match &self.resampler {
@@ -751,12 +575,10 @@ impl WhisperManager {
                 ],
             );
 
-            // 🧠 STEP 2: Create a state for this specific transcription task
             let mut state = ctx
                 .create_state()
                 .map_err(|e| format!("Failed to create state: {:?}", e))?;
 
-            // ⚙️ STEP 3: Configure Transcription Parameters
             // (declared first: `params` borrows it)
             let language = decode_language(self.current_model.as_deref());
             // "Greedy" strategy picks the most likely word immediately (fastest)
@@ -794,22 +616,16 @@ impl WhisperManager {
             params.set_max_tokens(128); // cap decoder to prevent hallucination loops on noise
             params.set_temperature_inc(0.0); // disable fallback retries — VAD already filters silence
 
-            // 🧠 STEP 4: Context / Prompting
-            // We feed the PREVIOUS text as a "prompt" to the AI.
-            // This helps it understand context (e.g. if previous sentence was "The", next is likely "cat")
             if !self.last_transcript.is_empty() {
                 params.set_initial_prompt(&self.last_transcript);
             }
 
-            // Start timing the performance
             let start = std::time::Instant::now();
 
-            // 🚀 STEP 5: Run the AI!
             state
                 .full(params, audio_data.as_ref())
                 .map_err(|e| format!("Transcription failed: {:?}", e))?;
 
-            // 📝 STEP 6: Extract the text from the result
             let num_segments = state.full_n_segments();
             let mut transcript = String::new();
             for i in 0..num_segments {
@@ -822,8 +638,6 @@ impl WhisperManager {
             // strongly biases the next chunk toward the same hallucination.
             let final_text = strip_whitelisted_sound_captions(transcript.trim());
 
-            // Update our "memory" so next chunk uses this text as context
-            // NOTE: We accumulate text throughout the whole recording session
             if !final_text.is_empty() {
                 if !self.last_transcript.is_empty() {
                     self.last_transcript.push(' '); // Add a space
@@ -832,7 +646,6 @@ impl WhisperManager {
                 retain_prompt_tail(&mut self.last_transcript);
             }
 
-            // Print performance stats
             let duration = start.elapsed();
             let audio_duration_sec = audio_data.len() as f32 / 16000.0;
             let speedup = audio_duration_sec / duration.as_secs_f32();
@@ -866,6 +679,14 @@ impl WhisperManager {
         seconds: f32,
         cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), String> {
+        SpeechEngine::keep_ready(self, seconds, cancel)
+    }
+
+    fn warm_ready(
+        &mut self,
+        seconds: f32,
+        cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
         crate::memory::with_platform_pool(|| {
             let ctx = self.context.as_mut().ok_or("Whisper context not initialized")?;
             if self.ready_state.is_none() {
@@ -894,13 +715,8 @@ impl WhisperManager {
             params.set_no_timestamps(true);
             params.set_max_tokens(1);
             params.set_temperature_inc(0.0);
-            unsafe extern "C" fn abort(user_data: *mut std::ffi::c_void) -> bool {
-                // The caller's Arc outlives this synchronous full() call.
-                unsafe { &*(user_data as *const std::sync::atomic::AtomicBool) }
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            }
             unsafe {
-                params.set_abort_callback(Some(abort));
+                params.set_abort_callback(Some(aborted));
                 params.set_abort_callback_user_data(std::sync::Arc::as_ptr(cancel) as *mut std::ffi::c_void);
             }
             state
@@ -953,6 +769,19 @@ impl WhisperManager {
         cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         decoding: Decoding,
     ) -> Result<crate::meeting_transcript::TimedTranscript, String> {
+        if decoding == Decoding::Accurate {
+            return SpeechEngine::transcribe_timed(self, audio_data, initial_prompt, cancel.as_ref());
+        }
+        self.transcribe_accurate(audio_data, initial_prompt, cancel, decoding)
+    }
+
+    fn transcribe_accurate(
+        &mut self,
+        audio_data: &[f32],
+        initial_prompt: Option<&str>,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        decoding: Decoding,
+    ) -> Result<crate::meeting_transcript::TimedTranscript, String> {
         crate::memory::with_platform_pool(|| {
             if let Some(cancel) = cancel.as_ref() {
                 crate::meeting_job::check(cancel)?;
@@ -967,7 +796,6 @@ impl WhisperManager {
             );
             let start = std::time::Instant::now();
 
-            // Create state
             let mut state = ctx
                 .create_state()
                 .map_err(|e| format!("Failed to create state: {:?}", e))?;
@@ -1001,15 +829,8 @@ impl WhisperManager {
             params.set_print_timestamps(false);
             params.set_token_timestamps(false);
             if let Some(flag) = cancel.as_ref() {
-                unsafe extern "C" fn abort(user_data: *mut std::ffi::c_void) -> bool {
-                    // The owning Arc remains alive until the synchronous full() call returns.
-                    unsafe { &*(user_data as *const std::sync::atomic::AtomicBool) }
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                }
-                // The pinned whisper-rs safe wrapper casts a boxed trait object to
-                // the closure type. Pass a stable AtomicBool directly instead.
                 unsafe {
-                    params.set_abort_callback(Some(abort));
+                    params.set_abort_callback(Some(aborted));
                     params.set_abort_callback_user_data(std::sync::Arc::as_ptr(flag) as *mut std::ffi::c_void);
                 }
             }
@@ -1030,7 +851,6 @@ impl WhisperManager {
                 }
             }
 
-            // Run
             state
                 .full(params, audio_data)
                 .map_err(|e| format!("Transcription failed: {:?}", e))?;
@@ -1038,7 +858,6 @@ impl WhisperManager {
                 crate::meeting_job::check(cancel)?;
             }
 
-            // Extract
             let num_segments = state.full_n_segments();
             let mut transcript = String::new();
             let mut units = Vec::new();
@@ -1085,25 +904,54 @@ impl WhisperManager {
     }
 }
 
+
+impl SpeechEngine for WhisperManager {
+    fn initialize(&mut self, model_id: Option<&str>, force_cpu: bool) -> Result<String, String> {
+        self.load_model(model_id, force_cpu)
+    }
+
+    fn unload(&mut self) {
+        self.release_model()
+    }
+
+    fn device_key(&self) -> &str {
+        &self.device_key
+    }
+
+    fn clear_context(&mut self) {
+        self.last_transcript.clear();
+        log::info!("[INFO] Context cleared - starting fresh");
+    }
+
+    fn keep_ready(&mut self, seconds: f32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+        self.warm_ready(seconds, cancel)
+    }
+
+    fn transcribe(
+        &mut self,
+        pcm: &[f32],
+        rate: u32,
+        prompt: Option<&str>,
+        cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<String, String> {
+        let _ = (prompt, cancel);
+        self.transcribe_live(pcm, rate)
+    }
+
+    fn transcribe_timed(
+        &mut self,
+        pcm: &[f32],
+        prompt: Option<&str>,
+        cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<crate::meeting_transcript::TimedTranscript, String> {
+        self.transcribe_accurate(pcm, prompt, cancel.cloned(), Decoding::Accurate)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::WhisperManager;
 
-    #[test]
-    fn model_names_describe_size_language_and_quantization() {
-        assert_eq!(WhisperManager::format_model_name("tiny.en-q5_1"), "Tiny English (Q5_1)");
-        assert_eq!(WhisperManager::format_model_name("base"), "Base Multilingual");
-        assert_eq!(
-            WhisperManager::format_model_name("medium.en-q5_0"),
-            "Medium English (Q5_0)"
-        );
-        assert_eq!(
-            WhisperManager::format_model_name("large-v3-turbo-q8_0"),
-            "Large V3 Turbo Multilingual (Q8_0)"
-        );
-        assert_eq!(WhisperManager::format_model_name("large-v3"), "Large V3 Multilingual");
-        assert_eq!(WhisperManager::format_model_name("large-v2"), "Large V2 Multilingual");
-    }
 
     #[test]
     fn spoken_language_setting_picks_the_decoder_language() {
@@ -1129,44 +977,11 @@ mod tests {
         assert_eq!(lang("de_DE.UTF-8").as_deref(), Some("de"));
         assert_eq!(lang("zh-Hans-CN").as_deref(), Some("zh"));
         assert_eq!(lang("fr").as_deref(), Some("fr"));
+        assert_eq!(lang("pt_BR.UTF-8").as_deref(), Some("pt"));
         // Not a Whisper language: the model detects it instead.
         assert_eq!(lang("C.UTF-8"), None);
         assert_eq!(lang("POSIX"), None);
         assert_eq!(lang(""), None);
     }
 
-    #[test]
-    fn unknown_model_files_keep_their_id() {
-        assert_eq!(WhisperManager::format_model_name("custom-finetune"), "custom-finetune");
-        assert_eq!(WhisperManager::format_model_name(""), "");
-    }
-}
-
-// Whisper consumes a small prompt window; retaining an entire meeting wastes
-// memory and repeatedly tokenizes text that cannot enter that window.
-fn retain_prompt_tail(text: &mut String) {
-    const MAX_BYTES: usize = 1024;
-    if text.len() <= MAX_BYTES {
-        return;
-    }
-    let mut start = text.len() - MAX_BYTES;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    if let Some(space) = text[start..].find(char::is_whitespace) {
-        start += space + text[start + space..].chars().next().unwrap().len_utf8();
-    }
-    text.drain(..start);
-}
-
-#[cfg(test)]
-mod bounded_context_tests {
-    #[test]
-    fn long_multilingual_meeting_keeps_only_recent_decoder_context() {
-        let mut text = "日本語の発言 hello ".repeat(10000);
-        text.push_str("the final commitment");
-        super::retain_prompt_tail(&mut text);
-        assert!(text.len() <= 1024);
-        assert!(text.ends_with("the final commitment"));
-    }
 }

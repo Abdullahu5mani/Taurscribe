@@ -159,7 +159,18 @@ impl ComboState {
                 // field's Secure Input). The key of this event is trusted as is;
                 // only earlier ones are re-checked.
                 let is_down = self.is_down;
+                let before = self.held.len();
                 self.held.retain(|h| *h == code || is_down(h) != Some(false));
+                if self.held.len() < before {
+                    // A missed release is a release: without this the combo stays
+                    // "triggered" (the next press does nothing) and a hold-to-talk
+                    // recording runs on until the keys are pressed and let go again.
+                    self.triggered = false;
+                    if config.mode == RecordingMode::Hold && self.recording_active {
+                        self.recording_active = false;
+                        return Some(HotkeyAction::Stop);
+                    }
+                }
                 let all_held = config.keys.iter().all(|k| self.held.iter().any(|h| k == h));
                 if !all_held || self.triggered {
                     return None;
@@ -408,6 +419,30 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn only_a_two_key_combo_fires_and_toggle_release_does_not_stop() {
+        let mut s = ComboState::default();
+        let one = HotkeyBinding {
+            keys: vec!["ControlLeft".into()],
+            mode: RecordingMode::Hold,
+        };
+        assert_eq!(press(&mut s, &one, Key::ControlLeft, false), None);
+
+        let three = HotkeyBinding {
+            keys: vec!["ControlLeft".into(), "AltLeft".into(), "ShiftLeft".into()],
+            mode: RecordingMode::Hold,
+        };
+        assert_eq!(press(&mut s, &three, Key::ControlLeft, false), None);
+        assert_eq!(press(&mut s, &three, Key::Alt, false), None);
+
+        let toggle = binding(RecordingMode::Toggle);
+        let mut s = ComboState::default();
+        press(&mut s, &toggle, Key::ControlLeft, false);
+        assert_eq!(press(&mut s, &toggle, Key::Alt, false), Some(HotkeyAction::Toggle));
+        assert_eq!(release(&mut s, &toggle, Key::Alt, false), None);
+        assert_eq!(release(&mut s, &toggle, Key::ControlLeft, false), None);
+    }
 }
 
 #[cfg(test)]
@@ -424,5 +459,82 @@ mod bookmark_tests {
         assert!(c.on_event(&EventType::KeyPress(Key::KeyB), false));
         assert!(!c.on_event(&EventType::KeyPress(Key::KeyB), true));
         assert!(!c.on_event(&EventType::KeyPress(Key::KeyB), false));
+    }
+
+    #[test]
+    fn bookmark_fires_with_the_right_side_modifiers() {
+        let mut c = BookmarkCombo::default();
+        assert!(!c.on_event(&EventType::KeyPress(Key::ControlRight), false));
+        assert!(!c.on_event(&EventType::KeyPress(Key::ShiftRight), false));
+        assert!(c.on_event(&EventType::KeyPress(Key::KeyB), false));
+        assert!(!c.on_event(&EventType::KeyPress(Key::KeyB), false));
+    }
+}
+
+#[cfg(test)]
+mod missed_release_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // What the OS reports for every key: down (true) or up (false).
+    // One flag per test: tests run in parallel.
+    static KEYS_DOWN: AtomicBool = AtomicBool::new(true);
+    fn os_state(_code: &str) -> Option<bool> {
+        Some(KEYS_DOWN.load(Ordering::SeqCst))
+    }
+    static HOLD_KEYS_DOWN: AtomicBool = AtomicBool::new(true);
+    fn hold_os_state(_code: &str) -> Option<bool> {
+        Some(HOLD_KEYS_DOWN.load(Ordering::SeqCst))
+    }
+    fn binding(mode: RecordingMode) -> HotkeyBinding {
+        HotkeyBinding {
+            keys: vec!["ControlLeft".into(), "AltLeft".into()],
+            mode,
+        }
+    }
+    fn press(s: &mut ComboState, c: &HotkeyBinding, key: Key) -> Option<HotkeyAction> {
+        s.on_event(&EventType::KeyPress(key), c, false)
+    }
+
+    #[test]
+    fn toggle_press_after_a_missed_release_still_toggles() {
+        let c = binding(RecordingMode::Toggle);
+        let mut s = ComboState {
+            is_down: os_state,
+            ..ComboState::default()
+        };
+        KEYS_DOWN.store(true, Ordering::SeqCst);
+        press(&mut s, &c, Key::ControlLeft);
+        assert_eq!(press(&mut s, &c, Key::Alt), Some(HotkeyAction::Toggle));
+        // Screen locked / secure input: both keys came up without events.
+        KEYS_DOWN.store(false, Ordering::SeqCst);
+        // Next real press of the combo.
+        press(&mut s, &c, Key::ControlLeft); // Alt is dropped as stale here
+        KEYS_DOWN.store(true, Ordering::SeqCst);
+        assert_eq!(
+            press(&mut s, &c, Key::Alt),
+            Some(HotkeyAction::Toggle),
+            "the first full press after a missed release must toggle"
+        );
+    }
+
+    #[test]
+    fn hold_recording_stops_once_its_keys_are_known_to_be_up() {
+        let c = binding(RecordingMode::Hold);
+        let mut s = ComboState {
+            is_down: hold_os_state,
+            ..ComboState::default()
+        };
+        HOLD_KEYS_DOWN.store(true, Ordering::SeqCst);
+        press(&mut s, &c, Key::ControlLeft);
+        assert_eq!(press(&mut s, &c, Key::Alt), Some(HotkeyAction::Start));
+        // Released while the listener couldn't see it.
+        HOLD_KEYS_DOWN.store(false, Ordering::SeqCst);
+        // Any later combo-key press re-checks the held keys and finds Alt up.
+        let action = press(&mut s, &c, Key::ControlLeft);
+        assert_eq!(action, Some(HotkeyAction::Stop), "dropping a stale held key must end the hold recording");
+        // Control is still held; pressing Alt again starts the next dictation.
+        HOLD_KEYS_DOWN.store(true, Ordering::SeqCst);
+        assert_eq!(press(&mut s, &c, Key::Alt), Some(HotkeyAction::Start));
     }
 }

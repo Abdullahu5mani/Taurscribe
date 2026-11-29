@@ -13,10 +13,10 @@ fn main() {
     let (pcm, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(std::path::Path::new(&a[2])).unwrap();
     assert_eq!(rate, 16_000);
     let model = taurscribe_lib::nemotron_diar_mlx::NemotronDiarMlx::load(std::path::Path::new(&a[1])).unwrap();
-    let raw = neural_diarizer::tidy_turns(model.diarize(&pcm).unwrap());
+    let raw = neural_diarizer::tidy_turns_with_order(model.diarize(&pcm).unwrap()).0;
     let engine = taurscribe_lib::speaker_embedding::get_speaker_engine();
     let mut voiceprint = |audio: &[f32]| engine.lock().ok()?.compute_embedding(audio, 16_000).ok();
-    let turns = neural_diarizer::merge_voices_with_hint(raw, &pcm, &mut voiceprint, None);
+    let turns = taurscribe_lib::diar_refine::merge_voices_with_hint(raw, &pcm, &mut voiceprint, None);
     let intervals: Vec<(u64, u64)> = turns.iter().map(|t| (t.start_ms, t.end_ms)).collect();
 
     let mut granite = GgufAsrManager::granite();

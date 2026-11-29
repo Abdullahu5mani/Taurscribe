@@ -54,15 +54,15 @@ pub struct TurnWordTiming {
 }
 /// A proposed word range in seconds, before the safety checks in `checked_words`.
 #[derive(Clone)]
-struct ProposedWord {
-    text: String,
-    start: f64,
-    end: f64,
-    refined: bool,
+pub struct ProposedWord {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    pub refined: bool,
 }
-struct ProposedTurn {
-    turn_id: i64,
-    words: Vec<ProposedWord>,
+pub struct ProposedTurn {
+    pub turn_id: i64,
+    pub words: Vec<ProposedWord>,
 }
 struct Job;
 impl Job {
@@ -252,13 +252,13 @@ pub fn load_timings(conn: &Connection, meeting: i64, audio: Option<&str>) -> App
     Ok(out)
 }
 #[derive(Clone)]
-struct InputTurn {
-    id: i64,
-    text: String,
-    start: u64,
-    end: u64,
+pub struct InputTurn {
+    pub id: i64,
+    pub text: String,
+    pub start: u64,
+    pub end: u64,
 }
-fn seeds(turn: &InputTurn) -> ProposedTurn {
+pub fn seeds(turn: &InputTurn) -> ProposedTurn {
     let tokens: Vec<_> = turn.text.split_whitespace().collect();
     let weight: usize = tokens.iter().map(|s| s.chars().count() + 1).sum();
     let mut at = turn.start as f64 / 1000.0;

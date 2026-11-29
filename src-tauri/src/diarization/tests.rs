@@ -19,7 +19,7 @@ fn capture_reader_resamples_long_tracks_without_a_full_rate_copy() {
         writer.write_sample(-value).unwrap();
     }
     writer.finalize().unwrap();
-    let (mic, callers, rate) = read_meeting_channels(&path).unwrap();
+    let (mic, callers, rate) = read_capture_channels(&path, false).unwrap();
     assert_eq!(rate, 16000);
     assert_eq!(mic.len(), 16000 * 12);
     assert_eq!(mic.len(), callers.len());
@@ -341,7 +341,7 @@ fn direct_channel_reader_preserves_samples_and_reports_corruption() {
                 }
             }
             writer.finalize().unwrap();
-            let (mic, remote, rate) = read_meeting_channels(&path).unwrap();
+            let (mic, remote, rate) = read_capture_channels(&path, false).unwrap();
             assert_eq!(rate, 16000);
             assert_eq!(mic, (0..101).map(|n| n as f32 * 10.0 / 32768.0).collect::<Vec<_>>());
             if channels == 1 {
@@ -363,7 +363,7 @@ fn direct_channel_reader_preserves_samples_and_reports_corruption() {
             let len = file.metadata().unwrap().len();
             file.set_len(len - 1).unwrap();
             assert!(
-                read_meeting_channels(&path).is_err(),
+                read_capture_channels(&path, false).is_err(),
                 "corrupt sample cannot shift channel alignment"
             );
             assert!(read_capture_channels(&path, true).is_err());
@@ -978,4 +978,37 @@ fn just_one_person_puts_every_turn_on_the_speaker_heard_longest() {
     );
     // Nothing heard: nothing to merge.
     assert_eq!(as_one_speaker(Vec::new(), Vec::new()).1.len(), 0);
+}
+
+#[test]
+fn a_short_turn_pooled_with_its_voice_keeps_that_speaker() {
+    // The neural merge fixture: two long stretches of one voice, plus another
+    // voice. Added here, three sub-second turns of the first voice. A per-turn
+    // print never sees them. Pooling does, and they keep that speaker's id.
+    // The other voice is two seconds, so the pooled pass still prints it and
+    // leaves it alone.
+    let turn = |speaker, start_ms, end_ms| crate::neural_diarizer::SpeakerTurn {
+        speaker,
+        start_ms,
+        end_ms,
+    };
+    let turns = vec![
+        turn(0, 0, 5_000),
+        turn(1, 6_000, 11_000),
+        turn(2, 12_000, 14_000),
+        turn(3, 15_000, 15_700),
+        turn(3, 17_000, 17_700),
+        turn(3, 19_000, 19_700),
+    ];
+    let mut pcm = vec![0.1; 16_000 * 20];
+    pcm[16_000 * 12..16_000 * 14].fill(0.8);
+    let mut print = |p: &[f32]| Some(if p[0] > 0.5 { vec![0.0, 1.0] } else { vec![1.0, 0.0] });
+    let merged = crate::diar_refine::merge_voices_with_hint(turns, &pcm, &mut print, None);
+    let (out, _) = crate::diar_refine::refine(merged, &pcm, &mut print, &crate::diar_refine::RefineOptions::default());
+    let speaker_at = |start: u64| out.iter().find(|t| t.start_ms == start).map(|t| t.speaker);
+    assert_eq!(speaker_at(15_000), speaker_at(0), "{out:?}");
+    assert_eq!(speaker_at(17_000), speaker_at(0), "{out:?}");
+    assert_eq!(speaker_at(19_000), speaker_at(0), "{out:?}");
+    assert_eq!(speaker_at(6_000), speaker_at(0), "{out:?}");
+    assert_ne!(speaker_at(12_000), speaker_at(0), "{out:?}");
 }

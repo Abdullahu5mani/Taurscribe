@@ -175,7 +175,7 @@ async fn scan_handler(State(state): State<ServerState>) -> impl IntoResponse {
 }
 
 async fn meetings_handler() -> impl IntoResponse {
-    match crate::commands::meetings::list_meetings(None, None, None, Some(100), Some(0)).await {
+    match crate::commands::meetings::list_meetings(None, None, None, Some(100), Some(0), None).await {
         Ok(res) => (StatusCode::OK, Json(serde_json::json!(res))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -329,7 +329,7 @@ async fn capture_stop_handler(headers: HeaderMap, State(state): State<ServerStat
     }
 
     let audio_state = state.app_handle.state::<AudioState>();
-    match crate::commands::recording::stop_recording(audio_state, state.app_handle.clone()).await {
+    match crate::commands::recording::stop_recording(audio_state, state.app_handle.clone(), Some("asked by the control server".into())).await {
         Ok(res) => {
             if res.ok {
                 success_response("Capture stopped", res.data.map(|d| serde_json::json!(d)))
@@ -484,11 +484,14 @@ async fn feed_meeting_handler(
     }
 
     let snippets_dir = meetings_dir.join("snippets");
-    let turns = match crate::diarization::diarize_meeting_recording(
+    let turns = match crate::diarization::diarize_meeting_recording_with_hint(
         &dest_path,
         &body.transcript,
         &snippets_dir,
         meeting_timestamp,
+        None,
+        false,
+        None,
     ) {
         Ok(turns) => turns,
         Err(e) => {

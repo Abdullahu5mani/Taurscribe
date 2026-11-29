@@ -4,11 +4,49 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryKind {
+    Dictation,
+    File,
+    Meeting,
+}
+
+impl LibraryKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dictation => "dictation",
+            Self::File => "file",
+            Self::Meeting => "meeting",
+        }
+    }
+}
+
+impl From<&str> for LibraryKind {
+    fn from(value: &str) -> Self {
+        match value {
+            "file" => Self::File,
+            "meeting" => Self::Meeting,
+            _ => Self::Dictation,
+        }
+    }
+}
+
+fn library_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<LibraryKind>, D::Error> {
+    match Option::<String>::deserialize(deserializer)?.as_deref() {
+        None | Some("") | Some("all") => Ok(None),
+        Some("dictation") => Ok(Some(LibraryKind::Dictation)),
+        Some("file") => Ok(Some(LibraryKind::File)),
+        Some("meeting") => Ok(Some(LibraryKind::Meeting)),
+        _ => Err(serde::de::Error::custom("Unknown library type")),
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub struct LibraryQuery {
     #[serde(default)]
     pub text: String,
-    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "library_kind")]
+    pub kind: Option<LibraryKind>,
     pub from: Option<String>,
     pub to: Option<String>,
     pub speaker: Option<String>,
@@ -24,7 +62,7 @@ pub struct LibraryHit {
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
 }
-fn literal_pattern(s: &str) -> String {
+pub(crate) fn literal_pattern(s: &str) -> String {
     format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
 }
 /// Bound IPC output even when a file contains hours of speech. Locate using
@@ -56,10 +94,7 @@ pub(super) fn search(conn: &Connection, query: &LibraryQuery) -> AppResult<Vec<L
     if query.text.len() > 1000 || query.speaker.as_ref().is_some_and(|s| s.len() > 240) {
         return Err("Search is too long".into());
     }
-    let kind = query.kind.as_deref().filter(|s| *s != "all" && !s.is_empty());
-    if kind.is_some_and(|k| !["dictation", "file", "meeting"].contains(&k)) {
-        return Err("Unknown library type".into());
-    }
+    let kind = query.kind.map(LibraryKind::as_str);
     for date in [&query.from, &query.to].into_iter().flatten() {
         chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|_| "Invalid search date")?;
     }

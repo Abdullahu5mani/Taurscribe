@@ -32,7 +32,10 @@ pub(crate) const SCHEMA_STAMP: i32 = {
     // Every file whose code creates or alters a table in this database.
     let mut hash = 0x811c_9dc5;
     hash = fnv1a(include_bytes!("commands/history.rs"), hash);
-    hash = fnv1a(include_bytes!("commands/meetings.rs"), hash);
+    hash = fnv1a(include_bytes!("commands/meetings/schema.rs"), hash);
+    hash = fnv1a(include_bytes!("commands/meetings/persist.rs"), hash);
+    hash = fnv1a(include_bytes!("commands/meetings/query.rs"), hash);
+    hash = fnv1a(include_bytes!("commands/meetings/vault.rs"), hash);
     hash = fnv1a(include_bytes!("commands/library.rs"), hash);
     hash = fnv1a(include_bytes!("commands/align.rs"), hash);
     hash = fnv1a(include_bytes!("commands/voice_bank.rs"), hash);

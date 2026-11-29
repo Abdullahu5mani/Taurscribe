@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write;
 
 #[test]
 fn paths_in_the_meetings_folder_move_to_this_computers() {
@@ -256,4 +257,172 @@ fn a_backup_round_trips_through_add_and_replace() {
     drop(conn);
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(settings.parent().unwrap());
+}
+
+fn app_db_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn reset_live(conn: &Connection) {
+    for sql in [
+        "DELETE FROM meeting_word_timings",
+        "DELETE FROM meeting_turns",
+        "DELETE FROM meeting_tags",
+        "DELETE FROM meeting_bookmarks",
+        "DELETE FROM meeting_speaker_merges",
+        "DELETE FROM meetings",
+        "DELETE FROM transcriptions",
+        "DELETE FROM meeting_sync_state",
+        "DELETE FROM dictation_sync_state",
+    ] {
+        if let Err(e) = conn.execute(sql, []) {
+            assert!(e.to_string().contains("no such table"), "{sql}: {e}");
+        }
+    }
+}
+
+/// A finished snapshot keeps the meetings and drops this computer's sync cursors.
+#[test]
+fn a_finished_snapshot_omits_this_computers_sync_cursors() {
+    let _guard = app_db_lock();
+    let conn = crate::commands::meetings::open_connection().unwrap();
+    reset_live(&conn);
+    add_meeting(&conn, "s-kept", "Kept", "/tmp/none.webm");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meeting_sync_state (
+            session_id  TEXT PRIMARY KEY,
+            local_hash  TEXT NOT NULL,
+            remote_hash TEXT NOT NULL,
+            audio_key   TEXT,
+            audio_sha   TEXT,
+            synced_at   TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS dictation_sync_state (
+            sync_id     TEXT PRIMARY KEY,
+            local_hash  TEXT NOT NULL,
+            remote_hash TEXT NOT NULL
+        );
+        DELETE FROM meeting_sync_state;
+        DELETE FROM dictation_sync_state;
+        INSERT INTO meeting_sync_state(session_id,local_hash,remote_hash,synced_at)
+            VALUES('s-kept','cursor-local','cursor-remote','2026-11-20T10:00:00Z');
+        INSERT INTO dictation_sync_state(sync_id,local_hash,remote_hash)
+            VALUES('dict-cursor','cursor-local','cursor-remote');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let dir = std::env::temp_dir().join(format!("taurscribe-backup-snap-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap_path = dir.join("snap.db");
+    let manifest = snapshot(&snap_path, true).unwrap();
+    assert_eq!(manifest.meetings, 1);
+
+    let snap = Connection::open(&snap_path).unwrap();
+    let cursors = |conn: &Connection, table: &str| -> i64 {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(cursors(&snap, "meeting_sync_state"), 0);
+    assert_eq!(cursors(&snap, "dictation_sync_state"), 0);
+    let title: String = snap
+        .query_row("SELECT title FROM meetings WHERE session_id='s-kept'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(title, "Kept");
+    drop(snap);
+
+    let live = crate::commands::meetings::open_connection().unwrap();
+    assert_eq!(cursors(&live, "meeting_sync_state"), 1);
+    assert_eq!(cursors(&live, "dictation_sync_state"), 1);
+    drop(live);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// "Add" leaves session ids this computer already has, and copies a recording
+/// only when that file is not already in the meetings folder.
+#[test]
+fn an_add_restore_skips_sessions_and_recordings_already_here() {
+    let _guard = app_db_lock();
+    let tag = format!("{:016x}", rand::random::<u64>());
+    let already_name = format!("already-{tag}.webm");
+    let fresh_name = format!("fresh-{tag}.webm");
+    let root = recordings_dir().unwrap();
+    std::fs::create_dir_all(root.join("audio")).unwrap();
+    let already = root.join("audio").join(&already_name);
+    let fresh = root.join("audio").join(&fresh_name);
+    std::fs::write(&already, b"already here").unwrap();
+
+    let live = crate::commands::meetings::open_connection().unwrap();
+    reset_live(&live);
+    add_meeting(&live, "s-here", "Edited here", &already.to_string_lossy());
+    drop(live);
+
+    let dir = std::env::temp_dir().join(format!("taurscribe-backup-add-{tag}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("src.db");
+    let src = crate::db::open_app_db(&src_path).unwrap();
+    add_meeting(
+        &src,
+        "s-here",
+        "From the backup",
+        &format!("/old/meetings/audio/{already_name}"),
+    );
+    add_meeting(
+        &src,
+        "s-new",
+        "Only in the backup",
+        &format!("/old/meetings/audio/{fresh_name}"),
+    );
+    let packed = dir.join("packed.db");
+    src.execute("VACUUM INTO ?1", [packed.to_string_lossy()]).unwrap();
+    drop(src);
+
+    let file = dir.join("add.taurscribe");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&file).unwrap());
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let manifest = Manifest {
+        format: FORMAT,
+        includes_audio: true,
+        recordings_dir: "/old/meetings".into(),
+        ..Default::default()
+    };
+    zip.start_file(MANIFEST, opts).unwrap();
+    zip.write_all(&serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    zip.start_file(DB_ENTRY, opts).unwrap();
+    zip.write_all(&std::fs::read(&packed).unwrap()).unwrap();
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file(format!("{RECORDINGS}audio/{already_name}"), stored).unwrap();
+    zip.write_all(b"from the backup").unwrap();
+    zip.start_file(format!("{RECORDINGS}audio/{fresh_name}"), stored).unwrap();
+    zip.write_all(b"fresh audio").unwrap();
+    zip.finish().unwrap().sync_all().unwrap();
+
+    let report = restore(&file, false, &|_, _| {}).unwrap();
+    assert_eq!(
+        (report.meetings_added, report.meetings_skipped, report.files_copied),
+        (1, 1, 1)
+    );
+    assert!(!fresh.with_extension("restoring").exists());
+    assert_eq!(std::fs::read(&already).unwrap(), b"already here");
+    assert_eq!(std::fs::read(&fresh).unwrap(), b"fresh audio");
+
+    let live = crate::commands::meetings::open_connection().unwrap();
+    let kept: String = live
+        .query_row("SELECT title FROM meetings WHERE session_id='s-here'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, "Edited here");
+    let (title, audio): (String, String) = live
+        .query_row(
+            "SELECT title, audio_path FROM meetings WHERE session_id='s-new'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(title, "Only in the backup");
+    assert_eq!(audio, fresh.to_string_lossy());
+    drop(live);
+    let _ = std::fs::remove_file(&already);
+    let _ = std::fs::remove_file(&fresh);
+    let _ = std::fs::remove_dir_all(dir);
 }

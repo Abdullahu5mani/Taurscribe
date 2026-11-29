@@ -1,6 +1,89 @@
 //! Main window and dictation overlay commands, plus opening app folders.
+use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::Manager;
+
+/// Overlay phases the app already sends. Any other string is forwarded unchanged.
+#[derive(Debug, Clone)]
+pub enum OverlayPhase {
+    Recording,
+    Paused,
+    Transcribing,
+    Correcting,
+    Done,
+    TooShort,
+    NothingHeard,
+    PasteFailed,
+    Cancelled,
+    Hidden,
+    NoModel,
+    ModelLoading,
+    Other(String),
+}
+
+impl OverlayPhase {
+    fn as_wire(&self) -> &str {
+        match self {
+            Self::Recording => "recording",
+            Self::Paused => "paused",
+            Self::Transcribing => "transcribing",
+            Self::Correcting => "correcting",
+            Self::Done => "done",
+            Self::TooShort => "too_short",
+            Self::NothingHeard => "nothing_heard",
+            Self::PasteFailed => "paste_failed",
+            Self::Cancelled => "cancelled",
+            Self::Hidden => "hidden",
+            Self::NoModel => "no_model",
+            Self::ModelLoading => "model_loading",
+            Self::Other(value) => value,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OverlayPhase {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "recording" => Self::Recording,
+            "paused" => Self::Paused,
+            "transcribing" => Self::Transcribing,
+            "correcting" => Self::Correcting,
+            "done" => Self::Done,
+            "too_short" => Self::TooShort,
+            "nothing_heard" => Self::NothingHeard,
+            "paste_failed" => Self::PasteFailed,
+            "cancelled" => Self::Cancelled,
+            "hidden" => Self::Hidden,
+            "no_model" => Self::NoModel,
+            "model_loading" => Self::ModelLoading,
+            _ => Self::Other(value),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AppFolder {
+    Models,
+    Recordings,
+    Meetings,
+    Settings,
+    Logs,
+}
+
+impl<'de> Deserialize<'de> for AppFolder {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let folder = String::deserialize(deserializer)?;
+        match folder.as_str() {
+            "models" => Ok(Self::Models),
+            "recordings" => Ok(Self::Recordings),
+            "meetings" => Ok(Self::Meetings),
+            "settings" => Ok(Self::Settings),
+            "logs" => Ok(Self::Logs),
+            _ => Err(serde::de::Error::custom(format!("Unknown folder: {folder}"))),
+        }
+    }
+}
 
 /// Shows the main window. Called by the frontend once it has finished its own
 /// initialization so the user never sees a loading state when the window opens.
@@ -59,12 +142,17 @@ pub fn dock_icon_hidden_at_launch() {
 }
 
 /// Shows, restores and focuses the main window, with its Dock icon back.
+/// Every way back to the window (tray click or menu, Dock, a second launch,
+/// the startup fallback) comes through here, so this is where the frontend
+/// learns the window is visible again (it set itself hidden on close).
 pub fn reveal_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    use tauri::Emitter;
     let window = app.get_webview_window("main")?;
     set_dock_icon(app, true);
     let _ = window.show();
     let _ = window.unminimize();
     let _ = window.set_focus();
+    let _ = window.emit(crate::events::WINDOW_RESTORED, ());
     Some(window)
 }
 
@@ -86,12 +174,11 @@ pub fn get_overlay_state() -> Option<crate::overlay::OverlayStatePayload> {
 /// Updates the overlay phase from the frontend.
 /// macOS  → updates native NSPanel + egui context directly.
 /// Win/Linux → emits "overlay-state" to the WebView overlay window.
-// Each argument is a field of the IPC call from the frontend.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub fn set_overlay_state(
     app: tauri::AppHandle,
-    phase: String,
+    phase: OverlayPhase,
     text: Option<String>,
     ms: Option<u64>,
     engine: Option<String>,
@@ -105,7 +192,7 @@ pub fn set_overlay_state(
     crate::overlay::set_state(
         &app,
         crate::overlay::OverlayStatePayload {
-            phase,
+            phase: phase.as_wire().to_string(),
             text,
             ms,
             engine,
@@ -125,27 +212,20 @@ pub fn relaunch_app(app: tauri::AppHandle) {
 }
 
 /// Open one of the app's storage folders in the system file manager.
-///
-/// `folder` is one of: "models", "recordings", "meetings", "settings"
-/// - "models"     → opens %LOCALAPPDATA%\Taurscribe\models\
-/// - "recordings" → opens %LOCALAPPDATA%\Taurscribe\temp\
-/// - "settings"   → reveals settings.json in its parent folder
 #[tauri::command]
-pub fn open_app_folder(app: tauri::AppHandle, folder: String) -> Result<(), String> {
+pub fn open_app_folder(app: tauri::AppHandle, folder: AppFolder) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
 
     let base = crate::storage::app_data_root()?;
 
-    let path = match folder.as_str() {
-        "models" => crate::utils::get_models_dir()?,
-        "recordings" => base.join("temp"),
-        "meetings" => crate::commands::meetings::get_meetings_dir()?,
-        "settings" => base.clone(), // open the parent directory; settings.json lives here
-        "logs" => crate::log_file::dir()?,
-        _ => return Err(format!("Unknown folder: {}", folder)),
+    let path = match folder {
+        AppFolder::Models => crate::utils::get_models_dir()?,
+        AppFolder::Recordings => base.join("temp"),
+        AppFolder::Meetings => crate::commands::meetings::get_meetings_dir()?,
+        AppFolder::Settings => base.clone(),
+        AppFolder::Logs => crate::log_file::dir()?,
     };
 
-    // Ensure the directory exists before trying to open it.
     if !path.exists() {
         std::fs::create_dir_all(&path).map_err(|e| format!("Could not create directory {}: {}", path.display(), e))?;
     }

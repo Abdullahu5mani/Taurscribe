@@ -24,6 +24,37 @@ fn kind_for_source(audio_source: Option<&str>) -> &'static str {
     }
 }
 
+/// A history-list filter. `dictation` and `file` are the kinds the app writes.
+/// Any other string still filters by exact equality, which returns no rows.
+#[derive(Debug, Clone)]
+pub enum HistoryKind {
+    Dictation,
+    File,
+    Other(String),
+}
+
+impl HistoryKind {
+    fn as_filter(&self) -> &str {
+        match self {
+            Self::Dictation => "dictation",
+            Self::File => "file",
+            Self::Other(value) => value,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HistoryKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "dictation" => Self::Dictation,
+            "file" => Self::File,
+            _ => Self::Other(value),
+        })
+    }
+}
+
+
 pub(crate) fn ensure_history_db() -> AppResult<Connection> {
     crate::db::open_app_db(&get_history_db_path()?).map_err(AppError::from)
 }
@@ -72,6 +103,8 @@ pub(crate) fn init_history_schema(conn: &Connection) -> AppResult<()> {
     // `kind` = "dictation" (microphone) or "file" (dropped audio file). Rows from
     // before the column existed are backfilled from audio_source.
     let _ = conn.execute("ALTER TABLE transcriptions ADD COLUMN kind TEXT", []);
+    // Archived entries leave the feed but keep their text and audio.
+    let _ = conn.execute("ALTER TABLE transcriptions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0", []);
     // Check first so repeat initialization is harmless, while real migration
     // failures are reported instead of silently disabling file history.
     for column in [
@@ -138,6 +171,8 @@ pub struct TranscriptRecord {
     pub display_name: Option<String>,
     /// The computer that made it (sync folder device id); None = this computer.
     pub origin_device: Option<String>,
+    /// Archived: kept, but shown only in the Archived view.
+    pub archived: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -187,12 +222,6 @@ pub(crate) fn save_file_transcript_from_meeting(conn: &Connection, row: NewHisto
 }
 
 /// Save a single transcription entry to the history database.
-///
-/// `grammar_llm_used` indicates whether the FlowScribe grammar LLM processed this transcript.
-///
-/// macOS fix: Made async with spawn_blocking because SQLite I/O would otherwise
-/// block the macOS AppKit main thread (Tauri 2 dispatches sync commands there).
-// Each argument is a field of the IPC call from the frontend.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn save_transcript_history(
@@ -210,7 +239,6 @@ pub async fn save_transcript_history(
     original_transcript: Option<String>,
 ) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || -> AppResult<()> {
-        // Don't persist empty transcripts.
         if transcript.trim().is_empty() {
             return Ok(());
         }
@@ -364,6 +392,44 @@ pub(super) fn revise_history(
     Ok(value)
 }
 
+/// The recording a history entry can be transcribed from again: a dictation's
+/// kept copy, or an imported file's source.
+pub(crate) fn history_audio(conn: &Connection, id: i64) -> AppResult<String> {
+    use rusqlite::OptionalExtension;
+    let (review, kind, source): (Option<String>, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT review_audio_path, kind, source_path FROM transcriptions WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or("Transcript no longer exists")?;
+    review
+        .or(source.filter(|_| kind.as_deref() == Some("file")))
+        .ok_or_else(|| "This entry has no saved recording to transcribe again.".into())
+}
+
+/// Replaces an entry's text with a fresh transcription of its recording. The
+/// new text becomes the original version; the older cleanup no longer applies.
+pub(crate) fn replace_with_retranscription(
+    conn: &Connection,
+    id: i64,
+    transcript: &str,
+    engine: &str,
+    model_id: Option<&str>,
+    processing_time_ms: i64,
+) -> AppResult<()> {
+    let changed = conn.execute(
+        "UPDATE transcriptions SET transcript=?2, original_transcript=?2, cleaned_transcript=NULL, grammar_llm_used=0, \
+         engine=?3, model_id=?4, processing_time_ms=?5 WHERE id=?1",
+        params![id, transcript, engine, model_id, processing_time_ms],
+    )?;
+    if changed == 0 {
+        return Err("Transcript no longer exists".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn revise_transcript_history(
     id: i64,
@@ -389,6 +455,27 @@ pub async fn get_transcript_history(app: tauri::AppHandle, id: i64) -> AppResult
         Ok(record)
     })
     .await?
+}
+
+/// Archives a dictation or file transcript (hidden from its list, nothing
+/// deleted) or brings it back.
+#[tauri::command]
+pub async fn set_transcript_archived(id: i64, archived: bool) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || set_transcript_archived_in(&ensure_history_db()?, id, archived))
+        .await??;
+    crate::meeting_sync::request_sync();
+    Ok(())
+}
+
+pub(crate) fn set_transcript_archived_in(conn: &Connection, id: i64, archived: bool) -> AppResult<()> {
+    let changed = conn.execute(
+        "UPDATE transcriptions SET archived=?2 WHERE id=?1",
+        params![id, archived as i64],
+    )?;
+    if changed != 1 {
+        return Err("This entry no longer exists".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -543,15 +630,15 @@ fn rename_file_title(conn: &Connection, id: Option<i64>, job_id: Option<&str>, t
 }
 
 /// List recent transcription history, newest first.
-///
-/// macOS fix: Async with spawn_blocking to avoid blocking the AppKit main thread.
 #[tauri::command]
 pub async fn list_transcript_history(
     limit: Option<u32>,
     offset: Option<u32>,
-    kind: Option<String>,
+    kind: Option<HistoryKind>,
+    archived: Option<bool>,
 ) -> AppResult<Vec<TranscriptRecord>> {
-    tauri::async_runtime::spawn_blocking(move || list_transcript_history_blocking(limit, offset, kind))
+    let kind = kind.map(|value| value.as_filter().to_string());
+    tauri::async_runtime::spawn_blocking(move || list_transcript_history_blocking(limit, offset, kind, archived))
         .await
         .map_err(|e| format!("list_transcript_history task failed: {}", e))?
 }
@@ -560,11 +647,13 @@ fn list_transcript_history_blocking(
     limit: Option<u32>,
     offset: Option<u32>,
     kind: Option<String>,
+    archived: Option<bool>,
 ) -> AppResult<Vec<TranscriptRecord>> {
     let conn = ensure_history_db()?;
     let limit = limit.unwrap_or(50) as i64;
     let offset = offset.unwrap_or(0) as i64;
-    let out = query_history(&conn, limit, offset, kind.as_deref())?;
+    let filter = HistoryFilter { kind: kind.as_deref(), id: None, archived: Some(archived.unwrap_or(false)) };
+    let out = query_history_filtered(&conn, limit, offset, filter)?;
 
     log::info!(
         "[HISTORY] list_transcript_history: limit={}, offset={}, rows={}",
@@ -578,10 +667,12 @@ fn list_transcript_history_blocking(
 
 /// `kind` ("dictation" / "file") filters before the limit, so a page of one
 /// kind isn't emptied by newer rows of the other.
+#[cfg(test)]
 fn query_history(conn: &Connection, limit: i64, offset: i64, kind: Option<&str>) -> AppResult<Vec<TranscriptRecord>> {
     query_history_where(conn, limit, offset, kind, None)
 }
 
+/// Archived and unarchived rows alike.
 pub(super) fn query_history_where(
     conn: &Connection,
     limit: i64,
@@ -589,11 +680,40 @@ pub(super) fn query_history_where(
     kind: Option<&str>,
     id: Option<i64>,
 ) -> AppResult<Vec<TranscriptRecord>> {
+    query_history_filtered(conn, limit, offset, HistoryFilter { kind, id, archived: None })
+}
+
+/// `archived`: Some(false) = the feed, Some(true) = the Archived view, None = both.
+/// The newest dictation's text (not files or archived ones), for the tray's
+/// "Copy Last Transcript" when a paste didn't land.
+pub(crate) fn latest_dictation_text(conn: &Connection) -> AppResult<Option<String>> {
+    let filter = HistoryFilter { kind: Some("dictation"), id: None, archived: Some(false) };
+    Ok(query_history_filtered(conn, 1, 0, filter)?
+        .into_iter()
+        .next()
+        .map(|record| record.transcript)
+        .filter(|text| !text.trim().is_empty()))
+}
+
+pub(super) struct HistoryFilter<'a> {
+    pub kind: Option<&'a str>,
+    pub id: Option<i64>,
+    pub archived: Option<bool>,
+}
+
+pub(super) fn query_history_filtered(
+    conn: &Connection,
+    limit: i64,
+    offset: i64,
+    filter: HistoryFilter,
+) -> AppResult<Vec<TranscriptRecord>> {
+    let HistoryFilter { kind, id, archived } = filter;
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT id, created_at, transcript, engine, duration_ms, grammar_llm_used, processing_time_ms, model_id, audio_source, kind, source_path, import_method, original_transcript, cleaned_transcript, review_audio_path, profile_name, job_id, display_name, origin_device
+            "SELECT id, created_at, transcript, engine, duration_ms, grammar_llm_used, processing_time_ms, model_id, audio_source, kind, source_path, import_method, original_transcript, cleaned_transcript, review_audio_path, profile_name, job_id, display_name, origin_device, archived
              FROM transcriptions
              WHERE (?3 IS NULL OR COALESCE(kind, {KIND_FROM_SOURCE_SQL}) = ?3) AND (?4 IS NULL OR id=?4)
+               AND (?5 IS NULL OR archived=?5)
              ORDER BY julianday(created_at) DESC, id DESC
              LIMIT ?1 OFFSET ?2"
         ))
@@ -603,7 +723,7 @@ pub(super) fn query_history_where(
         })?;
 
     let rows = stmt
-        .query_map(params![limit, offset, kind, id], |row| {
+        .query_map(params![limit, offset, kind, id, archived.map(i64::from)], |row| {
             let grammar_int: i64 = row.get(5)?;
             Ok(TranscriptRecord {
                 id: row.get(0)?,
@@ -625,6 +745,7 @@ pub(super) fn query_history_where(
                 job_id: row.get(16)?,
                 display_name: row.get(17)?,
                 origin_device: row.get(18)?,
+                archived: row.get::<_, i64>(19)? != 0,
             })
         })
         .map_err(|e| {
@@ -643,8 +764,6 @@ pub(super) fn query_history_where(
 }
 
 /// Delete a single transcription entry by its primary key.
-///
-/// macOS fix: Async with spawn_blocking to avoid blocking the AppKit main thread.
 #[tauri::command]
 pub async fn delete_transcript_history(id: i64) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || delete_transcript_history_blocking(id))
@@ -693,653 +812,5 @@ fn delete_transcript_history_blocking(id: i64) -> AppResult<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn file_titles_persist_without_changing_sources_or_other_libraries() {
-        let conn = Connection::open_in_memory().unwrap();
-        init_history_schema(&conn).unwrap();
-        let file = insert_history(
-            &conn,
-            &NewHistoryRow {
-                created_at: "2026-10-26T12:00:00Z",
-                transcript: "file words",
-                engine: "granite",
-                audio_source: Some("microphone"),
-                source_path: Some("/imports/microphone"),
-                import_method: Some("picker"),
-                job_id: Some("file-job"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mic = insert_history(
-            &conn,
-            &NewHistoryRow {
-                created_at: "2026-10-26T12:00:01Z",
-                transcript: "mic words",
-                engine: "granite",
-                audio_source: Some("microphone"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        rename_file_title(&conn, Some(file), None, "Product review").unwrap();
-        init_history_schema(&conn).unwrap();
-        let files = query_history(&conn, 50, 0, Some("file")).unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].display_name.as_deref(), Some("Product review"));
-        assert_eq!(files[0].audio_source.as_deref(), Some("microphone"));
-        assert_eq!(files[0].source_path.as_deref(), Some("/imports/microphone"));
-        let dictations = query_history(&conn, 50, 0, Some("dictation")).unwrap();
-        assert_eq!(dictations.len(), 1);
-        assert_eq!(dictations[0].id, mic);
-        assert!(rename_file_title(&conn, Some(mic), None, "Not a file").is_err());
-        assert!(rename_file_title(&conn, None, Some("missing-job"), "Missing").is_err());
-        assert!(rename_file_title(&conn, Some(file), None, "  ").is_err());
-        rename_file_title(&conn, None, Some("file-job"), "Renamed again").unwrap();
-        assert_eq!(
-            query_history(&conn, 50, 0, Some("file")).unwrap()[0]
-                .display_name
-                .as_deref(),
-            Some("Renamed again")
-        );
-    }
-
-    #[test]
-    fn review_preserves_both_versions_through_edits_and_restores() {
-        let conn = mem_db();
-        let id = insert_history(
-            &conn,
-            &NewHistoryRow {
-                created_at: "2026-10-25",
-                transcript: "buy apples oranges and spinach",
-                engine: "qwen3",
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        update_history_row(&conn, id, "Buy apples.", true, None).unwrap();
-        revise_history(
-            &conn,
-            id,
-            TranscriptRevision::Edited,
-            Some("Buy apples, oranges, and spinach.".into()),
-        )
-        .unwrap();
-        let row = query_history(&conn, 1, 0, None).unwrap().remove(0);
-        assert_eq!(
-            row.original_transcript.as_deref(),
-            Some("buy apples oranges and spinach")
-        );
-        assert_eq!(row.cleaned_transcript.as_deref(), Some("Buy apples."));
-        assert_eq!(
-            revise_history(&conn, id, TranscriptRevision::Original, None).unwrap(),
-            "buy apples oranges and spinach"
-        );
-        assert_eq!(
-            revise_history(&conn, id, TranscriptRevision::Cleaned, None).unwrap(),
-            "Buy apples."
-        );
-        assert!(revise_history(&conn, id, TranscriptRevision::Edited, Some(" ".into())).is_err());
-        assert!(revise_history(&conn, 999, TranscriptRevision::Original, None).is_err());
-    }
-
-    #[test]
-    fn legacy_history_does_not_invent_a_pre_cleanup_version() {
-        let conn = mem_db();
-        conn.execute("INSERT INTO transcriptions(created_at,transcript,engine,grammar_llm_used) VALUES('old','Already cleaned','whisper',1)", []).unwrap();
-        assert!(query_history(&conn, 1, 0, None).unwrap()[0]
-            .original_transcript
-            .is_none());
-        assert!(revise_history(&conn, 1, TranscriptRevision::Original, None).is_err());
-    }
-
-    fn mem_db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        init_history_schema(&conn).unwrap();
-        conn
-    }
-
-    fn save_file_job(conn: &Connection, job_id: Option<&str>) -> AppResult<i64> {
-        insert_history(
-            conn,
-            &NewHistoryRow {
-                created_at: "2026-10-07T12:00:00.500+00:00",
-                transcript: "synthetic transcript",
-                engine: "granite",
-                duration_ms: Some(1000),
-                processing_time_ms: Some(250),
-                model_id: Some("granite-test"),
-                audio_source: Some("file"),
-                source_path: Some("/synthetic/memo.wav"),
-                import_method: Some("picker"),
-                job_id,
-                ..Default::default()
-            },
-        )
-    }
-
-    #[test]
-    fn retry_after_a_lost_save_reply_keeps_one_history_row_and_original_metadata() {
-        let conn = mem_db();
-        let first = save_file_job(&conn, Some("same-run")).unwrap();
-        let retry = insert_history(
-            &conn,
-            &NewHistoryRow {
-                created_at: "2026-10-07T13:00:00+00:00",
-                transcript: "changed retry",
-                engine: "whisper",
-                source_path: Some("/other.wav"),
-                import_method: Some("drop"),
-                job_id: Some("same-run"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(retry, first);
-        let rows = query_history(&conn, 10, 0, Some("file")).unwrap();
-        println!("[HISTORY_TEST] lost reply retry: {} row(s), id={first}", rows.len());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].transcript, "synthetic transcript");
-        assert_eq!(rows[0].engine, "granite");
-        assert_eq!(rows[0].created_at, "2026-10-07T12:00:00.500+00:00");
-        assert_eq!(rows[0].source_path.as_deref(), Some("/synthetic/memo.wav"));
-    }
-
-    #[test]
-    fn reruns_and_legacy_saves_remain_distinct_history_entries() {
-        let conn = mem_db();
-        let ids = [
-            save_file_job(&conn, Some("first-run")).unwrap(),
-            save_file_job(&conn, Some("second-run")).unwrap(),
-            save_file_job(&conn, None).unwrap(),
-            save_file_job(&conn, None).unwrap(),
-        ];
-        let distinct: std::collections::HashSet<_> = ids.into_iter().collect();
-        assert_eq!(distinct.len(), 4);
-        assert_eq!(query_history(&conn, 10, 0, Some("file")).unwrap().len(), 4);
-    }
-
-    #[test]
-    fn failed_history_writes_do_not_consume_a_job_identity() {
-        let conn = mem_db();
-        conn.execute_batch("CREATE TRIGGER reject_save BEFORE INSERT ON transcriptions BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;").unwrap();
-        assert!(save_file_job(&conn, Some("retry-after-failure")).is_err());
-        assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 0);
-        conn.execute_batch("DROP TRIGGER reject_save;").unwrap();
-        save_file_job(&conn, Some("retry-after-failure")).unwrap();
-        assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn empty_history_job_ids_are_rejected_without_writing() {
-        let conn = mem_db();
-        for id in ["", " ", "\n"] {
-            assert!(save_file_job(&conn, Some(id)).is_err());
-        }
-        assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 0);
-    }
-
-    #[test]
-    fn job_identity_survives_reopening_and_concurrent_retries() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("taurscribe-history-retries-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("history.db");
-        let first = {
-            let conn = Connection::open(&path).unwrap();
-            init_history_schema(&conn).unwrap();
-            save_file_job(&conn, Some("persistent-run")).unwrap()
-        };
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let workers: Vec<_> = (0..4)
-            .map(|_| {
-                let path = path.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    let conn = Connection::open(path).unwrap();
-                    init_history_schema(&conn).unwrap();
-                    barrier.wait();
-                    let original = save_file_job(&conn, Some("persistent-run")).unwrap();
-                    barrier.wait();
-                    (original, save_file_job(&conn, Some("concurrent-new-run")).unwrap())
-                })
-            })
-            .collect();
-        let mut concurrent_id = None;
-        for worker in workers {
-            let (original, inserted) = worker.join().unwrap();
-            assert_eq!(original, first);
-            assert_ne!(inserted, first);
-            assert_eq!(*concurrent_id.get_or_insert(inserted), inserted);
-        }
-        {
-            let conn = Connection::open(&path).unwrap();
-            assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 2);
-            assert_ne!(save_file_job(&conn, Some("new-run")).unwrap(), first);
-            assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 3);
-            println!("[HISTORY_TEST] reopen plus concurrent retries and first inserts retained one row per run");
-        }
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn legacy_history_migration_preserves_old_rows_and_supports_retry_identity() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE transcriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, transcript TEXT NOT NULL, engine TEXT NOT NULL, duration_ms INTEGER, grammar_llm_used INTEGER NOT NULL);
-            INSERT INTO transcriptions VALUES (1, '2026-01-01T12:00:00+00:00', 'old dictation', 'whisper', 100, 0);").unwrap();
-        init_history_schema(&conn).unwrap();
-        init_history_schema(&conn).unwrap();
-        let first = save_file_job(&conn, Some("migrated-run")).unwrap();
-        assert_eq!(save_file_job(&conn, Some("migrated-run")).unwrap(), first);
-        let rows = query_history(&conn, 10, 0, None).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].transcript, "old dictation");
-        assert_eq!(rows[1].kind, "dictation");
-    }
-
-    #[test]
-    fn rows_from_the_same_second_come_back_newest_first() {
-        let conn = mem_db();
-        for text in ["first", "second", "third"] {
-            insert_history(
-                &conn,
-                &NewHistoryRow {
-                    created_at: "2026-09-27T10:00:00.5+00:00",
-                    transcript: text,
-                    engine: "whisper",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
-        insert_history(
-            &conn,
-            &NewHistoryRow {
-                created_at: "2026-09-26T10:00:00+00:00",
-                transcript: "older",
-                engine: "whisper",
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let rows = query_history(&conn, 10, 0, None).unwrap();
-        let texts: Vec<&str> = rows.iter().map(|r| r.transcript.as_str()).collect();
-        assert_eq!(texts, ["third", "second", "first", "older"]);
-        let page: Vec<String> = query_history(&conn, 2, 1, None)
-            .unwrap()
-            .into_iter()
-            .map(|r| r.transcript)
-            .collect();
-        assert_eq!(page, ["second", "first"]);
-    }
-
-    #[test]
-    fn completion_order_is_preserved_when_an_older_file_is_saved_later_in_the_same_second() {
-        let conn = mem_db();
-        // A retry of an older completed file can have a higher insertion id.
-        insert_history(
-            &conn,
-            &NewHistoryRow {
-                created_at: "2026-10-07T12:00:00.900+00:00",
-                transcript: "newer completion",
-                engine: "granite",
-                audio_source: Some("newer.wav"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        insert_history(
-            &conn,
-            &NewHistoryRow {
-                created_at: "2026-10-07T12:00:00.100+00:00",
-                transcript: "older completion saved later",
-                engine: "granite",
-                audio_source: Some("older.wav"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let rows = query_history(&conn, 2, 0, Some("file")).unwrap();
-        println!(
-            "[HISTORY_TEST] subsecond order: {:?}",
-            rows.iter().map(|r| (&r.created_at, &r.transcript)).collect::<Vec<_>>()
-        );
-        assert_eq!(rows[0].transcript, "newer completion");
-    }
-
-    #[test]
-    fn subsecond_history_pages_follow_completion_time_across_offsets_and_timezones() {
-        let conn = mem_db();
-        let mut expected = Vec::new();
-        for i in 0..40 {
-            let millis = (i * 137) % 1000;
-            let stamp = if i % 2 == 0 {
-                format!("2026-10-07T12:00:00.{millis:03}+00:00")
-            } else {
-                format!("2026-10-07T08:00:00.{millis:03}-04:00")
-            };
-            let id = insert_history(
-                &conn,
-                &NewHistoryRow {
-                    created_at: &stamp,
-                    transcript: &format!("synthetic row {i}"),
-                    engine: "whisper",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            expected.push((
-                chrono::DateTime::parse_from_rfc3339(&stamp).unwrap().timestamp_millis(),
-                id,
-            ));
-        }
-        expected.sort_by(|a, b| b.cmp(a));
-        let mut actual = Vec::new();
-        for offset in (0..40).step_by(7) {
-            actual.extend(query_history(&conn, 7, offset, None).unwrap().iter().map(|row| row.id));
-        }
-        println!("[HISTORY_TEST] paged time order: {actual:?}");
-        assert_eq!(actual, expected.iter().map(|(_, id)| *id).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn kind_filter_applies_before_the_limit() {
-        let conn = mem_db();
-        insert_history(
-            &conn,
-            &NewHistoryRow {
-                created_at: "2026-09-26T10:00:00+00:00",
-                transcript: "dictated",
-                engine: "whisper",
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        for i in 0..5 {
-            insert_history(
-                &conn,
-                &NewHistoryRow {
-                    created_at: &format!("2026-09-27T10:00:0{i}+00:00"),
-                    transcript: "file",
-                    engine: "whisper",
-                    audio_source: Some("talk.mp3"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
-        // A row whose kind was never backfilled still counts by its source.
-        conn.execute("INSERT INTO transcriptions (created_at, transcript, engine, grammar_llm_used) VALUES ('2026-09-25T10:00:00+00:00', 'legacy', 'whisper', 0)", []).unwrap();
-        let dictations: Vec<String> = query_history(&conn, 2, 0, Some("dictation"))
-            .unwrap()
-            .into_iter()
-            .map(|r| r.transcript)
-            .collect();
-        assert_eq!(dictations, ["dictated", "legacy"]);
-        assert_eq!(query_history(&conn, 10, 0, Some("file")).unwrap().len(), 5);
-        assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 7);
-    }
-
-    #[test]
-    fn a_saved_dictation_is_updated_with_the_final_text() {
-        let conn = mem_db();
-        let id = insert_history(
-            &conn,
-            &NewHistoryRow {
-                created_at: "2026-09-27T10:00:00+00:00",
-                transcript: "raw words",
-                engine: "granite",
-                duration_ms: Some(2000),
-                processing_time_ms: Some(150),
-                audio_source: Some("microphone"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        update_history_row(&conn, id, "Raw words.", true, Some(900)).unwrap();
-        let r = &query_history(&conn, 1, 0, None).unwrap()[0];
-        assert_eq!(
-            (r.id, r.transcript.as_str(), r.grammar_llm_used, r.processing_time_ms),
-            (id, "Raw words.", true, Some(900))
-        );
-        // Without a new time the backend's measurement stays.
-        update_history_row(&conn, id, "Raw words!", false, None).unwrap();
-        assert_eq!(
-            query_history(&conn, 1, 0, None).unwrap()[0].processing_time_ms,
-            Some(900)
-        );
-        assert!(update_history_row(&conn, id + 1, "x", false, None).is_err());
-    }
-
-    #[test]
-    fn inserted_rows_round_trip() {
-        let conn = mem_db();
-        insert_history(
-            &conn,
-            &NewHistoryRow {
-                created_at: "2026-09-27T10:00:00+00:00",
-                transcript: "hello",
-                engine: "qwen3",
-                duration_ms: Some(1200),
-                grammar_llm_used: true,
-                processing_time_ms: Some(300),
-                model_id: Some("qwen3-asr-0.6b"),
-                audio_source: Some("talk.mp3"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let r = &query_history(&conn, 1, 0, None).unwrap()[0];
-        assert_eq!(
-            (r.engine.as_str(), r.duration_ms, r.grammar_llm_used),
-            ("qwen3", Some(1200), true)
-        );
-        assert_eq!(
-            (r.processing_time_ms, r.model_id.as_deref()),
-            (Some(300), Some("qwen3-asr-0.6b"))
-        );
-        assert_eq!((r.audio_source.as_deref(), r.kind.as_str()), (Some("talk.mp3"), "file"));
-    }
-
-    #[test]
-    fn schema_migrates_an_old_table_and_backfills_kind() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE transcriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, transcript TEXT NOT NULL,
-               engine TEXT NOT NULL, duration_ms INTEGER, grammar_llm_used INTEGER NOT NULL);
-             INSERT INTO transcriptions (created_at, transcript, engine, grammar_llm_used) VALUES ('2025-01-01T00:00:00+00:00', 'old', 'whisper', 0);",
-        )
-        .unwrap();
-        init_history_schema(&conn).unwrap();
-        init_history_schema(&conn).unwrap(); // idempotent
-        let r = &query_history(&conn, 5, 0, None).unwrap()[0];
-        assert_eq!(
-            (r.transcript.as_str(), r.kind.as_str(), r.model_id.as_deref()),
-            ("old", "dictation", None)
-        );
-        assert!(r.source_path.is_none());
-        assert!(r.import_method.is_none());
-    }
-
-    #[test]
-    fn file_history_survives_reopening_and_removing_original_audio() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("taurscribe-history-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
-        let db = directory.join("history.db");
-        let audio = directory.join("Example speech 音声.wav");
-        std::fs::write(&audio, b"original audio stays here").unwrap();
-        {
-            let conn = Connection::open(&db).unwrap();
-            init_history_schema(&conn).unwrap();
-            for method in ["drop", "picker"] {
-                insert_history(
-                    &conn,
-                    &NewHistoryRow {
-                        created_at: "2026-09-30T14:01:02+00:00",
-                        transcript: "Saved words.\nSecond line.",
-                        engine: "qwen3",
-                        duration_ms: Some(5200),
-                        processing_time_ms: Some(310),
-                        model_id: Some("qwen3-asr-0.6b"),
-                        audio_source: Some("Example speech 音声.wav"),
-                        source_path: audio.to_str(),
-                        import_method: Some(method),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            }
-        }
-        assert_eq!(std::fs::read(&audio).unwrap(), b"original audio stays here");
-        // History is useful after the user's original file has gone away.
-        std::fs::remove_file(&audio).unwrap();
-        {
-            let conn = Connection::open(&db).unwrap();
-            init_history_schema(&conn).unwrap();
-            let rows = query_history(&conn, 25, 0, Some("file")).unwrap();
-            assert_eq!(rows.len(), 2);
-            assert_eq!(rows[0].import_method.as_deref(), Some("picker"));
-            assert_eq!(rows[1].import_method.as_deref(), Some("drop"));
-            for row in rows {
-                assert_eq!(row.source_path.as_deref(), audio.to_str());
-                assert_eq!(row.transcript, "Saved words.\nSecond line.");
-                assert_eq!(row.created_at, "2026-09-30T14:01:02+00:00");
-                assert_eq!(row.model_id.as_deref(), Some("qwen3-asr-0.6b"));
-                assert_eq!(row.audio_source.as_deref(), Some("Example speech 音声.wav"));
-                assert_eq!((row.duration_ms, row.processing_time_ms), (Some(5200), Some(310)));
-            }
-        }
-        assert_eq!(
-            std::fs::read_dir(&directory).unwrap().count(),
-            1,
-            "Only the transcript database is retained"
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn upgrading_existing_file_history_preserves_unknown_source_details() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE transcriptions (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, transcript TEXT NOT NULL, engine TEXT NOT NULL, duration_ms INTEGER, grammar_llm_used INTEGER NOT NULL, processing_time_ms INTEGER, model_id TEXT, audio_source TEXT, kind TEXT);
-            INSERT INTO transcriptions VALUES (1, '2026-09-29T10:00:00+00:00', 'Existing file transcript', 'whisper', 1200, 0, 300, 'base.en', 'old.mp3', 'file');").unwrap();
-        init_history_schema(&conn).unwrap();
-        init_history_schema(&conn).unwrap();
-        let row = &query_history(&conn, 25, 0, Some("file")).unwrap()[0];
-        assert_eq!(row.id, 1);
-        assert_eq!(row.transcript, "Existing file transcript");
-        assert_eq!(row.audio_source.as_deref(), Some("old.mp3"));
-        assert_eq!(row.model_id.as_deref(), Some("base.en"));
-        assert!(row.source_path.is_none());
-        assert!(row.import_method.is_none());
-    }
-
-    #[test]
-    fn import_method_accepts_only_known_values() {
-        assert!(matches!(
-            serde_json::from_str::<FileImportMethod>("\"drop\"").unwrap(),
-            FileImportMethod::Drop
-        ));
-        assert!(matches!(
-            serde_json::from_str::<FileImportMethod>("\"picker\"").unwrap(),
-            FileImportMethod::Picker
-        ));
-        assert!(serde_json::from_str::<FileImportMethod>("\"made_up\"").is_err());
-    }
-
-    #[test]
-    fn concurrent_history_initialization_migrates_once_without_losing_rows() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("taurscribe-history-race-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
-        let path = directory.join("history.db");
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE transcriptions (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, transcript TEXT NOT NULL, engine TEXT NOT NULL, duration_ms INTEGER, grammar_llm_used INTEGER NOT NULL);
-                INSERT INTO transcriptions VALUES (1, '2026-09-29T10:00:00+00:00', 'Keep existing words', 'whisper', NULL, 0);").unwrap();
-        }
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let workers: Vec<_> = (0..4)
-            .map(|_| {
-                let path = path.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    let conn = Connection::open(path).unwrap();
-                    barrier.wait();
-                    init_history_schema(&conn).unwrap();
-                    let rows = query_history(&conn, 25, 0, None).unwrap();
-                    assert_eq!(rows.len(), 1);
-                    assert_eq!(rows[0].transcript, "Keep existing words");
-                    assert!(rows[0].source_path.is_none());
-                    assert!(rows[0].import_method.is_none());
-                })
-            })
-            .collect();
-        for worker in workers {
-            worker.join().unwrap();
-        }
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn kind_backfill_matches_insert_rule() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE transcriptions (id INTEGER PRIMARY KEY, audio_source TEXT);
-             INSERT INTO transcriptions (audio_source) VALUES (NULL), ('microphone'), ('talk.mp3');
-             ALTER TABLE transcriptions ADD COLUMN kind TEXT;",
-        )
-        .unwrap();
-        conn.execute(
-            &format!("UPDATE transcriptions SET kind = {KIND_FROM_SOURCE_SQL} WHERE kind IS NULL"),
-            [],
-        )
-        .unwrap();
-        let rows: Vec<(Option<String>, String)> = conn
-            .prepare("SELECT audio_source, kind FROM transcriptions ORDER BY id")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        for (source, kind) in rows {
-            assert_eq!(kind, kind_for_source(source.as_deref()));
-        }
-        assert_eq!(kind_for_source(Some("talk.mp3")), "file");
-    }
-}
-
-#[cfg(test)]
-mod query_plan_tests {
-    use super::*;
-
-    #[test]
-    fn the_history_page_reads_in_index_order_without_sorting_the_table() {
-        let conn = Connection::open_in_memory().unwrap();
-        init_history_schema(&conn).unwrap();
-        let plan: Vec<String> = conn
-            .prepare("EXPLAIN QUERY PLAN SELECT id FROM transcriptions ORDER BY julianday(created_at) DESC, id DESC LIMIT 50")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(3))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert!(
-            plan.iter().any(|step| step.contains("idx_transcriptions_completed")),
-            "{plan:?}"
-        );
-        assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
-    }
-}
+#[path = "history/tests.rs"]
+mod tests;

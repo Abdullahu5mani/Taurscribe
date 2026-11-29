@@ -1,5 +1,37 @@
 //! Meeting capture has a separate macOS permission from microphone capture.
 
+use serde::Deserialize;
+
+/// macOS privacy entries this command resets. Any other name still succeeds off
+/// macOS, and on macOS it returns the same unknown-permission error.
+#[derive(Debug, Clone)]
+pub enum PermissionKind {
+    Accessibility,
+    InputMonitoring,
+    Other(String),
+}
+
+impl PermissionKind {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Accessibility => "accessibility",
+            Self::InputMonitoring => "input_monitoring",
+            Self::Other(value) => value,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PermissionKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let kind = String::deserialize(deserializer)?;
+        Ok(match kind.as_str() {
+            "accessibility" => Self::Accessibility,
+            "input_monitoring" => Self::InputMonitoring,
+            _ => Self::Other(kind),
+        })
+    }
+}
+
 #[derive(serde::Serialize)]
 pub struct MeetingPermissions {
     pub microphone: String,
@@ -217,8 +249,6 @@ pub fn retry_meeting_audio_capture() -> Result<(), String> {
     crate::audio_dual_channel::request_system_audio_retry()
 }
 
-// ── Microphone, Accessibility and Input Monitoring (moved from misc.rs) ──
-
 // ── Microphone permission check ───────────────────────────────────────────────
 
 /// Read macOS authorization without opening a microphone or showing a dialog.
@@ -357,13 +387,13 @@ pub fn request_input_monitoring_permission() -> bool {
 /// switch; the request that follows adds this copy and shows the system prompt.
 /// Only Taurscribe's entry is touched. Returns whether access is granted now.
 #[tauri::command]
-pub fn reset_macos_permission(kind: String) -> Result<bool, String> {
+pub fn reset_macos_permission(kind: PermissionKind) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     {
         let service = match kind.as_str() {
             "accessibility" => "Accessibility",
             "input_monitoring" => "ListenEvent",
-            _ => return Err(format!("Unknown permission: {kind}")),
+            _ => return Err(format!("Unknown permission: {}", kind.as_str())),
         };
         let bundle_id = macos_bundle_id();
         if let Err(e) = std::process::Command::new("/usr/bin/tccutil")
@@ -461,6 +491,13 @@ fn macos_accessibility_trusted(prompt: bool) -> bool {
 }
 
 /// Shared Input Monitoring trust check used by the commands.
+///
+/// Asking: `CGRequestListenEventAccess` alone often neither prompts nor puts
+/// Taurscribe in System Settings → Input Monitoring (after a rebuild, or once
+/// the one-time prompt was used), so the user had to add the app by hand.
+/// IOKit's request is the documented Input Monitoring prompt, and trying to
+/// open a listen-only keyboard tap makes macOS list the app either way, so the
+/// user only has to turn its switch on.
 #[cfg(target_os = "macos")]
 fn macos_input_monitoring_trusted(prompt: bool) -> bool {
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -468,12 +505,66 @@ fn macos_input_monitoring_trusted(prompt: bool) -> bool {
         fn CGPreflightListenEventAccess() -> bool;
         fn CGRequestListenEventAccess() -> bool;
     }
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOHIDRequestAccess(request_type: u32) -> bool;
+    }
+    const IOHID_REQUEST_TYPE_LISTEN_EVENT: u32 = 1; // kIOHIDRequestTypeListenEvent
 
     unsafe {
-        if prompt {
-            CGRequestListenEventAccess()
-        } else {
-            CGPreflightListenEventAccess()
+        if !prompt {
+            return CGPreflightListenEventAccess();
+        }
+        if CGRequestListenEventAccess() || IOHIDRequestAccess(IOHID_REQUEST_TYPE_LISTEN_EVENT) {
+            return true;
+        }
+    }
+    register_in_input_monitoring_list();
+    unsafe { CGPreflightListenEventAccess() }
+}
+
+/// Tries to open a listen-only keyboard event tap and closes it at once. It
+/// fails without access, but the attempt is what adds Taurscribe to the Input
+/// Monitoring list in System Settings.
+#[cfg(target_os = "macos")]
+fn register_in_input_monitoring_list() {
+    use std::ffi::c_void;
+    type TapCallback = extern "C" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> *mut c_void;
+    extern "C" fn pass_through(_proxy: *mut c_void, _kind: u32, event: *mut c_void, _info: *mut c_void) -> *mut c_void {
+        event
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            events_of_interest: u64,
+            callback: TapCallback,
+            user_info: *mut c_void,
+        ) -> *mut c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFMachPortInvalidate(port: *mut c_void);
+        fn CFRelease(object: *const c_void);
+    }
+    const SESSION_EVENT_TAP: u32 = 1; // kCGSessionEventTap
+    const HEAD_INSERT: u32 = 0; // kCGHeadInsertEventTap
+    const LISTEN_ONLY: u32 = 1; // kCGEventTapOptionListenOnly
+    const KEY_DOWN_MASK: u64 = 1 << 10; // CGEventMaskBit(kCGEventKeyDown)
+    unsafe {
+        let tap = CGEventTapCreate(
+            SESSION_EVENT_TAP,
+            HEAD_INSERT,
+            LISTEN_ONLY,
+            KEY_DOWN_MASK,
+            pass_through,
+            std::ptr::null_mut(),
+        );
+        if !tap.is_null() {
+            CFMachPortInvalidate(tap);
+            CFRelease(tap);
         }
     }
 }

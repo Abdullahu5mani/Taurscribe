@@ -2,10 +2,10 @@
 //!
 //! The neural separator (Nemotron-3) labels speech with up to 8 speakers, and on
 //! casual multi-person audio it tends to over-split: one person ends up under
-//! several labels, usually the short interjections. The first-pass merge in
-//! `neural_diarizer` only fingerprints a speaker from three single turns of at
-//! least a second each, so a speaker made of many short turns never gets a
-//! voiceprint and is never merged.
+//! several labels, usually the short interjections. The first-pass merge below
+//! only fingerprints a speaker from three single turns of at least a second
+//! each, so a speaker made of many short turns never gets a voiceprint and is
+//! never merged.
 //!
 //! This pass fingerprints every speaker from *pooled* speech (all of their
 //! turns, longest first), then merges by evidence:
@@ -297,6 +297,156 @@ pub fn refine(
     }
     report.speakers_out = order.len();
     (turns, report)
+}
+
+/// Merge duplicate voices across separator labels. Missing/ambiguous fingerprints
+/// leave speakers intact: a brief contribution alone is not evidence of identity.
+pub fn merge_same_voices(
+    turns: Vec<SpeakerTurn>,
+    pcm: &[f32],
+    voiceprint: &mut dyn FnMut(&[f32]) -> Option<Vec<f32>>,
+) -> Vec<SpeakerTurn> {
+    merge_voices_with_hint(turns, pcm, voiceprint, None)
+}
+
+pub fn merge_voices_with_hint(
+    mut turns: Vec<SpeakerTurn>,
+    pcm: &[f32],
+    voiceprint: &mut dyn FnMut(&[f32]) -> Option<Vec<f32>>,
+    _expected: Option<usize>,
+) -> Vec<SpeakerTurn> {
+    use std::collections::BTreeMap;
+    let mut prints: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+    let mut speech: BTreeMap<usize, u64> = BTreeMap::new();
+    for t in &turns {
+        *speech.entry(t.speaker).or_default() += t.end_ms.saturating_sub(t.start_ms);
+    }
+    for &id in speech.keys() {
+        let mut candidates: Vec<_> = turns.iter().filter(|t| t.speaker == id).collect();
+        candidates.sort_by_key(|t| std::cmp::Reverse(t.end_ms.saturating_sub(t.start_ms)));
+        let mut mean = Vec::<f32>::new();
+        for t in candidates.into_iter().take(3) {
+            let a = (t.start_ms.saturating_mul(16) as usize).min(pcm.len());
+            let b = (t.end_ms.saturating_mul(16) as usize)
+                .min(pcm.len())
+                .min(a + 16000 * 15);
+            if b.saturating_sub(a) < 16000 {
+                continue;
+            }
+            if let Some(e) = voiceprint(&pcm[a..b]).filter(|e| !e.is_empty() && e.iter().all(|v| v.is_finite())) {
+                let norm = e.iter().map(|v| v * v).sum::<f32>().sqrt();
+                if norm <= f32::EPSILON {
+                    continue;
+                }
+                if mean.is_empty() {
+                    mean.resize(e.len(), 0.0);
+                }
+                if mean.len() == e.len() {
+                    for (m, v) in mean.iter_mut().zip(e) {
+                        *m += v / norm;
+                    }
+                }
+            }
+        }
+        if !mean.is_empty() {
+            prints.insert(id, mean);
+        }
+    }
+    loop {
+        let ids: Vec<_> = speech.keys().copied().collect();
+        let long_meeting = turns.iter().map(|t| t.end_ms).max().unwrap_or(0) >= 60_000;
+        let mut best = None;
+        for (i, &a) in ids.iter().enumerate() {
+            for &b in &ids[i + 1..] {
+                let (Some(pa), Some(pb)) = (prints.get(&a), prints.get(&b)) else {
+                    continue;
+                };
+                // Never collapse simultaneous speakers.
+                if turns.iter().filter(|t| t.speaker == a).any(|x| {
+                    turns
+                        .iter()
+                        .filter(|t| t.speaker == b)
+                        .any(|y| x.start_ms < y.end_ms && y.start_ms < x.end_ms)
+                }) {
+                    continue;
+                }
+                let sim = crate::speaker_embedding::cosine_similarity(pa, pb);
+                let small = speech[&a].min(speech[&b]) < 4_000;
+                // A count hint must not weaken identity evidence to force a
+                // requested total. Only tiny fragments get the existing margin gate.
+                let threshold = if long_meeting && small { 0.55 } else { 0.60 };
+                // Below the ordinary cutoff demand a clear best match, preventing
+                // ambiguous short fragments from being attached to a random voice.
+                if sim < 0.60 {
+                    let fragment = if speech[&a] < speech[&b] { a } else { b };
+                    let other = if fragment == a { b } else { a };
+                    let runner_up = ids
+                        .iter()
+                        .filter(|&&id| id != fragment && id != other)
+                        .filter_map(|id| prints.get(id))
+                        .map(|p| crate::speaker_embedding::cosine_similarity(&prints[&fragment], p))
+                        .fold(-1.0f32, f32::max);
+                    if sim - runner_up < 0.15 {
+                        continue;
+                    }
+                }
+                if sim >= threshold && best.is_none_or(|(_, _, score)| sim > score) {
+                    best = Some((a, b, sim));
+                }
+            }
+        }
+        let Some((a, b, _)) = best else {
+            break;
+        };
+        for t in &mut turns {
+            if t.speaker == b {
+                t.speaker = a;
+            }
+        }
+        let wb = speech.remove(&b).unwrap();
+        let wa = speech[&a];
+        let pb = prints.remove(&b).unwrap();
+        let pa = prints.get_mut(&a).unwrap();
+        let norm_a = pa.iter().map(|v| v * v).sum::<f32>().sqrt().max(f32::EPSILON);
+        let norm_b = pb.iter().map(|v| v * v).sum::<f32>().sqrt().max(f32::EPSILON);
+        for (x, y) in pa.iter_mut().zip(pb) {
+            *x = *x / norm_a * wa as f32 + y / norm_b * wb as f32;
+        }
+        speech.insert(a, wa + wb);
+    }
+    // Preserve all timestamps, including brief turns; compact labels only.
+    let mut labels = BTreeMap::new();
+    for t in &mut turns {
+        let next = labels.len();
+        t.speaker = *labels.entry(t.speaker).or_insert(next);
+    }
+    turns
+}
+
+
+/// First-pass voiceprint merge, then the pooled short-turn pass when that pass
+/// is enabled. With the pass off this is only the first merge.
+pub fn merge_voices(
+    turns: Vec<SpeakerTurn>,
+    pcm: &[f32],
+    voiceprint: &mut dyn FnMut(&[f32]) -> Option<Vec<f32>>,
+    expected: Option<usize>,
+) -> Vec<SpeakerTurn> {
+    let turns = merge_voices_with_hint(turns, pcm, voiceprint, expected);
+    if !enabled() {
+        return turns;
+    }
+    let (turns, report) = refine(turns, pcm, voiceprint, &RefineOptions { expected });
+    if report.speakers_in != report.speakers_out {
+        log::info!(
+            "[DIARIZE] Re-clustering: {} -> {} speakers ({} merged, {} folded in)",
+            report.speakers_in,
+            report.speakers_out,
+            report.merged.len(),
+            report.absorbed.len()
+        );
+    }
+    turns
 }
 
 #[cfg(test)]

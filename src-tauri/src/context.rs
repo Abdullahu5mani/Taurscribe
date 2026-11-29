@@ -273,10 +273,112 @@ pub fn load_custom_vocabulary_from_settings() -> (Vec<String>, bool) {
     (vocab, enabled)
 }
 
-// ── App category (FlowScribe v3 `<app=...>` tag) ─────────────────────────────
-
 /// Maps an app name / window title to the category FlowScribe v3 was trained
-/// on. Checked in order, so specific apps win over generic words.
+/// on. The slice is walked in order, so a terminal title wins over a code
+/// editor when both could match, and the first hit is the category.
+const APP_CATEGORIES: &[(&[&str], &str)] = &[
+    (
+        &[
+            "terminal",
+            "iterm",
+            "iterm2",
+            "warp",
+            "ghostty",
+            "powershell",
+            "command prompt",
+            "cmd.exe",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "konsole",
+            "bash",
+            "zsh",
+        ],
+        "terminal",
+    ),
+    (
+        &[
+            "visual studio",
+            "vs code",
+            "vscode",
+            "xcode",
+            "cursor",
+            "zed",
+            "intellij",
+            "pycharm",
+            "webstorm",
+            "android studio",
+            "sublime",
+            "neovim",
+            "vim",
+            "github",
+            "gitlab",
+            ".rs",
+            ".ts",
+            ".py",
+            ".js",
+            ".go",
+        ],
+        "code_editor",
+    ),
+    (
+        &["chatgpt", "claude", "gemini", "perplexity", "copilot", "grok", "deepseek"],
+        "ai_prompt",
+    ),
+    (
+        &["mail", "outlook", "gmail", "thunderbird", "spark", "superhuman", "proton"],
+        "email",
+    ),
+    (
+        &[
+            "slack",
+            "teams",
+            "discord",
+            "messages",
+            "whatsapp",
+            "telegram",
+            "signal",
+            "messenger",
+            "imessage",
+            "google chat",
+            "wechat",
+        ],
+        "chat",
+    ),
+    (
+        &[
+            "calendar",
+            "reminders",
+            "todoist",
+            "things",
+            "ticktick",
+            "asana",
+            "trello",
+            "linear",
+            "jira",
+        ],
+        "calendar_task",
+    ),
+    (
+        &["notes", "obsidian", "notion", "bear", "evernote", "onenote", "logseq", "craft"],
+        "notes",
+    ),
+    (
+        &[
+            "word",
+            "pages",
+            "google docs",
+            "docs.google",
+            "libreoffice",
+            "writer",
+            "scrivener",
+            "overleaf",
+        ],
+        "document",
+    ),
+    (&["google search", "bing", "duckduckgo", "new tab", "search"], "search"),
+];
+
 pub fn app_category_for(title: &str) -> &'static str {
     let t = title.to_lowercase();
     let tokens: std::collections::HashSet<&str> = t
@@ -294,112 +396,11 @@ pub fn app_category_for(title: &str) -> &'static str {
             }
         })
     };
-    if has(&[
-        "terminal",
-        "iterm",
-        "iterm2",
-        "warp",
-        "ghostty",
-        "powershell",
-        "command prompt",
-        "cmd.exe",
-        "alacritty",
-        "kitty",
-        "wezterm",
-        "konsole",
-        "bash",
-        "zsh",
-    ]) {
-        "terminal"
-    } else if has(&[
-        "visual studio",
-        "vs code",
-        "vscode",
-        "xcode",
-        "cursor",
-        "zed",
-        "intellij",
-        "pycharm",
-        "webstorm",
-        "android studio",
-        "sublime",
-        "neovim",
-        "vim",
-        "github",
-        "gitlab",
-        ".rs",
-        ".ts",
-        ".py",
-        ".js",
-        ".go",
-    ]) {
-        "code_editor"
-    } else if has(&[
-        "chatgpt",
-        "claude",
-        "gemini",
-        "perplexity",
-        "copilot",
-        "grok",
-        "deepseek",
-    ]) {
-        "ai_prompt"
-    } else if has(&[
-        "mail",
-        "outlook",
-        "gmail",
-        "thunderbird",
-        "spark",
-        "superhuman",
-        "proton",
-    ]) {
-        "email"
-    } else if has(&[
-        "slack",
-        "teams",
-        "discord",
-        "messages",
-        "whatsapp",
-        "telegram",
-        "signal",
-        "messenger",
-        "imessage",
-        "google chat",
-        "wechat",
-    ]) {
-        "chat"
-    } else if has(&[
-        "calendar",
-        "reminders",
-        "todoist",
-        "things",
-        "ticktick",
-        "asana",
-        "trello",
-        "linear",
-        "jira",
-    ]) {
-        "calendar_task"
-    } else if has(&[
-        "notes", "obsidian", "notion", "bear", "evernote", "onenote", "logseq", "craft",
-    ]) {
-        "notes"
-    } else if has(&[
-        "word",
-        "pages",
-        "google docs",
-        "docs.google",
-        "libreoffice",
-        "writer",
-        "scrivener",
-        "overleaf",
-    ]) {
-        "document"
-    } else if has(&["google search", "bing", "duckduckgo", "new tab", "search"]) {
-        "search"
-    } else {
-        "generic"
-    }
+    APP_CATEGORIES
+        .iter()
+        .find(|(words, _)| has(words))
+        .map(|(_, category)| *category)
+        .unwrap_or("generic")
 }
 
 /// Category of the app the user is dictating into right now.
