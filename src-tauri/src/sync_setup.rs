@@ -17,378 +17,39 @@
 use crate::error::AppResult;
 use crate::lock::Recover as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::path::PathBuf;
+#[cfg(test)]
+use std::path::Path;
+#[cfg(test)]
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-const VERSION: &str = "v2.1.7";
-/// Shared by every Taurscribe computer, so paired computers meet in it.
-const FOLDER_ID: &str = "taurscribe";
 /// Where computers say hello (UDP broadcast).
 const BEACON_PORT: u16 = 21135;
 const BEACON_EVERY: Duration = Duration::from_secs(5);
 /// A computer not heard from for this long drops off the nearby list.
 const NEARBY_FOR: Duration = Duration::from_secs(20);
 
-/// The release file for this computer and its published SHA-256
-/// (github.com/syncthing/syncthing/releases/tag/v2.1.7, sha256sum.txt.asc).
-fn asset() -> Option<(&'static str, &'static str, &'static str)> {
-    // (file, sha256, binary inside the zip)
-    if cfg!(target_os = "macos") {
-        Some((
-            "syncthing-macos-universal-v2.1.7.zip",
-            "a98fb709c79412e5586c81a1586bfb256b6e5a97b067ddf7447155bcdf6aac3f",
-            "syncthing-macos-universal-v2.1.7/syncthing",
-        ))
-    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Some((
-            "syncthing-windows-amd64-v2.1.7.zip",
-            "3ce7da770f546a8d02b65b2e7ee31f2a3b8b7c3f990ede045590cca4172ecfe1",
-            "syncthing-windows-amd64-v2.1.7/syncthing.exe",
-        ))
-    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-        Some((
-            "syncthing-windows-arm64-v2.1.7.zip",
-            "d535ffd611b3af223de64bc5dfc60c378881eb13d5c8ecb1431b7407094c15ff",
-            "syncthing-windows-arm64-v2.1.7/syncthing.exe",
-        ))
-    } else {
-        None
-    }
-}
+#[path = "syncthing_helper.rs"]
+mod helper;
 
-fn root() -> AppResult<PathBuf> {
-    Ok(crate::storage::app_data_root()?.join("syncthing"))
-}
-fn binary() -> AppResult<PathBuf> {
-    Ok(root()?.join(if cfg!(windows) { "syncthing.exe" } else { "syncthing" }))
-}
+pub use helper::stop;
+use helper::{api, asset, binary, download, load, running, save, start, FOLDER_ID, HelperConfig};
+
+#[cfg(test)]
+use helper::{
+    configure_or_stop, extract_binary, is_our_helper, root, sha256_hex, stop_leftovers, Running, HELPER,
+    VERSION,
+};
 
 /// The folder synced between computers when Taurscribe sets it up.
 pub fn default_folder() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join("Taurscribe Sync"))
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
-struct HelperConfig {
-    enabled: bool,
-    api_key: String,
-    /// Computers paired with (Syncthing IDs) and their names.
-    #[serde(default)]
-    paired: HashMap<String, String>,
-    /// Requests you turned down.
-    #[serde(default)]
-    ignored: Vec<String>,
-}
-
-fn load() -> HelperConfig {
-    root()
-        .ok()
-        .and_then(|r| std::fs::read(r.join("taurscribe.json")).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
-}
-fn save(config: &HelperConfig) -> AppResult<()> {
-    let dir = root()?;
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(
-        dir.join("taurscribe.json"),
-        serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?,
-    )?;
-    Ok(())
-}
-
-// ── Download ─────────────────────────────────────────────────────────────────
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Checks the download and pulls the one program out of it.
-fn extract_binary(zip_bytes: &[u8], expected_sha: &str, inner: &str, to: &Path) -> AppResult<()> {
-    if sha256_hex(zip_bytes) != expected_sha {
-        return Err("The Syncthing download didn't match its published checksum, so it wasn't used.".into());
-    }
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|e| e.to_string())?;
-    let mut file = archive
-        .by_name(inner)
-        .map_err(|_| "The Syncthing download is missing the program.")?;
-    let temp = to.with_extension("part");
-    {
-        let mut out = std::fs::File::create(&temp)?;
-        std::io::copy(&mut file, &mut out)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
-    }
-    std::fs::rename(&temp, to)?;
-    Ok(())
-}
-
-async fn download(app: &AppHandle) -> AppResult<()> {
-    let (file, sha, inner) = asset()
-        .ok_or("One-click syncing isn't available on this computer yet. Choose a folder you sync yourself instead.")?;
-    let url = format!("https://github.com/syncthing/syncthing/releases/download/{VERSION}/{file}");
-    let response = reqwest::Client::new()
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Couldn't download Syncthing: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("Couldn't download Syncthing: {e}"))?;
-    let total = response.content_length().unwrap_or(0);
-    let mut bytes = Vec::with_capacity(total as usize);
-    let mut stream = response.bytes_stream();
-    use futures_util::StreamExt;
-    let mut last = Instant::now();
-    while let Some(chunk) = stream.next().await {
-        bytes.extend_from_slice(&chunk.map_err(|e| format!("The Syncthing download stopped: {e}"))?);
-        if last.elapsed() > Duration::from_millis(200) {
-            last = Instant::now();
-            let _ = app.emit(crate::events::SYNC_SETUP_PROGRESS, (bytes.len() as u64, total));
-        }
-    }
-    let dir = root()?;
-    std::fs::create_dir_all(&dir)?;
-    let to = binary()?;
-    tauri::async_runtime::spawn_blocking(move || extract_binary(&bytes, sha, inner, &to)).await??;
-    Ok(())
-}
-
-// ── The helper process ───────────────────────────────────────────────────────
-
-struct Running {
-    child: Child,
-    port: u16,
-    api_key: String,
-    my_id: String,
-}
-
-static HELPER: Mutex<Option<Running>> = Mutex::new(None);
-
-fn free_port() -> AppResult<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
-}
-
-/// Whether a running process is a copy of our Syncthing helper.
-fn is_our_helper(exe: Option<&Path>, bin: &Path) -> bool {
-    let Some(exe) = exe else { return false };
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    exe == bin || canon(exe) == canon(bin)
-}
-
-/// Stops Syncthing copies an earlier Taurscribe left running. That happens
-/// when the app was force-quit or replaced by an install while syncing: the
-/// leftover holds Syncthing's database lock, so a new one can't start and
-/// this computer never shows up to pair. Only one Taurscribe runs at a time,
-/// so any copy of our helper not started by this run is a leftover.
-fn stop_leftovers(bin: &Path) {
-    let Ok(mut sys) = sysinfo::System::new() else {
-        return;
-    };
-    let refresh = sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet);
-    sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, refresh);
-    // One this run already started (two starts racing) isn't a leftover.
-    let own = HELPER
-        .lock_or_recover()
-        .as_ref()
-        .map(|r| sysinfo::Pid::from_u32(r.child.id()));
-    let leftovers: Vec<sysinfo::Pid> = sys
-        .processes()
-        .iter()
-        .filter(|(pid, p)| own.is_none_or(|own| **pid != own && p.parent() != Some(own)))
-        .filter(|(_, p)| is_our_helper(p.exe(), bin))
-        .map(|(pid, _)| *pid)
-        .collect();
-    if leftovers.is_empty() {
-        return;
-    }
-    log::warn!(
-        "[SYNC] Stopping {} Syncthing process(es) left by an earlier run",
-        leftovers.len()
-    );
-    for pid in &leftovers {
-        if let Some(p) = sys.process(*pid) {
-            p.kill();
-        }
-    }
-    // Give them a moment to exit and release the lock.
-    for _ in 0..20 {
-        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&leftovers), true, refresh);
-        if leftovers.iter().all(|pid| sys.process(*pid).is_none()) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    log::warn!("[SYNC] A leftover Syncthing process didn't exit");
-}
-
-fn command(bin: &Path) -> Command {
-    let mut c = Command::new(bin);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    c.stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    c
-}
-
-async fn api(
-    port: u16,
-    key: &str,
-    method: reqwest::Method,
-    path: &str,
-    body: Option<serde_json::Value>,
-) -> AppResult<serde_json::Value> {
-    let mut req = reqwest::Client::new()
-        .request(method, format!("http://127.0.0.1:{port}{path}"))
-        .header("X-API-Key", key)
-        .timeout(Duration::from_secs(10));
-    if let Some(b) = body {
-        req = req.json(&b);
-    }
-    let res = req
-        .send()
-        .await
-        .map_err(|e| format!("Syncthing isn't answering: {e}"))?;
-    let status = res.status();
-    let text = res.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("Syncthing said {status}: {text}").into());
-    }
-    Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
-}
-
-fn running() -> Option<(u16, String, String)> {
-    HELPER
-        .lock_or_recover()
-        .as_ref()
-        .map(|r| (r.port, r.api_key.clone(), r.my_id.clone()))
-}
-
-/// Starts the helper (if installed and on) and makes sure its settings are ours.
-async fn start(folder: &Path) -> AppResult<()> {
-    if running().is_some() {
-        return Ok(());
-    }
-    let bin = binary()?;
-    if !bin.is_file() {
-        return Err("Syncthing isn't installed yet.".into());
-    }
-    {
-        let bin = bin.clone();
-        let _ = tokio::task::spawn_blocking(move || stop_leftovers(&bin)).await;
-    }
-    let mut config = load();
-    if config.api_key.is_empty() {
-        config.api_key = format!("{:032x}", rand::random::<u128>());
-        save(&config)?;
-    }
-    let home = root()?.join("home");
-    if !home.join("config.xml").is_file() {
-        let status = command(&bin)
-            .arg("generate")
-            .arg(format!("--home={}", home.display()))
-            .status()?;
-        if !status.success() {
-            return Err("Syncthing couldn't set itself up.".into());
-        }
-    }
-    let port = free_port()?;
-    let child = command(&bin)
-        .arg("serve")
-        .arg(format!("--home={}", home.display()))
-        .args(["--no-browser", "--no-restart", "--no-upgrade"])
-        .arg(format!("--gui-address=127.0.0.1:{port}"))
-        .arg(format!("--gui-apikey={}", config.api_key))
-        .arg(format!("--log-file={}", home.join("syncthing.log").display()))
-        .spawn()?;
-    let key = config.api_key.clone();
-    *HELPER.lock_or_recover() = Some(Running {
-        child,
-        port,
-        api_key: key.clone(),
-        my_id: String::new(),
-    });
-    // Wait for it to answer.
-    let mut my_id = String::new();
-    for _ in 0..60 {
-        if let Ok(v) = api(port, &key, reqwest::Method::GET, "/rest/system/status", None).await {
-            my_id = v["myID"].as_str().unwrap_or_default().to_string();
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    if my_id.is_empty() {
-        stop();
-        return Err("Syncthing didn't start.".into());
-    }
-    if let Some(r) = HELPER.lock_or_recover().as_mut() {
-        r.my_id = my_id.clone();
-    }
-    // Private, quiet and ours to update.
-    api(
-        port,
-        &key,
-        reqwest::Method::PATCH,
-        "/rest/config/options",
-        Some(serde_json::json!({
-            "urAccepted": -1,
-            "crashReportingEnabled": false,
-            "startBrowser": false,
-            "autoUpgradeIntervalH": 0
-        })),
-    )
-    .await?;
-    let me = crate::meeting_sync::this_device();
-    api(
-        port,
-        &key,
-        reqwest::Method::PATCH,
-        &format!("/rest/config/devices/{my_id}"),
-        Some(serde_json::json!({ "name": me.name })),
-    )
-    .await?;
-    std::fs::create_dir_all(folder)?;
-    let devices: Vec<_> = config
-        .paired
-        .keys()
-        .map(|id| serde_json::json!({ "deviceID": id }))
-        .collect();
-    api(
-        port,
-        &key,
-        reqwest::Method::PUT,
-        &format!("/rest/config/folders/{FOLDER_ID}"),
-        Some(serde_json::json!({
-            "id": FOLDER_ID,
-            "label": "Taurscribe",
-            "path": folder.to_string_lossy(),
-            "type": "sendreceive",
-            "devices": devices,
-        })),
-    )
-    .await?;
-    beacon::start(my_id, me.name, me.platform);
-    watch_requests();
-    Ok(())
-}
-
-/// Stops the helper (when Taurscribe quits or syncing is turned off).
-pub fn stop() {
-    if let Some(mut r) = HELPER.lock_or_recover().take() {
-        let _ = r.child.kill();
-        let _ = r.child.wait();
-    }
-}
 
 // ── Finding each other ───────────────────────────────────────────────────────
 
@@ -411,7 +72,9 @@ mod beacon {
     }
 
     static SEEN: Mutex<Option<HashMap<String, (Hello, Instant)>>> = Mutex::new(None);
-    static STARTED: OnceLock<()> = OnceLock::new();
+    /// A beacon thread is running. Cleared when it stops (sync turned off),
+    /// so turning sync on again starts a new one, but never two at once.
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     pub fn nearby() -> Vec<Hello> {
         let mut seen = SEEN.lock_or_recover();
@@ -431,9 +94,21 @@ mod beacon {
             .insert(hello.st.clone(), (hello, Instant::now()));
     }
 
+    /// Whether this call may start the beacon thread: none is running.
+    pub(super) fn claim_start() -> bool {
+        RUNNING
+            .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// The beacon thread has stopped; the next start may run a new one.
+    pub(super) fn finished() {
+        RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Says hello every few seconds and listens for the others.
     pub fn start(my_id: String, name: String, platform: String) {
-        if STARTED.set(()).is_err() {
+        if !claim_start() {
             return;
         }
         let hello = serde_json::to_vec(&Hello {
@@ -446,21 +121,31 @@ mod beacon {
         std::thread::spawn(move || {
             let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", BEACON_PORT)) else {
                 log::warn!("[SYNC] Couldn't listen for nearby computers on port {BEACON_PORT}");
+                finished();
                 return;
             };
             let _ = socket.set_broadcast(true);
             let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
             let mut last = Instant::now() - BEACON_EVERY;
             let mut buf = [0u8; 2048];
-            while running().is_some() {
-                if last.elapsed() >= BEACON_EVERY {
-                    last = Instant::now();
-                    let _ = socket.send_to(&hello, ("255.255.255.255", BEACON_PORT));
-                }
-                if let Ok((n, _)) = socket.recv_from(&mut buf) {
-                    if let Some(h) = parse(&buf[..n]) {
-                        note(h, &my_id);
+            loop {
+                while running().is_some() {
+                    if last.elapsed() >= BEACON_EVERY {
+                        last = Instant::now();
+                        let _ = socket.send_to(&hello, ("255.255.255.255", BEACON_PORT));
                     }
+                    if let Ok((n, _)) = socket.recv_from(&mut buf) {
+                        if let Some(h) = parse(&buf[..n]) {
+                            note(h, &my_id);
+                        }
+                    }
+                }
+                finished();
+                // Sync was turned on again while this loop was ending: that
+                // start saw this beacon still claimed and didn't start one,
+                // so keep serving rather than leave none.
+                if running().is_none() || !claim_start() {
+                    break;
                 }
             }
         });
@@ -1164,5 +849,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(crate::storage::app_data_root().unwrap());
         let _ = std::fs::remove_dir_all(crate::test_profile::settings_dir().unwrap());
         let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+#[cfg(test)]
+mod helper_lifecycle_tests {
+    use super::*;
+
+    /// These tests share the process-wide HELPER and beacon flag.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// A stand-in for a Syncthing child: a local `sleep`, never Syncthing.
+    #[cfg(unix)]
+    fn dummy_helper() -> Running {
+        Running {
+            child: Command::new("/bin/sleep").arg("30").spawn().unwrap(),
+            port: 0,
+            api_key: "test".into(),
+            my_id: "TEST-ID".into(),
+        }
+    }
+
+    #[test]
+    fn the_beacon_starts_again_after_sync_is_turned_off_and_on_but_never_twice() {
+        let _serial = SERIAL.lock_or_recover();
+        beacon::finished();
+        // Turning sync on starts the beacon; a second start meanwhile doesn't.
+        assert!(beacon::claim_start());
+        assert!(!beacon::claim_start(), "two beacons at once");
+        // Turning sync off ends the beacon thread's loop, which clears the claim.
+        stop();
+        beacon::finished();
+        // Turning it on again starts a new one.
+        assert!(beacon::claim_start(), "discovery stays off after re-enabling sync");
+        beacon::finished();
+    }
+
+    /// A local server that answers every request with 500, standing in for a
+    /// Syncthing that rejects a config change. Bound to 127.0.0.1 only.
+    fn failing_api() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut conn in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        port
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_configuration_stops_the_helper_so_a_retry_sets_everything_up() {
+        let _serial = SERIAL.lock_or_recover();
+        let port = failing_api();
+        let mut helper = dummy_helper();
+        helper.port = port;
+        let pid = helper.child.id();
+        *HELPER.lock_or_recover() = Some(helper);
+        let folder = std::env::temp_dir().join(format!("taurscribe-sync-cfg-{:016x}", rand::random::<u64>()));
+        let result = tauri::async_runtime::block_on(configure_or_stop(
+            port,
+            "test",
+            "TEST-ID",
+            "This Mac",
+            &folder,
+            &HelperConfig::default(),
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(result.is_err(), "Syncthing's 500 is reported");
+        assert!(running().is_none(), "a half-set-up helper is left recorded as running");
+        // Its process is gone too (stop() kills and waits for it).
+        let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
+        assert!(!alive.success(), "the helper process is still running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_the_helper_ends_its_process() {
+        // What every exit runs (lib.rs release_outside_resources, also the
+        // Windows factory reset's own exit): the child must be gone.
+        let _serial = SERIAL.lock_or_recover();
+        let helper = dummy_helper();
+        let pid = helper.child.id();
+        *HELPER.lock_or_recover() = Some(helper);
+        stop();
+        assert!(running().is_none());
+        let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
+        assert!(!alive.success(), "the helper process is still running");
     }
 }

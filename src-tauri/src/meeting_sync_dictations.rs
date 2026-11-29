@@ -22,6 +22,10 @@ pub struct DictationDoc {
     pub profile_name: Option<String>,
     pub display_name: Option<String>,
     pub origin_device: Option<String>,
+    /// Left out while false, so entries that were never archived keep the
+    /// hash they had before archiving existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -49,13 +53,13 @@ fn ensure_schema(conn: &Connection) -> AppResult<()> {
     Ok(())
 }
 
-fn hash(doc: &DictationDoc) -> String {
-    hex(&Sha256::digest(serde_json::to_vec(doc).unwrap_or_default()))
+fn hash(doc: &DictationDoc) -> AppResult<String> {
+    Ok(hex(&Sha256::digest(serde_json::to_vec(doc)?)))
 }
 
 const COLUMNS: &str =
     "id,sync_id,created_at,transcript,engine,duration_ms,grammar_llm_used,processing_time_ms,model_id,
-    audio_source,kind,import_method,original_transcript,cleaned_transcript,profile_name,display_name,origin_device";
+    audio_source,kind,import_method,original_transcript,cleaned_transcript,profile_name,display_name,origin_device,archived";
 
 fn read_local(conn: &Connection, only: Option<&str>, me: &str) -> AppResult<BTreeMap<String, (i64, DictationDoc)>> {
     let mut stmt = conn.prepare(&format!(
@@ -82,6 +86,7 @@ fn read_local(conn: &Connection, only: Option<&str>, me: &str) -> AppResult<BTre
                     profile_name: r.get(14)?,
                     display_name: r.get(15)?,
                     origin_device: Some(r.get::<_, Option<String>>(16)?.unwrap_or_else(|| me.to_string())),
+                    archived: r.get::<_, i64>(17)? != 0,
                 },
             ),
         ))
@@ -103,7 +108,7 @@ fn write(root: &Path, sync_id: &str, doc: &DictationDoc, device: &str) -> AppRes
         &serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?,
     )?;
     let _ = std::fs::remove_file(dir.join(format!("{sync_id}.deleted.json")));
-    Ok(hash(doc))
+    hash(doc)
 }
 
 fn tombstone(root: &Path, sync_id: &str, device: &str) -> AppResult<()> {
@@ -122,7 +127,7 @@ fn tombstone(root: &Path, sync_id: &str, device: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn apply(conn: &Connection, sync_id: &str, doc: &DictationDoc, existing: Option<i64>) -> AppResult<i64> {
+fn apply_row(conn: &Connection, sync_id: &str, doc: &DictationDoc, existing: Option<i64>) -> AppResult<i64> {
     let values = params![
         sync_id,
         doc.created_at,
@@ -139,7 +144,8 @@ fn apply(conn: &Connection, sync_id: &str, doc: &DictationDoc, existing: Option<
         doc.cleaned_transcript,
         doc.profile_name,
         doc.display_name,
-        doc.origin_device
+        doc.origin_device,
+        doc.archived as i64
     ];
     match existing {
         Some(id) => {
@@ -147,7 +153,8 @@ fn apply(conn: &Connection, sync_id: &str, doc: &DictationDoc, existing: Option<
                 &format!(
                     "UPDATE transcriptions SET created_at=?2,transcript=?3,engine=?4,duration_ms=?5,grammar_llm_used=?6,
                      processing_time_ms=?7,model_id=?8,audio_source=?9,kind=?10,import_method=?11,original_transcript=?12,
-                     cleaned_transcript=?13,profile_name=?14,display_name=?15,origin_device=?16 WHERE sync_id=?1 AND id={id}"
+                     cleaned_transcript=?13,profile_name=?14,display_name=?15,origin_device=?16,archived=?17
+                     WHERE sync_id=?1 AND id={id}"
                 ),
                 values,
             )?;
@@ -156,8 +163,8 @@ fn apply(conn: &Connection, sync_id: &str, doc: &DictationDoc, existing: Option<
         None => {
             conn.execute(
                 "INSERT INTO transcriptions(sync_id,created_at,transcript,engine,duration_ms,grammar_llm_used,processing_time_ms,
-                 model_id,audio_source,kind,import_method,original_transcript,cleaned_transcript,profile_name,display_name,origin_device)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                 model_id,audio_source,kind,import_method,original_transcript,cleaned_transcript,profile_name,display_name,origin_device,archived)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 values,
             )?;
             Ok(conn.last_insert_rowid())
@@ -226,10 +233,10 @@ fn forget(conn: &Connection, sync_id: &str) -> AppResult<()> {
 }
 
 fn local_hash(conn: &Connection, sync_id: &str, me: &str) -> AppResult<String> {
-    Ok(read_local(conn, Some(sync_id), me)?
-        .get(sync_id)
-        .map(|(_, d)| hash(d))
-        .unwrap_or_default())
+    match read_local(conn, Some(sync_id), me)?.get(sync_id) {
+        Some((_, doc)) => hash(doc),
+        None => Ok(String::new()),
+    }
 }
 
 /// One pass over the dictations; adds what it did to `report`.
@@ -240,82 +247,79 @@ pub(super) fn sync_dictations(
     report: &mut PassReport,
 ) -> AppResult<()> {
     ensure_schema(conn)?;
-    let mut state: HashMap<String, (String, String)> = {
+    let state: HashMap<String, (String, String)> = {
         let mut stmt = conn.prepare("SELECT sync_id,local_hash,remote_hash FROM dictation_sync_state")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))?;
         rows.collect::<Result<_, _>>()?
     };
     let local = read_local(conn, None, &me.id)?;
     let remote = read_folder(root, &mut report.problems);
-    let ids: BTreeSet<String> = local.keys().chain(remote.keys()).chain(state.keys()).cloned().collect();
-    for sid in ids {
-        let s = state.remove(&sid);
-        let outcome = (|| -> AppResult<()> {
-            match (local.get(&sid), remote.get(&sid)) {
-                (Some((_, doc)), None) => {
-                    let h = write(root, &sid, doc, &me.name)?;
-                    save(conn, &sid, &h, &h)?;
-                    report.dictations_sent += 1;
-                }
-                (Some((id, doc)), Some(Remote::Entry(b))) => {
-                    let (lh, bh) = (hash(doc), hash(&b.dictation));
-                    let (local_changed, remote_changed) = match &s {
-                        Some((l, r)) => (lh != *l, bh != *r),
-                        None => (false, lh != bh),
-                    };
-                    if local_changed {
-                        if remote_changed {
-                            keep_conflict_file(root, &format!("dictation-{sid}"), &b);
-                            report.conflicts += 1;
-                        }
-                        let h = write(root, &sid, doc, &me.name)?;
-                        save(conn, &sid, &h, &h)?;
-                        report.dictations_sent += 1;
-                    } else if remote_changed {
-                        apply(conn, &sid, &b.dictation, Some(*id))?;
-                        save(conn, &sid, &local_hash(conn, &sid, &me.id)?, &bh)?;
-                        report.dictations_received += 1;
-                        report.changed_dictations = true;
-                    } else if s.is_none() {
-                        save(conn, &sid, &lh, &bh)?;
-                    }
-                }
-                (Some((id, doc)), Some(Remote::Deleted)) => match &s {
-                    Some((l, _)) if hash(doc) == *l => {
-                        conn.execute("DELETE FROM transcriptions WHERE id=?1", [id])?;
-                        forget(conn, &sid)?;
-                        report.dictations_removed += 1;
-                        report.changed_dictations = true;
-                    }
-                    _ => {
-                        let h = write(root, &sid, doc, &me.name)?;
-                        save(conn, &sid, &h, &h)?;
-                        report.dictations_sent += 1;
-                    }
+    let remote_docs = remote
+        .into_iter()
+        .map(|(id, kind)| {
+            (
+                id,
+                match kind {
+                    Remote::Entry(bundle) => RemoteDoc::Here(*bundle),
+                    Remote::Deleted => RemoteDoc::Gone,
                 },
-                (None, Some(Remote::Entry(b))) => match &s {
-                    Some((_, r)) if hash(&b.dictation) == *r => {
-                        tombstone(root, &sid, &me.name)?;
-                        forget(conn, &sid)?;
-                    }
-                    _ => {
-                        apply(conn, &sid, &b.dictation, None)?;
-                        save(conn, &sid, &local_hash(conn, &sid, &me.id)?, &hash(&b.dictation))?;
-                        report.dictations_received += 1;
-                        report.changed_dictations = true;
-                    }
-                },
-                (None, Some(Remote::Deleted)) => forget(conn, &sid)?,
-                (None, None) => {
-                    tombstone(root, &sid, &me.name)?;
-                    forget(conn, &sid)?;
-                }
+            )
+        })
+        .collect();
+    let root = root;
+    let me = me;
+    reconcile(
+        conn,
+        &local,
+        &remote_docs,
+        &state,
+        Join::Dictation,
+        |item| hash(&item.1),
+        |doc| hash(&doc.dictation),
+        |saved| saved.0.as_str(),
+        |saved| saved.1.as_str(),
+        |_item, _doc| false,
+        move |id, item, _remote, _cached| {
+            let h = write(root, id, &item.1, &me.name)?;
+            Ok((h.clone(), h))
+        },
+        |tx, id, saved| save(tx, id, &saved.0, &saved.1),
+        |tx, id| forget(tx, id),
+        move |id, _remote| tombstone(root, id, &me.name),
+        |_id, _doc, _local| Ok(()),
+        move |tx, id, doc, local, _prepared| {
+            let row = apply_row(tx, id, &doc.dictation, local.map(|item| item.0))?;
+            let saved_local = local_hash(tx, id, &me.id)?;
+            let saved_remote = hash(&doc.dictation)?;
+            Ok((row, (saved_local, saved_remote)))
+        },
+        |_prepared| {},
+        move |id, doc| keep_conflict_file(root, &format!("dictation-{id}"), doc),
+        |_id, _item| Ok(()),
+        |conn, id, item| {
+            in_transaction(conn, |tx| {
+                tx.execute("DELETE FROM transcriptions WHERE id=?1", [item.0])?;
+                forget(tx, id)?;
+                Ok(item.0)
+            })
+        },
+        |_id, _item, _doc, _cursor| Ok(Quiet::Nothing),
+        |local_hash, remote_hash| (local_hash.to_string(), remote_hash.to_string()),
+        |word| match word {
+            Word::Problem(problem) => report.problems.push(problem),
+            Word::Notice(Notice::Exported) => report.dictations_sent += 1,
+            Word::Notice(Notice::Received(_)) => {
+                report.dictations_received += 1;
+                report.changed_dictations = true;
             }
-            Ok(())
-        })();
-        if let Err(e) = outcome {
-            report.problems.push(format!("dictation {sid}: {e}"));
-        }
-    }
+            Word::Notice(Notice::Removed(_)) => {
+                report.dictations_removed += 1;
+                report.changed_dictations = true;
+            }
+            Word::Notice(Notice::Conflict) => report.conflicts += 1,
+            Word::Notice(Notice::Imported(_) | Notice::Updated(_) | Notice::Touched(_)) => {}
+        },
+        "dictation ",
+    );
     Ok(())
 }

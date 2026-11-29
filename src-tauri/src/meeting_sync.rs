@@ -30,17 +30,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
 
 /// Bumped when the bundle layout changes incompatibly; newer bundles are left alone.
 const SCHEMA_VERSION: u32 = 1;
 const MEETING_FILE: &str = "meeting.json";
 const DELETED_FILE: &str = "deleted.json";
-/// How often the folder is checked when nothing asks sooner.
-const INTERVAL: Duration = Duration::from_secs(60);
-
 // ── Bundle format ────────────────────────────────────────────────────────────
 
 /// What `meeting.json` holds. `meeting` is the part that's compared; the rest
@@ -79,6 +74,10 @@ pub struct MeetingDoc {
     /// The computer that recorded it (see `devices`).
     #[serde(default)]
     pub origin_device: Option<String>,
+    /// Left out while false, so meetings that were never archived keep the
+    /// fingerprint they had before archiving existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -125,8 +124,8 @@ struct Tombstone {
     device: String,
 }
 
-fn fingerprint(doc: &MeetingDoc) -> String {
-    hex(&Sha256::digest(serde_json::to_vec(doc).unwrap_or_default()))
+fn fingerprint(doc: &MeetingDoc) -> AppResult<String> {
+    Ok(hex(&Sha256::digest(serde_json::to_vec(doc)?)))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -184,11 +183,10 @@ fn save_config(config: &SyncConfig) -> AppResult<()> {
 }
 
 /// Saves `value` under `conflicts/` so the version that lost isn't gone.
-fn keep_conflict_file<T: Serialize>(root: &Path, name: &str, value: &T) {
+fn keep_conflict_file<T: Serialize>(root: &Path, name: &str, value: &T) -> AppResult<()> {
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    if let Ok(bytes) = serde_json::to_vec_pretty(value) {
-        let _ = write_atomic(&root.join("conflicts").join(format!("{name}-{stamp}.json")), &bytes);
-    }
+    let bytes = serde_json::to_vec_pretty(value)?;
+    write_atomic(&root.join("conflicts").join(format!("{name}-{stamp}.json")), &bytes)
 }
 
 // ── Files ────────────────────────────────────────────────────────────────────
@@ -369,7 +367,7 @@ fn read_local(conn: &Connection, only: Option<&str>, me: &str) -> AppResult<BTre
     let mut out = BTreeMap::new();
     let mut stmt = conn.prepare(
         "SELECT id,session_id,title,platform,app_name,url,created_at,duration_ms,audio_path,transcript_raw,
-                summary,action_items,category,speaker_count,reviewed,transcription_model,parts,origin_device
+                summary,action_items,category,speaker_count,reviewed,transcription_model,parts,origin_device,archived
          FROM meetings WHERE ?1 IS NULL OR session_id=?1 ORDER BY id",
     )?;
     let rows = stmt.query_map([only], |r| {
@@ -398,6 +396,7 @@ fn read_local(conn: &Connection, only: Option<&str>, me: &str) -> AppResult<BTre
                 audio: None,
                 // Made before devices were tracked, or here: this computer.
                 origin_device: Some(r.get::<_, Option<String>>(17)?.unwrap_or_else(|| me.to_string())),
+                archived: r.get::<_, i64>(18)? != 0,
             },
         ))
     })?;
@@ -545,6 +544,13 @@ pub struct PassReport {
     pub changed_dictations: bool,
 }
 
+/// Audio copied before the database transaction. `retire` is removed only after that transaction commits.
+struct StagedMeeting {
+    audio_path: Option<PathBuf>,
+    state: State,
+    retire: Option<PathBuf>,
+}
+
 struct Pass<'a> {
     conn: &'a Connection,
     root: &'a Path,
@@ -599,8 +605,8 @@ impl Pass<'_> {
         let _ = std::fs::remove_file(dir.join(DELETED_FILE));
         remove_stale_audio(&dir, bundle.meeting.audio.as_ref());
         Ok(State {
-            local_hash: fingerprint(&local_doc_for_hash(&local.doc)),
-            remote_hash: fingerprint(&bundle.meeting),
+            local_hash: fingerprint(&local_doc_for_hash(&local.doc))?,
+            remote_hash: fingerprint(&bundle.meeting)?,
             audio_key,
             audio_sha,
         })
@@ -626,15 +632,8 @@ impl Pass<'_> {
     }
 
     /// Keeps the version that lost a conflict, so nothing is silently gone.
-    fn keep_conflict(&self, bundle: &Bundle) {
-        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-        let path = self
-            .root
-            .join("conflicts")
-            .join(format!("{}-{stamp}.json", bundle_dir_name(&bundle.session_id)));
-        if let Ok(bytes) = serde_json::to_vec_pretty(bundle) {
-            let _ = write_atomic(&path, &bytes);
-        }
+    fn keep_conflict(&self, bundle: &Bundle) -> AppResult<()> {
+        keep_conflict_file(self.root, &bundle_dir_name(&bundle.session_id), bundle)
     }
 
     /// The bundle's recording, when it's fully there. A sync tool may still be
@@ -673,8 +672,8 @@ impl Pass<'_> {
         ))
     }
 
-    /// Adds the bundle's meeting, or replaces this computer's copy with it.
-    fn apply(&self, dir: &Path, bundle: &Bundle, existing: Option<&Local>) -> AppResult<(i64, State)> {
+    /// Copies the bundle's recording (or keeps this computer's) before any database write.
+    fn stage_meeting(&self, dir: &Path, bundle: &Bundle, existing: Option<&Local>) -> StagedMeeting {
         let doc = &bundle.meeting;
         // Keep a recording this computer already has when it's the same one.
         let same_audio = existing.and_then(|l| {
@@ -682,7 +681,7 @@ impl Pass<'_> {
             let (audio, key) = local_audio_ref(path, None)?;
             (Some(&audio) == doc.audio.as_ref()).then(|| (path.clone(), key, audio.sha256))
         });
-        let (audio_path, mut state) = match same_audio {
+        let (audio_path, state) = match same_audio {
             Some((path, key, sha)) => (
                 Some(path),
                 State {
@@ -710,14 +709,29 @@ impl Pass<'_> {
                 }
             },
         };
-        let audio_text = audio_path.as_ref().map(|p| p.to_string_lossy().into_owned());
-        let tx = self.conn.unchecked_transaction()?;
+        let retire = match (existing.and_then(|l| l.audio_path.clone()), &audio_path) {
+            (Some(old), Some(new)) if &old != new => Some(old),
+            _ => None,
+        };
+        StagedMeeting { audio_path, state, retire }
+    }
+
+    /// Replaces this meeting from `bundle` on the open transaction. Does not commit.
+    fn replace_meeting(
+        &self,
+        tx: &Connection,
+        bundle: &Bundle,
+        existing: Option<&Local>,
+        staged: &StagedMeeting,
+    ) -> AppResult<i64> {
+        let doc = &bundle.meeting;
+        let audio_text = staged.audio_path.as_ref().map(|p| p.to_string_lossy().into_owned());
         let id = match existing {
             Some(local) => {
                 tx.execute(
                     "UPDATE meetings SET title=?2,platform=?3,app_name=?4,url=?5,created_at=?6,duration_ms=?7,
                      audio_path=?8,transcript_raw=?9,summary=?10,action_items=?11,category=?12,speaker_count=?13,
-                     reviewed=?14,transcription_model=?15,parts=?16,origin_device=?17 WHERE id=?1",
+                     reviewed=?14,transcription_model=?15,parts=?16,origin_device=?17,archived=?18 WHERE id=?1",
                     params![
                         local.id,
                         doc.title,
@@ -735,7 +749,8 @@ impl Pass<'_> {
                         doc.reviewed as i64,
                         doc.transcription_model,
                         doc.parts,
-                        doc.origin_device
+                        doc.origin_device,
+                        doc.archived as i64
                     ],
                 )?;
                 // Undo history and clip choices refer to the turns being replaced.
@@ -745,8 +760,8 @@ impl Pass<'_> {
             None => {
                 tx.execute(
                     "INSERT INTO meetings(session_id,title,platform,app_name,url,created_at,duration_ms,audio_path,
-                     transcript_raw,summary,action_items,category,speaker_count,reviewed,transcription_model,parts,origin_device)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                     transcript_raw,summary,action_items,category,speaker_count,reviewed,transcription_model,parts,origin_device,archived)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                     params![
                         bundle.session_id,
                         doc.title,
@@ -764,7 +779,8 @@ impl Pass<'_> {
                         doc.reviewed as i64,
                         doc.transcription_model,
                         doc.parts,
-                        doc.origin_device
+                        doc.origin_device,
+                        doc.archived as i64
                     ],
                 )?;
                 tx.last_insert_rowid()
@@ -788,7 +804,7 @@ impl Pass<'_> {
         tx.execute("DELETE FROM meeting_turns WHERE meeting_id=?1", [id])?;
         tx.execute("DELETE FROM meeting_tags WHERE meeting_id=?1", [id])?;
         tx.execute("DELETE FROM meeting_bookmarks WHERE meeting_id=?1", [id])?;
-        let words_key = audio_path.as_deref().and_then(super_audio_key);
+        let words_key = staged.audio_path.as_deref().and_then(super_audio_key);
         for turn in &doc.turns {
             let (snippet, candidates) = clips.get(&turn.speaker_id).cloned().unwrap_or((None, None));
             tx.execute(
@@ -825,15 +841,7 @@ impl Pass<'_> {
                 params![mark.id, id, mark.at_ms, mark.label, mark.created_at],
             )?;
         }
-        tx.commit()?;
-        // A replaced recording this computer had is no longer used.
-        if let (Some(old), Some(new)) = (existing.and_then(|l| l.audio_path.as_ref()), audio_path.as_ref()) {
-            if old != new {
-                let _ = std::fs::remove_file(old);
-            }
-        }
-        state.remote_hash = fingerprint(doc);
-        Ok((id, state))
+        Ok(id)
     }
 }
 
@@ -854,6 +862,205 @@ fn remove_stale_audio(dir: &Path, keep: Option<&AudioRef>) {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with("audio.") && keep.is_none_or(|a| a.file != name) {
             let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+struct FolderMeeting {
+    dir: PathBuf,
+    bundle: Bundle,
+}
+
+#[derive(Clone, Copy)]
+enum Join {
+    Meeting,
+    Dictation,
+}
+
+enum RemoteDoc<T> {
+    Here(T),
+    Gone,
+}
+
+enum Quiet {
+    Nothing,
+    TakeRemote,
+    WriteLocal,
+}
+
+enum Notice {
+    Exported,
+    Imported(i64),
+    Updated(i64),
+    Received(i64),
+    Touched(i64),
+    Removed(i64),
+    Conflict,
+}
+
+enum Word {
+    Notice(Notice),
+    Problem(String),
+}
+
+fn in_transaction<T>(conn: &Connection, body: impl FnOnce(&Connection) -> AppResult<T>) -> AppResult<T> {
+    let tx = conn.unchecked_transaction()?;
+    let value = body(&*tx)?;
+    tx.commit()?;
+    Ok(value)
+}
+
+/// The five-way match meetings and dictations share. The folder write happens
+/// before the transaction; the row (including archived) and the sync-state row
+/// commit together.
+#[allow(clippy::too_many_arguments)]
+fn reconcile<L, R, S, P>(
+    conn: &Connection,
+    local: &BTreeMap<String, L>,
+    remote: &BTreeMap<String, RemoteDoc<R>>,
+    state: &HashMap<String, S>,
+    join: Join,
+    mut local_fp: impl FnMut(&L) -> AppResult<String>,
+    mut remote_fp: impl FnMut(&R) -> AppResult<String>,
+    stored_local: impl Fn(&S) -> &str,
+    stored_remote: impl Fn(&S) -> &str,
+    mut same: impl FnMut(&L, &R) -> bool,
+    mut write_out: impl FnMut(&str, &L, Option<&R>, Option<&S>) -> AppResult<S>,
+    mut save: impl FnMut(&Connection, &str, &S) -> AppResult<()>,
+    mut forget: impl FnMut(&Connection, &str) -> AppResult<()>,
+    mut tombstone: impl FnMut(&str, Option<&R>) -> AppResult<()>,
+    mut prepare: impl FnMut(&str, &R, Option<&L>) -> AppResult<P>,
+    mut apply: impl FnMut(&Connection, &str, &R, Option<&L>, &P) -> AppResult<(i64, S)>,
+    mut cleanup: impl FnMut(&P),
+    mut conflict_remote: impl FnMut(&str, &R) -> AppResult<()>,
+    mut conflict_local: impl FnMut(&str, &L) -> AppResult<()>,
+    mut remove_local: impl FnMut(&Connection, &str, &L) -> AppResult<i64>,
+    mut on_quiet: impl FnMut(&str, &L, &R, Option<&S>) -> AppResult<Quiet>,
+    mut pair: impl FnMut(&str, &str) -> S,
+    mut tell: impl FnMut(Word),
+    label: &str,
+) {
+    macro_rules! import_doc {
+        ($id:expr, $doc:expr, $item:expr, $quiet:expr) => {{
+            let item = $item;
+            let prepared = prepare($id, $doc, item)?;
+            let (row, _) = in_transaction(conn, |tx| {
+                let (row, saved) = apply(tx, $id, $doc, item, &prepared)?;
+                save(tx, $id, &saved)?;
+                Ok((row, saved))
+            })?;
+            cleanup(&prepared);
+            let had_local = item.is_some();
+            tell(Word::Notice(match (join, $quiet, had_local) {
+                (Join::Dictation, _, _) => Notice::Received(row),
+                (Join::Meeting, true, _) => Notice::Touched(row),
+                (Join::Meeting, false, true) => Notice::Updated(row),
+                (Join::Meeting, false, false) => Notice::Imported(row),
+            }));
+        }};
+    }
+
+    let ids: BTreeSet<String> = local.keys().chain(remote.keys()).chain(state.keys()).cloned().collect();
+    for id in ids {
+        let outcome = (|| -> AppResult<()> {
+            let have = local.get(&id);
+            let folder = remote.get(&id);
+            let cursor = state.get(&id);
+            match (have, folder) {
+                (Some(item), None) => {
+                    let saved = write_out(&id, item, None, cursor)?;
+                    in_transaction(conn, |tx| save(tx, &id, &saved))?;
+                    tell(Word::Notice(Notice::Exported));
+                }
+                (Some(item), Some(RemoteDoc::Here(doc))) => {
+                    let lh = local_fp(item)?;
+                    let rh = remote_fp(doc)?;
+                    let (local_changed, remote_changed) = match cursor {
+                        Some(saved) => (lh != stored_local(saved), rh != stored_remote(saved)),
+                        None => match join {
+                            Join::Meeting => (false, true),
+                            Join::Dictation => (false, lh != rh),
+                        },
+                    };
+                    if remote_changed && !local_changed && matches!(join, Join::Meeting) {
+                        if cursor.is_none() && same(item, doc) {
+                            let saved = write_out(&id, item, Some(doc), cursor)?;
+                            in_transaction(conn, |tx| save(tx, &id, &saved))?;
+                            return Ok(());
+                        }
+                        if cursor.is_none() {
+                            conflict_local(&id, item)?;
+                            tell(Word::Notice(Notice::Conflict));
+                        }
+                        import_doc!(&id, doc, Some(item), false);
+                    } else if local_changed {
+                        if remote_changed {
+                            conflict_remote(&id, doc)?;
+                            tell(Word::Notice(Notice::Conflict));
+                        }
+                        let saved = write_out(&id, item, Some(doc), cursor)?;
+                        in_transaction(conn, |tx| save(tx, &id, &saved))?;
+                        tell(Word::Notice(Notice::Exported));
+                    } else if remote_changed {
+                        import_doc!(&id, doc, Some(item), false);
+                    } else if cursor.is_none() && matches!(join, Join::Dictation) {
+                        let saved = pair(&lh, &rh);
+                        in_transaction(conn, |tx| save(tx, &id, &saved))?;
+                    } else {
+                        match on_quiet(&id, item, doc, cursor)? {
+                            Quiet::Nothing => {}
+                            Quiet::TakeRemote => {
+                                import_doc!(&id, doc, Some(item), true);
+                            }
+                            Quiet::WriteLocal => {
+                                let saved = write_out(&id, item, Some(doc), cursor)?;
+                                in_transaction(conn, |tx| save(tx, &id, &saved))?;
+                            }
+                        }
+                    }
+                }
+                (Some(item), Some(RemoteDoc::Gone)) => {
+                    let lh = local_fp(item)?;
+                    match cursor {
+                        Some(saved) if lh == stored_local(saved) => {
+                            let row = remove_local(conn, &id, item)?;
+                            tell(Word::Notice(Notice::Removed(row)));
+                        }
+                        _ => {
+                            let saved = write_out(&id, item, None, cursor)?;
+                            in_transaction(conn, |tx| save(tx, &id, &saved))?;
+                            tell(Word::Notice(Notice::Exported));
+                        }
+                    }
+                }
+                (None, Some(RemoteDoc::Here(doc))) => {
+                    let rh = remote_fp(doc)?;
+                    match cursor {
+                        Some(saved) if rh == stored_remote(saved) => {
+                            tombstone(&id, Some(doc))?;
+                            in_transaction(conn, |tx| forget(tx, &id))?;
+                        }
+                        _ => {
+                            import_doc!(&id, doc, None, false);
+                        }
+                    }
+                }
+                (None, Some(RemoteDoc::Gone)) => {
+                    if cursor.is_some() {
+                        in_transaction(conn, |tx| forget(tx, &id))?;
+                    }
+                }
+                (None, None) => {
+                    if cursor.is_some() {
+                        tombstone(&id, None)?;
+                        in_transaction(conn, |tx| forget(tx, &id))?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            tell(Word::Problem(format!("{label}{id}: {e}")));
         }
     }
 }
@@ -884,414 +1091,298 @@ fn sync_pass_as(
     };
     let mut report = PassReport::default();
     devices::sync_devices(conn, root, me, &mut report.problems)?;
-    let mut state = load_state(conn)?;
+    let state = load_state(conn)?;
     let local = read_local(conn, None, &me.id)?;
     let remote = read_folder(root, &mut report.problems);
-    let ids: BTreeSet<String> = local.keys().chain(remote.keys()).chain(state.keys()).cloned().collect();
-    for sid in ids {
-        let outcome = (|| -> AppResult<()> {
-            let l = local.get(&sid);
-            let r = remote.get(&sid);
-            let s = state.get(&sid).cloned();
-            match (l, r) {
-                (Some(l), None) => {
-                    let st = pass.write_bundle(&sid, l, s.as_ref(), None)?;
-                    save_state(conn, &sid, &st)?;
-                    report.exported += 1;
-                }
-                (Some(l), Some((dir, Remote::Meeting(b)))) => {
-                    let lh = fingerprint(&local_doc_for_hash(&l.doc));
-                    let bh = fingerprint(&b.meeting);
-                    let (local_changed, remote_changed) = match &s {
-                        Some(s) => (lh != s.local_hash, bh != s.remote_hash),
-                        // Never synced from here: the folder's copy is the shared one.
-                        None => (false, true),
-                    };
-                    if remote_changed && !local_changed {
-                        if s.is_none() && local_doc_for_hash(&b.meeting) == local_doc_for_hash(&l.doc) {
-                            let st = pass.write_bundle(&sid, l, None, Some(b))?;
-                            save_state(conn, &sid, &st)?;
-                            return Ok(());
-                        }
-                        if s.is_none() {
-                            // Both had it before syncing here: keep this computer's version too.
-                            pass.keep_conflict(&Bundle {
-                                schema_version: SCHEMA_VERSION,
-                                session_id: sid.clone(),
-                                updated_at: chrono::Utc::now().to_rfc3339(),
-                                device: pass.device.clone(),
-                                meeting: l.doc.clone(),
-                            });
-                            report.conflicts += 1;
-                        }
-                        let (id, mut st) = pass.apply(dir, b, Some(l))?;
-                        st.local_hash = local_hash_of(conn, &sid, &me.id)?;
-                        save_state(conn, &sid, &st)?;
-                        report.updated += 1;
-                        report.changed_ids.push(id);
-                    } else if local_changed {
-                        if remote_changed {
-                            pass.keep_conflict(b);
-                            report.conflicts += 1;
-                        }
-                        let st = pass.write_bundle(&sid, l, s.as_ref(), Some(b))?;
-                        save_state(conn, &sid, &st)?;
-                        report.exported += 1;
-                    } else if b
-                        .meeting
-                        .audio
-                        .as_ref()
-                        .is_some_and(|a| s.as_ref().and_then(|s| s.audio_sha.as_deref()) != Some(a.sha256.as_str()))
-                        && pass.bundle_audio(dir, b).is_some()
-                    {
-                        // The recording finished syncing after the meeting came in.
-                        let (id, mut st) = pass.apply(dir, b, Some(l))?;
-                        st.local_hash = local_hash_of(conn, &sid, &me.id)?;
-                        save_state(conn, &sid, &st)?;
-                        report.changed_ids.push(id);
-                    } else if pass.include_audio
-                        && l.audio_path.as_deref().is_some_and(|p| {
-                            !fresh_wav(p) && file_key(p) != s.as_ref().and_then(|s| s.audio_key.clone())
-                        })
-                    {
-                        // This computer's recording is new to the folder: recordings
-                        // were turned on, or a WAV was swapped for its small copy.
-                        let st = pass.write_bundle(&sid, l, s.as_ref(), Some(b))?;
-                        save_state(conn, &sid, &st)?;
-                    }
-                }
-                (Some(l), Some((dir, Remote::Deleted))) => {
-                    let lh = fingerprint(&local_doc_for_hash(&l.doc));
-                    match &s {
-                        Some(s) if lh == s.local_hash => {
-                            crate::commands::meetings::delete_meeting_internal(conn, l.id)?;
-                            forget_state(conn, &sid)?;
-                            report.removed += 1;
-                            report.removed_ids.push(l.id);
-                        }
-                        // Edited here after it was deleted elsewhere (or never synced
-                        // from here): keep it, and bring it back for everyone.
-                        _ => {
-                            let st = pass.write_bundle(&sid, l, s.as_ref(), None)?;
-                            let _ = dir;
-                            save_state(conn, &sid, &st)?;
-                            report.exported += 1;
-                        }
-                    }
-                }
-                (None, Some((dir, Remote::Meeting(b)))) => match &s {
-                    // Deleted here since the last pass, unless edited elsewhere since.
-                    Some(s) if fingerprint(&b.meeting) == s.remote_hash => {
-                        pass.write_tombstone(&sid, Some(dir))?;
-                        forget_state(conn, &sid)?;
-                    }
-                    _ => {
-                        let (id, mut st) = pass.apply(dir, b, None)?;
-                        st.local_hash = local_hash_of(conn, &sid, &me.id)?;
-                        save_state(conn, &sid, &st)?;
-                        report.imported += 1;
-                        report.changed_ids.push(id);
-                    }
+    let remote_docs = remote
+        .into_iter()
+        .map(|(id, (dir, kind))| {
+            (
+                id,
+                match kind {
+                    Remote::Meeting(bundle) => RemoteDoc::Here(FolderMeeting { dir, bundle: *bundle }),
+                    Remote::Deleted => RemoteDoc::Gone,
                 },
-                (None, Some((_, Remote::Deleted))) => {
-                    if s.is_some() {
-                        forget_state(conn, &sid)?;
-                    }
-                }
-                (None, None) => {
-                    // Synced before, deleted here, and its bundle is gone too.
-                    if s.is_some() {
-                        pass.write_tombstone(&sid, None)?;
-                        forget_state(conn, &sid)?;
-                    }
-                }
+            )
+        })
+        .collect();
+    let pass = &pass;
+    let me = me;
+    reconcile(
+        conn,
+        &local,
+        &remote_docs,
+        &state,
+        Join::Meeting,
+        |item| fingerprint(&local_doc_for_hash(&item.doc)),
+        |doc| fingerprint(&doc.bundle.meeting),
+        |saved| saved.local_hash.as_str(),
+        |saved| saved.remote_hash.as_str(),
+        |item, doc| local_doc_for_hash(&item.doc) == local_doc_for_hash(&doc.bundle.meeting),
+        move |id, item, remote, cached| pass.write_bundle(id, item, cached, remote.map(|r| &r.bundle)),
+        |tx, id, saved| save_state(tx, id, saved),
+        |tx, id| forget_state(tx, id),
+        move |id, remote| pass.write_tombstone(id, remote.map(|r| r.dir.as_path())),
+        move |_id, doc, local| Ok(pass.stage_meeting(&doc.dir, &doc.bundle, local)),
+        move |tx, id, doc, local, staged| {
+            let row = pass.replace_meeting(tx, &doc.bundle, local, staged)?;
+            let mut saved = staged.state.clone();
+            saved.local_hash = local_hash_of(tx, id, &me.id)?;
+            saved.remote_hash = fingerprint(&doc.bundle.meeting)?;
+            Ok((row, saved))
+        },
+        |staged| {
+            if let Some(old) = &staged.retire {
+                let _ = std::fs::remove_file(old);
             }
-            Ok(())
-        })();
-        if let Err(e) = outcome {
-            report.problems.push(format!("{sid}: {e}"));
-        }
-        state.remove(&sid);
-    }
+        },
+        move |_id, doc| pass.keep_conflict(&doc.bundle),
+        move |id, item| {
+            pass.keep_conflict(&Bundle {
+                schema_version: SCHEMA_VERSION,
+                session_id: id.to_string(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                device: pass.device.clone(),
+                meeting: item.doc.clone(),
+            })
+        },
+        |conn, id, item| {
+            crate::commands::meetings::delete_meeting_internal(conn, item.id)?;
+            in_transaction(conn, |tx| forget_state(tx, id))?;
+            Ok(item.id)
+        },
+        move |_id, item, doc, cursor| {
+            let Some(cursor) = cursor else {
+                return Ok(Quiet::Nothing);
+            };
+            if doc
+                .bundle
+                .meeting
+                .audio
+                .as_ref()
+                .is_some_and(|a| cursor.audio_sha.as_deref() != Some(a.sha256.as_str()))
+                && pass.bundle_audio(&doc.dir, &doc.bundle).is_some()
+            {
+                return Ok(Quiet::TakeRemote);
+            }
+            if pass.include_audio
+                && item.audio_path.as_deref().is_some_and(|path| {
+                    !fresh_wav(path) && file_key(path) != cursor.audio_key.clone()
+                })
+            {
+                return Ok(Quiet::WriteLocal);
+            }
+            Ok(Quiet::Nothing)
+        },
+        |local_hash, remote_hash| State {
+            local_hash: local_hash.to_string(),
+            remote_hash: remote_hash.to_string(),
+            audio_key: None,
+            audio_sha: None,
+        },
+        |word| match word {
+            Word::Problem(problem) => report.problems.push(problem),
+            Word::Notice(Notice::Exported) => report.exported += 1,
+            Word::Notice(Notice::Imported(id)) => {
+                report.imported += 1;
+                report.changed_ids.push(id);
+            }
+            Word::Notice(Notice::Updated(id)) => {
+                report.updated += 1;
+                report.changed_ids.push(id);
+            }
+            Word::Notice(Notice::Touched(id)) => report.changed_ids.push(id),
+            Word::Notice(Notice::Removed(id)) => {
+                report.removed += 1;
+                report.removed_ids.push(id);
+            }
+            Word::Notice(Notice::Conflict) => report.conflicts += 1,
+            Word::Notice(Notice::Received(_)) => {}
+        },
+        "",
+    );
     dictations::sync_dictations(conn, root, me, &mut report)?;
     Ok(report)
 }
 
 fn local_hash_of(conn: &Connection, session_id: &str, me: &str) -> AppResult<String> {
     let local = read_local(conn, Some(session_id), me)?;
-    Ok(local
-        .get(session_id)
-        .map(|l| fingerprint(&local_doc_for_hash(&l.doc)))
-        .unwrap_or_default())
-}
-
-// ── Background syncing and commands ──────────────────────────────────────────
-
-#[derive(Serialize, Clone, Debug, Default)]
-pub struct SyncStatus {
-    pub folder: Option<String>,
-    pub include_audio: bool,
-    pub running: bool,
-    pub last_sync: Option<String>,
-    pub last_error: Option<String>,
-    pub last_report: Option<PassReport>,
-    /// This computer's name and id.
-    pub device: String,
-    pub device_id: String,
-    /// Every computer sharing the folder, this one first.
-    pub devices: Vec<DeviceInfo>,
-}
-
-struct Runtime {
-    status: Mutex<SyncStatus>,
-    wake: Mutex<bool>,
-    signal: Condvar,
-    /// One pass at a time.
-    pass_lock: Mutex<()>,
-}
-
-fn runtime() -> &'static Runtime {
-    static RT: OnceLock<Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        let config = load_config();
-        Runtime {
-            status: Mutex::new(SyncStatus {
-                folder: config.folder,
-                include_audio: config.include_audio,
-                device: this_device().name,
-                device_id: this_device().id,
-                ..Default::default()
-            }),
-            wake: Mutex::new(false),
-            signal: Condvar::new(),
-            pass_lock: Mutex::new(()),
-        }
-    })
-}
-
-fn status() -> SyncStatus {
-    with_devices(runtime().status.lock_or_recover().clone())
-}
-
-/// Adds the computers known here (names may have changed since).
-fn with_devices(mut s: SyncStatus) -> SyncStatus {
-    if let Ok(conn) = crate::commands::meetings::open_connection() {
-        if let Ok(devices) = devices::known_devices(&conn, &this_device()) {
-            s.devices = devices;
-        }
+    match local.get(session_id) {
+        Some(l) => fingerprint(&local_doc_for_hash(&l.doc)),
+        None => Ok(String::new()),
     }
-    s
 }
 
-/// Asks the background loop for a pass now.
-pub fn request_sync() {
-    let rt = runtime();
-    *rt.wake.lock_or_recover() = true;
-    rt.signal.notify_all();
+/// Written before a folder switch clears sync state, and removed once
+/// sync.json names the new folder. The next start finishes the switch
+/// if this file is still here. State is cleared only while it exists.
+#[derive(Serialize, Deserialize)]
+struct PendingSyncFolder {
+    folder: Option<String>,
+    include_audio: bool,
 }
 
-fn run_pass(app: Option<&AppHandle>) -> SyncStatus {
-    let rt = runtime();
-    let _one = rt.pass_lock.lock_or_recover();
-    let config = load_config();
-    let Some(folder) = config.folder.clone() else {
-        return status();
+fn pending_sync_folder_path() -> AppResult<PathBuf> {
+    Ok(crate::storage::app_data_root()?.join("sync-folder-pending.json"))
+}
+
+fn switch_sync_folder(conn: &Connection, folder: Option<String>, include_audio: bool) -> AppResult<()> {
+    let pending = PendingSyncFolder { folder, include_audio };
+    let path = pending_sync_folder_path()?;
+    write_atomic(&path, &serde_json::to_vec(&pending).map_err(|e| e.to_string())?)?;
+    finish_pending_sync_folder(conn)
+}
+
+fn finish_pending_sync_folder(conn: &Connection) -> AppResult<()> {
+    let path = pending_sync_folder_path()?;
+    if !path.is_file() {
+        return Ok(());
+    }
+    let pending: PendingSyncFolder = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let config = SyncConfig {
+        folder: pending.folder,
+        include_audio: pending.include_audio,
     };
-    {
-        let mut s = rt.status.lock_or_recover();
-        s.running = true;
-        s.folder = config.folder.clone();
-        s.include_audio = config.include_audio;
-    }
-    if let Some(app) = app {
-        let _ = app.emit(crate::events::MEETING_SYNC_STATUS, status());
-    }
-    let result = crate::commands::meetings::open_connection().and_then(|conn| {
-        let recordings = crate::commands::meetings::get_meetings_dir()?;
-        sync_pass(&conn, Path::new(&folder), config.include_audio, &recordings)
-    });
-    let snapshot = {
-        let mut s = rt.status.lock_or_recover();
-        s.running = false;
-        match result {
-            Ok(report) => {
-                if report.exported
-                    + report.imported
-                    + report.updated
-                    + report.removed
-                    + report.dictations_sent
-                    + report.dictations_received
-                    + report.dictations_removed
-                    > 0
-                {
-                    log::info!(
-                        "[SYNC] wrote {}, added {}, updated {}, removed {}, conflicts {}",
-                        report.exported,
-                        report.imported,
-                        report.updated,
-                        report.removed,
-                        report.conflicts
-                    );
-                }
-                if let Some(app) = app.filter(|_| {
-                    !report.changed_ids.is_empty() || !report.removed_ids.is_empty() || report.changed_dictations
-                }) {
-                    let _ = app.emit(crate::events::MEETINGS_SYNCED, &report);
-                }
-                s.last_sync = Some(chrono::Utc::now().to_rfc3339());
-                s.last_error = None;
-                s.last_report = Some(report);
-            }
-            Err(e) => {
-                log::warn!("[SYNC] {e}");
-                s.last_error = Some(e.to_string());
-            }
-        }
-        s.clone()
-    };
-    let snapshot = with_devices(snapshot);
-    if let Some(app) = app {
-        let _ = app.emit(crate::events::MEETING_SYNC_STATUS, &snapshot);
-    }
-    snapshot
-}
-
-/// Syncs once a minute, and whenever [`request_sync`] asks, while a folder is set.
-pub fn start_background_sync(app: AppHandle) {
-    use tauri::Listener;
-    // A meeting just finished saving: send it now rather than within the minute.
-    app.listen(crate::events::MEETING_PROCESSING_COMPLETE, |_| request_sync());
-    std::thread::spawn(move || {
-        // Let startup settle before the first pass.
-        std::thread::sleep(Duration::from_secs(5));
-        loop {
-            if load_config().folder.is_some() {
-                run_pass(Some(&app));
-            }
-            let rt = runtime();
-            let mut woke = rt.wake.lock_or_recover();
-            if !*woke {
-                woke = rt
-                    .signal
-                    .wait_timeout(woke, INTERVAL)
-                    .map(|(g, _)| g)
-                    .unwrap_or_else(|e| e.into_inner().0);
-            }
-            *woke = false;
-        }
-    });
-}
-
-#[tauri::command]
-pub fn get_meeting_sync() -> SyncStatus {
-    status()
-}
-
-/// Sets (or, with no folder, turns off) the sync folder. A new folder starts
-/// fresh: this computer's meetings are written to it and its meetings come in.
-#[tauri::command]
-pub async fn set_meeting_sync(folder: Option<String>, include_audio: bool) -> AppResult<SyncStatus> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let folder = folder.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
-        if let Some(f) = &folder {
-            let path = Path::new(f);
-            if !path.is_absolute() || !path.is_dir() {
-                return Err(AppError::from("Choose an existing folder to sync with."));
-            }
-            let data = crate::storage::app_data_root()?;
-            if path.starts_with(&data) || data.starts_with(path) {
-                return Err("Choose a folder outside Taurscribe's own data folder.".into());
-            }
-            let probe = path.join(format!(".taurscribe-write-test-{:08x}", rand::random::<u32>()));
-            std::fs::write(&probe, b"ok").map_err(|e| format!("Taurscribe can't write to that folder: {e}"))?;
-            let _ = std::fs::remove_file(probe);
-        }
-        let rt = runtime();
-        let _one = rt.pass_lock.lock_or_recover();
-        let previous = load_config();
-        if previous.folder != folder {
-            clear_state(&crate::commands::meetings::open_connection()?)?;
-        }
-        let config = SyncConfig {
-            folder: folder.clone(),
-            include_audio,
-        };
+    // Already saved: a pass may have run. Don't wipe the hashes it wrote.
+    if load_config() != config {
+        clear_state(conn)?;
         save_config(&config)?;
-        let mut s = rt.status.lock_or_recover();
-        s.folder = folder;
-        s.include_audio = include_audio;
-        if previous.folder != s.folder {
-            s.last_sync = None;
-            s.last_error = None;
-            s.last_report = None;
-        }
-        Ok(s.clone())
-    })
-    .await?
-    .inspect(|_| request_sync())
-}
-
-/// Renames a computer (this one or another) for every computer sharing the folder.
-#[tauri::command]
-pub async fn rename_sync_device(id: String, name: String) -> AppResult<SyncStatus> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let folder = load_config().folder.ok_or("Turn on syncing to name computers.")?;
-        devices::rename_device(
-            &crate::commands::meetings::open_connection()?,
-            Path::new(&folder),
-            &id,
-            &name,
-            &this_device(),
-        )?;
-        Ok::<_, AppError>(status())
-    })
-    .await?
-}
-
-/// Gives a computer a color for every computer sharing the folder, so you can
-/// tell where something was made at a glance; `None` uses the automatic one.
-#[tauri::command]
-pub async fn set_sync_device_color(id: String, color: Option<String>) -> AppResult<SyncStatus> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let folder = load_config()
-            .folder
-            .ok_or("Turn on syncing to give computers colors.")?;
-        devices::color_device(
-            &crate::commands::meetings::open_connection()?,
-            Path::new(&folder),
-            &id,
-            color.as_deref(),
-            &this_device(),
-        )?;
-        Ok::<_, AppError>(status())
-    })
-    .await?
-}
-
-/// Points syncing at `folder` (one-click setup's shared folder), keeping the
-/// recordings choice. A different folder starts fresh, as with the picker.
-pub fn use_folder(folder: &Path) -> AppResult<()> {
-    let rt = runtime();
-    let _one = rt.pass_lock.lock_or_recover();
-    let previous = load_config();
-    let folder = Some(folder.to_string_lossy().into_owned());
-    if previous.folder != folder {
-        clear_state(&crate::commands::meetings::open_connection()?)?;
     }
-    save_config(&SyncConfig {
-        folder: folder.clone(),
-        include_audio: previous.include_audio,
-    })?;
-    rt.status.lock_or_recover().folder = folder;
-    drop(_one);
-    request_sync();
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Finishes a folder switch the app was stopped in the middle of.
+pub fn recover_pending_sync_folder() {
+    let result = (|| -> AppResult<()> {
+        let path = pending_sync_folder_path()?;
+        if !path.is_file() {
+            return Ok(());
+        }
+        finish_pending_sync_folder(&crate::commands::meetings::open_connection()?)
+    })();
+    if let Err(e) = result {
+        log::warn!("[SYNC] Could not finish switching sync folders: {e}");
+    }
+}
+
+fn columns_of(conn: &Connection, table: &str) -> Vec<String> {
+    conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+fn table_present(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+        [table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+/// The computers table, including the color column added after the first version.
+pub(super) fn ensure_sync_devices(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sync_devices (
+            id       TEXT PRIMARY KEY,
+            name     TEXT NOT NULL,
+            platform TEXT NOT NULL
+        );",
+    )?;
+    match conn.execute("ALTER TABLE sync_devices ADD COLUMN color TEXT", []) {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().to_lowercase().contains("duplicate column") => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Names rows made on this computer and drops this computer's sync cursors,
+/// so a copy of the database can be opened somewhere else.
+pub fn prepare_snapshot(conn: &Connection) -> AppResult<()> {
+    let me = this_device();
+    for table in ["meetings", "transcriptions"] {
+        if columns_of(conn, table).iter().any(|c| c == "origin_device") {
+            conn.execute(
+                &format!("UPDATE {table} SET origin_device=?1 WHERE origin_device IS NULL OR origin_device=''"),
+                [&me.id],
+            )?;
+        }
+    }
+    ensure_sync_devices(conn)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO sync_devices(id,name,platform) VALUES(?1,?2,?3)",
+        [&me.id, &me.name, &me.platform],
+    )?;
+    clear_sync_cursors(conn)
+}
+
+/// Forgets which folder this database was syncing with.
+pub fn clear_sync_cursors(conn: &Connection) -> AppResult<()> {
+    for table in ["meeting_sync_state", "dictation_sync_state"] {
+        if table_present(conn, table) {
+            conn.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+    }
     Ok(())
 }
 
-#[tauri::command]
-pub async fn sync_meetings_now(app: AppHandle) -> AppResult<SyncStatus> {
-    Ok(tauri::async_runtime::spawn_blocking(move || run_pass(Some(&app))).await?)
+/// Copies computer names the destination doesn't already have. A missing
+/// table, or a column list that can't be read, leaves the destination as it was.
+pub fn merge_device_rows(src: &Connection, dst: &Connection) -> AppResult<()> {
+    if !table_present(src, "sync_devices") {
+        return Ok(());
+    }
+    ensure_sync_devices(dst)?;
+    let src_cols = columns_of(src, "sync_devices");
+    let dst_cols = columns_of(dst, "sync_devices");
+    let cols: Vec<&str> = ["id", "name", "platform", "color"]
+        .into_iter()
+        .filter(|c| src_cols.iter().any(|s| s == c) && dst_cols.iter().any(|s| s == c))
+        .collect();
+    if !cols.contains(&"id") {
+        return Ok(());
+    }
+    let select = format!("SELECT {} FROM sync_devices", cols.join(","));
+    let insert = format!(
+        "INSERT OR IGNORE INTO sync_devices ({}) VALUES ({})",
+        cols.join(","),
+        vec!["?"; cols.len()].join(",")
+    );
+    let mut stmt = src.prepare(&select)?;
+    let rows = stmt.query_map([], |row| {
+        (0..cols.len())
+            .map(|i| row.get::<_, rusqlite::types::Value>(i))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    for values in rows {
+        dst.execute(&insert, rusqlite::params_from_iter(values?))?;
+    }
+    Ok(())
 }
+
+/// What an add-restore changed, in the same shape a sync pass reports.
+pub fn restore_synced(meeting_ids: Vec<i64>, dictations_added: usize) -> PassReport {
+    PassReport {
+        changed_ids: meeting_ids,
+        dictations_received: dictations_added,
+        changed_dictations: dictations_added > 0,
+        ..Default::default()
+    }
+}
+
+#[path = "meeting_sync_runtime.rs"]
+pub(crate) mod runtime;
+pub use runtime::{
+    get_meeting_sync, rename_sync_device, request_sync, set_meeting_sync, set_sync_device_color,
+    start_background_sync, sync_meetings_now, use_folder, SyncStatus,
+};
 
 #[path = "meeting_sync_devices.rs"]
 mod devices;

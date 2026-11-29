@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { EVENTS } from "../events";
 import { deviceColor, type DeviceColor } from "./deviceColors";
+import { createSubscribers } from "./subscribe";
 
 /** A computer sharing the sync folder (meeting_sync_devices.rs). */
 export interface SyncDevice { id: string; name: string; platform: string; color?: string | null }
@@ -19,7 +20,7 @@ let state: DeviceState = { enabled: false, myId: "", devices: [] };
 /** What the latest sync pass changed here, so lists can show it arriving. */
 export interface SyncArrival { at: number; meetingIds: Set<number>; dictations: boolean }
 let arrival: SyncArrival | null = null;
-const arrivalListeners = new Set<() => void>();
+const arrivalListeners = createSubscribers<undefined>();
 /** How long rows that came from a pass are shown as arrivals. */
 export const ARRIVAL_MS = 6000;
 
@@ -30,15 +31,15 @@ export function noteArrival(r: { changed_ids?: number[]; changed_dictations?: bo
     const dictations = !!r.changed_dictations && (r.dictations_received ?? 0) > 0;
     if (!meetingIds.size && !dictations) return;
     arrival = { at: Date.now(), meetingIds, dictations };
-    arrivalListeners.forEach(l => l());
+    arrivalListeners.notify(undefined);
 }
-const listeners = new Set<() => void>();
+const listeners = createSubscribers<undefined>();
 let started = false;
 
 function set(status: { folder: string | null; device_id?: string; devices?: SyncDevice[] } | null) {
     if (!status) return;
     state = { enabled: !!status.folder, myId: status.device_id ?? "", devices: status.devices ?? [] };
-    listeners.forEach(l => l());
+    listeners.notify(undefined);
 }
 
 function start() {
@@ -64,9 +65,9 @@ export function useSyncArrival(): SyncArrival | null {
             clearTimeout(timer);
             if (arrival) timer = setTimeout(() => setValue(fresh()), Math.max(0, ARRIVAL_MS - (Date.now() - arrival.at)) + 20);
         };
-        arrivalListeners.add(update);
+        const unsubscribe = arrivalListeners.subscribe(update);
         update();
-        return () => { arrivalListeners.delete(update); clearTimeout(timer); };
+        return () => { unsubscribe(); clearTimeout(timer); };
     }, []);
     return value;
 }
@@ -78,9 +79,9 @@ export function useSyncDevices(): DeviceState {
     const [value, setValue] = useState(state);
     useEffect(() => {
         const update = () => setValue(state);
-        listeners.add(update);
+        const unsubscribe = listeners.subscribe(update);
         update();
-        return () => { listeners.delete(update); };
+        return unsubscribe;
     }, []);
     return value;
 }

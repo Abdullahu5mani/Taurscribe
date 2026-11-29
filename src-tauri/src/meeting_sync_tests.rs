@@ -647,3 +647,361 @@ fn a_deleted_dictation_leaves_a_tombstone_and_an_edit_elsewhere_brings_it_back()
     assert_eq!(back, ["Reminder: call at 3"]);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn archiving_reaches_the_other_computer_and_unarchiving_follows() {
+    let root = folder("archive");
+    let shared = root.join("shared");
+    let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    let meeting = a.add("meeting_1", "Weekly sync", None);
+    let dictation = add_dictation(&a, "Grocery list");
+    a.sync(&shared);
+    b.sync(&shared);
+    let archived = |d: &Device| -> (i64, i64) {
+        (
+            d.conn.query_row("SELECT archived FROM meetings", [], |r| r.get(0)).unwrap(),
+            d.conn.query_row("SELECT archived FROM transcriptions", [], |r| r.get(0)).unwrap(),
+        )
+    };
+    assert_eq!(archived(&b), (0, 0));
+    // Never-archived entries are written without the field, as before.
+    let file = std::fs::read_to_string(shared.join("meetings").join("meeting_1").join("meeting.json")).unwrap();
+    assert!(!file.contains("archived"));
+
+    crate::commands::meetings::set_meeting_archived_in(&a.conn, meeting, true).unwrap();
+    crate::commands::history::set_transcript_archived_in(&a.conn, dictation, true).unwrap();
+    a.sync(&shared);
+    b.sync(&shared);
+    assert_eq!(archived(&b), (1, 1));
+    assert!(quiet(&a.sync(&shared)) && quiet(&b.sync(&shared)));
+
+    let b_meeting = b.id("meeting_1");
+    crate::commands::meetings::set_meeting_archived_in(&b.conn, b_meeting, false).unwrap();
+    b.sync(&shared);
+    a.sync(&shared);
+    assert_eq!(archived(&a), (0, 1));
+    assert!(quiet(&a.sync(&shared)) && quiet(&b.sync(&shared)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The five finished-pass outcomes, each on its own meeting, after every write
+/// has committed. A later pass then writes nothing.
+#[test]
+fn a_finished_pass_exports_imports_keeps_the_local_edit_tombstones_and_restores() {
+    let root = folder("outcomes");
+    let shared = root.join("shared");
+    let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    a.add("both", "Both", None);
+    a.add("doomed", "Doomed", None);
+    a.add("back", "Back", None);
+    a.sync(&shared);
+    b.sync(&shared);
+
+    a.add("only-local", "Only local", None);
+    b.add("only-remote", "Only remote", None);
+    a.set_title("both", "Both (A)");
+    b.set_title("both", "Both (B)");
+    crate::commands::meetings::delete_meeting_internal(&a.conn, a.id("doomed")).unwrap();
+    crate::commands::meetings::delete_meeting_internal(&a.conn, a.id("back")).unwrap();
+    b.set_title("back", "Back (edited)");
+
+    let wrote = a.sync(&shared);
+    assert_eq!(wrote.exported, 2, "only-local and A's edit of both");
+    assert!(shared.join("meetings/only-local/meeting.json").is_file());
+    assert!(shared.join("meetings/doomed/deleted.json").is_file());
+    assert!(!shared.join("meetings/doomed/meeting.json").exists());
+    assert!(shared.join("meetings/back/deleted.json").is_file());
+
+    // B syncs second: its edit of `both` is the one kept, and A's is the loser.
+    let pass = b.sync(&shared);
+    assert_eq!(
+        (pass.exported, pass.imported, pass.removed, pass.conflicts, pass.updated),
+        (3, 1, 1, 1, 0),
+        "{pass:?}"
+    );
+    assert!(pass.problems.is_empty(), "{:?}", pass.problems);
+    assert_eq!(
+        b.titles(),
+        ["Back (edited)", "Both (B)", "Only local", "Only remote"]
+    );
+    assert!(!shared.join("meetings/back/deleted.json").exists());
+    assert!(shared.join("meetings/back/meeting.json").is_file());
+    assert!(shared.join("meetings/doomed/deleted.json").is_file());
+    let kept: Vec<_> = std::fs::read_dir(shared.join("conflicts")).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1);
+    let saved: Bundle = serde_json::from_slice(&std::fs::read(kept[0].path()).unwrap()).unwrap();
+    assert_eq!(saved.meeting.title, "Both (A)");
+    assert_eq!(saved.session_id, "both");
+
+    // The deletion does not return; the later edit does, on the computer that deleted it.
+    let back = a.sync(&shared);
+    assert_eq!((back.imported, back.updated, back.exported, back.conflicts), (2, 1, 0, 0));
+    assert_eq!(a.titles(), b.titles());
+    assert_eq!(
+        serde_json::from_slice::<Bundle>(&std::fs::read(shared.join("meetings/both/meeting.json")).unwrap())
+            .unwrap()
+            .meeting
+            .title,
+        "Both (B)"
+    );
+    assert!(quiet(&a.sync(&shared)) && quiet(&b.sync(&shared)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn sync_id_of(d: &Device, text: &str) -> String {
+    d.conn
+        .query_row("SELECT sync_id FROM transcriptions WHERE transcript=?1", [text], |r| r.get(0))
+        .unwrap()
+}
+
+fn dictation_id(d: &Device, text: &str) -> i64 {
+    d.conn
+        .query_row("SELECT id FROM transcriptions WHERE transcript=?1", [text], |r| r.get(0))
+        .unwrap()
+}
+
+/// Same five outcomes for dictations, on one finished pass.
+#[test]
+fn a_finished_dictation_pass_exports_imports_keeps_the_local_edit_tombstones_and_restores() {
+    let root = folder("dictation-outcomes");
+    let shared = root.join("shared");
+    let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    add_dictation(&a, "Both");
+    add_dictation(&a, "Doomed");
+    add_dictation(&a, "Back");
+    a.sync(&shared);
+    b.sync(&shared);
+    let doomed_sync = sync_id_of(&a, "Doomed");
+    let back_sync = sync_id_of(&a, "Back");
+
+    add_dictation(&a, "Only local");
+    add_dictation(&b, "Only remote");
+    set_dictation(&a, "Both", "Both (A)");
+    set_dictation(&b, "Both", "Both (B)");
+    a.conn
+        .execute("DELETE FROM transcriptions WHERE id=?1", [dictation_id(&a, "Doomed")])
+        .unwrap();
+    a.conn
+        .execute("DELETE FROM transcriptions WHERE id=?1", [dictation_id(&a, "Back")])
+        .unwrap();
+    set_dictation(&b, "Back", "Back (edited)");
+
+    let wrote = a.sync(&shared);
+    assert_eq!(wrote.dictations_sent, 2);
+    assert!(shared.join(format!("dictations/{doomed_sync}.deleted.json")).is_file());
+    assert!(!shared.join(format!("dictations/{doomed_sync}.json")).exists());
+    assert!(shared.join(format!("dictations/{back_sync}.deleted.json")).is_file());
+
+    let pass = b.sync(&shared);
+    assert_eq!(
+        (pass.dictations_sent, pass.dictations_received, pass.dictations_removed, pass.conflicts),
+        (3, 1, 1, 1),
+        "{pass:?}"
+    );
+    assert!(pass.problems.is_empty(), "{:?}", pass.problems);
+    let texts = |d: &Device| -> Vec<String> { dictations(d).into_iter().map(|(t, _)| t).collect() };
+    assert_eq!(
+        texts(&b),
+        ["Back (edited)", "Both (B)", "Only local", "Only remote"]
+    );
+    assert!(shared.join(format!("dictations/{back_sync}.json")).is_file());
+    assert!(!shared.join(format!("dictations/{back_sync}.deleted.json")).exists());
+    assert!(shared.join(format!("dictations/{doomed_sync}.deleted.json")).is_file());
+    let kept: Vec<_> = std::fs::read_dir(shared.join("conflicts")).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].file_name().to_string_lossy().starts_with("dictation-"));
+    let saved: dictations::DictationBundle =
+        serde_json::from_slice(&std::fs::read(kept[0].path()).unwrap()).unwrap();
+    assert_eq!(saved.dictation.transcript, "Both (A)");
+
+    let back = a.sync(&shared);
+    assert_eq!(back.dictations_received, 3);
+    assert_eq!(texts(&a), texts(&b));
+    assert!(quiet(&a.sync(&shared)) && quiet(&b.sync(&shared)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Tests that open the unit-test app database share it across threads.
+fn app_db_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn reset_app_rows(conn: &Connection) {
+    for sql in [
+        "DELETE FROM meeting_word_timings",
+        "DELETE FROM meeting_turns",
+        "DELETE FROM meeting_tags",
+        "DELETE FROM meeting_bookmarks",
+        "DELETE FROM meeting_speaker_merges",
+        "DELETE FROM meetings",
+        "DELETE FROM transcriptions",
+        "DELETE FROM meeting_sync_state",
+        "DELETE FROM dictation_sync_state",
+    ] {
+        if let Err(e) = conn.execute(sql, []) {
+            assert!(e.to_string().contains("no such table"), "{sql}: {e}");
+        }
+    }
+}
+
+fn add_app_meeting(conn: &Connection, session: &str, title: &str) {
+    conn.execute(
+        "INSERT INTO meetings(session_id,title,platform,app_name,url,created_at,duration_ms,transcript_raw,category)
+         VALUES(?1,?2,'Google Meet','Chrome','https://meet.example/abc','2026-11-17T10:00:00Z',60000,'Hello','work')",
+        params![session, title],
+    )
+    .unwrap();
+}
+
+fn sync_hashes(conn: &Connection) -> Vec<(String, String, String)> {
+    let mut stmt = conn
+        .prepare("SELECT session_id, local_hash, remote_hash FROM meeting_sync_state ORDER BY session_id")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn app_title(conn: &Connection, session: &str) -> String {
+    conn.query_row("SELECT title FROM meetings WHERE session_id=?1", [session], |r| r.get(0))
+        .unwrap()
+}
+
+/// A switch that returns has dropped the previous folder's hashes. The pass
+/// after that exports what only this computer has, imports what only the new
+/// folder has, and conflict-copies a meeting both sides already had.
+fn completed_switch(switch_to: impl FnOnce(&Path)) {
+    let _guard = app_db_lock();
+    let conn = crate::commands::meetings::open_connection().unwrap();
+    reset_app_rows(&conn);
+    let scratch = std::env::temp_dir().join(format!("taurscribe-switch-{:016x}", rand::random::<u64>()));
+    let recordings = scratch.join("rec");
+    let old = scratch.join("old");
+    let new = scratch.join("new");
+    std::fs::create_dir_all(recordings.join("audio")).unwrap();
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    save_config(&SyncConfig {
+        folder: Some(old.to_string_lossy().into_owned()),
+        include_audio: true,
+    })
+    .unwrap();
+    add_app_meeting(&conn, "only-local", "Only local");
+    add_app_meeting(&conn, "shared", "Shared here");
+    let first = sync_pass(&conn, &old, true, &recordings).unwrap();
+    assert_eq!(first.exported, 2);
+    let previous = sync_hashes(&conn);
+    assert_eq!(previous.len(), 2);
+
+    let peer_root = scratch.join("peer");
+    let peer = Device::new(&peer_root, "peer");
+    peer.add("shared", "Shared in the folder", None);
+    peer.add("only-remote", "Only remote", None);
+    peer.sync(&new);
+
+    switch_to(&new);
+    assert!(
+        sync_hashes(&conn).is_empty(),
+        "a completed switch does not keep the previous folder's hashes"
+    );
+    assert_eq!(load_config().folder.as_deref(), Some(new.to_str().unwrap()));
+
+    let report = sync_pass(&conn, &new, true, &recordings).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(
+        (report.exported, report.imported, report.updated, report.conflicts, report.removed),
+        (1, 1, 1, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(report.dictations_sent + report.dictations_received + report.dictations_removed, 0);
+    let exported: Bundle =
+        serde_json::from_slice(&std::fs::read(new.join("meetings/only-local/meeting.json")).unwrap()).unwrap();
+    assert_eq!(exported.meeting.title, "Only local");
+    assert_eq!(app_title(&conn, "shared"), "Shared in the folder");
+    assert_eq!(app_title(&conn, "only-remote"), "Only remote");
+    let kept: Vec<_> = std::fs::read_dir(new.join("conflicts")).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1);
+    let saved: Bundle = serde_json::from_slice(&std::fs::read(kept[0].path()).unwrap()).unwrap();
+    assert_eq!(saved.meeting.title, "Shared here");
+    let shared_now = sync_hashes(&conn)
+        .into_iter()
+        .find(|row| row.0 == "shared")
+        .expect("shared is synced to the new folder");
+    let shared_then = previous.iter().find(|row| row.0 == "shared").unwrap();
+    assert_ne!(shared_now.1, shared_then.1);
+    assert_ne!(shared_now.2, shared_then.2);
+    assert!(quiet(&sync_pass(&conn, &new, true, &recordings).unwrap()));
+    drop(conn);
+    let _ = std::fs::remove_dir_all(scratch);
+}
+
+#[test]
+fn set_meeting_sync_exports_into_the_new_folder_without_reusing_hashes() {
+    completed_switch(|folder| {
+        let status = tauri::async_runtime::block_on(set_meeting_sync(
+            Some(folder.to_string_lossy().into_owned()),
+            true,
+        ))
+        .unwrap();
+        assert_eq!(status.folder.as_deref(), Some(folder.to_str().unwrap()));
+    });
+}
+
+#[test]
+fn use_folder_exports_into_the_new_folder_without_reusing_hashes() {
+    completed_switch(|folder| use_folder(folder).unwrap());
+}
+
+#[test]
+fn set_meeting_sync_rejects_a_missing_or_unwritable_folder_before_clearing_state() {
+    let _guard = app_db_lock();
+    let conn = crate::commands::meetings::open_connection().unwrap();
+    reset_app_rows(&conn);
+    let scratch = std::env::temp_dir().join(format!("taurscribe-switch-bad-{:016x}", rand::random::<u64>()));
+    let recordings = scratch.join("rec");
+    let current = scratch.join("current");
+    std::fs::create_dir_all(recordings.join("audio")).unwrap();
+    std::fs::create_dir_all(&current).unwrap();
+    save_config(&SyncConfig {
+        folder: Some(current.to_string_lossy().into_owned()),
+        include_audio: true,
+    })
+    .unwrap();
+    add_app_meeting(&conn, "kept", "Kept");
+    assert_eq!(sync_pass(&conn, &current, true, &recordings).unwrap().exported, 1);
+    let hashes = sync_hashes(&conn);
+    let config = load_config();
+    assert_eq!(hashes.len(), 1);
+
+    let missing = scratch.join("missing");
+    let missing_err = tauri::async_runtime::block_on(set_meeting_sync(
+        Some(missing.to_string_lossy().into_owned()),
+        true,
+    ))
+    .unwrap_err();
+    assert_eq!(missing_err, "Choose an existing folder to sync with.");
+    assert_eq!(sync_hashes(&conn), hashes);
+    assert_eq!(load_config(), config);
+
+    let locked = scratch.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let denied = std::fs::write(locked.join("expect-write"), b"ok").unwrap_err();
+        let err = tauri::async_runtime::block_on(set_meeting_sync(
+            Some(locked.to_string_lossy().into_owned()),
+            true,
+        ))
+        .unwrap_err();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(err, format!("Taurscribe can't write to that folder: {denied}"));
+        assert_eq!(sync_hashes(&conn), hashes);
+        assert_eq!(load_config(), config);
+    }
+    drop(conn);
+    let _ = std::fs::remove_dir_all(scratch);
+}

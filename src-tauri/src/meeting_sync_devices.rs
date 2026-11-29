@@ -6,6 +6,7 @@
 //! that file, so the new name shows everywhere. Meetings and dictations
 //! record the id of the computer that made them (`origin_device`).
 use super::*;
+use std::sync::OnceLock;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct DeviceInfo {
@@ -88,16 +89,7 @@ pub fn this_device() -> DeviceInfo {
 }
 
 fn ensure_schema(conn: &Connection) -> AppResult<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS sync_devices (
-            id       TEXT PRIMARY KEY,
-            name     TEXT NOT NULL,
-            platform TEXT NOT NULL
-        );",
-    )?;
-    // Added later; the error just means it's already there.
-    let _ = conn.execute("ALTER TABLE sync_devices ADD COLUMN color TEXT", []);
-    Ok(())
+    super::ensure_sync_devices(conn)
 }
 
 fn device_path(root: &Path, id: &str) -> PathBuf {
