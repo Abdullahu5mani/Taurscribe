@@ -1,3 +1,5 @@
+import type { EngineId } from "./engine";
+
 export type SessionPhase =
   | "idle"
   | "loading_model"
@@ -58,9 +60,9 @@ export interface RecordingOutcome {
 }
 
 export interface EngineSelectionState {
-  active_engine: "whisper" | "granite" | "qwen3" | "parakeet";
+  active_engine: EngineId;
   selected_model_id: string | null;
-  loaded_engine: "whisper" | "granite" | "qwen3" | "parakeet" | null;
+  loaded_engine: EngineId | null;
   loaded_model_id: string | null;
   backend: string;
   engine_loading: boolean;

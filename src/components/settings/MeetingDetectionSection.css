@@ -1,0 +1,24 @@
+.info-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 0;
+  border-bottom: 1px solid rgba(var(--ink-rgb), 0.04);
+}
+
+.info-row:last-child {
+  border-bottom: none;
+}
+
+.info-row-label {
+  font-size: var(--font-sm);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.info-row-value {
+  font-size: var(--font-sm);
+  color: var(--text-primary);
+  text-align: right;
+}

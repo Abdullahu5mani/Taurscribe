@@ -1,0 +1,140 @@
+/* ── Dictionary tab ───────────────────────────────────────────────── */
+
+.dict-add-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.dict-add-fields {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex: 1;
+}
+
+.dict-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1;
+}
+
+.dict-field-label {
+  font-size: var(--font-sm);
+  color: var(--text-secondary);
+  font-family: var(--font-display);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.dict-input {
+  background: rgba(var(--ink-rgb), 0.04);
+  border: 1px solid rgba(var(--ink-rgb), 0.1);
+  color: var(--text-primary);
+  border-radius: 4px;
+  font-size: var(--font-sm);
+  padding: 9px 12px;
+  outline: none;
+  font-family: var(--font-display);
+  transition: border-color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.dict-input::placeholder {
+  color: var(--text-muted);
+  opacity: 0.6;
+}
+
+.dict-input:focus {
+  border-color: rgba(var(--accent-primary-rgb), 0.4);
+}
+
+.dict-input--inline {
+  padding: 7px 10px;
+  font-size: var(--font-sm);
+}
+
+.dict-arrow,
+.dict-arrow-sm {
+  color: var(--text-muted);
+  font-size: var(--font-md);
+  font-weight: 600;
+  flex-shrink: 0;
+  padding-bottom: 6px;
+}
+
+.dict-arrow-sm {
+  font-size: var(--font-base);
+  padding-bottom: 0;
+}
+
+.dict-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dict-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: rgba(var(--ink-rgb), 0.02);
+  border: 1px solid rgba(var(--ink-rgb), 0.05);
+  border-radius: 4px;
+  transition: border-color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+}
+
+.dict-entry:hover {
+  border-color: rgba(var(--ink-rgb), 0.1);
+}
+
+.dict-delete {
+  background: transparent;
+  border: 1px solid rgba(239, 68, 68, 0.15);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 6px;
+  cursor: pointer;
+  transition: background 0.15s cubic-bezier(0.25, 1, 0.5, 1),
+              border-color 0.15s cubic-bezier(0.25, 1, 0.5, 1),
+              color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.dict-delete:hover {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.35);
+  color: var(--error-light, var(--error-soft));
+}
+
+.dict-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 24px 16px;
+  color: var(--text-muted);
+  font-size: var(--font-sm);
+  justify-content: center;
+}
+
+.dict-empty-icon {
+  font-size: var(--font-md);
+}
+
+.dict-tab-note {
+  font-size: var(--font-sm);
+  color: var(--text-muted);
+  margin-top: 16px;
+  text-align: center;
+}
+
+.dict-tab-note strong {
+  color: var(--text-secondary);
+}

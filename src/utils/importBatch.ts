@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { createSubscribers } from './subscribe';
 
 /**
  * The meetings in the current (or last) "Import recordings" batch, one row per
@@ -24,13 +25,12 @@ export interface ImportBatch {
 
 let batch: ImportBatch | null = null;
 let stopRequested = false;
-const listeners = new Set<() => void>();
-const publish = (next: ImportBatch | null) => { batch = next; for (const listener of listeners) listener(); };
+const listeners = createSubscribers<undefined>();
+const publish = (next: ImportBatch | null) => { batch = next; listeners.notify(undefined); };
 
 export const getImportBatch = () => batch;
 export function subscribeImportBatch(listener: () => void) {
-    listeners.add(listener);
-    return () => { listeners.delete(listener); };
+    return listeners.subscribe(listener);
 }
 export function useImportBatch() {
     const [current, setCurrent] = useState(batch);

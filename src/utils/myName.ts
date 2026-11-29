@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { settingsStore } from "../settings";
+import { createSubscribers } from "./subscribe";
 
 /**
  * "Your name" (Settings › General): shown instead of "You" for your side of
@@ -11,13 +12,13 @@ export const MY_NAME_KEY = "your_name";
 const CACHE_KEY = "taurscribe.your-name";
 
 let name = (() => { try { return localStorage.getItem(CACHE_KEY) ?? ""; } catch { return ""; } })();
-const listeners = new Set<() => void>();
+const listeners = createSubscribers<undefined>();
 let loaded = false;
 
 function publish(next: string) {
     name = next.trim();
     try { if (name) localStorage.setItem(CACHE_KEY, name); else localStorage.removeItem(CACHE_KEY); } catch { /* cache only */ }
-    listeners.forEach(l => l());
+    listeners.notify(undefined);
 }
 
 function load() {
@@ -38,9 +39,9 @@ export function useMyName(): string {
     const [value, setValue] = useState(name);
     useEffect(() => {
         const update = () => setValue(name);
-        listeners.add(update);
+        const unsubscribe = listeners.subscribe(update);
         update();
-        return () => { listeners.delete(update); };
+        return unsubscribe;
     }, []);
     return value;
 }
@@ -53,4 +54,4 @@ export function shownName(speaker: string, myName: string): string {
 }
 
 /** For tests. */
-export function resetMyName(value = "") { name = value; loaded = true; listeners.forEach(l => l()); }
+export function resetMyName(value = "") { name = value; loaded = true; listeners.notify(undefined); }

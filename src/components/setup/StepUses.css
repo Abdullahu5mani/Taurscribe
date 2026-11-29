@@ -1,0 +1,62 @@
+/* ── Use-case tiles ────────────────────────────────────────── */
+.wz-uses {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.wz-use {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 16px 16px 18px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s var(--ease-smooth), background 0.15s var(--ease-smooth), transform 0.15s var(--ease-smooth);
+}
+.wz-use:hover { border-color: var(--border-hover); }
+.wz-use:active { transform: scale(0.99); }
+.wz-use--on { border-color: rgba(var(--brand-rgb), 0.7); background: rgba(var(--brand-rgb), 0.07); }
+.wz-use-icon { color: var(--text-secondary); margin-bottom: 4px; }
+.wz-use--on .wz-use-icon { color: var(--brand); }
+.wz-use-title { font-size: 14px; font-weight: 600; }
+.wz-use-body { font-size: 12.5px; line-height: 1.45; color: var(--text-secondary); }
+.wz-use-tick {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid var(--border-hover);
+}
+.wz-use--on .wz-use-tick { border-color: transparent; background: var(--brand); color: var(--brand-ink); }
+
+
+/* Step 1: a ruled checklist with notes in the margin. */
+.wz-uses { display: flex; flex-direction: column; gap: 0; max-width: 560px; border-top: 1px solid var(--border-color); }
+.wz-use, .wz-use:hover, .wz-use--on {
+  flex-direction: row; align-items: baseline; gap: 14px; padding: 14px 2px;
+  border: 0; border-bottom: 1px solid var(--border-color); border-radius: 0; background: transparent;
+}
+.wz-use:active { transform: none; }
+.wz-use-box {
+  flex: none; position: relative; top: 2px; width: 16px; height: 16px; display: grid; place-items: center;
+  border: 1px solid var(--border-hover); border-radius: 2px; color: var(--brand-ink, #fff);
+}
+.wz-use-box svg { width: 11px; height: 11px; }
+.wz-use--on .wz-use-box { border-color: var(--brand); background: var(--brand); }
+.wz-use:hover .wz-use-box { border-color: var(--text-secondary); }
+.wz-use--on:hover .wz-use-box { border-color: var(--brand-hover); background: var(--brand-hover); }
+.wz-use-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.wz-use-title { font-family: var(--font-text, var(--font-sans)); font-size: 16px; font-weight: 500; }
+.wz-use-body { font-size: 13px; }
+.wz-use-note { flex: none; margin-left: auto; text-align: right; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; color: var(--text-muted); }

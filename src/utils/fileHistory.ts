@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { FileImportMethod } from "../types/fileHistory";
+import type { FileImportMethod, SaveTranscriptHistoryArgs } from "../types/transcript";
 
 interface CompletedFile {
     id?: string;
@@ -16,7 +16,7 @@ interface CompletedFile {
 /** Only text and metadata go to history; the source audio is never copied. */
 export async function saveFileHistory(item: CompletedFile): Promise<void> {
     if (!item.transcript.trim()) return;
-    await invoke("save_transcript_history", {
+    const args: SaveTranscriptHistoryArgs = {
         transcript: item.transcript,
         engine: item.engine,
         durationMs: item.audioDurationMs ?? null,
@@ -27,13 +27,16 @@ export async function saveFileHistory(item: CompletedFile): Promise<void> {
         sourcePath: item.path,
         importMethod: item.importMethod,
         completedAt: item.completedAt ?? null,
-        ...(item.id ? { jobId: item.id } : {}),
-    });
+    };
+    if (item.id) args.jobId = item.id;
+    await invoke("save_transcript_history", { ...args });
 }
 
-export function importMethodLabel(method: string | null): string {
-    if (method === "drop") return "Dragged and dropped";
-    if (method === "picker") return "Selected with file picker";
-    if (method === "meeting") return "Moved from Meetings";
-    return "Unknown (older entry)";
+export function importMethodLabel(method: FileImportMethod | null): string {
+    switch (method) {
+        case "drop": return "Dragged and dropped";
+        case "picker": return "Selected with file picker";
+        case "meeting": return "Moved from Meetings";
+        default: return "Unknown (older entry)";
+    }
 }

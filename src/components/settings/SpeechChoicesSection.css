@@ -1,0 +1,206 @@
+/* ── Models tab ────────────────────────────────────────────────────── */
+
+.models-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 36px;
+}
+
+.model-group-header {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 0;
+}
+
+.model-group-header .settings-section-title {
+  margin-bottom: 0;
+}
+
+.model-group-sub {
+  font-size: var(--font-sm);
+  color: var(--text-muted);
+  font-family: var(--font-display);
+}
+
+.model-group-sub--whisper  { color: var(--whisper-color);  }
+.model-group-sub--granite { color: var(--granite-color); }
+
+.model-group-badge {
+  font-size: var(--font-xs);
+  background: rgba(var(--accent-primary-rgb), 0.1);
+  border: 1px solid rgba(var(--accent-primary-rgb), 0.25);
+  color: var(--accent-primary);
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-family: var(--font-display);
+}
+
+.model-group-badge--warn {
+  background: rgba(234, 179, 8, 0.12);
+  border-color: rgba(234, 179, 8, 0.35);
+  color: var(--warning-text);
+}
+
+.model-group-desc {
+  font-size: var(--font-sm);
+  color: var(--text-secondary);
+  margin: 8px 0 14px;
+  line-height: 1.5;
+}
+
+/* CoreML inline header (inside the Whisper group, above .bin rows) */
+.coreml-inline-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0 6px;
+}
+
+.settings-section-subtitle {
+  font-size: var(--font-sm);
+  font-weight: 600;
+  color: var(--accent-secondary);
+  text-transform: none;
+  letter-spacing: 0;
+  font-family: var(--font-display);
+}
+
+/* Whisper tier tabs */
+
+.whisper-picker-card {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(20, 184, 166, 0.18);
+  background: rgba(var(--ink-rgb), 0.025);
+}
+
+.whisper-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.whisper-picker-field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.whisper-picker-field > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-muted);
+  font-family: var(--font-display);
+  font-size: var(--font-xs);
+  font-weight: 700;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.whisper-picker-field select {
+  min-width: 0;
+  width: 100%;
+  height: 40px;
+  border-radius: 5px;
+  border: 1px solid rgba(var(--ink-rgb), 0.1);
+  background:
+    linear-gradient(180deg, rgba(var(--ink-rgb), 0.055), rgba(var(--ink-rgb), 0.02)),
+    var(--bg-secondary);
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-size: var(--font-sm);
+  padding: 0 34px 0 12px;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+}
+
+.whisper-picker-field select:hover {
+  border-color: rgba(20, 184, 166, 0.32);
+}
+
+.whisper-picker-field select:focus {
+  border-color: rgba(20, 184, 166, 0.62);
+  box-shadow: 0 0 0 3px rgba(20, 184, 166, 0.1);
+}
+
+.whisper-help-dot {
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  border: 1px solid rgba(20, 184, 166, 0.38);
+  background: rgba(20, 184, 166, 0.1);
+  color: var(--whisper-color);
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 800;
+  cursor: help;
+}
+
+.whisper-picker-summary {
+  display: grid;
+  gap: 5px;
+  margin: 12px 0 14px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(var(--ink-rgb), 0.06);
+  background: rgba(var(--shade-rgb), calc(0.18 * var(--shade-k)));
+}
+
+.whisper-picker-summary p {
+  margin: 0;
+  color: var(--text-muted);
+  font-family: var(--font-display);
+  font-size: var(--font-sm);
+  line-height: 1.45;
+}
+
+.whisper-coreml-match {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(var(--ink-rgb), 0.08);
+}
+
+@media (max-width: 760px) {
+  .whisper-picker-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Recommended wrapper */
+.model-item-wrapper {
+  position: relative;
+}
+
+/* Download-prompt pulse: draws attention to the download button when the user
+   arrives from the "Open Settings → Download Models" empty-state CTA. */
+@keyframes download-cta-pulse {
+  0%   { box-shadow: 0 0 0 0    rgba(var(--accent-primary-rgb), 0.75); }
+  50%  { box-shadow: 0 0 0 10px rgba(var(--accent-primary-rgb), 0.2);  }
+  100% { box-shadow: 0 0 0 0    rgba(var(--accent-primary-rgb), 0);    }
+}
+
+@keyframes row-container-pulse {
+  0%   { border-color: rgba(var(--accent-primary-rgb), 0.0);  box-shadow: 0 0 0   0 rgba(var(--accent-primary-rgb), 0);    }
+  15%  { border-color: rgba(var(--accent-primary-rgb), 0.7);  box-shadow: 0 0 12px 2px rgba(var(--accent-primary-rgb), 0.2); }
+  60%  { border-color: rgba(var(--accent-primary-rgb), 0.5);  box-shadow: 0 0 8px  1px rgba(var(--accent-primary-rgb), 0.12); }
+  100% { border-color: rgba(var(--accent-primary-rgb), 0.0);  box-shadow: 0 0 0   0 rgba(var(--accent-primary-rgb), 0);    }
+}
+
+.model-item-wrapper--pulse {
+  border-radius: 6px;
+  border: 1px solid transparent;
+  animation: row-container-pulse 4s ease-in-out forwards;
+  animation-delay: 0.4s;
+}
+
+.model-item-wrapper--pulse .download-btn:not(.downloaded) {
+  animation: download-cta-pulse 1.8s ease-in-out 3;
+  animation-delay: 0.4s;
+}

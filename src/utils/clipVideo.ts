@@ -4,7 +4,9 @@
  * the webview's WebCodecs encoders (through mediabunny, loaded on demand), so
  * no video tools need to be installed.
  */
-import type { TimedWord } from "./meetingTimeline";
+import type { TimedWord } from "../types/meetings";
+import { formatSeconds } from "./formatTime";
+import { wordAt } from "./meetingTimeline";
 
 export const CLIP_WIDTH = 1280;
 export const CLIP_HEIGHT = 720;
@@ -65,10 +67,9 @@ export function wordsStarted(words: TimedWord[], ms: number): number {
   return n;
 }
 
-/** The word being said at `ms`, or -1 in a pause. */
+/** The word being said at `ms`, or -1 in a pause. Half-open: start_ms <= ms < end_ms. */
 export function wordSpoken(words: TimedWord[], ms: number): number {
-  const i = wordsStarted(words, ms) - 1;
-  return i >= 0 && ms < words[i].end_ms ? i : -1;
+  return wordAt(words, ms);
 }
 
 /** The page (of `perPage` lines) to show: the one holding the latest word started. */
@@ -88,10 +89,7 @@ export function clipFileName(speaker: string, startMs: number, extension: string
   return `${name} at ${time}.${extension}`;
 }
 
-const clock = (ms: number) => {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-};
+const clock = (ms: number) => formatSeconds(Math.max(0, Math.floor(ms / 1000)));
 
 function initials(name: string) {
   const parts = name.split(/\s+/).filter(Boolean);
@@ -185,7 +183,7 @@ export class ClipVideoUnsupported extends Error {}
  * `wav` is the passage's audio; `onProgress` gets 0–1.
  */
 export async function renderClipVideo(passage: ClipPassage, wav: ArrayBuffer, onProgress?: (fraction: number) => void, signal?: AbortSignal): Promise<Uint8Array> {
-  const mb = await import("mediabunny");
+  const mb = await import("./mediabunnyClip");
   if (typeof VideoEncoder === "undefined" || !(await mb.canEncodeVideo("avc", { width: CLIP_WIDTH, height: CLIP_HEIGHT })))
     throw new ClipVideoUnsupported("This computer can't make video clips. Save the audio clip instead.");
 

@@ -2,6 +2,7 @@
 // hook's state: storing the final text in history and wording the notices.
 import { invoke } from "@tauri-apps/api/core";
 import type { RecordingOutcome, SessionNotice } from "../types/session";
+import type { SaveTranscriptHistoryArgs } from "../types/transcript";
 import { log } from "./log";
 
 export interface FinalText {
@@ -59,7 +60,7 @@ export async function storeFinalText(final: FinalText): Promise<HistoryResult> {
   }
   if (outcome.history.status === "not_saved") {
     try {
-      await invoke("save_transcript_history", {
+      const args: SaveTranscriptHistoryArgs = {
         transcript: final.text,
         originalTranscript: outcome.transcript,
         engine: final.engine,
@@ -68,7 +69,8 @@ export async function storeFinalText(final: FinalText): Promise<HistoryResult> {
         processingTimeMs: final.processingTimeMs,
         modelId: final.modelId,
         audioSource: "microphone",
-      });
+      };
+      await invoke("save_transcript_history", { ...args });
       return { error: null, title: "Transcript not saved to history", saved: true };
     } catch (e) {
       log.warn("Failed to save transcript history:", e);

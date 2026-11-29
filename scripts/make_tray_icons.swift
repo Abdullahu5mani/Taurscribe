@@ -141,12 +141,10 @@ func canvas(_ px: Int, _ draw: () -> Void) -> Data {
     return rep.representation(using: .png, properties: [:])!
 }
 
-/// One tray icon: the nib (filled or outline) plus its badge.
 func trayIcon(px: Int, nib: NSColor, badge: Badge, outline: Bool) -> Data {
     canvas(px) {
         let s = CGFloat(px)
-        // The nib box is 64 units with the nib spanning x 17–47, y 6–58.
-        // The nib box is 64 units; the nib spans y 6–58, so 1.08 fills ~88% of the height.
+        // 64-unit nib box, x 17–47 and y 6–58; scale 1.08 fills about 88% of the icon.
         let box = s * 1.08
         let rect = NSRect(x: (s - box) / 2 - (badge.isNone ? 0 : s * 0.1), y: (s - box) / 2 + s * 0.005, width: box, height: box)
         drawNib(in: rect, color: nib, bars: 3, outline: outline)

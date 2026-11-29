@@ -1,0 +1,136 @@
+/* ── Hotkey tab ────────────────────────────────────────────────────── */
+
+.recording-mode-seg {
+  display: flex;
+  gap: 0;
+  border: 1px solid rgba(var(--ink-rgb), 0.1);
+  border-radius: 4px;
+  overflow: hidden;
+  margin-bottom: 16px;
+}
+
+.recording-mode-seg button {
+  flex: 1;
+  padding: 8px 12px;
+  background: transparent;
+  color: rgba(var(--ink-rgb), 0.45);
+  border: none;
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--font-sm);
+  font-family: var(--font-display);
+  transition: background 0.15s cubic-bezier(0.25, 1, 0.5, 1), color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+}
+
+.recording-mode-seg button:first-child {
+  border-right: 1px solid rgba(var(--ink-rgb), 0.1);
+}
+
+.recording-mode-seg button.active {
+  background: rgba(var(--ink-rgb), 0.08);
+  color: var(--white);
+}
+
+.recording-mode-seg button:hover:not(.active) {
+  background: rgba(var(--ink-rgb), 0.04);
+  color: rgba(var(--ink-rgb), 0.7);
+}
+
+.hotkey-current {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hotkey-chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hotkey-current-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.key-chip {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: 5px;
+  background: rgba(var(--ink-rgb), 0.06);
+  border: 1px solid rgba(var(--ink-rgb), 0.12);
+  color: var(--text-primary);
+  font-size: var(--font-sm);
+  font-family: var(--font-display);
+  letter-spacing: 0.03em;
+}
+
+.key-chip--active {
+  background: rgba(var(--accent-primary-rgb), 0.12);
+  border-color: rgba(var(--accent-primary-rgb), 0.4);
+  color: var(--accent-primary);
+}
+
+.hotkey-capture {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hotkey-capture-hint {
+  font-size: var(--font-sm);
+  color: var(--text-secondary);
+  margin: 0;
+  line-height: 1.5;
+}
+
+.hotkey-capture-zone {
+  min-height: 44px;
+  background: rgba(var(--ink-rgb), 0.02);
+  border: 1px dashed rgba(var(--ink-rgb), 0.12);
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.hotkey-capture-placeholder {
+  font-size: var(--font-sm);
+  color: var(--text-muted);
+}
+
+.hotkey-capture-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.hotkey-supported-keys {
+  font-size: var(--font-sm);
+  color: var(--text-muted);
+  margin: 0;
+}
+
+.hotkey-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.hotkey-step {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.hotkey-step-num {
+  font-family: var(--font-display);
+  font-size: var(--font-sm);
+  color: var(--text-muted);
+  min-width: 20px;
+}

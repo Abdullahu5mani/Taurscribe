@@ -531,7 +531,6 @@ jobs:
           # are #[ignore]d and skipped.
           if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
             cargo test --release --target ${{ matrix.target }} --lib --tests
-            # Any lint fails the build.
             cargo clippy --release --target ${{ matrix.target }} --all-targets -- -D warnings
           fi
         env:

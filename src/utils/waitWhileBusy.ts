@@ -4,6 +4,16 @@
  * A job that finds the lock taken gets one of these "busy" errors. Batches wait
  * for their turn instead of failing every remaining item.
  */
+/** Stable codes a busy payload may carry. Plain string errors still match the sentences below. */
+const BUSY_CODE = new Set([
+    "recording_busy",
+    "model_switch_in_progress",
+    "nuextract_busy",
+    "action_items_running",
+    "speech_model_loading",
+    "model_already_loading",
+]);
+
 const BUSY = [
     "A recording is starting or finishing",
     "A model switch is in progress",
@@ -13,7 +23,17 @@ const BUSY = [
     "A model is already loading",
 ];
 
-export const isBusyError = (reason: unknown) => BUSY.some(text => String(reason).includes(text));
+function busyCode(reason: unknown): string | null {
+    if (!reason || typeof reason !== "object" || !("code" in reason)) return null;
+    const code = (reason as { code?: unknown }).code;
+    return typeof code === "string" ? code : null;
+}
+
+export const isBusyError = (reason: unknown) => {
+    const code = busyCode(reason);
+    if (code !== null && BUSY_CODE.has(code)) return true;
+    return BUSY.some(text => String(reason).includes(text));
+};
 
 /** Runs `job`, and while it fails only because another job holds the lock,
  *  calls `onWait` once and tries again every `pollMs` until it runs or

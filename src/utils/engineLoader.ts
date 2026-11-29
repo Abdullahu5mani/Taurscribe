@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { CommandResult } from "../types/session";
+import { LOAD_COMMAND, STATUS_COMMAND, type EngineId, type EngineStatus } from "../types/engine";
 
-/** The ASR engines (mirrors `ASREngine` in src-tauri/src/types.rs). */
-export type EngineId = "whisper" | "granite" | "qwen3" | "parakeet";
+export type { EngineId };
 
 /** Thrown by `loadEngineModel` / `ensureEngineModel`: the backend's `CommandResult` error. */
 export class EngineLoadError extends Error {
@@ -14,21 +14,13 @@ export class EngineLoadError extends Error {
     }
 }
 
-/** The Tauri command that loads each engine's model. */
-const LOAD_COMMAND: Record<EngineId, string> = {
-    whisper: "switch_model",
-    granite: "init_granite",
-    qwen3: "init_qwen3",
-    parakeet: "init_parakeet",
-};
-
 /** Whether `modelId` is the model currently loaded for `engine`. */
 export async function isEngineModelLoaded(engine: EngineId, modelId: string): Promise<boolean> {
     if (engine === "whisper") {
-        const loaded = ((await invoke<string | null>("get_current_model")) ?? "").trim();
+        const loaded = ((await invoke<string | null>(STATUS_COMMAND.whisper)) ?? "").trim();
         return loaded !== "" && loaded === modelId;
     }
-    const status = await invoke<{ loaded: boolean; model_id?: string | null }>(`get_${engine}_status`);
+    const status = await invoke<EngineStatus>(STATUS_COMMAND[engine]);
     return status.loaded && status.model_id === modelId;
 }
 

@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -85,6 +88,40 @@ def summarize(errs: list[float]) -> dict:
             "within_100ms": round(float((e <= 100).mean()), 3)}
 
 
+def _ms_half_away(seconds: float) -> int:
+    """Match Rust `f64::round` (half away from zero) on a non-negative span."""
+    return int(math.floor(seconds * 1000.0 + 0.5))
+
+
+def check_rust(manifest: str) -> None:
+    """Compare `seed_estimates` to the app's `seeds()` via aligner_eval --dump.
+
+    Reads the manifest this script already wrote and does not change its spans.
+    """
+    repo = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory() as temp:
+        dump = Path(temp) / "words.jsonl"
+        cmd = [
+            "cargo", "run", "--quiet", "--manifest-path", str(repo / "src-tauri" / "Cargo.toml"),
+            "--example", "aligner_eval", "--", manifest, "--seeds-only", "--dump", str(dump),
+        ]
+        subprocess.run(cmd, check=True, cwd=repo)
+        dumped: dict[str, list] = {}
+        for line in dump.read_text().splitlines():
+            row = json.loads(line)
+            dumped.setdefault(row["turn"], []).append(row["est"])
+    for line in Path(manifest).read_text().splitlines():
+        turn = json.loads(line)
+        python_spans = [
+            [_ms_half_away(start), _ms_half_away(end)]
+            for start, end in seed_estimates(turn["words"], turn["start"], turn["end"])
+        ]
+        rust_spans = dumped.get(turn["id"], [])
+        if python_spans != rust_spans:
+            raise SystemExit(f"seed span mismatch on {turn['id']}: python {python_spans} rust {rust_spans}")
+    print("check-rust: seed spans match")
+
+
 def errors(pred, ref):
     out = []
     for (ps, pe, *_), (rs, re_) in zip(pred, ref):
@@ -102,11 +139,15 @@ def main() -> None:
     ap.add_argument("--model", help=".onnx or .pt")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--manifest", help="write turns as JSON lines for the Rust evaluator and exit")
+    ap.add_argument("--check-rust", action="store_true",
+                    help="after writing --manifest, compare seed_estimates to the app's seeds(); does not change spans")
     ap.add_argument("--no-coarse", action="store_true")
     ap.add_argument("--passes", type=int, default=3)
     ap.add_argument("--json", help="write the summary here")
     ap.add_argument("--long", type=float, help="evaluate turns of about this many seconds instead")
     a = ap.parse_args()
+    if a.check_rust and not a.manifest:
+        ap.error("--check-rust compares the manifest this script writes; pass --manifest")
     if a.long:
         a.data = str(long_store(Path(a.data), a.long))
     store = Store(a.data)
@@ -119,6 +160,8 @@ def main() -> None:
                 f.write(json.dumps({"id": uid, "audio": audio, "offset": off, "samples": n, "start": ts,
                                     "end": te, "words": words, "ref": [[float(s), float(e)] for s, e in ref]}) + "\n")
         print("wrote", a.manifest)
+        if a.check_rust:
+            check_rust(a.manifest)
         return
 
     from refine import OnnxModel, TorchModel, refine_turn

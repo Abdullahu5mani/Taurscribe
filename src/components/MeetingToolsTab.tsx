@@ -26,7 +26,10 @@ interface MeetingToolsTabProps {
   /** The rerun waiting for its confirming click, if any. */
   confirmRerun: RerunCommand | null;
   onConfirmRerun: (command: RerunCommand | null) => void;
-  onRerun: (command: RerunCommand) => void;
+  /** Re-transcribe. The hint is the speaker-count field, still a string. */
+  onReseparate: (hint: string) => void;
+  /** Clean audio and rerun. The hint is the same field. */
+  onReprocess: (hint: string) => void;
   /** False once the recording failed to load. */
   canPlay: boolean;
   onPlayFrom: (seconds: number) => void;
@@ -39,14 +42,15 @@ interface MeetingToolsTabProps {
 export function MeetingToolsTab({
   meeting, hidden, onBack, onDelete,
   speechModels, meetingModelId, recommendedModelId, onChooseModel,
-  busy, blocked, speakerHint, onSpeakerHint, confirmRerun, onConfirmRerun, onRerun, canPlay, onPlayFrom, positionMs, onTrim,
+  busy, blocked, speakerHint, onSpeakerHint, confirmRerun, onConfirmRerun, onReseparate, onReprocess, canPlay, onPlayFrom, positionMs, onTrim,
 }: MeetingToolsTabProps) {
   const confirmPipeline = confirmRerun === "reprocess_meeting";
   const confirmReseparate = confirmRerun === "reseparate_meeting_speakers";
   const ask = (command: RerunCommand) => {
     if (confirmRerun !== command) { onConfirmRerun(command); return; }
     onConfirmRerun(null);
-    onRerun(command);
+    if (command === "reseparate_meeting_speakers") onReseparate(speakerHint);
+    else onReprocess(speakerHint);
   };
   const noAudio = !meeting.audio_path || !!meeting.audio_missing;
   const rerunDisabled = busy || blocked || noAudio;
