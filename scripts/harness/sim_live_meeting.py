@@ -37,6 +37,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from scripts.harness.cdp_guest import ChromeGuestSession
+from scripts.harness.meeting_decider import expect_detection
 from scripts.harness.meeting_opener import MeetingOpener
 from scripts.harness.test_e2e_meeting import TaurscribeClient, wait_for_server, assert_true
 
@@ -137,8 +138,7 @@ def main():
             },
         )
         status = client.get("/api/status")
-        active = status.get("detector", {}).get("active_meetings", [])
-        assert_true(len(active) >= 1, "Taurscribe meeting banner & detector cache active")
+        assert_true(expect_detection(None, status, True, platform_slug), "Taurscribe meeting banner & detector cache active")
 
         # 6. Optional Live Capture Start
         if args.capture:
@@ -255,7 +255,7 @@ def main():
         session.leave_meeting()
         client.post("/api/simulate/meeting-leave")
         final_status = client.get("/api/status")
-        assert_true(len(final_status.get("detector", {}).get("active_meetings", [])) == 0, "Meeting ended cleanly")
+        assert_true(expect_detection(None, final_status, False, platform_slug), "Meeting ended cleanly")
 
     finally:
         session.stop()

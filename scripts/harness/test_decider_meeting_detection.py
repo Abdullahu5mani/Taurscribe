@@ -31,6 +31,7 @@ permission for the terminal running this script.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -47,8 +48,7 @@ if str(HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(HARNESS_DIR))
 
 import ax_driver  # noqa: E402
-from cdp_guest import ChromeGuestSession, RemoteChromeGuestSession  # noqa: E402  (re-execs into .venv if needed)
-from meeting_decider import DeciderAction, MeetingDecider  # noqa: E402
+from meeting_decider import DeciderAction, MeetingDecider, expect_detection  # noqa: E402
 from platforms import PLATFORMS, NotSignedIn, PlatformAdapter  # noqa: E402
 from recording_check import GuestSpeaker, HostSpeaker, app_snapshot, ensure_model_loaded, restore_default_input, start_recording_before_call_ends, verify_auto_stop_after_call, verify_recording  # noqa: E402
 from voiceprint_check import verify_voiceprints  # noqa: E402
@@ -62,6 +62,30 @@ STABLE_WINDOW = 6.0       # a verdict must hold this long to count
 JOIN_TIMEOUT = 90.0       # guest knock + host admit + guest in call
 GUEST_CDP_PORT = int(os.environ.get('TAURSCRIBE_GUEST_CDP_PORT','9455'))
 HOST_CDP_PORT = int(os.environ.get('TAURSCRIBE_HOST_CDP_PORT','9333'))
+
+
+def apply_control_env() -> None:
+    """Re-read the control ports. An in-process caller sets the env, then calls run()."""
+    global CONTROL_PORT, BASE_URL, GUEST_CDP_PORT, HOST_CDP_PORT
+    CONTROL_PORT = int(os.environ.get("TAURSCRIBE_CONTROL_PORT", "8766"))
+    BASE_URL = f"http://127.0.0.1:{CONTROL_PORT}"
+    GUEST_CDP_PORT = int(os.environ.get("TAURSCRIBE_GUEST_CDP_PORT", "9455"))
+    HOST_CDP_PORT = int(os.environ.get("TAURSCRIBE_HOST_CDP_PORT", "9333"))
+
+
+@contextlib.contextmanager
+def control_env(updates: dict):
+    """Install the environment a spawned detection script used to receive."""
+    saved = os.environ.copy()
+    os.environ.clear()
+    os.environ.update(updates)
+    try:
+        apply_control_env()
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+        apply_control_env()
 # Persistent, signed-in profile for platforms whose host UI cannot be driven from
 # the user's own Chrome (Zoom hides its toolbar until the pointer hovers).
 HOST_PROFILE = Path.home() / ".taurscribe-harness" / "host-chrome"
@@ -562,6 +586,9 @@ class GuestCDP:
     def __init__(self, url: str, report: Report, name: str = "Decider Test Guest", where: str = "vm"):
         # "vm": the guest's browser runs in the Linux VM (a real remote machine);
         # "local": an isolated Chrome on this Mac (older setup, kept as a fallback).
+        # Guest launch stays in cdp_guest.py. Import it here so loading this module
+        # does not re-exec into the harness venv.
+        from cdp_guest import ChromeGuestSession, RemoteChromeGuestSession
         session_cls = RemoteChromeGuestSession if where == "vm" else ChromeGuestSession
         self.session = session_cls(port=GUEST_CDP_PORT, url=url)
         self.where = where
@@ -646,6 +673,7 @@ def host_admit_step(host: ChromeHostAX, adapter: PlatformAdapter) -> DeciderActi
 def run(platform_key: str, check_recording: bool = True, guest_where: str = "vm",
         check_voiceprints: bool = True) -> str:
     """Returns 'passed', 'failed' or 'skipped'."""
+    apply_control_env()
     adapter = PLATFORMS[platform_key]
     report = Report(platform_key)
     decider = MeetingDecider()
@@ -702,10 +730,12 @@ def run(platform_key: str, check_recording: bool = True, guest_where: str = "vm"
         v = app.wait_for(False, adapter.display_name, timeout=CLEAR_TIMEOUT)
         report.save_snapshot("phase1_app", v["_snapshot"])
         app.screenshot("phase1_no_meeting")
-        report.check(not v["detected"] and not v.get("timed_out"),
+        status = api_get("/api/status")
+        active = status["detector"]["active_meetings"]
+        clear = expect_detection(v["_snapshot"], status, False, adapter.key)
+        report.check(clear and not v["detected"] and not v.get("timed_out"),
                      "Decider sees no meeting in the app", v["reason"])
-        active = api_get("/api/status")["detector"]["active_meetings"]
-        report.check(len(active) == 0, "API cross-check: no active meetings", f"{len(active)} active")
+        report.check(clear and len(active) == 0, "API cross-check: no active meetings", f"{len(active)} active")
 
         # ── Phase 2: meeting live ─────────────────────────────────────────────
         print("\n>>> PHASE 2: meeting was there → detection")
@@ -763,13 +793,14 @@ def run(platform_key: str, check_recording: bool = True, guest_where: str = "vm"
         v = app.wait_for(True, adapter.display_name, timeout=DETECT_TIMEOUT)
         report.save_snapshot("phase2_app", v["_snapshot"])
         app.screenshot("phase2_meeting_live")
-        report.check(v["detected"] and not v.get("timed_out"), "Decider sees the meeting in the app",
+        status = api_get("/api/status")
+        active = status["detector"]["active_meetings"]
+        seen = expect_detection(v["_snapshot"], status, True, adapter.key)
+        report.check(seen and v["detected"] and not v.get("timed_out"), "Decider sees the meeting in the app",
                      f"{v.get('evidence')} (stable after {v.get('latency_s')}s)")
         report.check((v.get("platform") or "").lower() == adapter.display_name.lower(),
                      f"App names the platform '{adapter.display_name}'", f"app says '{v.get('platform')}'")
-        active = api_get("/api/status")["detector"]["active_meetings"]
-        match = [m for m in active if m.get("platform") == adapter.key]
-        report.check(bool(match), f"API cross-check: active meeting with platform '{adapter.key}'",
+        report.check(seen, f"API cross-check: active meeting with platform '{adapter.key}'",
                      json.dumps([{k: m.get(k) for k in ("platform", "title", "url", "confidence", "pid")} for m in active]))
 
         # ── Phase 2b: the live call is recorded properly ──────────────────────
@@ -796,10 +827,12 @@ def run(platform_key: str, check_recording: bool = True, guest_where: str = "vm"
         v = app.wait_for(False, adapter.display_name, timeout=CLEAR_TIMEOUT)
         report.save_snapshot("phase3_app", v["_snapshot"])
         app.screenshot("phase3_meeting_stopped")
-        report.check(not v["detected"] and not v.get("timed_out"), "Decider sees detection cleared in the app",
+        status = api_get("/api/status")
+        active = status["detector"]["active_meetings"]
+        clear = expect_detection(v["_snapshot"], status, False, adapter.key)
+        report.check(clear and not v["detected"] and not v.get("timed_out"), "Decider sees detection cleared in the app",
                      f"{v['reason']} (stable after {v.get('latency_s')}s)")
-        active = api_get("/api/status")["detector"]["active_meetings"]
-        report.check(len(active) == 0, "API cross-check: no active meetings", f"{len(active)} active")
+        report.check(clear and len(active) == 0, "API cross-check: no active meetings", f"{len(active)} active")
 
         print("\n" + "=" * 78)
         print(f" ALL PHASES PASSED — {adapter.display_name}")

@@ -27,6 +27,12 @@ def measure(samples, channels, rate, speech_windows=()):
         covariance=sum((x-ma)*(y-mb) for x,y in zip(a,b))
         denominator=math.sqrt(sum((x-ma)**2 for x in a)*sum((x-mb)**2 for x in b))
         result['channel_correlation']=covariance/denominator if denominator else None
+    # 10*log10(mean square), the same figure ffmpeg volumedetect calls mean_volume.
+    # Silence has no finite mean; None keeps the JSON dump valid. This is not
+    # the correlation: a zero-variance channel is still None there and 0.0 from
+    # recording_check.channel_correlation.
+    power=sum(x*x for x in samples)/len(samples)
+    result['mean_db']=10*math.log10(power) if power>0 else None
     for channel,start,end in speech_windows:
         if channel not in range(channels) or not 0<=start<end<=seconds:
             raise ValueError('Speech window outside recording')

@@ -1,9 +1,10 @@
 """Actual provider calls with production detection; no simulated meeting events."""
+import contextlib
 import os
 import subprocess
 import shutil
 import time
-from kit_support import AppSession, OwnedProcesses, HARNESS, available_port, wait_for
+from kit_support import AppSession, CommandFailure, OwnedProcesses, available_port, wait_for
 
 
 def run(evidence, executable, models_from, model, providers, recording=True):
@@ -39,10 +40,13 @@ def run(evidence, executable, models_from, model, providers, recording=True):
                     TAURSCRIBE_PROVIDER_REPORT_ROOT=str(evidence.dir),DECIDER_BACKEND='rules')
                 env['PYTHONUNBUFFERED']='1'
                 env.pop('DECIDER_REQUIRE_MODEL',None)
-                command=[str(HARNESS/'.venv/bin/python'),str(HARNESS/'test_decider_meeting_detection.py'),
-                    '--platform',provider,'--guest','local','--no-voiceprints']
-                if not recording: command.append('--no-recording')
-                evidence.command('real-'+attempt,command,env=env,timeout=900)
+                from test_decider_meeting_detection import control_env, run as detect_meeting
+                name='real-'+attempt
+                with (evidence.dir/(name+'.log')).open('w') as log, control_env(env), \
+                        contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                    result=detect_meeting(provider, check_recording=recording, guest_where='local', check_voiceprints=False)
+                if result!='passed':
+                    raise CommandFailure(name, 1 if result=='failed' else 2)
             finally:
                 if hasattr(app,'proc') and app.proc.poll() is None:
                     try:

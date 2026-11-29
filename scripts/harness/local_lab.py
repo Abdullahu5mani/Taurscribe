@@ -15,7 +15,7 @@ import time
 from urllib.parse import urlencode
 
 from kit_support import HARNESS, AppSession, OwnedProcesses, available_port, request, wait_for
-from asr_quality import word_error_rate
+from meeting_decider import expect_detection
 
 CHROME = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
 
@@ -60,7 +60,7 @@ def run(evidence, executable, models_from, model='base.en-q5_1', iterations=1, s
         try:
             health = app.start()
             wait_for(lambda: app.api('/api/status')['detector']['is_watching'], 20, 'meeting watcher')
-            evidence.check(not app.api('/api/status')['detector']['active_meetings'], 'No unrelated meeting active before local fixture')
+            evidence.check(expect_detection(None, app.api('/api/status'), False, 'local_lab'), 'No unrelated meeting active before local fixture')
             scans = app.api('/api/status')['detector']['explicit_scan_count']
             for _ in range(5):
                 evidence.check(app.api('/api/status')['detector']['explicit_scan_count']==scans,
@@ -121,7 +121,7 @@ def run(evidence, executable, models_from, model='base.en-q5_1', iterations=1, s
                 capture_pid=wait_for(lambda: browser_audio_pid(browser.pid,subprocess.check_output(['ps','-axo','pid=,ppid=,command='],text=True)),15,'owned Chrome audio service')
                 app.api('/api/simulate/meeting-join', {'platform':'local_lab', 'pid':capture_pid,
                     'app_name':'Google Chrome', 'title':'Taurscribe Local Lab', 'url':base+f'/meeting?scenario={iteration}'})
-                wait_for(lambda: any(m['platform']=='local_lab' for m in app.api('/api/status')['detector']['active_meetings']), 5)
+                wait_for(lambda: expect_detection(None, app.api('/api/status'), True, 'local_lab'), 5)
             joined()
             inject()
             time.sleep(.5)
@@ -136,10 +136,10 @@ def run(evidence, executable, models_from, model='base.en-q5_1', iterations=1, s
             if not audio:
                 click('#leave'); wait_for(lambda: not browser_value('lab.connected'), 10)
                 app.api('/api/simulate/meeting-leave', {})
-                evidence.check(not app.api('/api/status')['detector']['active_meetings'], 'Local fixture clears after leave')
+                evidence.check(expect_detection(None, app.api('/api/status'), False, 'local_lab'), 'Local fixture clears after leave')
                 return
             app.api('/api/capture/input', {'name':'BlackHole 2ch'})
-            from recording_check import HOST_INTRO, HOST_CROSSTALK, GUEST_CROSSTALK, CLIPS, speak_locally
+            from recording_check import HOST_INTRO, HOST_CROSSTALK, GUEST_CROSSTALK, CLIPS, assert_saved_meeting, speak_locally
             pool = ThreadPoolExecutor(max_workers=2)
             def remote(clip):
                 return request(base, '/publish', lab_token, {'clip':clip}, timeout=90)
@@ -208,34 +208,26 @@ def run(evidence, executable, models_from, model='base.en-q5_1', iterations=1, s
                     row = wait_for(saved, 300, 'saved transcription after UI stop')
                     detail = app.api(f'/api/meetings/{row["id"]}')
                     (evidence.dir/f'meeting-{iteration}.json').write_text(json.dumps(detail,indent=2))
-                    for channel, reference in [(0,HOST_INTRO[1]+' '+HOST_CROSSTALK[1]), (1,CLIPS[0][1]+' '+GUEST_CROSSTALK[1]+' '+CLIPS[1][1])]:
-                        actual = ' '.join(t['text'] for t in detail.get('turns',[]) if t.get('channel')==channel)
-                        wer = word_error_rate(reference, actual)
-                        evidence.check(wer<=.45, 'Ordered speech transcript meets WER limit', channel=channel, wer=wer, actual=actual)
                     diagnostics = app.api('/api/status').get('processing') or {}
                     from audio_quality import recording
                     kept=evidence.dir/f'recording-{iteration}{Path(detail["audio_path"]).suffix}'
                     shutil.copy2(detail['audio_path'],kept)
                     metrics=recording(kept)
                     (evidence.dir/f'audio-metrics-{iteration}.json').write_text(json.dumps(metrics,indent=2))
-                    evidence.check(all(c['clipped_fraction']<.01 for c in metrics['channel_metrics']),
-                        'Decoded recording has less than 1% clipping on each channel',metrics=metrics)
-                    evidence.check(abs(metrics['seconds']-detail['duration_ms']/1000)<.5,
-                        'Saved playback preserves stored recording duration',playback_seconds=metrics['seconds'],stored_ms=detail['duration_ms'])
                     # Finished playback is intentionally mono Opus. Separate
                     # channels are measured before compression by the recorder.
-                    rms=diagnostics.get('channel_rms') or []
-                    correlation=diagnostics.get('channel_correlation')
-                    evidence.check(diagnostics.get('raw_channels')==2 and len(rms)==2 and min(rms)>.002,
-                        'Both raw recorded channels contain audio', diagnostics=diagnostics)
-                    evidence.check(correlation is not None and correlation<.5,
-                        'Raw recorded channels are distinct', correlation=correlation)
-                    evidence.check(metrics['channel_metrics'] and min(c['rms'] for c in metrics['channel_metrics'])>.002,
-                        'Finished playback contains audible signal', metrics=metrics)
+                    references = [(0, HOST_INTRO[1]+' '+HOST_CROSSTALK[1]),
+                                  (1, CLIPS[0][1]+' '+GUEST_CROSSTALK[1]+' '+CLIPS[1][1])]
+                    try:
+                        assert_saved_meeting(detail, diagnostics, metrics, references)
+                    except AssertionError as error:
+                        evidence.check(False, 'Saved meeting meets WER, stereo, and separation limits', error=str(error))
+                    else:
+                        evidence.check(True, 'Saved meeting meets WER, stereo, and separation limits')
                     evidence.check(app.history_count()==dictations, 'Meeting capture does not pollute dictation history')
                     click('#leave'); wait_for(lambda: not browser_value('lab.connected'), 10)
                     app.api('/api/simulate/meeting-leave', {})
-                    evidence.check(not app.api('/api/status')['detector']['active_meetings'], 'Fixture cleared after browser leave')
+                    evidence.check(expect_detection(None, app.api('/api/status'), False, 'local_lab'), 'Fixture cleared after browser leave')
                     if iteration+1 < iterations: joined(); inject(iteration+1)
                 # Exercise the real silence gate on the native microphone path.
                 for seconds in [1,2,12]:

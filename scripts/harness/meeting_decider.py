@@ -595,3 +595,33 @@ class MeetingDecider:
         if action is None:
             raise RuntimeError("UI model navigation failed")
         return action
+
+
+def expect_detection(snapshot, status, want, platform):
+    """Pill and active_meetings agree with `want`.
+
+    `want` is True or "detected", or False or "clear".
+    `platform` is the detector slug (`meet`, `teams`, `zoom`, `local_lab`).
+
+    Detected: active_meetings contains `platform` and, when `snapshot` is
+    given, the meeting pill is on. Clear: active_meetings is empty and, when
+    `snapshot` is given, the pill is off. A snapshot of five elements or fewer
+    leaves the pill unknown (`detected` is None), which is not a clear pill.
+    The pill reader ignores the platform string it is given.
+
+    Pass snapshot=None for a status read with no accessibility tree (the e2e
+    script and the live simulator). URL slugs stay in the caller: a Teams
+    `/meet/` link is a Teams link to the platform regex and "meet" to the
+    simulator, and that assignment is not made here.
+    """
+    meetings = []
+    if isinstance(status, dict):
+        meetings = ((status.get("detector") or {}).get("active_meetings")) or []
+    want_on = want in (True, "detected")
+    contains = any(isinstance(meeting, dict) and meeting.get("platform") == platform for meeting in meetings)
+    if snapshot is None:
+        return contains if want_on else len(meetings) == 0
+    verdict = MeetingDecider(backend="rules").assess_meeting_detection(snapshot, str(platform or ""))
+    if want_on:
+        return verdict.get("detected") is True and contains
+    return verdict.get("detected") is False and len(meetings) == 0

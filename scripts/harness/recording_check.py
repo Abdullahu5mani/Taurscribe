@@ -29,7 +29,6 @@ from typing import Any, Dict, List, Optional
 
 import ax_driver
 from meeting_decider import MeetingDecider, PlanStep
-from cdp_guest import SNAPSHOT_JS
 from asr_quality import word_error_rate
 
 HARNESS_DIR = Path(__file__).resolve().parent
@@ -58,6 +57,8 @@ _original_input: Optional[str] = None
 MIN_TRANSCRIPT_COVERAGE = 0.6   # share of script words found in the transcript
 MIN_CALL_CHANNEL_COVERAGE = 0.4  # share of script words found in channel-1 turns
 MAX_CHANNEL_WER = 0.45  # ordered words, including insertions and repetitions
+RMS_FLOOR = 0.002
+CORRELATION_CEILING = 0.5
 PROCESSING_TIMEOUT = 240.0  # debug builds transcribe slowly
 # "Unmute", "Unmute mic", "unmute my microphone", "Unmute (⌘+Shift+M)", "Turn on microphone"
 UNMUTE = PlanStep("Unmute to speak", r"\bunmute\b|^turn on microphone\b", plain_only=False)
@@ -84,6 +85,48 @@ def app_snapshot(pid: int) -> Dict[str, Any]:
 
 def words(text: str) -> List[str]:
     return re.findall(r"[a-z0-9']+", text.lower())
+
+
+def guest_snapshot_js() -> str:
+    """Loaded when a guest page is snapped, so importing this module does not start Chrome."""
+    from cdp_guest import SNAPSHOT_JS
+    return SNAPSHOT_JS
+
+
+def assert_saved_meeting(detail, processing, metrics, references):
+    """Shared saved-meeting gate used by the Mac conversation script and the local lab.
+
+    Raises AssertionError listing every miss. WER limit is 0.45, RMS floor is
+    0.002, correlation ceiling is 0.5, raw capture is two channels. Playback
+    clipping, duration, and RMS use the already-decoded `metrics`.
+    `channel_correlation` on a WAV and `audio_quality.measure` still disagree
+    when a channel has no variance (0.0 versus None); this gate reads the
+    processing value the app stored, and does not make those two formulas equal.
+    """
+    failures = []
+    turns = detail.get("turns") or []
+    for channel, reference in references:
+        actual = " ".join(turn.get("text", "") for turn in turns if turn.get("channel") == channel)
+        wer = word_error_rate(reference, actual)
+        if wer > MAX_CHANNEL_WER:
+            failures.append(f"channel {channel} WER {wer:.3f} is over {MAX_CHANNEL_WER:.2f}")
+    rms = (processing or {}).get("channel_rms") or []
+    correlation = (processing or {}).get("channel_correlation")
+    if (processing or {}).get("raw_channels") != 2 or len(rms) != 2 or min(rms) <= RMS_FLOOR:
+        failures.append(f"raw channels {(processing or {}).get('raw_channels')} rms {rms} (need 2 channels, each RMS above {RMS_FLOOR})")
+    if correlation is None or not correlation < CORRELATION_CEILING:
+        failures.append(f"channel correlation {correlation} (need a number under {CORRELATION_CEILING})")
+    channel_metrics = (metrics or {}).get("channel_metrics") or []
+    if not channel_metrics or any(item.get("clipped_fraction", 0) >= 0.01 for item in channel_metrics):
+        failures.append("playback clipping is not under 1% on each channel")
+    stored_ms = detail.get("duration_ms")
+    decoded = None if not metrics else metrics.get("seconds")
+    if stored_ms is None or decoded is None or abs(decoded - stored_ms / 1000) >= 0.5:
+        failures.append(f"playback duration {decoded}s vs stored {stored_ms} ms")
+    if not channel_metrics or min(item["rms"] for item in channel_metrics) <= RMS_FLOOR:
+        failures.append(f"playback RMS {( [item['rms'] for item in channel_metrics] )} is not above {RMS_FLOOR}")
+    if failures:
+        raise AssertionError("; ".join(failures))
 
 
 def coverage(expected: str, actual: str) -> float:
@@ -345,7 +388,7 @@ def guest_mute_shortcut(session):
                 "type": kind, "modifiers": mods, "key": "M", "code": "KeyM",
                 "windowsVirtualKeyCode": 77, "nativeVirtualKeyCode": 46})
         time.sleep(1.2)
-        after = session.page.evaluate(SNAPSHOT_JS) or {}
+        after = session.page.evaluate(guest_snapshot_js()) or {}
         if not any(re.search(r"\bunmute\b|^turn on microphone", e["text"], re.I) for e in after.get("elements", [])):
             return key_mod
     return None
@@ -362,7 +405,7 @@ def guest_unmute(session, decider: MeetingDecider, report) -> bool:
                 report.log("GUEST", f"unmuted with the {used}+Shift+M shortcut")
                 return True
         session.page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": size[0] // 2, "y": size[1] // 2})
-        snap = session.page.evaluate(SNAPSHOT_JS) or {}
+        snap = session.page.evaluate(guest_snapshot_js()) or {}
         action = decider.decide_plan(snap, [UNMUTE])
         if action.operation != "CLICK":
             muted_hint = any(re.search(r"\bunmute\b|^turn on microphone", e["text"], re.I) for e in snap.get("elements", []))
@@ -378,7 +421,7 @@ def guest_unmute(session, decider: MeetingDecider, report) -> bool:
         deadline = time.time() + 6
         while time.time() < deadline:
             time.sleep(0.75)
-            after = session.page.evaluate(SNAPSHOT_JS) or {}
+            after = session.page.evaluate(guest_snapshot_js()) or {}
             if decider.decide_plan(after, [UNMUTE]).operation != "CLICK":
                 break
         try:
@@ -450,27 +493,28 @@ def _clock_seconds(text: str) -> Optional[int]:
 MAX_PLAYBACK_BYTES_PER_SECOND = 3_500  # 16 kbps Opus is 2,000 B/s plus container
 
 
-def check_playback_file(report, audio_path: str, raw_seconds: float) -> Dict[str, Any]:
-    """The saved meeting audio is the small playback copy, not the raw capture."""
-    path = Path(audio_path)
-    report.check(path.exists(), "Meeting playback file exists", audio_path)
+def check_playback_file(report, audio_path: str, raw_seconds: float, measured: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The saved meeting audio is the small playback copy, not the raw capture.
+
+    `measured` is the `audio_quality.recording` result for this file. Duration
+    is that decode (`abs(decoded_seconds - raw_seconds) < 0.5`). Mean volume is
+    the same 10*log10(mean square) figure, taken from those samples, and must
+    stay above -45 dB. No second ffprobe or volumedetect.
+    """
+    path = Path(audio_path) if audio_path else Path()
+    report.check(bool(audio_path) and path.exists(), "Meeting playback file exists", audio_path)
     report.check(path.suffix == ".webm", "Playback copy is compressed (WebM/Opus), not the raw WAV", path.name)
     report.check(not path.with_suffix(".wav").exists(), "Raw WAV removed after processing",
                  str(path.with_suffix(".wav")))
-    size = path.stat().st_size if path.exists() else 0
+    size = path.stat().st_size if audio_path and path.exists() else 0
     bps = size / raw_seconds if raw_seconds else 0
     raw_bytes = raw_seconds * 48_000 * 2 * 4
     report.check(0 < bps <= MAX_PLAYBACK_BYTES_PER_SECOND, "Playback copy is small",
                  f"{size / 1024:.0f} KB for {raw_seconds:.0f}s = {bps:.0f} B/s "
                  f"(~{raw_bytes / max(size, 1):.0f}x smaller than the raw capture)")
     info: Dict[str, Any] = {"bytes": size}
-    if shutil.which("ffprobe") and path.exists():
-        dur = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-                             capture_output=True, text=True).stdout.strip()
-        vol = subprocess.run(["ffmpeg", "-v", "info", "-i", str(path), "-af", "volumedetect", "-f", "null", "-"],
-                             capture_output=True, text=True).stderr
-        m = re.search(r"mean_volume: (-?[\d.]+) dB", vol)
-        info.update(duration=float(dur or 0), mean_db=float(m.group(1)) if m else None)
+    if measured:
+        info.update(duration=measured["seconds"], mean_db=measured.get("mean_db"))
         report.check(abs(info["duration"] - raw_seconds) < 0.5, "Playback copy has the full length",
                      f"{info['duration']:.1f}s vs {raw_seconds:.1f}s recorded")
         report.check(info["mean_db"] is not None and info["mean_db"] > -45, "Playback copy decodes to audible audio",
@@ -576,7 +620,8 @@ def accessible_meter(snapshot, label):
                 low,high=float(element['value_min']),float(element['value_max'])
                 value=(value-low)/(high-low)*100
             if 0<=value<=100: return round(value)
-        except (ValueError,ZeroDivisionError): pass
+        except (ValueError, ZeroDivisionError):
+            pass  # An unreadable value means this element is not the meter, so the caller tries the next source.
     return None
 
 
@@ -842,10 +887,6 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
     turn_list = [(t.get("channel"), t.get("speaker_name"), t.get("text", "")[:50]) for t in turns]
     you_text = " ".join(t["text"] for t in turns if t.get("channel") == 0)
     call_text = " ".join(t["text"] for t in turns if t.get("channel") == 1)
-    for label, reference, actual in [("Microphone", you_script, you_text), ("Callers", guest_script, call_text)]:
-        wer = word_error_rate(reference, actual)
-        report.check(wer <= MAX_CHANNEL_WER, f"{label} ordered transcript meets WER limit",
-                     f"WER={wer:.3f}, limit={MAX_CHANNEL_WER:.2f}")
     report.log("REPORT", f"turns: {turn_list}")
 
     you_cov = coverage(HOST_INTRO[1], you_text)
@@ -878,16 +919,16 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
     metrics = measure_recording(audio_path)
     (report.dir/'recorded_audio_metrics.json').write_text(json.dumps(metrics,indent=2))
     proc=api('/api/status').get('processing') or {}
-    report.check(proc.get('raw_channels') == 2, "Recorded audio was dual-channel (mic + call)",
-                 f"{proc.get('raw_channels')} raw channel(s)")
-    rms_ = proc.get('channel_rms') or []
-    report.check(len(rms_) == 2 and min(rms_) > 0.002, "Both channels had real signal", f"channel RMS {rms_}")
-    corr = proc.get('channel_correlation')
-    report.check(corr is not None and corr < 0.5, "Mic and call channels carried different audio",
-                 f"channel correlation {corr} (1.00 would mean one signal recorded twice)")
+    try:
+        assert_saved_meeting(detail, proc, metrics, [(0, you_script), (1, guest_script)])
+    except AssertionError as error:
+        report.check(False, "Saved meeting meets WER, stereo, and separation limits", str(error))
+    else:
+        report.check(True, "Saved meeting meets WER, stereo, and separation limits",
+                     f"WER limit {MAX_CHANNEL_WER:.2f}, RMS above {RMS_FLOOR}, correlation under {CORRELATION_CEILING}")
 
     raw_seconds = detail['duration_ms']/1000
-    check_playback_file(report, audio_path, raw_seconds)
+    check_playback_file(report, audio_path, raw_seconds, metrics)
 
     # The transcript belongs to the meetings area only: nothing in dictation history.
     history_after = dictation_history_count()
@@ -977,7 +1018,11 @@ def verify_continuation(app, remote, decider, report, before):
     old_audio, new_audio = before.get('audio_path'), after.get('audio_path')
     report.check(bool(old_audio and new_audio) and old_audio != new_audio and not Path(old_audio).exists(),
                  'Successful continuation replaces playback and removes only its old audio')
-    check_playback_file(report, new_audio, after['duration_ms'] / 1000)
+    continued = None
+    if new_audio and Path(new_audio).is_file() and shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        from audio_quality import recording as measure_recording
+        continued = measure_recording(new_audio)
+    check_playback_file(report, new_audio, after['duration_ms'] / 1000, continued)
     snap = app_snapshot(app.pid)
     dismiss = next((e for e in snap['elements'] if e['text'] == 'Dismiss'), None)
     if dismiss:

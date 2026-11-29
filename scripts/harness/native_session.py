@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 import time
 import ax_driver
-from meeting_decider import MeetingDecider
+from meeting_decider import MeetingDecider, expect_detection
 from kit_support import AppSession, OwnedProcesses, Evidence, AssertionFailure, HARNESS, REPO, exclusive_desktop, wait_for
 
 
@@ -53,11 +53,11 @@ def main():
                     try:
                         snap=ax_driver.snapshot(app.proc.pid)
                         if len(snap.get('elements',[]))<=5: return None
-                        ui=decider.assess_meeting_detection(snap,label)
                         native=app.api('/api/status')
-                        matches=[m for m in native['detector']['active_meetings'] if m['platform']==args.provider]
-                        if bool(matches)==(want=='detected') and ui.get('detected')==(want=='detected'):
-                            return snap,native,ui
+                        if not expect_detection(snap, native, want, args.provider):
+                            return None
+                        ui=decider.assess_meeting_detection(snap,label)
+                        return snap,native,ui
                     except ax_driver.AXError: return None
                 snap,native,ui=wait_for(observed,45,f'{label} {want} in production detection and native UI')
                 ordinal=len(evidence.rows)

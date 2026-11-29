@@ -39,9 +39,9 @@ BASE_URL = f"http://127.0.0.1:{CONTROL_PORT}"
 
 # Import Decider
 try:
-    from meeting_decider import MeetingDecider
+    from meeting_decider import MeetingDecider, expect_detection
 except ImportError:
-    from scripts.harness.meeting_decider import MeetingDecider
+    from scripts.harness.meeting_decider import MeetingDecider, expect_detection
 
 
 class TaurscribeClient:
@@ -192,7 +192,7 @@ def main():
 
     status = client.get("/api/status")
     active_meetings = status.get("detector", {}).get("active_meetings", [])
-    assert_true(len(active_meetings) >= 1, "Detector status contains active meeting")
+    assert_true(expect_detection(None, status, True, "meet"), "Detector status contains active meeting")
     assert_true(active_meetings[0]["platform"] == "meet", "Platform is Google Meet")
     assert_true("Architecture Review" in active_meetings[0]["title"], "Meeting title matches active call")
 
@@ -312,7 +312,7 @@ def main():
     assert_true(leave_res.get("success") is True, "Meeting leave simulated")
 
     final_status = client.get("/api/status")
-    assert_true(len(final_status.get("detector", {}).get("active_meetings", [])) == 0, "Detector active meetings cleared")
+    assert_true(expect_detection(None, final_status, False, "meet"), "Detector active meetings cleared")
 
     # ── STAGE 9: SQLite & System State Cleanliness ──────────────────────────
     print("\n>>> STAGE 9: Database & Ghost State Integrity Check")

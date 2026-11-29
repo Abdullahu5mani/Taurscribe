@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local Taurscribe test kit. Requested missing prerequisites fail, never pass."""
 import argparse
+import contextlib
 import datetime
 import os
 from pathlib import Path
@@ -66,14 +67,18 @@ def main(argv=None):
                     (['--model-dir',str(args.model_dir)] if args.model_dir else []),1800)
             if args.real_meet:
                 def real_meet():
-                    from kit_support import request
+                    from kit_support import CommandFailure, request
+                    from test_decider_meeting_detection import control_env, run as detect_meeting
                     token = os.environ['TAURSCRIBE_CONTROL_TOKEN']
                     base = 'http://127.0.0.1:'+os.environ.get('TAURSCRIBE_CONTROL_PORT','8766')
                     health = request(base,'/api/health',token)
                     if not str(health.get('profile','')).startswith('taurscribe.harness.'):
                         raise RuntimeError('Real Meet runner requires a disposable test app profile')
-                    evidence.command('real-meet',[sys.executable,str(HARNESS/'test_decider_meeting_detection.py'),
-                        '--platform','meet','--guest','local','--no-recording','--no-voiceprints'],env=env,timeout=600)
+                    with (evidence.dir/'real-meet.log').open('w') as log, control_env(env), \
+                            contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                        result = detect_meeting('meet', check_recording=False, guest_where='local', check_voiceprints=False)
+                    if result != 'passed':
+                        raise CommandFailure('real-meet', 1 if result == 'failed' else 2)
                 evidence.run('real-meet',real_meet)
     except KeyboardInterrupt:
         evidence.rows.append(dict(name='runner',status='failed',failure_kind='interrupted',error='Run interrupted'))

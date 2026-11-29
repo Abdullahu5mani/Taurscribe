@@ -1,8 +1,14 @@
 """Recording preflight regressions; no browser, model or AX permission needed."""
+import struct
+import tempfile
 import unittest
 import copy
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+from asr_quality import word_error_rate
+from audio_quality import measure
 
 import recording_check
 
@@ -225,6 +231,85 @@ class MicrophonePreferenceTests(unittest.TestCase):
                 with recording_check.app_microphone_for_test(SimpleNamespace(), SimpleNamespace(log=Mock())):
                     self.fail('Cannot capture after failed setup')
         self.assertEqual(select.call_args_list[-1].args[1], 'Original')
+
+
+class SavedMeetingSignalTests(unittest.TestCase):
+    """The copied recording gate: empty audio is not a saved meeting.
+
+    recording_check._record_conversation and local_lab.run both require two
+    channels, RMS above 0.002, correlation under 0.5, and WER at or under
+    MAX_CHANNEL_WER (0.45, written `wer<=.45` in local_lab.py). These fixtures
+    are the samples those checks read. channel_correlation and
+    audio_quality.measure do not agree when a channel has no variance; that
+    disagreement is current behavior, not a bug for this test to fix.
+    """
+
+    def write_wav(self, directory, name, samples, channels, rate=8000):
+        pcm = struct.pack('<' + 'f' * len(samples), *samples)
+        block = channels * 4
+        fmt = struct.pack('<HHIIHH', 3, channels, rate, rate * block, block, 32)
+        def chunk(tag, body):
+            pad = b'\x00' if len(body) % 2 else b''
+            return tag + struct.pack('<I', len(body)) + body + pad
+        body = chunk(b'fmt ', fmt) + chunk(b'data', pcm)
+        path = Path(directory) / f'{name}.wav'
+        path.write_bytes(b'RIFF' + struct.pack('<I', 4 + len(body)) + b'WAVE' + body)
+        return path
+
+    def test_empty_stereo_is_not_a_saved_meeting_and_distinct_audio_is(self):
+        saved = [1.0, -1.0, -1.0, 1.0]
+        copied = [1.0, 1.0, -1.0, -1.0]
+        empty = [0.0, 0.0, 0.0, 0.0]
+        silent_call = [1.0, 0.0, -1.0, 0.0]
+        with tempfile.TemporaryDirectory() as temp:
+            saved_path = self.write_wav(temp, 'saved', saved, 2)
+            copied_path = self.write_wav(temp, 'copied', copied, 2)
+            empty_path = self.write_wav(temp, 'empty', empty, 2)
+            silent_path = self.write_wav(temp, 'silent-call', silent_call, 2)
+            mono_path = self.write_wav(temp, 'mono', [1.0, -1.0], 1)
+            saved_wav = recording_check.channel_rms(str(saved_path))
+            empty_wav = recording_check.channel_rms(str(empty_path))
+            silent_wav = recording_check.channel_rms(str(silent_path))
+            mono_wav = recording_check.channel_rms(str(mono_path))
+            saved_corr = recording_check.channel_correlation(str(saved_path))
+            copied_corr = recording_check.channel_correlation(str(copied_path))
+            empty_corr = recording_check.channel_correlation(str(empty_path))
+            silent_corr = recording_check.channel_correlation(str(silent_path))
+
+        self.assertEqual(saved_wav, {'channels': 2, 'rate': 8000, 'bits': 32, 'seconds': 0.0, 'rms': [1.0, 1.0]})
+        self.assertEqual(saved_corr, -1.0)
+        self.assertEqual(copied_corr, 1.0)
+        self.assertEqual(empty_wav['rms'], [0.0, 0.0])
+        self.assertEqual(empty_corr, 0.0)
+        self.assertEqual(silent_wav['rms'], [1.0, 0.0])
+        self.assertEqual(silent_corr, 0.0)
+        self.assertEqual(mono_wav['channels'], 1)
+
+        saved_measure = measure(saved, 2, 8000)
+        empty_measure = measure(empty, 2, 8000)
+        silent_measure = measure(silent_call, 2, 8000)
+        self.assertEqual([c['rms'] for c in saved_measure['channel_metrics']], [1.0, 1.0])
+        self.assertEqual(saved_measure['channel_correlation'], -1.0)
+        self.assertEqual([c['rms'] for c in empty_measure['channel_metrics']], [0.0, 0.0])
+        # Zero variance: channel_correlation returns 0.0 and measure returns None.
+        self.assertIsNone(empty_measure['channel_correlation'])
+        self.assertIsNone(silent_measure['channel_correlation'])
+
+        self.assertEqual(recording_check.MAX_CHANNEL_WER, 0.45)
+        self.assertTrue(saved_wav['channels'] == 2 and min(saved_wav['rms']) > 0.002 and saved_corr < 0.5)
+        self.assertFalse(min(empty_wav['rms']) > 0.002)
+        self.assertFalse(min(silent_wav['rms']) > 0.002)
+        self.assertFalse(copied_corr < 0.5)
+        self.assertNotEqual(mono_wav['channels'], 2)
+        # The same WER limit both copies apply. An empty transcript is not a saved meeting.
+        reference = 'one two three four'
+        self.assertEqual(word_error_rate(reference, reference), 0)
+        self.assertEqual(word_error_rate(reference, 'one two three wrong'), 0.25)
+        self.assertLessEqual(word_error_rate(reference, 'one two three wrong'), recording_check.MAX_CHANNEL_WER)
+        self.assertEqual(word_error_rate(reference, ''), 1)
+        self.assertGreater(word_error_rate(reference, ''), recording_check.MAX_CHANNEL_WER)
+        self.assertEqual(word_error_rate(reference, 'one two wrong wrong'), 0.5)
+        self.assertGreater(word_error_rate(reference, 'one two wrong wrong'), recording_check.MAX_CHANNEL_WER)
 
 
 if __name__ == "__main__":

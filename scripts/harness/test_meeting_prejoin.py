@@ -8,7 +8,7 @@ import argparse
 import re
 import time
 
-from meeting_decider import MeetingDecider
+from meeting_decider import MeetingDecider, expect_detection
 from platforms import GoogleMeet
 from test_decider_meeting_detection import AppObserver, ChromeHostAX, Report, api_get
 
@@ -44,10 +44,11 @@ def run(url, windows=1):
             report.check(not decider.has_leave_control(snap), f"Lobby {index + 1} has not joined the call")
         verdict = observer.wait_for(False, "Google Meet", timeout=20)
         report.save_snapshot("app_with_lobbies", verdict["_snapshot"])
-        report.check(verdict["detected"] is False and not verdict.get("timed_out"),
-                     "Native app remains clear for the whole observation window")
         status = api_get("/api/status")
-        report.check(not status["detector"]["active_meetings"], "Watcher rejects pre-join pages")
+        clear = expect_detection(verdict["_snapshot"], status, False, "meet")
+        report.check(clear and verdict["detected"] is False and not verdict.get("timed_out"),
+                     "Native app remains clear for the whole observation window")
+        report.check(clear, "Watcher rejects pre-join pages")
         report.check(not api_get("/api/scan")["scanned_meetings"], "Explicit scanner rejects pre-join pages")
         report.check(not status["recording"]["is_recording"], "No recording was started")
         report.finish(True)
