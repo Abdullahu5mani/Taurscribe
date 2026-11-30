@@ -9,7 +9,7 @@ fn create_test_state() -> AudioState {
         WhisperManager::new(),
         GgufAsrManager::granite(),
         VADManager::new().expect("vad init"),
-        GgufAsrManager::qwen3(),
+        GgufAsrManager::cohere(),
     )
 }
 

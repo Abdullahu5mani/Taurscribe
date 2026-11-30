@@ -447,7 +447,7 @@ mod hardware_diagnostics_tests {
             WhisperManager::new(),
             GgufAsrManager::granite(),
             VADManager::new().expect("vad init"),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         );
         let diag = get_hardware_diagnostics_blocking(&state);
         println!("\n=== HARDWARE DIAGNOSTICS REPORT ===");

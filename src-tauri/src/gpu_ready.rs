@@ -4,9 +4,10 @@
 //! back after a few hundred milliseconds of sustained work. Someone dictating
 //! leaves it idle while they talk, so the transcription after Stop ran on a
 //! slow GPU: on an RTX 4070 laptop, Granite took ~315 ms instead of ~80 ms and
-//! Qwen3 1.7B ~800 ms instead of ~590 ms. Short runs over silence while
-//! recording keep the clocks up. They drew ~4 W more with Granite and ~20 W
-//! more with Qwen3 1.7B on that laptop, so it is a setting, off unless chosen.
+//! a 1.7B decoder model ~800 ms instead of ~590 ms. Short runs over silence
+//! while recording keep the clocks up. They drew ~4 W more with Granite and
+//! ~20 W more with the 1.7B model on that laptop, so it is a setting, off
+//! unless chosen.
 
 use std::time::{Duration, Instant};
 

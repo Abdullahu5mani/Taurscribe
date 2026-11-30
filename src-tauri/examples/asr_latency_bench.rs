@@ -2,7 +2,7 @@
 //! One model per process so memory numbers are clean.
 //!
 //! usage: cargo run --release --example asr_latency_bench -- \
-//!          <granite|qwen3> <model.gguf> <librispeech_test_clean_dir> <n_utts> <out.json>
+//!          <granite|cohere> <model.gguf> <librispeech_test_clean_dir> <n_utts> <out.json>
 //!
 //! Per utterance it reports whole-utterance inference latency, WER, and memory.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -21,7 +21,7 @@ fn main() {
         a[4].parse::<usize>().unwrap(),
         &a[5],
     );
-    assert!(matches!(engine, "granite" | "qwen3"), "expected granite or qwen3");
+    assert!(matches!(engine, "granite" | "cohere"), "expected granite or cohere");
 
     // Deterministic utterance pick: every k-th file of the sorted corpus.
     let mut all: Vec<(PathBuf, String)> = Vec::new();

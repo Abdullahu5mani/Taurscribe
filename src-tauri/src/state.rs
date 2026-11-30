@@ -1,5 +1,5 @@
 use crate::audio::RecordingHandle;
-use crate::gguf_asr::{GgufAsrManager, GRANITE_MODELS, QWEN3_MODELS};
+use crate::gguf_asr::{GgufAsrManager, COHERE_MODELS, GRANITE_MODELS};
 use crate::types::{ASREngine, HotkeyBinding};
 use crate::vad::VADManager;
 use crate::whisper::WhisperManager;
@@ -118,8 +118,7 @@ pub struct AudioState {
     // holds for seconds (sync commands run on the macOS UI thread).
     pub whisper_status: Arc<Mutex<crate::whisper::WhisperStatus>>,
     pub granite_status: Arc<Mutex<crate::gguf_asr::GgufStatus>>,
-    pub qwen3_status: Arc<Mutex<crate::gguf_asr::GgufStatus>>,
-    pub parakeet_status: Arc<Mutex<crate::gguf_asr::GgufStatus>>,
+    pub cohere_status: Arc<Mutex<crate::gguf_asr::GgufStatus>>,
 
     // The Voice Activity Detector. Also shared.
     pub vad: Arc<Mutex<VADManager>>,
@@ -150,10 +149,8 @@ pub struct AudioState {
     // "quit"  → exit the process
     pub close_behavior: Arc<Mutex<crate::types::CloseBehavior>>,
 
-    // Qwen3-ASR (GGUF through transcribe.cpp), loaded on demand.
-    pub qwen3: Arc<Mutex<GgufAsrManager>>,
-    // Parakeet TDT (GGUF through transcribe.cpp), loaded on demand.
-    pub parakeet: Arc<Mutex<GgufAsrManager>>,
+    // Cohere Transcribe 2 (GGUF through transcribe.cpp), loaded on demand.
+    pub cohere: Arc<Mutex<GgufAsrManager>>,
 
     // When true the global hotkey listener ignores all key events.
     // Used to prevent accidental recording while the user is re-binding
@@ -276,8 +273,7 @@ impl AudioState {
         })
     }
 
-    pub fn new(whisper: WhisperManager, granite: GgufAsrManager, vad: VADManager, qwen3: GgufAsrManager) -> Self {
-        let parakeet = GgufAsrManager::parakeet();
+    pub fn new(whisper: WhisperManager, granite: GgufAsrManager, vad: VADManager, cohere: GgufAsrManager) -> Self {
         Self {
             recording_handle: Arc::new(Mutex::new(None)),
             recording_file_priority: Arc::new(Mutex::new(None)),
@@ -286,8 +282,7 @@ impl AudioState {
             voice_enrollment_active: Arc::new(AtomicBool::new(false)),
             whisper_status: whisper.status_handle(),
             granite_status: granite.status_handle(),
-            qwen3_status: qwen3.status_handle(),
-            parakeet_status: parakeet.status_handle(),
+            cohere_status: cohere.status_handle(),
             whisper: Arc::new(Mutex::new(whisper)),
             granite: Arc::new(Mutex::new(granite)),
             vad: Arc::new(Mutex::new(vad)),
@@ -299,8 +294,7 @@ impl AudioState {
             hotkey_config: Arc::new(RwLock::new(HotkeyBinding::default())),
             selected_input_device: Arc::new(Mutex::new(None)),
             close_behavior: Arc::new(Mutex::new(crate::types::CloseBehavior::Tray)),
-            qwen3: Arc::new(Mutex::new(qwen3)),
-            parakeet: Arc::new(Mutex::new(parakeet)),
+            cohere: Arc::new(Mutex::new(cohere)),
             hotkey_suppressed: Arc::new(AtomicBool::new(false)),
             recording_paused: Arc::new(AtomicBool::new(false)),
             model_loaded: Arc::new(AtomicBool::new(false)),
@@ -341,21 +335,17 @@ impl AudioState {
             ASREngine::Granite => crate::gguf_asr::list_available(GRANITE_MODELS)
                 .map(|v| !v.is_empty())
                 .unwrap_or(false),
-            ASREngine::Qwen3 => crate::gguf_asr::list_available(QWEN3_MODELS)
-                .map(|v| !v.is_empty())
-                .unwrap_or(false),
-            ASREngine::Parakeet => crate::gguf_asr::list_available(crate::gguf_asr::PARAKEET_MODELS)
+            ASREngine::Cohere => crate::gguf_asr::list_available(COHERE_MODELS)
                 .map(|v| !v.is_empty())
                 .unwrap_or(false),
         }
     }
 
-    /// The GGUF manager behind `engine` (Granite, Qwen3 or Parakeet); None for Whisper.
+    /// The GGUF manager behind `engine` (Granite or Cohere); None for Whisper.
     pub fn gguf_manager(&self, engine: ASREngine) -> Option<Arc<Mutex<GgufAsrManager>>> {
         match engine {
             ASREngine::Granite => Some(self.granite.clone()),
-            ASREngine::Qwen3 => Some(self.qwen3.clone()),
-            ASREngine::Parakeet => Some(self.parakeet.clone()),
+            ASREngine::Cohere => Some(self.cohere.clone()),
             ASREngine::Whisper => None,
         }
     }
@@ -365,12 +355,11 @@ impl AudioState {
         self.whisper_status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Granite / Qwen3 status without touching the engine lock (None for Whisper).
+    /// Granite / Cohere status without touching the engine lock (None for Whisper).
     pub fn gguf_snapshot(&self, engine: ASREngine) -> Option<crate::gguf_asr::GgufStatus> {
         let handle = match engine {
             ASREngine::Granite => &self.granite_status,
-            ASREngine::Qwen3 => &self.qwen3_status,
-            ASREngine::Parakeet => &self.parakeet_status,
+            ASREngine::Cohere => &self.cohere_status,
             ASREngine::Whisper => return None,
         };
         Some(handle.lock().unwrap_or_else(|e| e.into_inner()).clone())
@@ -379,7 +368,7 @@ impl AudioState {
     /// True when any ASR engine has a model loaded (from the snapshots).
     pub fn any_asr_loaded(&self) -> bool {
         self.whisper_snapshot().model.is_some()
-            || [ASREngine::Granite, ASREngine::Qwen3, ASREngine::Parakeet]
+            || [ASREngine::Granite, ASREngine::Cohere]
                 .into_iter()
                 .any(|e| self.gguf_snapshot(e).is_some_and(|s| s.loaded))
     }
@@ -443,17 +432,10 @@ impl AudioState {
             }
         }
         {
-            let mut q = self.qwen3.lock().map_err(|e| e.to_string())?;
-            if q.get_status().loaded {
-                q.unload();
-                unloaded.push("qwen3");
-            }
-        }
-        {
-            let mut p = self.parakeet.lock().map_err(|e| e.to_string())?;
-            if p.get_status().loaded {
-                p.unload();
-                unloaded.push("parakeet");
+            let mut c = self.cohere.lock().map_err(|e| e.to_string())?;
+            if c.get_status().loaded {
+                c.unload();
+                unloaded.push("cohere2");
             }
         }
 
@@ -474,7 +456,7 @@ mod model_activity_tests {
             WhisperManager::new(),
             GgufAsrManager::granite(),
             VADManager::new().unwrap(),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         );
         let loading = state.begin_exclusive_model_operation().unwrap();
         assert!(state.begin_model_operation().is_err());
@@ -493,7 +475,7 @@ mod model_activity_tests {
             WhisperManager::new(),
             GgufAsrManager::granite(),
             VADManager::new().unwrap(),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         );
         let guard = state.begin_voice_enrollment().unwrap();
         let (release, wait) = std::sync::mpsc::channel();
@@ -523,7 +505,7 @@ mod model_activity_tests {
             WhisperManager::new(),
             GgufAsrManager::granite(),
             VADManager::new().unwrap(),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         );
         let busy = state.begin_model_operation().unwrap();
         assert!(state.begin_voice_enrollment().is_err());
@@ -539,7 +521,7 @@ mod model_activity_tests {
             WhisperManager::new(),
             GgufAsrManager::granite(),
             VADManager::new().unwrap(),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         );
         let operation = state.begin_model_operation().unwrap();
         let (release, wait) = std::sync::mpsc::channel();
@@ -563,7 +545,7 @@ mod model_activity_tests {
             WhisperManager::new(),
             GgufAsrManager::granite(),
             VADManager::new().unwrap(),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         );
         let operation = state.begin_model_operation().unwrap();
         assert!(state.unload_all_loaded_asr().is_err());
@@ -581,7 +563,7 @@ mod model_activity_tests {
             WhisperManager::new(),
             GgufAsrManager::granite(),
             VADManager::new().unwrap(),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         );
         assert!(state.manual_model_unload_available());
         let transcription = state.begin_model_operation().unwrap();
@@ -610,7 +592,7 @@ mod model_activity_tests {
             WhisperManager::new(),
             GgufAsrManager::granite(),
             VADManager::new().unwrap(),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         );
         let moving = state.begin_exclusive_model_operation().unwrap();
         assert!(state.unload_all_loaded_asr_exclusive(&moving).is_ok());
@@ -630,7 +612,7 @@ mod model_activity_tests {
             WhisperManager::new(),
             GgufAsrManager::granite(),
             VADManager::new().unwrap(),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         );
         let first = state.begin_recording_transition().unwrap();
         assert!(state.begin_recording_transition().is_err());
@@ -645,7 +627,7 @@ mod model_activity_tests {
             WhisperManager::new(),
             GgufAsrManager::granite(),
             VADManager::new().unwrap(),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         );
         let stop = state.begin_recording_session_transition().unwrap();
         let final_pass = stop.into_final_pass(&state.final_passes);
@@ -666,7 +648,7 @@ mod model_activity_tests {
             WhisperManager::new(),
             GgufAsrManager::granite(),
             VADManager::new().unwrap(),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         );
         let held = state.begin_recording_transition().unwrap();
         let other = state.clone();

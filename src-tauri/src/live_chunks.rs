@@ -1,9 +1,9 @@
-//! Where live transcription cuts the incoming audio. Granite and Parakeet get
-//! pieces that end at a pause in speech: Parakeet loses whole phrases from
-//! pieces cut out of continuous speech (45% word errors with fixed 6 s pieces
-//! on LibriSpeech recordings, November 2026), and both do best on pieces that
-//! start and end quietly (7.9% and 3.1% with these rules, against 45% and
-//! 3.4% with fixed 6 s pieces).
+//! Where live transcription cuts the incoming audio. Granite and Cohere get
+//! pieces that end at a pause in speech. Models lose words from pieces cut out
+//! of continuous speech and do best on pieces that start and end quietly
+//! (measured November 2026 on LibriSpeech recordings: Granite 3.1% word errors
+//! with these rules against 3.4% with fixed 6 s pieces; Parakeet, which Cohere
+//! replaced, 7.9% against 45%).
 
 /// A piece is at least this long before a pause may end it.
 pub const MIN_PIECE_SECS: usize = 3;

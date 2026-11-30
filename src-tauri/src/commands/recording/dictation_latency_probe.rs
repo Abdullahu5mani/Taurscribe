@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 /// final pass) for each model, after each idle gap: a GPU that has idled
 /// while someone talks runs the first inference slower.
 ///
-/// TAURSCRIBE_LATENCY_MODELS=granite-speech-5-nc,qwen3-asr-0.6b,whisper:small.en-q5_1
+/// TAURSCRIBE_LATENCY_MODELS=granite-speech-5-nc,cohere-transcribe-2.0-nano,whisper:small.en-q5_1
 /// TAURSCRIBE_LATENCY_GAPS=6000,0 (ms idle before each finish)
 /// TAURSCRIBE_LATENCY_WARMUP=1 starts a warm-up inference as Stop arrives
 /// TAURSCRIBE_LATENCY_WHISPER_FAST=1 decodes Whisper greedily, as on macOS
@@ -42,10 +42,8 @@ fn dictation_finish_latency() {
         // Whisper models are named by file stem: whisper:base.en-q5_1 is ggml-base.en-q5_1.bin.
         let engine = if model.starts_with("whisper:") {
             ASREngine::Whisper
-        } else if model.starts_with("qwen3") {
-            ASREngine::Qwen3
-        } else if model.starts_with("parakeet") {
-            ASREngine::Parakeet
+        } else if model.starts_with("cohere") {
+            ASREngine::Cohere
         } else {
             ASREngine::Granite
         };
@@ -53,8 +51,7 @@ fn dictation_finish_latency() {
         let whisper = Arc::new(std::sync::Mutex::new(crate::whisper::WhisperManager::new()));
         let gguf = (engine != ASREngine::Whisper).then(|| {
             let mut manager = match engine {
-                ASREngine::Qwen3 => crate::gguf_asr::GgufAsrManager::qwen3(),
-                ASREngine::Parakeet => crate::gguf_asr::GgufAsrManager::parakeet(),
+                ASREngine::Cohere => crate::gguf_asr::GgufAsrManager::cohere(),
                 _ => crate::gguf_asr::GgufAsrManager::granite(),
             };
             manager.initialize(Some(model), false).unwrap();
@@ -121,11 +118,12 @@ fn dictation_finish_latency() {
                 std::thread::sleep(Duration::from_millis(90));
             }
             let finishing = Instant::now();
-            assert!(dictation_recording_has_speech(&path).unwrap());
+            let plan = capture_plan::CapturePlan::resolve(CaptureMode::Dictation, None, None);
+            assert!(!plan.finish().dictation_lacks_speech(&path).unwrap());
             let check_ms = finishing.elapsed().as_millis();
             let text = match &gguf {
                 Some(g) => {
-                    transcribe_final_pass(g, load_recording_for_final_pass(&path).unwrap(), engine, None).unwrap()
+                    transcribe_final_pass(g, load_recording_for_final_pass(&path).unwrap(), None).unwrap()
                 }
                 None => whisper_final_pass(&whisper, &vad, &path, None, None, whisper_decoding).unwrap(),
             };

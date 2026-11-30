@@ -21,7 +21,7 @@ mod dictation_speech;
 pub mod echo_cancel;
 pub mod error;
 pub mod events;
-/// Granite Speech 5 and Qwen3-ASR (GGUF, transcribe.cpp).
+/// Granite Speech 5 and Cohere Transcribe 2 (GGUF, transcribe.cpp).
 pub mod gguf_asr;
 pub mod gpu;
 pub mod gpu_ready;
@@ -30,12 +30,16 @@ pub mod known_names;
 pub mod librispeech_wer;
 pub mod live_chunks;
 pub mod llm;
+pub mod load_trace;
 pub(crate) mod lock;
 pub mod log_file;
+pub mod low_memory;
 pub mod mcp_server;
 pub mod meeting_audio;
 pub mod meeting_continuation;
 pub mod meeting_detector;
+pub mod meeting_ignore;
+pub mod call_alert;
 pub mod meeting_dictation;
 pub mod meeting_job;
 pub mod meeting_live;
@@ -86,7 +90,8 @@ fn saved_setting(key: &str) -> Option<bool> {
     mcp_server::read_settings()?.get(key)?.as_bool()
 }
 
-/// The window opens at its configured 780×730. Where the screen has less room
+/// The window opens at its configured 780×730, or where and how big it was
+/// left (the window-state plugin). Where the screen has less room
 /// (a 1366×768 laptop, or 1440p at 200% scaling, both ~720 px tall above the
 /// taskbar) its bottom would sit under the taskbar, so shrink it to fit.
 fn fit_window_to_screen(window: &tauri::WebviewWindow) {
@@ -132,6 +137,15 @@ fn focus_main_window(app_handle: &tauri::AppHandle) {
     }
 }
 
+/// Things that outlive the process unless released: the `taurscribe` CLI's
+/// endpoint file, and the Syncthing helper, a separate process that keeps
+/// files in the data folder open (a factory reset must delete them). Every
+/// exit runs this, including the factory reset's own exit on Windows.
+pub(crate) fn release_outside_resources() {
+    cli_server::remove_endpoint();
+    sync_setup::stop();
+}
+
 fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
     // Explicitly drop ggml/Metal resources BEFORE exit() runs C++ static
     // destructors. Without this, ggml_metal_device's unique_ptr destructor
@@ -145,11 +159,8 @@ fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
         if let Ok(mut granite) = state.granite.lock() {
             granite.unload();
         }
-        if let Ok(mut qwen3) = state.qwen3.lock() {
-            qwen3.unload();
-        }
-        if let Ok(mut parakeet) = state.parakeet.lock() {
-            parakeet.unload();
+        if let Ok(mut cohere) = state.cohere.lock() {
+            cohere.unload();
         }
         if let Ok(mut llm) = state.llm.lock() {
             *llm = None;
@@ -175,6 +186,10 @@ pub(crate) fn startup_step(step: &str) {
 pub fn run() {
     STARTED.get_or_init(std::time::Instant::now);
     log_file::init_logger();
+    // transcribe.cpp/ggml messages go through our logger (load_trace stamps
+    // them during a model load and hides the chatty ones otherwise). Must run
+    // before any model exists.
+    transcribe_cpp::init_logging();
     // A "Replace" restore swaps its files in before anything opens them.
     backup::apply_pending_restore();
     // Set the identifier before creating plugins: Store.load("settings.json")
@@ -219,9 +234,9 @@ pub fn run() {
     });
     log::info!("[SUCCESS] VAD initialized successfully");
 
-    // 3. Granite Speech 5 and Qwen3-ASR managers (models load on demand).
+    // 3. Granite Speech 5 and Cohere Transcribe 2 managers (models load on demand).
     let granite = GgufAsrManager::granite();
-    let qwen3 = GgufAsrManager::qwen3();
+    let cohere = GgufAsrManager::cohere();
 
     // 4. Build the Tauri App
     #[allow(unused_mut)]
@@ -238,52 +253,61 @@ pub fn run() {
             Some(vec!["--autostart"]),
         ))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        // Reopen the main window where it was left, at the size it was left.
+        // Not its visibility: the app decides whether it opens shown or in
+        // the menu bar. Not the dictation overlay, which places itself.
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+                )
+                .with_denylist(&["overlay"])
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_store::Builder::default().build())
-        .manage(AudioState::new(whisper, granite, vad, qwen3))
+        .manage(AudioState::new(whisper, granite, vad, cohere))
         .setup(setup_app)
         .on_window_event(handle_window_event)
         .invoke_handler(tauri::generate_handler![
-            // commands/align.rs
             commands::align::get_align_status,
             commands::align::set_align_enabled,
             commands::align::cancel_align_word_timing,
             commands::align::refine_meeting_word_timing,
-            // commands/benchmark.rs
             commands::benchmark::benchmark_compute_devices,
-            // commands/devices.rs
+            commands::speech_benchmark::benchmark_speech_models,
             commands::devices::list_input_devices,
             commands::devices::get_active_input_device,
             commands::devices::mute_system_audio,
             commands::devices::unmute_system_audio,
-            // commands/diagnostics.rs
             commands::diagnostics::get_system_info,
             commands::diagnostics::get_hardware_diagnostics,
             commands::diagnostics::get_platform,
             commands::diagnostics::is_apple_silicon,
-            // commands/downloader.rs
             commands::downloader::download_model,
-            commands::downloader::cancel_download,
+            commands::downloader::staging::cancel_download,
             commands::downloader::get_download_status,
             commands::downloader::delete_model,
-            // commands/file_transcription.rs
             commands::file_transcription::transcribe_file,
+            commands::file_transcription::retranscribe_transcript_history,
             commands::file_transcription::finish_file_transcription_batch,
             commands::file_transcription::cancel_file_transcription,
             commands::file_transcription::set_file_transcription_paused,
             commands::file_transcription::get_file_transcription_paused,
             commands::file_transcription::reveal_file_source,
             commands::file_transcription::export_file_transcript,
-            // commands/history.rs
             commands::history::save_transcript_history,
             commands::history::rename_file_transcript,
             commands::history::update_transcript_history,
             commands::history::revise_transcript_history,
             commands::history::get_transcript_history,
             commands::history::set_transcript_profile,
+            commands::history::set_transcript_archived,
             commands::history::list_transcript_history,
             commands::history::delete_transcript_history,
-            // commands/library.rs
             commands::library::search_library,
             commands::library::add_recording_bookmark,
             commands::library::add_meeting_bookmark,
@@ -293,11 +317,11 @@ pub fn run() {
             commands::library::export_meeting_clip_audio,
             commands::library::meeting_clip_audio,
             commands::library::save_meeting_clip_video,
-            meeting_sync::get_meeting_sync,
-            meeting_sync::set_meeting_sync,
-            meeting_sync::sync_meetings_now,
-            meeting_sync::rename_sync_device,
-            meeting_sync::set_sync_device_color,
+            meeting_sync::runtime::get_meeting_sync,
+            meeting_sync::runtime::set_meeting_sync,
+            meeting_sync::runtime::sync_meetings_now,
+            meeting_sync::runtime::rename_sync_device,
+            meeting_sync::runtime::set_sync_device_color,
             backup::backup_estimate,
             backup::backup_create,
             backup::backup_inspect,
@@ -316,12 +340,10 @@ pub fn run() {
             sync_setup::sync_setup_ignore,
             sync_setup::sync_setup_reconnect,
             sync_setup::sync_setup_refresh,
-            // commands/llm.rs
             commands::llm::check_grammar_llm_available,
             commands::llm::init_llm,
             commands::llm::unload_llm,
             commands::llm::correct_text,
-            // commands/meeting_actions.rs
             commands::meeting_actions::get_meeting_action_model_status,
             commands::meeting_actions::generate_meeting_action_items,
             commands::meeting_actions::suggest_meeting_title,
@@ -331,7 +353,6 @@ pub fn run() {
             commands::meeting_actions::set_action_item_status,
             commands::meeting_actions::cancel_meeting_action_generation,
             commands::meeting_actions::save_meeting_action_items,
-            // commands/meeting_import.rs
             commands::meeting_import::inspect_meeting_recordings,
             commands::meeting_import::import_meeting_recordings,
             commands::meeting_import::get_meeting_import_status,
@@ -340,9 +361,7 @@ pub fn run() {
             commands::meeting_trim::trim_meeting,
             ui_sounds::play_ui_sound,
             commands::meeting_import::reprocess_meeting,
-            // commands/meeting_video.rs
             commands::meeting_video::get_meeting_video_sources,
-            // commands/meetings.rs
             commands::meetings::move_meeting_to_files,
             commands::meetings::scan_active_meetings,
             commands::meetings::get_meeting_detection_status,
@@ -352,6 +371,7 @@ pub fn run() {
             commands::meetings::get_audio_source_mode,
             commands::meetings::set_auto_record_meetings,
             commands::meetings::get_auto_record_meetings,
+            commands::meetings::set_ignored_meeting_sites,
             commands::meetings::get_speaker_match_threshold,
             commands::meetings::set_speaker_match_threshold,
             commands::meetings::get_meeting_continue_minutes,
@@ -364,6 +384,7 @@ pub fn run() {
             commands::meetings::get_meeting_detail,
             commands::meetings::update_meeting,
             commands::meetings::update_meeting_title,
+            commands::meetings::set_meeting_archived,
             commands::meetings::save_meeting_review,
             commands::meetings::delete_meeting,
             commands::meetings::rename_speaker,
@@ -377,32 +398,24 @@ pub fn run() {
             commands::meetings::cycle_vault_speaker_snippet,
             commands::meetings::export_meeting_notes,
             commands::meetings::save_meeting_notes,
-            // commands/misc.rs
             commands::misc::unload_current_model,
             commands::misc::set_auto_unload_timeout,
             commands::misc::get_auto_unload_status,
             commands::misc::get_mcp_setup,
-            // commands/model_registry.rs
             commands::model_registry::get_model_page_urls,
-            // commands/models.rs
             commands::models::list_models,
             commands::models::get_current_model,
             commands::models::switch_model,
             commands::models::list_granite_models,
             commands::models::init_granite,
             commands::models::get_granite_status,
-            commands::models::list_qwen3_models,
-            commands::models::init_qwen3,
-            commands::models::get_qwen3_status,
-            commands::models::list_parakeet_models,
-            commands::models::init_parakeet,
-            commands::models::get_parakeet_status,
-            // commands/my_voice.rs
+            commands::models::list_cohere2_models,
+            commands::models::init_cohere2,
+            commands::models::get_cohere2_status,
             commands::my_voice::get_my_voice,
             commands::my_voice::record_my_voice,
             commands::my_voice::stop_my_voice,
             commands::my_voice::delete_my_voice,
-            // commands/permissions.rs
             commands::permissions::check_microphone_permission,
             commands::permissions::request_microphone_permission,
             commands::permissions::check_meeting_permissions,
@@ -417,7 +430,6 @@ pub fn run() {
             commands::permissions::open_accessibility_settings,
             commands::permissions::open_input_monitoring_settings,
             commands::permissions::open_microphone_settings,
-            // commands/recording.rs
             commands::recording::start_recording,
             commands::recording::stop_recording,
             commands::recording::type_text,
@@ -426,10 +438,8 @@ pub fn run() {
             commands::recording::cancel_recording,
             commands::recording::get_meeting_transcription_model,
             commands::recording::set_meeting_transcription_model,
-            // commands/reset.rs
             commands::reset::factory_reset_app_data,
             commands::reset::take_factory_reset_completed,
-            // commands/settings.rs
             commands::settings::set_tray_icon_visible,
             commands::settings::get_backend_info,
             commands::settings::get_engine_selection_state,
@@ -440,18 +450,16 @@ pub fn run() {
             commands::settings::set_hotkey_suppressed,
             commands::settings::set_input_device,
             commands::settings::set_close_behavior,
-            // commands/voice_bank.rs
-            commands::voice_bank::generate_vault_voice_sample,
-            commands::voice_bank::generate_meeting_speaker_preview,
-            commands::voice_bank::discard_generated_voice_sample,
-            commands::voice_bank::add_vault_voice_sample,
+            commands::voice_bank::samples::generate_vault_voice_sample,
+            commands::voice_bank::samples::generate_meeting_speaker_preview,
+            commands::voice_bank::samples::discard_generated_voice_sample,
+            commands::voice_bank::samples::add_vault_voice_sample,
             commands::voice_bank::find_voice_samples,
             commands::voice_bank::accept_voice_sample,
             commands::voice_bank::reject_voice_sample,
             commands::voice_bank::list_voiceprints,
             commands::voice_bank::delete_voiceprint,
             commands::voice_bank::suggest_speaker_names,
-            // commands/window.rs
             commands::window::show_main_window,
             commands::window::show_overlay,
             commands::window::get_overlay_state,
@@ -459,10 +467,10 @@ pub fn run() {
             commands::window::set_overlay_state,
             commands::window::open_app_folder,
             commands::window::relaunch_app,
-            // elsewhere
             storage::get_storage_locations,
+            storage::usage::get_storage_breakdown,
             storage::set_storage_location,
-            storage::measure_storage_speed,
+            storage::speed::measure_storage_speed,
             storage::open_storage_location,
             cli_server::cli_ui_ready,
             cli_server::cli_ui_busy,
@@ -496,8 +504,7 @@ pub fn run() {
                 focus_main_window(app_handle);
             }
             tauri::RunEvent::Exit => {
-                cli_server::remove_endpoint();
-                sync_setup::stop();
+                release_outside_resources();
                 cleanup_before_exit(app_handle)
             }
             _ => {}
@@ -538,6 +545,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     setup_tray_and_window(app)?;
     start_background_services(app);
     start_auto_unload_watchdog(app.handle().clone());
+    low_memory::start_watcher(app.handle().clone());
     meeting_sync::start_background_sync(app.handle().clone());
     sync_setup::resume_at_launch(app.handle().clone());
 
@@ -588,6 +596,22 @@ fn start_meeting_maintenance() {
                     );
                 }
             }
+            // A recorded call's working copy is left behind when the app quits
+            // while the call is still processing. Only when no meeting job is
+            // running or waiting, and only copies a day old that no meeting uses.
+            if let (Ok(dir), true) = (commands::meetings::get_meetings_dir(), meeting_job::idle()) {
+                let freed = commands::meetings::remove_orphaned_meeting_audio(
+                    &conn,
+                    &dir.join("audio"),
+                    std::time::Duration::from_secs(24 * 60 * 60),
+                );
+                if freed > 0 {
+                    log::info!(
+                        "[INFO] Removed {:.1} GB of recorded-call working copies left by an interrupted save",
+                        freed as f64 / 1e9
+                    );
+                }
+            }
             let n = commands::meetings::redate_meetings_from_file_names(&conn);
             if n > 0 {
                 log::info!("[INFO] Dated {} imported meeting(s) from their file names", n);
@@ -625,7 +649,11 @@ fn setup_tray_and_window(app: &mut tauri::App) -> Result<(), Box<dyn std::error:
     // The window starts invisible; the frontend shows it once loaded unless
     // "start hidden" is on. If the frontend never gets that far (a crash
     // or script error), show it anyway so the app is never stuck unseen.
-    if saved_setting("start_hidden") != Some(true) {
+    if !launches_hidden(
+        saved_setting("start_hidden"),
+        saved_setting("show_tray_icon"),
+        cfg!(target_os = "macos"),
+    ) {
         let handle = app.handle().clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(15));
@@ -679,10 +707,14 @@ fn start_background_services(app: &mut tauri::App) {
     // app quit meanwhile; drop it now.
     meeting_continuation::cleanup_expired();
 
-    // Start Automated Meeting Detection Watcher
+    // Start Automated Meeting Detection Watcher, unless the user turned it
+    // off: started anyway, it would list (and announce) a call in progress
+    // before the window gets to stop it.
     let meeting_handle = app.handle().clone();
     let state = app.state::<AudioState>();
-    if let Err(e) = state.meeting_detector.start_watching(meeting_handle) {
+    if !meeting_detector::detection_enabled(mcp_server::read_settings().as_ref()) {
+        log::info!("[INFO] Meeting detection is off in settings");
+    } else if let Err(e) = state.meeting_detector.start_watching(meeting_handle) {
         log::warn!("[WARN] Failed to start meeting detector: {}", e);
     }
 
@@ -697,10 +729,25 @@ fn start_background_services(app: &mut tauri::App) {
 /// Unloads speech models after the chosen idle time.
 fn start_auto_unload_watchdog(auto_unload_handle: tauri::AppHandle) {
     std::thread::spawn(move || {
+        let mut ticks: u64 = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
+            ticks += 1;
             let state = auto_unload_handle.state::<AudioState>();
             crate::memory::reclaim_idle(&state);
+            // A load refused for lack of memory is tried again once there's
+            // room (checked every 30 s), so the next dictation doesn't pay for
+            // the whole load. The window runs it, as the tray's Load Model does.
+            if ticks.is_multiple_of(6)
+                && !state.model_loaded.load(std::sync::atomic::Ordering::Relaxed)
+                && !state.engine_loading.load(std::sync::atomic::Ordering::Relaxed)
+                && state.recording_handle.lock_or_recover().is_none()
+                && crate::low_memory::take_deferred_load_if_room()
+            {
+                use tauri::Emitter;
+                log::info!("[MEMORY] Enough memory is free now: loading the speech model that was refused");
+                let _ = auto_unload_handle.emit(crate::events::TRAY_LOAD_MODEL, ());
+            }
             let timeout = state.auto_unload_seconds.load(std::sync::atomic::Ordering::Relaxed);
             // 0 = never, 1 = immediate (handled synchronously on transcription finish)
             if timeout <= 1 {
@@ -771,20 +818,67 @@ fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             .state::<AudioState>()
             .close_behavior
             .lock_or_recover();
-        if behavior == crate::types::CloseBehavior::Quit {
-            log::info!("[INFO] Window close → quit (close_behavior=quit)");
-            window.app_handle().exit(0);
-        } else {
-            let _ = window.hide();
-            api.prevent_close();
-            commands::window::set_dock_icon(window.app_handle(), false);
-            // Notify the frontend so it can close the settings modal before the
-            // window is hidden (hotkey won't work while settings is open).
-            use tauri::Emitter;
-            let _ = window.emit(crate::events::WINDOW_HIDDEN, ());
-            log::info!("[INFO] Window close → hide to tray (close_behavior=tray)");
+        let tray_shown = commands::window::TRAY_ICON_SHOWN.load(std::sync::atomic::Ordering::Relaxed);
+        match close_action(window.label(), behavior, tray_shown, cfg!(target_os = "macos")) {
+            CloseAction::Keep => {
+                // The dictation overlay (a webview window on Windows/Linux)
+                // shows and hides itself; closing it would break later
+                // dictations, and it must never quit or hide the app.
+                api.prevent_close();
+            }
+            CloseAction::Quit => {
+                log::info!("[INFO] Window close → quit (close_behavior=quit)");
+                window.app_handle().exit(0);
+            }
+            CloseAction::Minimize => {
+                // No tray icon and no Dock: a hidden window would have no
+                // way back, so keep its taskbar button.
+                api.prevent_close();
+                let _ = window.minimize();
+                log::info!("[INFO] Window close → minimise (no tray icon to return from)");
+            }
+            CloseAction::HideToTray => {
+                let _ = window.hide();
+                api.prevent_close();
+                commands::window::set_dock_icon(window.app_handle(), false);
+                // Tell the frontend the window is now hidden.
+                use tauri::Emitter;
+                let _ = window.emit(crate::events::WINDOW_HIDDEN, ());
+                log::info!("[INFO] Window close → hide to tray (close_behavior=tray)");
+            }
         }
     }
+}
+
+/// What a window's close button does.
+#[derive(Debug, PartialEq, Eq)]
+enum CloseAction {
+    /// Not the main window: leave it open and the app as it is.
+    Keep,
+    Quit,
+    HideToTray,
+    Minimize,
+}
+
+/// Only the main window's close follows the close-button setting. Hiding it
+/// needs a way back: the tray icon, or on macOS the Dock icon, which stays
+/// while the tray icon is off (`set_dock_icon`).
+fn close_action(label: &str, behavior: crate::types::CloseBehavior, tray_shown: bool, has_dock: bool) -> CloseAction {
+    if label != "main" {
+        return CloseAction::Keep;
+    }
+    match behavior {
+        crate::types::CloseBehavior::Quit => CloseAction::Quit,
+        crate::types::CloseBehavior::Tray if tray_shown || has_dock => CloseAction::HideToTray,
+        crate::types::CloseBehavior::Tray => CloseAction::Minimize,
+    }
+}
+
+/// Whether the app launches without showing its window. "Start hidden" is
+/// honoured only when there is a way back to the window: the tray icon, or
+/// on macOS the Dock icon.
+fn launches_hidden(start_hidden: Option<bool>, show_tray_icon: Option<bool>, has_dock: bool) -> bool {
+    start_hidden == Some(true) && (show_tray_icon != Some(false) || has_dock)
 }
 
 #[cfg(test)]
@@ -799,5 +893,39 @@ mod window_fit_tests {
         assert_eq!(fitted_size((780, 730), (1920, 1040)), (780, 730));
         // A narrow and short one shrinks both ways.
         assert_eq!(fitted_size((780, 730), (700, 600)), (700, 600));
+    }
+}
+
+#[cfg(test)]
+mod window_close_tests {
+    use super::{close_action, launches_hidden, CloseAction};
+    use crate::types::CloseBehavior::{Quit, Tray};
+
+    #[test]
+    fn only_the_main_windows_close_follows_the_close_setting() {
+        // The Windows/Linux dictation overlay is a webview window too.
+        for behavior in [Tray, Quit] {
+            assert_eq!(close_action("overlay", behavior, true, false), CloseAction::Keep);
+        }
+        assert_eq!(close_action("main", Quit, true, false), CloseAction::Quit);
+        assert_eq!(close_action("main", Tray, true, false), CloseAction::HideToTray);
+    }
+
+    #[test]
+    fn without_a_tray_icon_or_dock_closing_never_hides_the_window() {
+        // Windows/Linux, tray icon off: hidden would mean unreachable.
+        assert_eq!(close_action("main", Tray, false, false), CloseAction::Minimize);
+        // macOS keeps its Dock icon while the menu-bar icon is off.
+        assert_eq!(close_action("main", Tray, false, true), CloseAction::HideToTray);
+    }
+
+    #[test]
+    fn start_hidden_needs_a_way_back_to_the_window() {
+        assert!(launches_hidden(Some(true), None, false));
+        assert!(launches_hidden(Some(true), Some(true), false));
+        assert!(!launches_hidden(Some(true), Some(false), false), "no tray icon, no Dock");
+        assert!(launches_hidden(Some(true), Some(false), true), "macOS: the Dock icon stays");
+        assert!(!launches_hidden(None, None, true));
+        assert!(!launches_hidden(Some(false), None, false));
     }
 }

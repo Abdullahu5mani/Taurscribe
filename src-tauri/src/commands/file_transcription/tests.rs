@@ -5,7 +5,7 @@ fn idle_state() -> AudioState {
         crate::whisper::WhisperManager::new(),
         crate::gguf_asr::GgufAsrManager::granite(),
         crate::vad::VADManager::new().unwrap(),
-        crate::gguf_asr::GgufAsrManager::qwen3(),
+        crate::gguf_asr::GgufAsrManager::cohere(),
     )
 }
 
@@ -176,4 +176,22 @@ async fn path_only_cli_cancellation_still_cancels_a_file_job() {
     cancel_file_transcription(path.clone(), None).await.unwrap();
     unregister_cancel_flag(&path);
     assert!(flag.load(Ordering::Relaxed));
+}
+
+#[test]
+fn ipc_lock_file_cancel_before_first_window() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav");
+    let mut windows = 0usize;
+    let error = stream_file_windows(
+        &path,
+        16_000 * 30,
+        || Err("Transcription cancelled".into()),
+        |_, _, _| {
+            windows += 1;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, "Transcription cancelled");
+    assert_eq!(windows, 0);
 }

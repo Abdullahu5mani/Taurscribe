@@ -16,27 +16,31 @@ use crate::state::AudioState;
 use crate::types::{ASREngine, CommandResult};
 use crate::utils::{clean_transcript, get_recordings_dir, strip_whitelisted_sound_captions};
 
-/// Granite's final pass transcribes the saved recording in one go up to this
+#[path = "../capture_plan.rs"]
+pub(crate) mod capture_plan;
+
+pub use capture_plan::IN_PERSON_PLATFORM;
+pub(crate) use capture_plan::meeting_turn_transcriber;
+
+/// The GGUF final pass transcribes the saved recording in one go up to this
 /// length, and in overlapping windows beyond it.
 const FINAL_PASS_FULL_MAX_SAMPLES: usize = 16_000 * 240; // 4 minutes
 const FINAL_PASS_CHUNK_SAMPLES: usize = 16_000 * 180; // 3 minutes
 const FINAL_PASS_OVERLAP_SAMPLES: usize = 16_000 * 2;
 
-/// Live chunk length for each engine: Qwen3 needs longer context per decode.
-/// Granite and Parakeet cut at pauses instead (`live_chunks`); for them this
-/// is the longest piece, which bounds the buffer.
+/// Live chunk length for each engine. Granite and Cohere cut at pauses instead
+/// (`live_chunks`); for them this is the longest piece, which bounds the buffer.
 fn live_chunk_samples(engine: ASREngine, sample_rate: u32) -> usize {
     match engine {
-        ASREngine::Qwen3 => (sample_rate * 15) as usize,
         ASREngine::Whisper => (sample_rate * 6) as usize,
-        ASREngine::Granite | ASREngine::Parakeet => crate::live_chunks::MAX_PIECE_SECS * sample_rate as usize,
+        ASREngine::Granite | ASREngine::Cohere => crate::live_chunks::MAX_PIECE_SECS * sample_rate as usize,
     }
 }
 
 /// Whether live text cuts at pauses (`live_chunks`) rather than every
 /// `live_chunk_samples`.
 fn cuts_at_pauses(engine: ASREngine) -> bool {
-    matches!(engine, ASREngine::Granite | ASREngine::Parakeet)
+    matches!(engine, ASREngine::Granite | ASREngine::Cohere)
 }
 
 /// Name shown in logs and on live transcription chunks.
@@ -55,11 +59,6 @@ fn pop_audio_chunk(buffer: &mut VecDeque<f32>, chunk_size: usize, scratch: &mut 
 fn discard_audio_front(buffer: &mut VecDeque<f32>, samples: usize) {
     let drop_samples = samples.min(buffer.len());
     buffer.drain(..drop_samples).for_each(drop);
-}
-
-fn dictation_recording_has_speech(path: &str) -> Result<bool, String> {
-    let (audio, rate) = crate::audio_decode::decode_audio_mono_f32(Path::new(path))?;
-    crate::dictation_speech::has_speech(&audio, rate)
 }
 
 fn load_recording_for_final_pass(path: &str) -> Result<Vec<f32>, String> {
@@ -163,37 +162,22 @@ fn seam_overlap(base: &[&str], next: &[&str]) -> (usize, usize, usize) {
     best
 }
 
-/// Transcribes a whole saved recording (Granite's final pass), in overlapping
+/// Transcribes a whole saved recording (Granite's and Cohere's final pass), in overlapping
 /// windows when it is long, merging the words the windows share.
 fn transcribe_final_pass(
     manager: &Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>,
     audio: Vec<f32>,
-    engine: ASREngine,
     cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<String, String> {
-    transcribe_final_pass_chunks(&audio, engine, cancel.map(Arc::as_ref), |chunk| {
+    transcribe_final_pass_chunks(&audio, cancel.map(Arc::as_ref), |chunk| {
         // Locked per chunk: a meeting lets a dictation in between chunks.
-        let _turn = meeting_turn(cancel)?;
+        let _turn = capture_plan::meeting_turn(cancel)?;
         let mut manager = manager.lock().map_err(|_| "ASR lock poisoned".to_string())?;
         match cancel {
             Some(cancel) => manager.transcribe_chunk_cancellable(chunk, 16000, cancel),
             None => manager.transcribe_chunk(chunk, 16000, None),
         }
     })
-}
-
-/// A meeting's next chunk waits while a dictation records or finishes, so a
-/// meeting transcribed in the background never keeps the speech model from
-/// it. Only a meeting's pass has a cancel flag; a dictation's never waits.
-fn meeting_turn(
-    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
-) -> Result<Option<crate::asr_priority::Background>, String> {
-    match cancel {
-        Some(cancel) => crate::asr_priority::shared()
-            .meeting_chunk(|| crate::meeting_job::check(cancel))
-            .map(Some),
-        None => Ok(None),
-    }
 }
 
 /// Whisper's final pass over a saved recording: the speech VAD finds, through
@@ -206,7 +190,7 @@ fn whisper_final_pass(
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     decoding: crate::whisper::Decoding,
 ) -> Result<String, String> {
-    let reading = meeting_turn(cancel.as_ref())?;
+    let reading = capture_plan::meeting_turn(cancel.as_ref())?;
     let whisper = whisper_arc.lock_or_recover();
     let mut audio_data = whisper.load_audio(path)?;
 
@@ -260,8 +244,8 @@ fn whisper_final_pass(
     drop(vad);
     drop(reading);
 
-    transcribe_final_pass_chunks(&clean, ASREngine::Whisper, cancel.as_deref(), |chunk| {
-        let _turn = meeting_turn(cancel.as_ref())?;
+    transcribe_final_pass_chunks(&clean, cancel.as_deref(), |chunk| {
+        let _turn = capture_plan::meeting_turn(cancel.as_ref())?;
         let mut whisper = whisper_arc.lock_or_recover();
         whisper
             .transcribe_full(chunk, prompt, cancel.clone(), decoding)
@@ -271,24 +255,13 @@ fn whisper_final_pass(
 
 fn transcribe_final_pass_chunks(
     audio: &[f32],
-    engine: ASREngine,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mut transcribe: impl FnMut(&[f32]) -> Result<String, String>,
 ) -> Result<String, String> {
-    let chunk_samples = if engine == ASREngine::Qwen3 {
-        16_000 * 30
-    } else {
-        FINAL_PASS_CHUNK_SAMPLES
-    };
-    let full_max = if engine == ASREngine::Qwen3 {
-        chunk_samples
-    } else {
-        FINAL_PASS_FULL_MAX_SAMPLES
-    };
     if let Some(cancel) = cancel {
         crate::meeting_job::check(cancel)?;
     }
-    if audio.len() <= full_max {
+    if audio.len() <= FINAL_PASS_FULL_MAX_SAMPLES {
         let text = transcribe(audio)?;
         if let Some(cancel) = cancel {
             crate::meeting_job::check(cancel)?;
@@ -297,7 +270,7 @@ fn transcribe_final_pass_chunks(
     }
 
     let mut merged = String::new();
-    for (start, end) in overlapping_audio_ranges(audio.len(), chunk_samples) {
+    for (start, end) in overlapping_audio_ranges(audio.len(), FINAL_PASS_CHUNK_SAMPLES) {
         if let Some(cancel) = cancel {
             crate::meeting_job::check(cancel)?;
         }
@@ -347,7 +320,6 @@ fn emit_recording_state(app: &AppHandle, state: &AudioState) {
 /// synchronous `#[tauri::command]` handlers on the main (AppKit) thread.
 /// cpal device enumeration and stream creation block that thread, freezing
 /// the entire window. Async commands run on the tokio runtime instead.
-// Each argument is a field of the IPC call from the frontend.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn start_recording(
@@ -377,47 +349,20 @@ pub async fn start_recording(
     }
     let mut file_priority = crate::asr_priority::shared().foreground();
 
-    // Only a call or in-person session is a meeting recording (the UI starts
-    // meetings that way); a dictation during a call stays a dictation.
+    // Resolved once and kept on the session. Stop asks this plan; it does not match the mode again.
     let mode = capture_mode(&state, audio_source.as_deref());
-    if mode != CaptureMode::Dictation {
-        file_priority.mark_meeting();
+    let plan = capture_plan::CapturePlan::resolve(mode, denoise, speakers);
+    if let Err(error) = plan.admit(
+        &mut file_priority,
+        &state,
+        &app_handle,
+        profile_vocabulary.unwrap_or_default(),
+    ) {
+        return Ok(match error {
+            capture_plan::AdmitError::Rejected(result) => result,
+            capture_plan::AdmitError::Failed(message) => command_for_start_error(message),
+        });
     }
-    if mode != CaptureMode::Dictation {
-        let missing = crate::commands::model_registry::missing_meeting_speaker_models();
-        if !missing.is_empty() {
-            return Ok(CommandResult::err(
-                "meeting_models_missing",
-                crate::commands::model_registry::meeting_models_missing_message(&missing),
-            ));
-        }
-    }
-    let vocabulary = profile_vocabulary.unwrap_or_default();
-    if vocabulary.len() > 200 || vocabulary.iter().any(|word| word.len() > 480) {
-        return Ok(CommandResult::err("invalid_profile", "Profile vocabulary is too large"));
-    }
-    *state.session_vocabulary.lock_or_recover() = if mode == CaptureMode::Dictation {
-        vocabulary
-    } else {
-        Vec::new()
-    };
-
-    // Only a call belongs to a detected meeting app.
-    let meeting_at_start = if mode == CaptureMode::Call {
-        state.meeting_detector.get_status().active_meetings.into_iter().next()
-    } else {
-        None
-    };
-    if let Some(key) = crate::meeting_continuation::call_key(meeting_at_start.as_ref()) {
-        crate::meeting_continuation::claim_for_recording(&key);
-    }
-    // Auto-record on Discord or Slack keeps the call only if someone else talks (meeting_wait.rs).
-    crate::meeting_wait::begin(
-        meeting_at_start.as_ref().map(|m| m.platform.as_str()),
-        mode == CaptureMode::Call,
-    );
-    crate::meeting_wait::emit(&app_handle);
-    *state.recording_meeting.lock_or_recover() = meeting_at_start;
 
     // Clone the whole state — every field is Arc<…> so this is just ref-count bumps.
     let state = (*state).clone();
@@ -486,7 +431,7 @@ pub async fn start_recording(
             if engine.is_some() {
                 *state.active_engine.lock_or_recover() = target_engine;
             }
-            start_recording_blocking(app_handle.clone(), state.clone(), denoise, audio_source, speakers)
+            start_recording_blocking(app_handle.clone(), state.clone(), plan)
         })();
         if result.is_ok() {
             *worker_state.recording_file_priority.lock_or_recover() = Some(file_priority);
@@ -513,35 +458,35 @@ pub async fn start_recording(
                 }
                 CommandResult::ok(message)
             }
-            Err(message) => {
-                let lower = message.to_lowercase();
-                let code = if lower.contains("microphone permission denied") {
-                    "mic_permission_denied"
-                } else if lower.contains("system audio permission") || lower.contains("system audio recording permission") {
-                    "system_audio_permission_denied"
-                } else if lower.contains("audio capture is unsupported") {
-                    "meeting_capture_unsupported"
-                } else if lower.contains("no input device found")
-                    || lower.contains("no microphone found")
-                {
-                    "no_input_device"
-                } else if lower.contains("already recording") {
-                    "already_recording"
-                } else {
-                    "recording_start_failed"
-                };
-                CommandResult::err(code, message)
-            }
+            Err(message) => command_for_start_error(message),
         })
         .map_err(|e| format!("start_recording task failed: {}", e))
+}
+
+fn command_for_start_error(message: String) -> CommandResult<String> {
+    let lower = message.to_lowercase();
+    let code = if lower.contains("microphone permission denied") {
+        "mic_permission_denied"
+    } else if lower.contains("system audio permission") || lower.contains("system audio recording permission") {
+        "system_audio_permission_denied"
+    } else if lower.contains("audio capture is unsupported") {
+        "meeting_capture_unsupported"
+    } else if lower.contains("no input device found") || lower.contains("no microphone found") {
+        "no_input_device"
+    } else if lower.contains("already recording") {
+        "already_recording"
+    } else {
+        "recording_start_failed"
+    };
+    CommandResult::err(code, message)
 }
 
 fn parse_engine(name: &str) -> Option<ASREngine> {
     match name.to_ascii_lowercase().as_str() {
         "whisper" => Some(ASREngine::Whisper),
         "granite" => Some(ASREngine::Granite),
-        "qwen3" => Some(ASREngine::Qwen3),
-        "parakeet" => Some(ASREngine::Parakeet),
+        // Qwen3-ASR and Parakeet were replaced by Cohere.
+        "cohere2" | "qwen3" | "parakeet" => Some(ASREngine::Cohere),
         _ => None,
     }
 }
@@ -602,7 +547,7 @@ fn spawn_background_model_load(
                     ASREngine::Whisper => {
                         let mut whisper = state.whisper.lock().map_err(|e| e.to_string())?;
                         let _ = locked_tx.send(());
-                        for other in [ASREngine::Granite, ASREngine::Qwen3, ASREngine::Parakeet] {
+                        for other in [ASREngine::Granite, ASREngine::Cohere] {
                             if let Some(m) = state.gguf_manager(other) {
                                 m.lock().map_err(|e| e.to_string())?.unload();
                             }
@@ -614,7 +559,7 @@ fn spawn_background_model_load(
                         let mut target = target.lock().map_err(|e| e.to_string())?;
                         let _ = locked_tx.send(());
                         state.whisper.lock().map_err(|e| e.to_string())?.unload();
-                        for other in [ASREngine::Granite, ASREngine::Qwen3, ASREngine::Parakeet]
+                        for other in [ASREngine::Granite, ASREngine::Cohere]
                             .into_iter()
                             .filter(|e| *e != gguf)
                         {
@@ -774,7 +719,7 @@ pub(crate) fn select_input_device(app_handle: &AppHandle, state: &AudioState) ->
     })
 }
 
-/// VAD-gated transcription — shared logic for Whisper, Granite and Qwen3.
+/// VAD-gated transcription — shared logic for Whisper, Granite and Cohere.
 /// Both managers expose the same `transcribe_chunk(&[f32], u32) -> Result<String, _>` API,
 /// so the entire accumulate → normalize → VAD-check → transcribe → emit pipeline
 /// lives here once instead of being copy-pasted per engine.
@@ -1045,7 +990,7 @@ struct LiveTranscriber {
     active_engine: ASREngine,
     sample_rate: u32,
     whisper: Arc<Mutex<crate::whisper::WhisperManager>>,
-    /// Granite / Qwen3 manager (None for Whisper).
+    /// Granite / Cohere manager (None for Whisper).
     gguf: Option<Arc<Mutex<crate::gguf_asr::GgufAsrManager>>>,
     vad: Arc<Mutex<crate::vad::VADManager>>,
     session_transcript: Arc<Mutex<String>>,
@@ -1134,8 +1079,13 @@ impl LiveTranscriber {
     /// A short word may be quieter than the energy gate. The bundled speech
     /// classifier still has to find speech before Whisper can decode the tail.
     fn transcribe_whisper_tail(&self, tail: &[f32], transcript: &Arc<Mutex<String>>) {
-        if !crate::dictation_speech::has_speech(tail, self.sample_rate).unwrap_or(false) {
-            return;
+        match crate::dictation_speech::has_speech(tail, self.sample_rate) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                log::warn!("[VAD] Preview speech check failed: {error}");
+                return;
+            }
         }
         let mut dg = self.denoiser.lock_or_recover();
         let pcm16 =
@@ -1632,13 +1582,12 @@ fn reset_engine_context(state: &AudioState, engine: ASREngine) {
 /// creates the session WAV. Returns its path and writer.
 fn prepare_session(
     state: &AudioState,
-    is_meeting: bool,
-    in_person: bool,
+    recovery_marker: Option<&str>,
     channels: u16,
     sample_rate: u32,
 ) -> Result<(std::path::PathBuf, hound::WavWriter<std::io::BufWriter<std::fs::File>>), String> {
     let recordings_dir = get_recordings_dir()?;
-    let prefix = if is_meeting { "meeting" } else { "recording" };
+    let prefix = if recovery_marker.is_some() { "meeting" } else { "recording" };
     let filename = format!(
         "{}_{}_{:016x}.wav",
         prefix,
@@ -1674,8 +1623,7 @@ fn prepare_session(
     let writer = hound::WavWriter::new(std::io::BufWriter::new(file), spec)
         .map_err(|e| format!("Could not initialize recording {}: {e}", path.display()))?;
     *state.last_recording_path.lock_or_recover() = Some(path.to_string_lossy().into_owned());
-    if is_meeting {
-        let kind = if in_person { "in_person" } else { "call" };
+    if let Some(kind) = recovery_marker {
         if let Err(error) = crate::recording_recovery::mark_recording_kind(&path, kind) {
             let _ = std::fs::remove_file(&path);
             *state.last_recording_path.lock_or_recover() = None;
@@ -1712,59 +1660,42 @@ fn release_failed_start(
 fn start_recording_blocking(
     app_handle: AppHandle,
     state: AudioState,
-    denoise: Option<bool>,
-    audio_source: Option<String>,
-    speakers: Option<usize>,
+    plan: capture_plan::CapturePlan,
 ) -> Result<String, String> {
-    let mode = capture_mode(&state, audio_source.as_deref());
-    // The count only means something for a room recording.
-    let speakers = speakers.filter(|_| mode == CaptureMode::InPerson);
-    let is_dual_channel = mode.is_dual_channel();
-    if is_dual_channel {
-        super::permissions::require_meeting_permissions()?;
-    }
-    // RNNoise is tuned for a voice close to the mic; in a room it strips the
-    // quieter voices of people further away.
-    let denoise_enabled = denoise.unwrap_or(true) && mode != CaptureMode::InPerson;
+    let setup = plan.capture();
     state.recording_paused.store(false, Ordering::Relaxed);
-
-    #[cfg(target_os = "linux")]
-    if is_dual_channel {
-        return Err("Dual-channel meeting audio capture is not supported on Linux".into());
-    }
 
     state
         .last_recording_is_dual_channel
-        .store(is_dual_channel, Ordering::SeqCst);
+        .store(setup.dual_channel, Ordering::SeqCst);
     state
         .last_recording_is_in_person
-        .store(mode == CaptureMode::InPerson, Ordering::SeqCst);
+        .store(setup.in_person, Ordering::SeqCst);
 
     // The last recording's microphone may still be closing in the background.
     wait_for_stream_close();
-    // 1. Input: stereo 48 kHz for meetings, else the selected microphone.
-    let (mic, channels, sample_rate) = if is_dual_channel {
-        log::info!("[INFO] Dual-Channel System Loopback & Mic Recorder selected (stereo 48 kHz)");
-        (None, 2u16, 48000u32)
-    } else {
-        let mic = select_input_device(&app_handle, &state)?;
-        let (c, r) = (mic.config.channels, mic.config.sample_rate.0);
-        (Some(mic), c, r)
+    // 1. Input: stereo 48 kHz for a call, else the selected microphone.
+    // The plan chooses call versus microphone. The dual-channel module still
+    // owns the tap, the fallback, and the restart backoff.
+    let (mic, channels, sample_rate) = match setup.route {
+        capture_plan::CaptureRoute::Call { channels, sample_rate } => {
+            log::info!("[INFO] Dual-Channel System Loopback & Mic Recorder selected (stereo 48 kHz)");
+            (None, channels, sample_rate)
+        }
+        capture_plan::CaptureRoute::Microphone => {
+            let mic = select_input_device(&app_handle, &state)?;
+            let (channels, sample_rate) = (mic.config.channels, mic.config.sample_rate.0);
+            (Some(mic), channels, sample_rate)
+        }
     };
 
     // 2. Session WAV and per-session state.
-    let (path, writer) = prepare_session(
-        &state,
-        mode.is_meeting(),
-        mode == CaptureMode::InPerson,
-        channels,
-        sample_rate,
-    )?;
+    let (path, writer) = prepare_session(&state, setup.recovery_marker, channels, sample_rate)?;
 
     // 3. Channels. Bounded so a slow writer or transcriber cannot grow memory
     // without limit; the capture side uses try_send and never blocks.
     //
-    // A slow encode pass (Qwen3 on a 15-second chunk, Whisper on CPU) can take several
+    // A slow encode pass (a long live chunk, Whisper on CPU) can take several
     // seconds. At 48 kHz / 1024-sample callbacks (~21.3 ms each) a 32-message bound fills
     // in ~683 ms and then try_send silently drops audio — the "whole last sentence
     // disappeared" symptom. 512 messages ≈ 10.9 s of headroom.
@@ -1795,25 +1726,25 @@ fn start_recording_blocking(
         gguf: state.gguf_manager(active_engine),
         vad: state.vad.clone(),
         session_transcript: state.session_transcript.clone(),
-        denoise: denoise_enabled,
+        denoise: setup.denoise,
         capture_loss: capture_loss.clone(),
         // Owned by this session's transcriber, so it still denoises the audio it
         // drains after Stop, and RNNoise state never leaks into the next session.
-        denoiser: Arc::new(Mutex::new(denoise_enabled.then(|| {
+        denoiser: Arc::new(Mutex::new(setup.denoise.then(|| {
             log::info!("[INFO] RNNoise denoiser enabled for this session");
             Denoiser::new()
         }))),
         dropped_callbacks: dropped_callbacks.clone(),
         dropped_samples: dropped_samples.clone(),
         final_passes: state.final_passes.clone(),
-        defer_tail: !mode.is_meeting(),
+        defer_tail: setup.defer_tail,
         // Only a dictation waits on its transcription at Stop; a meeting can
         // run for hours, and its processing happens in the background anyway.
-        keep_gpu_ready: !mode.is_meeting() && crate::gpu_ready::enabled(),
-        meeting: mode.is_meeting(),
+        keep_gpu_ready: setup.keep_gpu_ready,
+        meeting: setup.meeting_preview,
     }
     .spawn(whisper_rx, level_stop.clone());
-    if mode.is_meeting() {
+    if setup.meeting_preview {
         crate::meeting_live::begin(&app_handle, path.clone());
     }
     let level_thread = spawn_level_thread(app_handle.clone(), audio_level.clone(), level_stop.clone());
@@ -1871,8 +1802,8 @@ fn start_recording_blocking(
         transcriber_thread,
         level_stop,
         level_thread,
-        mode,
-        speakers,
+        mode: plan.mode(),
+        speakers: plan.speakers(),
         dual_channel_stop: dual.as_ref().map(|d| d.stop_signal.clone()),
         dual_channel_thread: dual.map(|d| d.capture_thread),
     });
@@ -1884,20 +1815,8 @@ fn start_recording_blocking(
         return Err(message);
     }
 
+    plan.retain_for_session();
     Ok(format!("Recording started: {}", path.display()))
-}
-
-/// The meeting a stopped recording belongs to: the one detected when it started,
-/// even if the call has since ended or another call is now detected. A meeting
-/// recording started before any call was detected takes the call detected now.
-/// Only two-channel recordings are meetings; a microphone dictation made during
-/// a call is not (the UI pastes it and keeps it in dictation history).
-fn meeting_for_saving<M>(at_start: Option<M>, at_stop: Option<M>, is_dual_channel: bool) -> Option<M> {
-    if is_dual_channel {
-        at_start.or(at_stop)
-    } else {
-        None
-    }
 }
 
 /// The capture mode a recording starts in: the UI's `audio_source`, else the
@@ -2080,6 +1999,7 @@ pub async fn cancel_recording(state: State<'_, AudioState>, app: AppHandle) -> R
     let Some(recording) = state.recording_handle.lock_or_recover().take() else {
         return Ok(CommandResult::err("not_recording", "Not recording"));
     };
+    let _ = capture_plan::CapturePlan::take_session();
     let file_priority = state.recording_file_priority.lock_or_recover().take();
     emit_recording_state(&app, &state);
     let last_recording_path = state.last_recording_path.lock_or_recover().clone();
@@ -2147,140 +2067,29 @@ pub async fn type_text(app: AppHandle, text: String) -> Result<CommandResult<()>
                     "console" => "paste_blocked_console",
                     _ => "paste_failed",
                 };
+                // The frontend's own notice isn't in the log file; this is
+                // what explains a failed paste afterwards.
+                #[cfg(target_os = "windows")]
+                let target = crate::text_injection::foreground_executable()
+                    .map(|path| path.rsplit(['\\', '/']).next().unwrap_or_default().to_string())
+                    .unwrap_or_else(|| "unknown app".into());
+                #[cfg(not(target_os = "windows"))]
+                let target = "the app in front";
+                log::warn!("[INSERT] Paste into {target} failed ({code}): {message}");
                 CommandResult::err(code, message)
             }
         })
         .map_err(|e| format!("thread_panic:{e:?}"))
 }
 
-/// Builds the per-turn transcriber for meeting diarization from the loaded engine.
-/// Each turn is transcribed on its own, without the streaming context of the live
-/// session, so earlier speech cannot bias it. Names the app already knows (see
-/// `known_names`) are Whisper's hint, and each turn's text spells them right.
-pub(crate) fn meeting_turn_transcriber<'a>(
-    active_engine: ASREngine,
-    whisper_arc: &'a Arc<std::sync::Mutex<crate::whisper::WhisperManager>>,
-    gguf: Option<&'a Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
-) -> Option<crate::diarization::BoxedTurnTranscriber<'a>> {
-    let known = crate::known_names::KnownNames::load();
-    if !known.is_empty() {
-        log::info!("[MEETING] Listening for {} known names", known.names.len());
-    }
-    let prompt = known.prompt();
-    let mut inner = meeting_turn_transcriber_with(active_engine, whisper_arc, gguf, prompt);
-    Some(Box::new(move |samples: &[f32], rate: u32| {
-        inner(samples, rate).map(|text| known.correct(&text))
-    }))
-}
-
-fn meeting_turn_transcriber_with<'a>(
-    active_engine: ASREngine,
-    whisper_arc: &'a Arc<std::sync::Mutex<crate::whisper::WhisperManager>>,
-    gguf: Option<&'a Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
-    prompt: Option<String>,
-) -> crate::diarization::BoxedTurnTranscriber<'a> {
-    Box::new(move |samples: &[f32], rate: u32| {
-        let prompt = prompt.as_deref();
-        crate::meeting_job::check_current()?;
-        let audio = audio_preprocess::resample_mono_to_16k(samples, rate)?;
-        if let Some(cancel) = crate::meeting_job::current_cancel() {
-            let _turn = meeting_turn(Some(&cancel))?;
-            let text = match active_engine {
-                ASREngine::Whisper => {
-                    whisper_arc
-                        .lock()
-                        .map_err(|e| e.to_string())?
-                        .transcribe_audio_data_timed_cancellable(&audio, prompt, Some(cancel))?
-                        .text
-                }
-                _ => gguf
-                    .ok_or("Meeting's ASR engine is unavailable")?
-                    .lock()
-                    .map_err(|e| e.to_string())?
-                    .transcribe_chunk_cancellable(&audio, 16000, &cancel)?,
-            };
-            crate::meeting_job::check_current()?;
-            return Ok(clean_transcript(&text));
-        }
-        let _turn = crate::asr_priority::shared().meeting_chunk(crate::meeting_job::check_current)?;
-        let text = match active_engine {
-            ASREngine::Whisper => whisper_arc
-                .lock()
-                .map_err(|e| e.to_string())?
-                .transcribe_audio_data(&audio, prompt)?,
-            ASREngine::Granite | ASREngine::Qwen3 | ASREngine::Parakeet => gguf
-                .ok_or("Meeting's ASR engine is unavailable")?
-                .lock()
-                .map_err(|e| e.to_string())?
-                .transcribe_chunk(&audio, 16000, None)?,
-        };
-        Ok(clean_transcript(&text))
-    })
-}
-
-/// The model the user picked in Settings → Meetings for transcribing meetings
-/// (None = automatic). Applied by the frontend at startup.
-static MEETING_MODEL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-pub(crate) fn meeting_model_setting() -> Option<String> {
-    MEETING_MODEL.lock().ok().and_then(|m| m.clone())
-}
-
 #[tauri::command]
 pub fn get_meeting_transcription_model() -> Option<String> {
-    meeting_model_setting()
+    capture_plan::meeting_model_setting()
 }
 
 #[tauri::command]
 pub fn set_meeting_transcription_model(model_id: Option<String>) {
-    let model_id = model_id.map(|id| id.trim().to_string()).filter(|id| !id.is_empty());
-    if let Ok(mut current) = MEETING_MODEL.lock() {
-        *current = model_id;
-    }
-}
-
-/// The Granite model a meeting is transcribed with instead of a small Whisper
-/// model (tiny or base): those suit live dictation but garble a whole meeting.
-/// None keeps the active model (already Granite/Qwen3, a larger Whisper, or no
-/// Granite installed).
-pub(crate) fn meeting_model_upgrade(
-    engine: ASREngine,
-    model: Option<&str>,
-    granite_installed: &[String],
-) -> Option<String> {
-    if engine != ASREngine::Whisper {
-        return None;
-    }
-    let small = model.is_none_or(|id| {
-        let id = id.to_lowercase();
-        id.contains("tiny") || id.contains("base")
-    });
-    if !small {
-        return None;
-    }
-    granite_installed
-        .iter()
-        .find(|id| id.as_str() == "granite-speech-5")
-        .or_else(|| granite_installed.iter().find(|id| id.as_str() == "granite-speech-5-nc"))
-        .or_else(|| granite_installed.first())
-        .cloned()
-}
-
-/// The engine and model a meeting's final pass runs on when it differs from
-/// the live preview's: the user's choice while it is still downloaded,
-/// otherwise the automatic Granite upgrade for a small Whisper preview.
-pub(crate) fn meeting_model_for(
-    engine: ASREngine,
-    model: Option<&str>,
-    chosen: Option<&str>,
-    installed: &[String],
-    granite_installed: &[String],
-) -> Option<(ASREngine, String)> {
-    if let Some(id) = chosen.filter(|id| installed.iter().any(|m| m == id)) {
-        let chosen_engine = super::meeting_import::engine_for_model(Some(id), engine);
-        return (chosen_engine != engine || model != Some(id)).then(|| (chosen_engine, id.to_string()));
-    }
-    meeting_model_upgrade(engine, model, granite_installed).map(|id| (ASREngine::Granite, id))
+    capture_plan::set_meeting_model(model_id);
 }
 
 /// Length of a WAV in milliseconds (None when unreadable).
@@ -2288,6 +2097,34 @@ fn wav_duration(path: &std::path::Path) -> Option<u64> {
     hound::WavReader::open(path)
         .ok()
         .map(|r| r.duration() as u64 * 1000 / r.spec().sample_rate.max(1) as u64)
+}
+
+/// The engine a finished meeting's pass loaded that should now be unloaded:
+/// none while dictation uses it, or while another meeting job is running or
+/// waiting (`meeting_jobs_idle` false), since that job needs it next.
+fn meeting_engine_to_unload(
+    meeting_engine: Option<ASREngine>,
+    dictation_engine: ASREngine,
+    meeting_jobs_idle: bool,
+) -> Option<ASREngine> {
+    meeting_engine.filter(|engine| *engine != dictation_engine && meeting_jobs_idle)
+}
+
+/// Whether a stopped recording's capture file stays on disk. A saved meeting
+/// has its own copy of the audio, so its capture goes even when there were
+/// warnings (they are still reported); otherwise warnings or a dictation that
+/// could not be saved keep it for the user.
+fn keeps_capture(
+    kind: RecordingKind,
+    has_warnings: bool,
+    meeting_saved: bool,
+    history_not_saved: bool,
+    keep_recording: bool,
+) -> bool {
+    if kind == RecordingKind::Meeting && meeting_saved {
+        return false;
+    }
+    has_warnings || history_not_saved || (keep_recording && kind == RecordingKind::Dictation)
 }
 
 /// Length of a WAV in milliseconds (0 when unreadable).
@@ -2298,9 +2135,6 @@ fn wav_duration_ms(path: &std::path::Path) -> u64 {
 /// Shortest dictation that is kept: anything shorter is usually an accidental
 /// tap of the hotkey.
 pub(crate) const MIN_DICTATION_MS: u64 = 300;
-
-/// The Meetings platform of an in-person meeting, as the list's filter shows it.
-pub const IN_PERSON_PLATFORM: &str = "In person";
 
 /// Whether a recording is a dictation or a meeting. Decided when it starts (a
 /// call or in-person recording is a meeting), never guessed afterwards.
@@ -2375,8 +2209,7 @@ fn save_recording_warnings(path: &str, warnings: &[String]) -> Result<(), String
 struct Finishing<'a> {
     warnings: Vec<String>,
     kind: RecordingKind,
-    mode: CaptureMode,
-    speakers: Option<usize>,
+    finish: capture_plan::Finish,
     meeting_info: Option<crate::meeting_detector::MeetingInfo>,
     path: Option<&'a str>,
     active_engine: ASREngine,
@@ -2422,9 +2255,9 @@ impl Finishing<'_> {
         let too_short = self.kind == RecordingKind::Dictation && self.duration_ms.is_some_and(|d| d < MIN_DICTATION_MS);
         let (meeting_id, history) = match self.kind {
             RecordingKind::Meeting => {
-                let id = process_and_save_meeting(RecordedMeeting {
-                    in_person: self.mode == CaptureMode::InPerson,
-                    speakers: self.speakers,
+                let id = self.finish.save(capture_plan::RecordedMeeting {
+                    in_person: self.finish.is_in_person(),
+                    speakers: self.finish.speakers(),
                     recording_path: self.path,
                     final_text: &transcript,
                     meeting_info: self.meeting_info,
@@ -2435,7 +2268,11 @@ impl Finishing<'_> {
                 })?;
                 (id, HistoryOutcome::Skipped)
             }
-            RecordingKind::Dictation if too_short || transcript.trim().is_empty() => (None, HistoryOutcome::Skipped),
+            // Nothing heard is skipped; a transcription that failed (empty text
+            // with warnings) is kept with its audio so it can be re-transcribed.
+            RecordingKind::Dictation if too_short || (transcript.trim().is_empty() && self.warnings.is_empty()) => {
+                (None, HistoryOutcome::Skipped)
+            }
             RecordingKind::Dictation => {
                 match save_dictation(
                     &transcript,
@@ -2453,12 +2290,21 @@ impl Finishing<'_> {
                 }
             }
         };
-        let keep = !self.warnings.is_empty()
-            || matches!(history, HistoryOutcome::NotSaved { .. })
-            || (keep_recording && self.kind == RecordingKind::Dictation);
+        let keep = keeps_capture(
+            self.kind,
+            !self.warnings.is_empty(),
+            meeting_id.is_some(),
+            matches!(history, HistoryOutcome::NotSaved { .. }),
+            keep_recording,
+        );
         if !keep {
             if let Some(path) = self.path {
                 let _ = std::fs::remove_file(path);
+                // The diagnostics written beside it describe a file now gone;
+                // the warnings themselves are in the outcome and the log.
+                if self.kind == RecordingKind::Meeting {
+                    let _ = std::fs::remove_file(Path::new(path).with_extension("warnings.json"));
+                }
             }
         }
         Ok(RecordingOutcome {
@@ -2474,255 +2320,6 @@ impl Finishing<'_> {
     }
 }
 
-// Until the database owns this copy, the original capture remains the one
-// recovery file. Failed/cancelled processing must not orphan another full WAV.
-struct UncommittedMeetingAudio(Option<std::path::PathBuf>);
-
-impl Drop for UncommittedMeetingAudio {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-/// A stopped call recording and what to transcribe it with.
-struct RecordedMeeting<'a> {
-    in_person: bool,
-    /// The number of people the user said were in the room.
-    speakers: Option<usize>,
-    recording_path: Option<&'a str>,
-    /// The live preview's text, used when the final pass can't run.
-    final_text: &'a str,
-    /// None for a dual-channel recording with no detected meeting: it is saved
-    /// under the "Direct Audio" label.
-    meeting_info: Option<crate::meeting_detector::MeetingInfo>,
-    active_engine: ASREngine,
-    whisper_arc: &'a Arc<Mutex<crate::whisper::WhisperManager>>,
-    gguf: Option<&'a Arc<Mutex<crate::gguf_asr::GgufAsrManager>>>,
-    transcription_model: Option<&'a str>,
-}
-
-fn process_and_save_meeting(meeting: RecordedMeeting) -> Result<Option<i64>, String> {
-    let meetings_dir = crate::commands::meetings::get_meetings_dir()?;
-    let conn = crate::commands::meetings::open_connection()?;
-    process_meeting_at(&meetings_dir, &conn, meeting)
-}
-
-fn process_meeting_at(
-    meetings_dir: &Path,
-    conn: &rusqlite::Connection,
-    meeting: RecordedMeeting,
-) -> Result<Option<i64>, String> {
-    let RecordedMeeting {
-        in_person,
-        speakers,
-        recording_path: last_recording_path,
-        final_text,
-        meeting_info,
-        active_engine,
-        whisper_arc,
-        gguf,
-        transcription_model,
-    } = meeting;
-    crate::meeting_job::check_current()?;
-    let src_path_str = last_recording_path.ok_or("Meeting recording path is missing")?;
-    let src_path = std::path::Path::new(src_path_str);
-    if !src_path.exists() {
-        return Err(format!("Meeting recording is missing: {}", src_path.display()));
-    }
-
-    let meeting_timestamp = chrono::Utc::now().timestamp_millis();
-    let dest_filename = format!("meeting_{}_{:032x}.wav", meeting_timestamp, rand::random::<u128>());
-    let dest_path = meetings_dir.join("audio").join(dest_filename);
-    let mut uncommitted_audio = UncommittedMeetingAudio(Some(dest_path.clone()));
-
-    // Recording the same call again soon after stopping continues that meeting:
-    // join the kept recording and this one, and re-process the whole call.
-    let call_key = crate::meeting_continuation::call_key(meeting_info.as_ref());
-    let src_ms = wav_duration_ms(src_path);
-    let mut continued = None;
-    if let Some(p) = call_key
-        .as_deref()
-        .and_then(|k| crate::meeting_continuation::take_match(k, src_ms))
-    {
-        match crate::meeting_continuation::join_wavs(&p.wav, src_path, &dest_path) {
-            Ok(()) => {
-                log::info!(
-                    "[MEETING] Continuing meeting #{} ({} ms + {} ms)",
-                    p.meeting_id,
-                    p.duration_ms,
-                    src_ms
-                );
-                continued = Some(p);
-            }
-            Err(e) => log::warn!(
-                "[WARN] Could not continue meeting #{}: {e}; saving a new one",
-                p.meeting_id
-            ),
-        }
-    }
-    if continued.is_none() {
-        if let Err(e) = std::fs::copy(src_path, &dest_path) {
-            return Err(format!(
-                "Failed to preserve meeting audio to {}: {}",
-                dest_path.display(),
-                e
-            ));
-        }
-    }
-
-    let snippets_dir = meetings_dir.join("snippets");
-    let mut turn_transcriber = meeting_turn_transcriber(active_engine, whisper_arc, gguf);
-    let per_turn = turn_transcriber.is_some();
-    let mut turns = crate::diarization::diarize_meeting_recording_with_hint(
-        &dest_path,
-        final_text,
-        &snippets_dir,
-        meeting_timestamp,
-        turn_transcriber
-            .as_mut()
-            .map(|t| t.as_mut() as crate::diarization::TurnTranscriber<'_>),
-        in_person,
-        speakers.filter(|_| in_person),
-    )
-    .map_err(|e| {
-        format!(
-            "Meeting processing is incomplete ({e}); stereo recording retained at {}",
-            src_path.display()
-        )
-    })?;
-    // With per-turn transcription the turns are the complete record (the live
-    // transcript can have gaps where its queue overflowed), so save their text.
-    let turns_text = turns
-        .iter()
-        .map(|t| t.text.trim())
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    // A continued meeting: names from the first part carry over, and without
-    // per-turn text the transcripts of both parts are joined.
-    let joined_text;
-    let final_text: &str = match &continued {
-        Some(p) => {
-            crate::meeting_continuation::carry_names(
-                &mut turns,
-                &crate::commands::meetings::stored_turns(conn, p.meeting_id),
-                p.duration_ms,
-            );
-            let old_text: String = conn
-                .query_row(
-                    "SELECT transcript_raw FROM meetings WHERE id = ?1",
-                    [p.meeting_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or_default();
-            joined_text = if per_turn && !turns_text.is_empty() {
-                turns_text.clone()
-            } else {
-                format!("{} {}", old_text.trim(), final_text.trim()).trim().to_string()
-            };
-            &joined_text
-        }
-        None if per_turn && !turns_text.is_empty() => &turns_text,
-        None => final_text,
-    };
-    let duration_ms = if let Ok(reader) = hound::WavReader::open(&dest_path) {
-        let spec = reader.spec();
-        let total_samples = reader.duration();
-        ((total_samples as f64 / spec.sample_rate as f64) * 1000.0) as i64
-    } else {
-        turns.last().map(|t| t.end_ms as i64).unwrap_or(1000)
-    };
-
-    // The raw recording was last written as the call ended; the copy was made just now.
-    let started_at = crate::commands::meetings::recording_started(src_path, duration_ms);
-    let started: chrono::DateTime<chrono::Local> = started_at.into();
-    let (title, platform, app_name, url) = if let Some(info) = meeting_info {
-        let title =
-            crate::meeting_summary::saved_meeting_title(&info.title, &info.platform, &info.app_name, &turns, started);
-        (title, info.platform, info.app_name, info.url)
-    } else if in_person {
-        (
-            format!("In-person meeting on {}", started.format("%b %-d, %Y")),
-            IN_PERSON_PLATFORM.to_string(),
-            "Taurscribe".to_string(),
-            String::new(),
-        )
-    } else {
-        (
-            format!("Meeting on {}", started.format("%b %-d, %Y")),
-            "Direct Audio".to_string(),
-            "Taurscribe".to_string(),
-            String::new(),
-        )
-    };
-
-    if let Some(cancel) = crate::meeting_job::current_cancel() {
-        crate::meeting_job::finish(&cancel)?;
-    }
-    let saved = match &continued {
-        Some(p) => crate::commands::meetings::replace_meeting_content(
-            conn,
-            p.meeting_id,
-            duration_ms,
-            Some(&dest_path.to_string_lossy()),
-            final_text,
-            &turns,
-        )
-        .map(|()| p.meeting_id),
-        None => crate::commands::meetings::insert_meeting(
-            conn,
-            &crate::commands::meetings::NewMeeting {
-                title: &title,
-                platform: &platform,
-                app_name: &app_name,
-                url: &url,
-                duration_ms,
-                audio_path: Some(&dest_path.to_string_lossy()),
-                transcript_raw: final_text,
-                turns: &turns,
-                started_at: Some(started_at),
-                ..Default::default()
-            },
-        ),
-    };
-    match saved {
-        Ok(id) => {
-            uncommitted_audio.0 = None;
-            crate::recording_recovery::clear_recording_open(src_path);
-            crate::commands::meetings::save_transcription_model(conn, id, transcription_model)?;
-            // Keep the full stereo recording for a while so recording this call
-            // again continues this meeting (before the WAV is swapped for playback).
-            if let Some(key) = call_key.as_deref() {
-                crate::meeting_continuation::remember(id, key, &dest_path, duration_ms.max(0) as u64);
-            }
-            // The meeting points at the WAV until the compressed copy is fully
-            // written and the path update succeeds.
-            if let Err(e) = crate::commands::meetings::convert_meeting_audio(conn, id, &dest_path) {
-                log::warn!("[WARN] Keeping raw meeting WAV for playback: {}", e);
-            }
-            log::info!(
-                "[MEETING] Successfully persisted meeting #{}: '{}' (duration: {}ms, {} turns)",
-                id,
-                title,
-                duration_ms,
-                turns.len()
-            );
-            Ok(Some(id))
-        }
-        Err(e) => Err(format!(
-            "Could not save meeting; recording retained at {}: {}",
-            src_path.display(),
-            e
-        )),
-    }
-}
-
-/// macOS fix: Extracted the heavy blocking core of stop_recording into a
-/// separate function so it can be dispatched via spawn_blocking. This keeps
-/// the macOS AppKit main thread free during thread joins, VAD processing,
-/// and Whisper inference which would otherwise freeze the window.
 fn session_vocabulary(state: &AudioState) -> (Vec<String>, bool) {
     let (mut words, bias) = crate::context::load_custom_vocabulary_from_settings();
     words.extend(
@@ -2765,6 +2362,7 @@ struct StopRequest {
     gguf: Option<Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
     vad_arc: Arc<std::sync::Mutex<crate::vad::VADManager>>,
     kind: RecordingKind,
+    finish: capture_plan::Finish,
     meeting_info: Option<crate::meeting_detector::MeetingInfo>,
     model_id: Option<String>,
     started: std::time::Instant,
@@ -2772,6 +2370,10 @@ struct StopRequest {
     vocabulary: (Vec<String>, bool),
 }
 
+/// macOS fix: Extracted the heavy blocking core of stop_recording into a
+/// separate function so it can be dispatched via spawn_blocking. This keeps
+/// the macOS AppKit main thread free during thread joins, VAD processing,
+/// and Whisper inference which would otherwise freeze the window.
 fn stop_recording_blocking(
     request: StopRequest,
     (transition, final_passes): (
@@ -2789,6 +2391,7 @@ fn stop_recording_blocking(
         gguf,
         vad_arc,
         kind,
+        finish,
         meeting_info,
         model_id,
         started,
@@ -2798,24 +2401,18 @@ fn stop_recording_blocking(
     // Brief tail capture for OS audio scheduling; silence padding in the
     // transcriber thread handles the actual word-boundary safety margin.
     let capture_loss = recording.capture_loss.clone();
-    let mode = recording.mode;
-    let speakers = recording.speakers;
     log_stop_step(started, "stop accepted");
     let (teardown, mut tail) = close_recording(recording, 80);
     log_stop_step(started, "microphone closed");
-    if mode.is_meeting() {
+    if finish.is_meeting() {
         crate::meeting_live::end(&app);
     }
     // Auto-record on Discord waited for someone else to talk and nobody did:
     // there is nothing to keep (meeting_wait.rs).
     let nobody_joined = crate::meeting_wait::finish();
     crate::meeting_wait::emit(&app);
-    if nobody_joined && mode.is_meeting() {
+    if finish.discard_abandoned_call(nobody_joined, last_recording_path.as_deref()) {
         log::info!("[MEETING] Nobody else talked on the call; nothing saved");
-        if let Some(path) = last_recording_path.as_deref() {
-            let _ = std::fs::remove_file(path);
-            let _ = std::fs::remove_file(format!("{path}.open"));
-        }
         return Ok(RecordingOutcome {
             warnings: vec!["Nobody else talked on the call, so nothing was saved.".into()],
             recording_path: None,
@@ -2845,8 +2442,7 @@ fn stop_recording_blocking(
     let mut finishing = Finishing {
         warnings: capture_loss.warnings(),
         kind,
-        mode,
-        speakers,
+        finish,
         meeting_info,
         path: last_recording_path.as_deref(),
         active_engine,
@@ -2879,14 +2475,14 @@ fn stop_recording_blocking(
     }
 
     // Every dictation engine must admit speech from the original saved capture.
-    // In particular, Granite/Qwen's final pass and Whisper's no-segment fallback
+    // In particular, Granite/Cohere's final pass and Whisper's no-segment fallback
     // must never turn a quiet recording into a guessed phrase or reuse live text.
-    if kind == RecordingKind::Dictation {
-        if let Some(path) = last_recording_path.as_deref() {
-            if !dictation_recording_has_speech(path)? {
-                log::info!("[DICTATION] No sustained speech; skipping inference, history and paste");
-                return finishing.conclude(String::new(), false);
-            }
+    if let Some(path) = last_recording_path.as_deref() {
+        if finish.dictation_lacks_speech(path)? {
+            log::info!("[DICTATION] No sustained speech; skipping inference, history and paste");
+            return finishing.conclude(String::new(), false);
+        }
+        if !finish.is_meeting() {
             log_stop_step(started, "speech check");
         }
     }
@@ -2895,23 +2491,17 @@ fn stop_recording_blocking(
     crate::platform_tuning::apply_thread_performance_affinity();
 
     // Final dictation text must not inherit word cuts from the live preview.
-    // Qwen3's fixed 15 s preview chunks can split a word even without queue loss.
-    if matches!(active_engine, ASREngine::Granite | ASREngine::Parakeet)
-        || (active_engine == ASREngine::Qwen3 && kind == RecordingKind::Dictation)
-    {
+    // Fixed-length preview chunks can split a word even without queue loss.
+    if finish.runs_whole_file_pass(active_engine) {
         match (gguf.as_ref(), last_recording_path.as_ref()) {
             (Some(granite), Some(path)) => {
-                let cancel = if kind == RecordingKind::Meeting {
-                    crate::meeting_job::current_cancel()
-                } else {
-                    None
-                };
+                let cancel = finish.final_pass_cancel();
                 if let Some(cancel) = &cancel {
                     crate::meeting_job::check(cancel)?;
                 }
                 match load_recording_for_final_pass(path)
                     .inspect(|_| log_stop_step(started, "recording read"))
-                    .and_then(|audio| transcribe_final_pass(granite, audio, active_engine, cancel.as_ref()))
+                    .and_then(|audio| transcribe_final_pass(granite, audio, cancel.as_ref()))
                 {
                     Ok(raw_text) => {
                         log_stop_step(started, "final transcription");
@@ -2947,11 +2537,8 @@ fn stop_recording_blocking(
 
     // Engines that transcribe while recording (their tail is flushed into the
     // session transcript at teardown) need no final pass. The final pass below is
-    // Whisper's: running it for Qwen3 failed with "Whisper context not initialized".
-    if matches!(
-        active_engine,
-        ASREngine::Granite | ASREngine::Qwen3 | ASREngine::Parakeet
-    ) {
+    // Whisper's: running it for a GGUF engine fails with "Whisper context not initialized".
+    if finish.live_transcript_is_enough(active_engine) {
         complete_live_text();
         let engine_name = engine_label(active_engine);
         log::info!(
@@ -2990,19 +2577,11 @@ fn stop_recording_blocking(
             log::info!("[CONTEXT] Dynamic decoder prompt ({} chars): \"{}\"", p.len(), p);
         }
 
-        let cancel = if kind == RecordingKind::Meeting {
-            crate::meeting_job::current_cancel()
-        } else {
-            None
-        };
+        let cancel = finish.final_pass_cancel();
         // A dictation decodes one greedy path, as macOS always has: beam search
         // gave the same text on the speech fixtures and was ~120 ms slower on a
         // laptop GPU. Meetings keep beam search.
-        let decoding = if kind == RecordingKind::Dictation {
-            crate::whisper::Decoding::Fast
-        } else {
-            crate::whisper::Decoding::Accurate
-        };
+        let decoding = finish.whisper_decoding();
         let result = whisper_final_pass(&whisper_arc, &vad_arc, path, prompt.as_deref(), cancel, decoding);
 
         match result {
@@ -3013,7 +2592,7 @@ fn stop_recording_blocking(
                 finishing.conclude(final_text, false)
             }
             Err(e) => {
-                if kind == RecordingKind::Meeting {
+                if finish.is_meeting() {
                     crate::meeting_job::check_current()?;
                 }
                 finishing
@@ -3075,8 +2654,12 @@ fn meeting_finished_payload(outcome: &Result<RecordingOutcome, String>) -> serde
 pub async fn stop_recording(
     state: State<'_, AudioState>,
     app: AppHandle,
+    reason: Option<String>,
 ) -> Result<CommandResult<RecordingOutcome>, String> {
     let started = std::time::Instant::now();
+    if let Some(reason) = reason.as_deref().filter(|r| !r.trim().is_empty()) {
+        log::info!("[RECORDING] Stopping by itself: {reason}");
+    }
     let recording_transition = state.begin_recording_session_transition()?;
     let final_passes = state.final_passes.clone();
     let model_operation = Arc::new(state.begin_model_operation()?);
@@ -3097,16 +2680,18 @@ pub async fn stop_recording(
     let gguf = state.gguf_manager(active_engine);
     let vad_arc = state.vad.clone();
 
-    let mode = recording.mode;
-    let active_meeting = meeting_for_saving(
+    let plan = capture_plan::CapturePlan::take_session().unwrap_or_else(|| {
+        capture_plan::CapturePlan::resolve(recording.mode, None, recording.speakers)
+    });
+    let finish = plan.finish();
+    let active_meeting = finish.meeting_for_saving(
         state.recording_meeting.lock_or_recover().take(),
         state.meeting_detector.get_status().active_meetings.into_iter().next(),
-        mode.is_dual_channel(),
     );
     // A call recording is a meeting recording even when no meeting app was
     // detected: it is saved to the meetings area (as "Direct Audio") instead of
     // being treated as dictation. So is an in-person one (as "In person").
-    let kind = if mode.is_meeting() {
+    let kind = if finish.is_meeting() {
         RecordingKind::Meeting
     } else {
         RecordingKind::Dictation
@@ -3116,10 +2701,10 @@ pub async fn stop_recording(
         ASREngine::Whisper => state.whisper_snapshot().model,
         other => state.gguf_snapshot(other).and_then(|s| s.model_id),
     };
-    // A meeting is transcribed again in full once it ends. When live preview
-    // ran on a small Whisper model and Granite is installed, that pass uses
-    // Granite; the preview's model keeps serving dictation.
-    // The user can pick the meeting model in Settings → Meetings.
+    // A meeting is transcribed again in full once it ends, with the final model
+    // from Settings → Meetings (Cohere Transcribe 2 by default). With none,
+    // a small Whisper preview is still redone with Granite. The preview's
+    // model keeps serving dictation.
     let meeting_upgrade = if is_meeting {
         let gguf_ids = |engine: ASREngine| -> Vec<String> {
             state
@@ -3129,11 +2714,15 @@ pub async fn stop_recording(
                 .unwrap_or_default()
         };
         let granite_installed = gguf_ids(ASREngine::Granite);
-        let chosen = meeting_model_setting();
+        let cohere_installed = gguf_ids(ASREngine::Cohere);
+        let defaults_installed: Vec<String> = cohere_installed.iter().chain(&granite_installed).cloned().collect();
+        let chosen = capture_plan::final_model_choice(
+            capture_plan::meeting_model_setting().as_deref(),
+            &defaults_installed,
+        );
         let installed: Vec<String> = if chosen.is_some() {
             let mut all = granite_installed.clone();
-            all.extend(gguf_ids(ASREngine::Qwen3));
-            all.extend(gguf_ids(ASREngine::Parakeet));
+            all.extend(cohere_installed);
             all.extend(
                 crate::whisper::WhisperManager::list_available_models()
                     .map(|m| m.into_iter().map(|m| m.id).collect::<Vec<_>>())
@@ -3143,7 +2732,7 @@ pub async fn stop_recording(
         } else {
             Vec::new()
         };
-        meeting_model_for(
+        capture_plan::CapturePlan::meeting_model_for(
             active_engine,
             model_id.as_deref(),
             chosen.as_deref(),
@@ -3168,17 +2757,7 @@ pub async fn stop_recording(
     let mut meeting_processing = None;
     // Transcription + diarization can take a while; let the meetings view show it.
     if is_meeting {
-        let mut payload = match active_meeting.as_ref() {
-            Some(m) => {
-                serde_json::json!({ "title": m.title, "platform": m.platform, "app_name": m.app_name })
-            }
-            None if mode == CaptureMode::InPerson => {
-                serde_json::json!({ "title": "In-person meeting", "platform": IN_PERSON_PLATFORM, "app_name": "Taurscribe" })
-            }
-            None => {
-                serde_json::json!({ "title": "Direct Audio recording", "platform": "Direct Audio", "app_name": "Taurscribe" })
-            }
-        };
+        let mut payload = finish.processing_identity(active_meeting.as_ref());
         let queued = crate::meeting_job::QueuedMeetingJob::enqueue();
         payload["job_id"] = serde_json::json!(queued.id);
         meeting_processing = Some(RecordedMeetingProcessing {
@@ -3226,6 +2805,9 @@ pub async fn stop_recording(
                             "[MEETING] Could not load {id} for the meeting; using {}: {error}",
                             preview_model.as_deref().unwrap_or("the active model")
                         );
+                        // An earlier meeting that skipped its restore (this job
+                        // was waiting) may have left its model loaded there.
+                        swapped_preview_model = *engine == preview_engine;
                         (preview_engine, preview_gguf, preview_model)
                     }
                 }
@@ -3242,6 +2824,7 @@ pub async fn stop_recording(
                 gguf,
                 vad_arc,
                 kind,
+                finish,
                 meeting_info: active_meeting,
                 model_id,
                 started,
@@ -3281,8 +2864,11 @@ pub async fn stop_recording(
                 }
             }
         }
-        // Put the dictation model back once the meeting is saved.
-        if swapped_preview_model {
+        // Put the dictation model back once the meeting is saved, unless another
+        // stopped meeting is waiting to process: it loaded (or kept) the meeting
+        // model already, and restoring now would swap it out from under that
+        // job. The last job out restores.
+        if swapped_preview_model && !crate::meeting_job::recorded_jobs_waiting() {
             if let Err(error) = super::meeting_import::load_import_engine(
                 preview_engine,
                 &restore_whisper,
@@ -3302,8 +2888,13 @@ pub async fn stop_recording(
     state.touch_activity();
     drop(model_operation);
     // An engine loaded only for this meeting's pass isn't kept in memory beside
-    // the dictation model, unless dictation now uses that engine itself.
-    if let Some(engine) = meeting_engine.filter(|engine| *engine != *state.active_engine.lock_or_recover()) {
+    // the dictation model, unless dictation now uses that engine itself or
+    // another meeting is still processing or waiting (the last one unloads).
+    if let Some(engine) = meeting_engine_to_unload(
+        meeting_engine,
+        *state.active_engine.lock_or_recover(),
+        crate::meeting_job::idle(),
+    ) {
         match engine {
             ASREngine::Whisper => {
                 if let Ok(mut whisper) = state.whisper.lock() {
@@ -3320,8 +2911,12 @@ pub async fn stop_recording(
     }
 
     // If configured to unload immediately after each transcription, free VRAM
-    // now, unless the next dictation is already recording with it.
-    if state.auto_unload_seconds.load(Ordering::Relaxed) == 1 && state.recording_handle.lock_or_recover().is_none() {
+    // now, unless the next dictation is already recording with it or another
+    // meeting is still processing or waiting for it.
+    if state.auto_unload_seconds.load(Ordering::Relaxed) == 1
+        && state.recording_handle.lock_or_recover().is_none()
+        && crate::meeting_job::idle()
+    {
         if let Ok(unloaded) = state.unload_all_loaded_asr() {
             if !unloaded.is_empty() {
                 crate::memory::trim_process_memory();
@@ -3368,3 +2963,241 @@ mod meeting_yield_tests;
 
 #[cfg(test)]
 mod writer_limit_tests;
+
+#[cfg(test)]
+mod capture_pipeline_tests;
+
+#[cfg(test)]
+mod meeting_save_regression_tests {
+    use super::*;
+    use crate::diarization::DiarizedTurn;
+
+    fn you(start_ms: u64, end_ms: u64, text: &str) -> DiarizedTurn {
+        DiarizedTurn {
+            speaker_id: "you".into(),
+            speaker_name: "You".into(),
+            start_ms,
+            end_ms,
+            channel: 0,
+            text: text.into(),
+            snippet_path: None,
+            candidate_snippets: Vec::new(),
+            current_snippet_idx: 0,
+        }
+    }
+
+    fn silent_wav(path: &Path, ms: u32) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for _ in 0..(16 * ms * 2) {
+            w.write_sample(0i16).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    struct Fixture {
+        root: std::path::PathBuf,
+        audio_dir: std::path::PathBuf,
+        part2: std::path::PathBuf,
+        joined: std::path::PathBuf,
+        conn: rusqlite::Connection,
+        pending: crate::meeting_continuation::Pending,
+    }
+
+    /// Meeting #id holding a 60 s part 1, a 30 s part 2 capture, and their
+    /// joined recording (60 s + 1 s gap + 30 s).
+    fn fixture(label: &str) -> Fixture {
+        let root = std::env::temp_dir().join(format!("taurscribe-{label}-{:016x}", rand::random::<u64>()));
+        let audio_dir = root.join("audio");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        let part2 = root.join("capture.wav");
+        silent_wav(&part2, 30_000);
+        let joined = audio_dir.join("joined.wav");
+        silent_wav(&joined, 91_000);
+        let conn = crate::test_support::meetings_db();
+        let id = crate::commands::meetings::insert_meeting(
+            &conn,
+            &crate::commands::meetings::NewMeeting {
+                title: "Standup",
+                platform: "meet",
+                app_name: "Chrome",
+                url: "https://meet.google.com/abc",
+                duration_ms: 60_000,
+                audio_path: Some(&root.join("part1.webm").to_string_lossy()),
+                transcript_raw: "part one",
+                turns: &[you(0, 60_000, "part one")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pending = crate::meeting_continuation::Pending {
+            meeting_id: id,
+            call_key: "meet|chrome|https://meet.google.com/abc".into(),
+            wav: root.join("continuation/meeting.wav"),
+            ended_at: 0,
+            duration_ms: 60_000,
+        };
+        Fixture {
+            root,
+            audio_dir,
+            part2,
+            joined,
+            conn,
+            pending,
+        }
+    }
+
+    fn save(f: &Fixture, per_turn: bool) -> Result<super::capture_plan::SavedRecording, String> {
+        let turns = [you(0, 60_000, "part one"), you(61_000, 91_000, "part two")];
+        super::capture_plan::save_continued_meeting(
+            &f.conn,
+            &f.audio_dir,
+            &f.pending,
+            &f.joined,
+            91_000,
+            "part one part two",
+            &turns,
+            &f.part2,
+            "live part two",
+            per_turn,
+            crate::commands::meetings::NewMeeting {
+                title: "Standup",
+                platform: "meet",
+                app_name: "Chrome",
+                url: "https://meet.google.com/abc",
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_continuation_replaces_the_meeting_it_continues() {
+        let f = fixture("continued-save");
+        let saved = save(&f, true).unwrap();
+        let (duration, audio): (i64, String) = f
+            .conn
+            .query_row("SELECT duration_ms, audio_path FROM meetings WHERE id=?1", [saved.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&f.root);
+        assert_eq!(saved.id, f.pending.meeting_id);
+        assert_eq!(saved.audio, f.joined);
+        assert_eq!((duration, audio), (91_000, f.joined.to_string_lossy().into_owned()));
+    }
+
+    /// The continued meeting was deleted while part 2 processed: part 2 is
+    /// saved alone with its own audio, turns and text instead of being lost.
+    #[test]
+    fn continuing_a_deleted_meeting_still_saves_the_new_recording() {
+        let f = fixture("deleted-continuation");
+        f.conn
+            .execute("DELETE FROM meeting_turns WHERE meeting_id=?1", [f.pending.meeting_id])
+            .unwrap();
+        f.conn
+            .execute("DELETE FROM meetings WHERE id=?1", [f.pending.meeting_id])
+            .unwrap();
+        let saved = save(&f, true).unwrap();
+        let row: (i64, String, String) = f
+            .conn
+            .query_row(
+                "SELECT duration_ms, audio_path, transcript_raw FROM meetings WHERE id=?1",
+                [saved.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let turns = crate::commands::meetings::stored_turns(&f.conn, saved.id);
+        let audio_exists = saved.audio.exists();
+        let in_audio_dir = saved.audio.parent() == Some(f.audio_dir.as_path());
+        let deleted_still_there: i64 = f
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM meetings WHERE id=?1",
+                [f.pending.meeting_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let meeting_count: i64 = f
+            .conn
+            .query_row("SELECT COUNT(*) FROM meetings", [], |r| r.get(0))
+            .unwrap();
+        let identity: (String, String, String, String) = f
+            .conn
+            .query_row(
+                "SELECT title, platform, app_name, url FROM meetings WHERE id=?1",
+                [saved.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        let turn_text: String = f
+            .conn
+            .query_row(
+                "SELECT text FROM meeting_turns WHERE meeting_id=?1",
+                [saved.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let own_audio = std::fs::read(&saved.audio).unwrap();
+        let part2_audio = std::fs::read(&f.part2).unwrap();
+        // Without per-turn text, the recording's own live text is used.
+        f.conn.execute("DELETE FROM meetings", []).unwrap();
+        let live = save(&f, false).unwrap();
+        let live_text: String = f
+            .conn
+            .query_row("SELECT transcript_raw FROM meetings WHERE id=?1", [live.id], |r| r.get(0))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&f.root);
+        assert_ne!(saved.id, f.pending.meeting_id);
+        assert!(audio_exists && in_audio_dir, "part 2's own audio copy is missing");
+        assert_ne!(saved.audio, f.joined);
+        assert_eq!(row, (30_000, saved.audio.to_string_lossy().into_owned(), "part two".to_string()));
+        assert_eq!(turns.len(), 1);
+        assert_eq!((turns[0].2, turns[0].3), (0, 30_000));
+        assert_eq!(deleted_still_there, 0);
+        assert_eq!(meeting_count, 1);
+        assert_eq!(
+            identity,
+            (
+                "Standup".to_string(),
+                "meet".to_string(),
+                "Chrome".to_string(),
+                "https://meet.google.com/abc".to_string(),
+            )
+        );
+        assert_eq!(turn_text, "part two");
+        assert_eq!(own_audio, part2_audio);
+        assert_eq!(live_text, "live part two");
+    }
+
+    #[test]
+    fn the_meeting_model_stays_loaded_while_another_meeting_needs_it() {
+        // Live preview on Whisper, meeting pass on Granite.
+        assert_eq!(
+            meeting_engine_to_unload(Some(ASREngine::Granite), ASREngine::Whisper, true),
+            Some(ASREngine::Granite)
+        );
+        // Another stopped meeting is queued or processing: keep it.
+        assert_eq!(meeting_engine_to_unload(Some(ASREngine::Granite), ASREngine::Whisper, false), None);
+        // Dictation uses that engine itself, or no engine was swapped in.
+        assert_eq!(meeting_engine_to_unload(Some(ASREngine::Granite), ASREngine::Granite, true), None);
+        assert_eq!(meeting_engine_to_unload(None, ASREngine::Whisper, true), None);
+    }
+
+    #[test]
+    fn a_saved_meetings_capture_is_not_kept_for_its_warnings() {
+        // Saved meeting with capture warnings: the meeting owns a copy.
+        assert!(!keeps_capture(RecordingKind::Meeting, true, true, false, false));
+        // Not saved (no id): the capture stays as the only copy.
+        assert!(keeps_capture(RecordingKind::Meeting, true, false, false, false));
+        // Dictation rules are unchanged.
+        assert!(keeps_capture(RecordingKind::Dictation, true, false, false, false));
+        assert!(keeps_capture(RecordingKind::Dictation, false, false, true, false));
+        assert!(keeps_capture(RecordingKind::Dictation, false, false, false, true));
+        assert!(!keeps_capture(RecordingKind::Dictation, false, false, false, false));
+    }
+}

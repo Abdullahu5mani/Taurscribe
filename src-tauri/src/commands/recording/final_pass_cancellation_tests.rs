@@ -6,7 +6,7 @@ fn stopping_final_pass_prevents_every_later_chunk_and_the_short_result() {
         let cancel = AtomicBool::new(false);
         let mut calls = 0;
         let result =
-            transcribe_final_pass_chunks(&vec![0.; 16000 * seconds], ASREngine::Granite, Some(&cancel), |_| {
+            transcribe_final_pass_chunks(&vec![0.; 16000 * seconds], Some(&cancel), |_| {
                 calls += 1;
                 cancel.store(true, Ordering::Relaxed);
                 Ok("some words".into())
@@ -16,7 +16,7 @@ fn stopping_final_pass_prevents_every_later_chunk_and_the_short_result() {
     }
     let cancel = AtomicBool::new(true);
     assert!(
-        transcribe_final_pass_chunks(&[0.; 16], ASREngine::Granite, Some(&cancel), |_| panic!(
+        transcribe_final_pass_chunks(&[0.; 16], Some(&cancel), |_| panic!(
             "cancelled job reached native inference"
         ))
         .is_err()
@@ -25,7 +25,7 @@ fn stopping_final_pass_prevents_every_later_chunk_and_the_short_result() {
 #[test]
 fn ordinary_final_pass_keeps_all_chunks_and_overlap_merging() {
     let mut calls = 0;
-    let text = transcribe_final_pass_chunks(&vec![0.; 16000 * 600], ASREngine::Granite, None, |_| {
+    let text = transcribe_final_pass_chunks(&vec![0.; 16000 * 600], None, |_| {
         calls += 1;
         Ok(format!("chunk{calls}"))
     })

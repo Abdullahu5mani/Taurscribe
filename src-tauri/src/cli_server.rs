@@ -334,6 +334,15 @@ fn cli_model(state: &AudioState, engine: ASREngine) -> Option<String> {
 async fn handle(app: &AppHandle, cmd: &str, args: &Value, job_id: &str) -> Result<Value, String> {
     match cmd {
         "status" => Ok(status(app)),
+        // What the meeting being recorded has said so far (`taurscribe mcp`).
+        "live-meeting" => {
+            let meeting = app.state::<AudioState>().recording_meeting.lock().ok().and_then(|m| m.clone());
+            Ok(json!({
+                "live": crate::meeting_live::snapshot(),
+                "app": meeting.as_ref().map(|m| m.app_name.clone()),
+                "title": meeting.as_ref().map(|m| m.title.clone()).filter(|t| !t.is_empty()),
+            }))
+        }
         "meeting-processing" => {
             crate::commands::meeting_import::get_meeting_import_status().map(|status| json!(status))
         }

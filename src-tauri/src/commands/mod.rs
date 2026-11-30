@@ -28,6 +28,7 @@ pub mod permissions;
 pub mod recording;
 pub mod reset;
 pub mod settings;
+pub mod speech_benchmark;
 pub mod window;
 
 pub mod downloader;

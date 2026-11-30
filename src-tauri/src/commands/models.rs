@@ -1,4 +1,4 @@
-use crate::gguf_asr::{self, GgufModelInfo, GgufStatus, GRANITE_MODELS, QWEN3_MODELS};
+use crate::gguf_asr::{self, GgufModelInfo, GgufStatus, COHERE_MODELS, GRANITE_MODELS};
 use crate::lock::Recover as _;
 use crate::state::AudioState;
 use crate::tray;
@@ -35,6 +35,9 @@ pub async fn switch_model(
     use_gpu: Option<bool>,
 ) -> Result<CommandResult<String>, String> {
     let force_cpu = !use_gpu.unwrap_or(true);
+    // Settings and setup name models by catalog id ("whisper-tiny-en"); the
+    // loader and the rest of the app use the list id ("tiny.en").
+    let model_id = crate::commands::model_registry::whisper_list_id(&model_id).unwrap_or(model_id);
 
     // 1. Safety check: don't switch models while recording.
     {
@@ -45,6 +48,11 @@ pub async fn switch_model(
                 "Cannot switch models while recording",
             ));
         }
+    }
+
+    // A missing file must fail here, before the engine in use is unloaded below.
+    if let Err(error) = whisper::WhisperManager::model_file(&model_id) {
+        return Ok(CommandResult::err("model_missing", error));
     }
 
     let _model_operation = state.begin_exclusive_model_operation()?;
@@ -68,7 +76,7 @@ pub async fn switch_model(
     );
     crate::memory::log_process_memory("switch_model command start");
 
-    let gguf_arcs: Vec<_> = [ASREngine::Granite, ASREngine::Qwen3, ASREngine::Parakeet]
+    let gguf_arcs: Vec<_> = [ASREngine::Granite, ASREngine::Cohere]
         .into_iter()
         .filter_map(|engine| state.gguf_manager(engine).map(|m| (engine, m)))
         .collect();
@@ -117,7 +125,7 @@ pub async fn switch_model(
 
     match result {
         Ok(Ok(msg)) => {
-            state.model_loaded.store(true, Ordering::Relaxed);
+            mark_asr_loaded(&state);
             tray::update_tray_model_item(&app, true);
             crate::memory::log_process_memory("switch_model command success");
             Ok(CommandResult::ok(msg))
@@ -165,46 +173,35 @@ pub async fn init_granite(
 }
 
 #[tauri::command]
-pub fn list_qwen3_models() -> Result<Vec<GgufModelInfo>, String> {
-    gguf_asr::list_available(QWEN3_MODELS)
+pub fn list_cohere2_models() -> Result<Vec<GgufModelInfo>, String> {
+    gguf_asr::list_available(COHERE_MODELS)
 }
 
 #[tauri::command]
-pub fn get_qwen3_status(state: State<AudioState>) -> Result<GgufStatus, String> {
-    Ok(state.gguf_snapshot(ASREngine::Qwen3).expect("GGUF engine"))
+pub fn get_cohere2_status(state: State<AudioState>) -> Result<GgufStatus, String> {
+    Ok(state.gguf_snapshot(ASREngine::Cohere).expect("GGUF engine"))
 }
 
 #[tauri::command]
-pub async fn init_qwen3(
+pub async fn init_cohere2(
     state: State<'_, AudioState>,
     app: tauri::AppHandle,
     model_id: Option<String>,
     use_gpu: Option<bool>,
 ) -> Result<CommandResult<String>, String> {
-    init_gguf(state, app, ASREngine::Qwen3, model_id, use_gpu).await
+    init_gguf(state, app, ASREngine::Cohere, model_id, use_gpu).await
 }
 
-#[tauri::command]
-pub fn list_parakeet_models() -> Result<Vec<GgufModelInfo>, String> {
-    gguf_asr::list_available(gguf_asr::PARAKEET_MODELS)
+/// A speech model just finished loading: mark it loaded and restart the
+/// inactivity clock, so the auto-unload watchdog (lib.rs) counts from now
+/// instead of from an earlier engine's last use, or never (a cleared clock).
+fn mark_asr_loaded(state: &AudioState) {
+    state.model_loaded.store(true, Ordering::Relaxed);
+    state.touch_activity();
+    crate::low_memory::clear_deferred_load();
 }
 
-#[tauri::command]
-pub fn get_parakeet_status(state: State<AudioState>) -> Result<GgufStatus, String> {
-    Ok(state.gguf_snapshot(ASREngine::Parakeet).expect("GGUF engine"))
-}
-
-#[tauri::command]
-pub async fn init_parakeet(
-    state: State<'_, AudioState>,
-    app: tauri::AppHandle,
-    model_id: Option<String>,
-    use_gpu: Option<bool>,
-) -> Result<CommandResult<String>, String> {
-    init_gguf(state, app, ASREngine::Parakeet, model_id, use_gpu).await
-}
-
-/// Loads a Granite, Qwen3 or Parakeet model (unloading every other engine first) and
+/// Loads a Granite or Cohere model (unloading every other engine first) and
 /// makes that engine active. Runs on a blocking thread: loading takes seconds
 /// and would otherwise freeze the macOS main thread.
 async fn init_gguf(
@@ -232,7 +229,7 @@ async fn init_gguf(
         ));
     }
     let target = state.gguf_manager(engine).expect("GGUF engine");
-    let others: Vec<_> = [ASREngine::Granite, ASREngine::Qwen3, ASREngine::Parakeet]
+    let others: Vec<_> = [ASREngine::Granite, ASREngine::Cohere]
         .into_iter()
         .filter(|e| *e != engine)
         .filter_map(|e| state.gguf_manager(e))
@@ -267,8 +264,7 @@ async fn init_gguf(
     state.engine_loading.store(false, Ordering::Relaxed);
     match result {
         Ok(Ok(message)) => {
-            state.model_loaded.store(true, Ordering::Relaxed);
-            state.touch_activity();
+            mark_asr_loaded(&state);
             tray::update_tray_model_item(&app, true);
             Ok(CommandResult::ok(message))
         }
@@ -276,6 +272,8 @@ async fn init_gguf(
             tray::reconcile_model_loaded_tray(&app, &state);
             let code = if error.contains("not downloaded") || error.contains("No ") {
                 "model_missing"
+            } else if error.starts_with("Not enough free memory") {
+                "not_enough_memory"
             } else {
                 "model_load_failed"
             };
@@ -285,5 +283,76 @@ async fn init_gguf(
             tray::reconcile_model_loaded_tray(&app, &state);
             Ok(CommandResult::err("model_load_failed", error))
         }
+    }
+}
+
+#[cfg(test)]
+mod model_switch_tests {
+    use super::*;
+    use crate::commands::model_registry::whisper_list_id;
+    use crate::whisper::WhisperManager;
+
+    fn temp_models_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("taurscribe-switch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Settings and setup name Whisper models by catalog id; the loader must
+    /// find the same weights file as for the list id.
+    #[test]
+    fn catalog_and_list_ids_resolve_to_the_same_whisper_file() {
+        assert_eq!(whisper_list_id("whisper-tiny-en").as_deref(), Some("tiny.en"));
+        assert_eq!(whisper_list_id("whisper-tiny-en-q5_1").as_deref(), Some("tiny.en-q5_1"));
+        assert_eq!(whisper_list_id("whisper-large-v3-turbo-q5_0").as_deref(), Some("large-v3-turbo-q5_0"));
+        assert_eq!(whisper_list_id("tiny.en"), None);
+        assert_eq!(whisper_list_id("cohere-transcribe-2.0-nano"), None);
+        assert_eq!(whisper_list_id("whisper-tiny-en-coreml"), None);
+
+        let dir = temp_models_dir("resolve");
+        std::fs::write(dir.join("ggml-tiny.en.bin"), b"").unwrap();
+        let by_catalog = WhisperManager::model_file_in(&dir, "whisper-tiny-en").unwrap();
+        let by_list = WhisperManager::model_file_in(&dir, "tiny.en").unwrap();
+        assert_eq!(by_catalog, dir.join("ggml-tiny.en.bin"));
+        assert_eq!(by_catalog, by_list);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `switch_model` checks the file with `model_file` before it unloads the
+    /// engine in use, so a missing model fails without side effects.
+    #[test]
+    fn a_missing_whisper_model_is_reported_before_anything_is_unloaded() {
+        let dir = temp_models_dir("missing");
+        let err = WhisperManager::model_file_in(&dir, "whisper-base-en").unwrap_err();
+        assert!(err.contains("ggml-base.en.bin") && err.contains("isn't downloaded"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let src = include_str!("models.rs");
+        let from = src.find("pub async fn switch_model(").unwrap();
+        let body = &src[from..from + src[from..].find("pub fn list_granite_models").unwrap()];
+        let check = body.find("WhisperManager::model_file(").expect("file check in switch_model");
+        let unload = body.find("manager.lock_or_recover().unload()").expect("GGUF unload in switch_model");
+        assert!(check < unload, "the file is checked before other engines are unloaded");
+    }
+
+    /// Every successful speech-model load restarts the auto-unload clock.
+    #[test]
+    fn a_finished_load_restarts_the_inactivity_clock() {
+        let state = AudioState::new(
+            WhisperManager::new(),
+            crate::gguf_asr::GgufAsrManager::granite(),
+            crate::vad::VADManager::new().unwrap(),
+            crate::gguf_asr::GgufAsrManager::cohere(),
+        );
+        assert_eq!(state.last_activity_timestamp.load(Ordering::Relaxed), 0);
+        mark_asr_loaded(&state);
+        assert!(state.model_loaded.load(Ordering::Relaxed));
+        assert!(state.last_activity_timestamp.load(Ordering::Relaxed) > 0);
+
+        let src = include_str!("models.rs");
+        let from = src.find("pub async fn switch_model(").unwrap();
+        let body = &src[from..from + src[from..].find("pub fn list_granite_models").unwrap()];
+        assert!(body.contains("mark_asr_loaded(&state)"), "switch_model marks the load like init_gguf");
     }
 }

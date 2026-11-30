@@ -82,7 +82,7 @@ pub struct SpeedReport {
 
 /// A public-domain speech fixture, not a synthetic tone. Its actual transcript
 /// also drives FlowScribe, so clean-up timing reflects the full speech pipeline.
-fn test_clip() -> AppResult<Vec<f32>> {
+pub(crate) fn test_clip() -> AppResult<Vec<f32>> {
     let wav = include_bytes!("../../../taurscribe-runtime/samples/jfk.wav");
     let mut reader = hound::WavReader::new(std::io::Cursor::new(wav.as_slice()))?;
     let spec = reader.spec();
@@ -112,7 +112,7 @@ impl Drop for ClearLoading {
     }
 }
 
-fn median(values: impl Iterator<Item = f32>) -> f32 {
+pub(crate) fn median(values: impl Iterator<Item = f32>) -> f32 {
     let mut values: Vec<_> = values.collect();
     values.sort_by(f32::total_cmp);
     if values.is_empty() {
@@ -420,7 +420,7 @@ fn worker_trials(d: &BenchmarkJob, progress_path: &std::path::Path) -> DeviceSpe
     let whisper = Arc::new(Mutex::new(crate::whisper::WhisperManager::new()));
     let gguf = match engine {
         ASREngine::Granite => Some(Arc::new(Mutex::new(crate::gguf_asr::GgufAsrManager::granite()))),
-        ASREngine::Qwen3 => Some(Arc::new(Mutex::new(crate::gguf_asr::GgufAsrManager::qwen3()))),
+        ASREngine::Cohere => Some(Arc::new(Mutex::new(crate::gguf_asr::GgufAsrManager::cohere()))),
         _ => None,
     };
     let whisper = &whisper;
@@ -550,6 +550,29 @@ fn isolated_trial_with(
     executable: &std::path::Path,
     progress: &mut impl FnMut(usize),
 ) -> AppResult<DeviceSpeed> {
+    run_in_child(
+        "--_benchmark-worker",
+        job,
+        executable,
+        std::time::Duration::from_secs(20 * 60),
+        &mut |text| {
+            if let Ok(round) = text.parse::<usize>() {
+                progress(round);
+            }
+        },
+    )
+}
+
+/// Runs `job` in a child copy of the app, started with `flag` (see main.rs), and
+/// reads back its result. A native crash or a stuck model ends only the child.
+/// The child writes its progress as text to a file; `progress` hears each change.
+pub(crate) fn run_in_child<J: Serialize, R: serde::de::DeserializeOwned>(
+    flag: &str,
+    job: &J,
+    executable: &std::path::Path,
+    timeout: std::time::Duration,
+    progress: &mut dyn FnMut(&str),
+) -> AppResult<R> {
     use std::process::{Command, Stdio};
     let root = crate::storage::app_data_root()?.join("benchmark-runs");
     std::fs::create_dir_all(&root)?;
@@ -564,15 +587,15 @@ fn isolated_trial_with(
     std::fs::create_dir(&dir)?;
     let request = dir.join("request.json");
     let result = dir.join("result.json");
-    let rounds = dir.join("progress.txt");
+    let progress_file = dir.join("progress.txt");
     let log = dir.join("native.log");
     std::fs::write(&request, serde_json::to_vec(job)?)?;
     let mut command = Command::new(executable);
     command
-        .arg("--_benchmark-worker")
+        .arg(flag)
         .arg(&request)
         .arg(&result)
-        .arg(&rounds)
+        .arg(&progress_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(&log)?);
@@ -585,7 +608,7 @@ fn isolated_trial_with(
         .spawn()
         .map_err(|e| format!("Could not start benchmark worker: {e}"))?;
     let started = Instant::now();
-    let mut last_round = 0;
+    let mut last = String::new();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -596,7 +619,7 @@ fn isolated_trial_with(
                 return Err(error.into());
             }
         }
-        if started.elapsed() > std::time::Duration::from_secs(20 * 60) {
+        if started.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(&request);
@@ -606,12 +629,11 @@ fn isolated_trial_with(
             )
             .into());
         }
-        if let Ok(round) =
-            std::fs::read_to_string(&rounds).and_then(|text| text.parse::<usize>().map_err(std::io::Error::other))
-        {
-            if round != last_round {
-                last_round = round;
-                progress(round);
+        if let Ok(text) = std::fs::read_to_string(&progress_file) {
+            let text = text.trim();
+            if !text.is_empty() && text != last {
+                last = text.to_string();
+                progress(text);
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(200));

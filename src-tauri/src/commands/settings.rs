@@ -63,7 +63,7 @@ fn engine_selection_state(state: &AudioState) -> EngineSelectionState {
                 whisper.backend,
             )
         }
-        ASREngine::Granite | ASREngine::Qwen3 | ASREngine::Parakeet => {
+        ASREngine::Granite | ASREngine::Cohere => {
             let status = state.gguf_snapshot(active).expect("GGUF engine");
             let family = active.id();
             let loaded = status.loaded.then(|| status.model_id.clone()).flatten();
@@ -105,18 +105,12 @@ pub fn set_hotkey(state: State<AudioState>, binding: HotkeyBinding) -> Result<()
     Ok(())
 }
 
-/// Suppress or unsuppress the global hotkey listener.
-/// Called by the frontend when the Settings modal opens (suppress) and closes (unsuppress)
-/// so accidental key combos don't trigger recording while the user is rebinding.
+/// Turns the global hotkey off while the user presses keys for a new one
+/// (Settings → Recording, the setup wizard), so those keys can't start a
+/// recording, and back on afterwards.
 #[tauri::command]
-pub fn set_hotkey_suppressed(app: AppHandle, state: State<AudioState>, suppressed: bool) {
-    let was = state.hotkey_suppressed.swap(suppressed, Ordering::SeqCst);
-    if was == suppressed {
-        return;
-    }
-    // The tray shows the hotkey is off (menu line, icon badge, tooltip).
-    tray::update_tray_model_item(&app, state.model_loaded.load(Ordering::Relaxed));
-    let _ = tray::render_status(&app);
+pub fn set_hotkey_suppressed(state: State<AudioState>, suppressed: bool) {
+    state.hotkey_suppressed.store(suppressed, Ordering::SeqCst);
 }
 
 /// Set the preferred input device. Pass None to revert to the system default.
@@ -209,14 +203,14 @@ mod status_tests {
             crate::whisper::WhisperManager::new(),
             GgufAsrManager::granite(),
             crate::vad::VADManager::new().unwrap(),
-            GgufAsrManager::qwen3(),
+            GgufAsrManager::cohere(),
         )
     }
 
     #[test]
     fn idle_selection_restores_the_engine_without_loading_weights() {
         let state = test_state();
-        for engine in [ASREngine::Granite, ASREngine::Qwen3, ASREngine::Parakeet] {
+        for engine in [ASREngine::Granite, ASREngine::Cohere] {
             select_idle_engine(&state, engine).unwrap();
             assert_eq!(*state.active_engine.lock().unwrap(), engine);
             assert!(!state.model_loaded.load(Ordering::Relaxed));
@@ -227,7 +221,7 @@ mod status_tests {
         drop(capture);
         state.model_loaded.store(true, Ordering::Relaxed);
         assert!(select_idle_engine(&state, ASREngine::Whisper).is_err());
-        assert_eq!(*state.active_engine.lock().unwrap(), ASREngine::Parakeet);
+        assert_eq!(*state.active_engine.lock().unwrap(), ASREngine::Cohere);
     }
 
     /// Runs `f` on another thread and fails if it does not return promptly
@@ -246,8 +240,7 @@ mod status_tests {
         for engine in [
             ASREngine::Whisper,
             ASREngine::Granite,
-            ASREngine::Qwen3,
-            ASREngine::Parakeet,
+            ASREngine::Cohere,
         ] {
             let state = test_state();
             *state.active_engine.lock().unwrap() = engine;
@@ -264,8 +257,7 @@ mod status_tests {
                     match engine {
                         ASREngine::Whisper => _whisper = Some(state.whisper.lock().unwrap()),
                         ASREngine::Granite => _gguf = Some(state.granite.lock().unwrap()),
-                        ASREngine::Qwen3 => _gguf = Some(state.qwen3.lock().unwrap()),
-                        ASREngine::Parakeet => _gguf = Some(state.parakeet.lock().unwrap()),
+                        ASREngine::Cohere => _gguf = Some(state.cohere.lock().unwrap()),
                     }
                     locked_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
@@ -280,7 +272,7 @@ mod status_tests {
             assert_eq!(busy.loaded_model_id, idle.loaded_model_id, "{engine:?}");
             let state2 = state.clone();
             returns_promptly(move || backend_info(&state2));
-            // What get_granite_status / get_qwen3_status / get_current_model return.
+            // What get_granite_status / get_cohere2_status / get_current_model return.
             let state3 = state.clone();
             returns_promptly(move || (state3.gguf_snapshot(engine), state3.whisper_snapshot()));
             let state4 = state.clone();

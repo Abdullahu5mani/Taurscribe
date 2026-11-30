@@ -19,13 +19,12 @@ fn a_recording_starts_while_its_model_is_still_loading() {
         crate::whisper::WhisperManager::new(),
         crate::gguf_asr::GgufAsrManager::granite(),
         crate::vad::VADManager::new().unwrap(),
-        crate::gguf_asr::GgufAsrManager::qwen3(),
+        crate::gguf_asr::GgufAsrManager::cohere(),
     );
     for engine in [
         ASREngine::Whisper,
         ASREngine::Granite,
-        ASREngine::Qwen3,
-        ASREngine::Parakeet,
+        ASREngine::Cohere,
     ] {
         *state.active_engine.lock().unwrap() = engine;
         // What spawn_background_model_load does: hold the engine through initialize().
@@ -40,8 +39,7 @@ fn a_recording_starts_while_its_model_is_still_loading() {
                 match engine {
                     ASREngine::Whisper => _whisper = Some(state.whisper.lock().unwrap()),
                     ASREngine::Granite => _gguf = Some(state.granite.lock().unwrap()),
-                    ASREngine::Qwen3 => _gguf = Some(state.qwen3.lock().unwrap()),
-                    ASREngine::Parakeet => _gguf = Some(state.parakeet.lock().unwrap()),
+                    ASREngine::Cohere => _gguf = Some(state.cohere.lock().unwrap()),
                 }
                 locked_tx.send(()).unwrap();
                 release_rx.recv().unwrap();

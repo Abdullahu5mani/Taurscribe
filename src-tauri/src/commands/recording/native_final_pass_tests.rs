@@ -15,7 +15,7 @@ fn granite_final_pass_can_abort_native_inference_and_retry() {
         signal.store(true, Ordering::Relaxed);
     });
     let started = std::time::Instant::now();
-    let result = transcribe_final_pass(&manager, pcm.repeat(40), ASREngine::Granite, Some(&cancel));
+    let result = transcribe_final_pass(&manager, pcm.repeat(40), Some(&cancel));
     setter.join().unwrap();
     println!(
         "GRANITE_FINAL_PASS_CANCEL seconds={:.3} result={result:?}",
@@ -24,7 +24,7 @@ fn granite_final_pass_can_abort_native_inference_and_retry() {
     assert!(result.is_err());
     assert!(started.elapsed().as_secs_f64() < 10.0);
     let fresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let retry = transcribe_final_pass(&manager, pcm, ASREngine::Granite, Some(&fresh)).unwrap();
+    let retry = transcribe_final_pass(&manager, pcm, Some(&fresh)).unwrap();
     assert!(retry.to_lowercase().contains("country"), "retry: {retry}");
     println!("GRANITE_FINAL_PASS_RETRY {retry}");
 }

@@ -51,7 +51,7 @@ pub fn clean_transcript(text: &str) -> String {
     // Remove Whisper hallucination repetitions before anything else
     cleaned = remove_repetitions(&cleaned);
 
-    // Strip known subtitle-style sound/caption tags ([music], (laughter), …) from Whisper / Qwen3
+    // Strip known subtitle-style sound/caption tags ([music], (laughter), …) from Whisper / Cohere
     cleaned = strip_whitelisted_sound_captions(&cleaned);
 
     // Fix floating punctuation ("hello , world" / "50 %"): only a mark that
@@ -84,7 +84,7 @@ pub fn clean_transcript(text: &str) -> String {
 }
 
 /// Remove `[…]` / `(…)` segments only when the inner text matches a known ASR sound/caption label.
-/// Used for live streaming chunks so the UI matches `clean_transcript` output. Whisper / Qwen3 only.
+/// Used for live streaming chunks so the UI matches `clean_transcript` output. Whisper / Cohere only.
 pub(crate) fn strip_whitelisted_sound_captions(text: &str) -> String {
     static RE_BRACKETS: OnceLock<Regex> = OnceLock::new();
     static RE_PARENS: OnceLock<Regex> = OnceLock::new();

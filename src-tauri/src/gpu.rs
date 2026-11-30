@@ -538,7 +538,7 @@ pub fn compute_devices() -> Vec<ComputeDevice> {
     out
 }
 
-const NPU_NOTE: &str = "Whisper, Granite, Qwen3 and FlowScribe run on ggml, which has no backend for this NPU yet";
+const NPU_NOTE: &str = "Whisper, Granite, Cohere and FlowScribe run on ggml, which has no backend for this NPU yet";
 
 /// The saved choice: "auto", "cpu" or a device id.
 static PREFERRED: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);

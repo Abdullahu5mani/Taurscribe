@@ -9,7 +9,7 @@ fn main() {
     println!(
         "backend {}  caps.max_timestamp_kind = {:?}",
         model.backend(),
-        model.capabilities().max_timestamp_kind
+        model.capabilities().map(|c| c.max_timestamp_kind)
     );
     let mut session = model.session().unwrap();
     for kind in [

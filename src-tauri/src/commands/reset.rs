@@ -394,11 +394,8 @@ pub async fn factory_reset_app_data(
     if let Ok(mut granite) = state.granite.lock() {
         granite.unload();
     }
-    if let Ok(mut qwen3) = state.qwen3.lock() {
-        qwen3.unload();
-    }
-    if let Ok(mut parakeet) = state.parakeet.lock() {
-        parakeet.unload();
+    if let Ok(mut cohere) = state.cohere.lock() {
+        cohere.unload();
     }
     if let Ok(mut llm) = state.llm.lock() {
         *llm = None;
@@ -493,6 +490,10 @@ pub async fn factory_reset_app_data(
             .creation_flags(0x08000000) // CREATE_NO_WINDOW
             .spawn()
             .map_err(|e| format!("Failed to spawn restart helper: {}", e))?;
+        // exit() skips RunEvent::Exit, so release what it would: a Syncthing
+        // helper left running keeps files open in the folder the next
+        // launch's reset deletes, and that reset then fails part way.
+        crate::release_outside_resources();
         std::process::exit(0);
     }
     #[cfg(not(target_os = "windows"))]
@@ -751,5 +752,30 @@ mod factory_reset_tests {
 
         assert!(run_pending_factory_reset(&marker, &local, Some(&roaming), Some(&elsewhere)).unwrap());
         assert!(!app.exists(), "a DLL in a data-only folder is not the program");
+    }
+}
+
+#[cfg(test)]
+mod exit_cleanup_tests {
+    /// The Windows branch of `factory_reset_app_data` can't run on macOS, so
+    /// this reads it: it ends the process with `std::process::exit(0)`, which
+    /// skips `RunEvent::Exit`. It must release what that handler releases
+    /// (a Syncthing helper left running holds files the next reset deletes).
+    /// sync_setup's tests check that stopping the helper ends its process.
+    #[test]
+    fn the_windows_reset_exit_releases_what_the_exit_handler_does() {
+        let source = include_str!("reset.rs");
+        let body = &source[source.find("pub async fn factory_reset_app_data").unwrap()..];
+        let windows = &body[body.find("#[cfg(target_os = \"windows\")]").unwrap()..];
+        let exit = windows.find("std::process::exit(0)").expect("Windows branch exits the process");
+        let lib = include_str!("../lib.rs");
+        let run_exit = &lib[lib.find("tauri::RunEvent::Exit =>").unwrap()..];
+        assert!(run_exit[..200].contains("release_outside_resources()"), "the Exit handler releases them");
+        let helper = &lib[lib.find("pub(crate) fn release_outside_resources()").unwrap()..];
+        assert!(helper[..200].contains("sync_setup::stop()"), "releasing stops the sync helper");
+        assert!(
+            windows[..exit].contains("crate::release_outside_resources()"),
+            "the Windows reset exits without releasing the sync helper and CLI endpoint"
+        );
     }
 }

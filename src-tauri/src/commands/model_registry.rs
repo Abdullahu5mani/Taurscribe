@@ -167,6 +167,19 @@ pub fn get_model_page_urls(ids: Vec<String>) -> std::collections::HashMap<String
         .collect()
 }
 
+/// The id the Whisper loader and `list_models` use ("tiny.en") for a Settings
+/// catalog id ("whisper-tiny-en"): the weights file name without `ggml-` and
+/// `.bin`. None for ids that are not Whisper weights (other engines, CoreML
+/// encoders, ids that are already list ids).
+pub fn whisper_list_id(catalog_id: &str) -> Option<String> {
+    if !catalog_id.starts_with("whisper-") {
+        return None;
+    }
+    let config = get_model_config(catalog_id)?;
+    let weights = config.files.iter().find(|f| f.filename.ends_with(".bin"))?;
+    Some(weights.filename.trim_start_matches("ggml-").trim_end_matches(".bin").to_string())
+}
+
 pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
     match model_id {
         DIARIZATION_MODEL_ID => Some(diarization_model_config()),
@@ -471,25 +484,25 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
             }],
             subdirectory: Some("granite-speech-5"),
         }),
-        "qwen3-asr-1.7b-q8" => Some(ModelConfig {
-            repo: "handy-computer/Qwen3-ASR-1.7B-gguf",
+        "cohere-transcribe-2.0-nano" => Some(ModelConfig {
+            repo: "handy-computer/cohere-transcribe-2.0-nano-gguf",
             branch: "main",
             files: vec![ModelFile {
-                filename: "Qwen3-ASR-1.7B-Q8_0.gguf",
-                remote_path: "Qwen3-ASR-1.7B-Q8_0.gguf",
-                sha1: "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7",
+                filename: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+                remote_path: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+                sha1: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
             }],
-            subdirectory: Some("qwen3-asr-1.7b-q8"),
+            subdirectory: Some("cohere-transcribe-2.0-nano"),
         }),
-        "parakeet-tdt-0.6b-v3" => Some(ModelConfig {
-            repo: "handy-computer/parakeet-tdt-0.6b-v3-gguf",
+        "cohere-transcribe-2.0" => Some(ModelConfig {
+            repo: "handy-computer/cohere-transcribe-2.0-gguf",
             branch: "main",
             files: vec![ModelFile {
-                filename: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
-                remote_path: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
-                sha1: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
+                filename: "cohere-transcribe-2.0-Q8_0.gguf",
+                remote_path: "cohere-transcribe-2.0-Q8_0.gguf",
+                sha1: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
             }],
-            subdirectory: Some("parakeet-tdt-0.6b-v3"),
+            subdirectory: Some("cohere-transcribe-2.0"),
         }),
         "granite-speech-5-nc" => Some(ModelConfig {
             repo: "handy-computer/granite-speech-5.0-470m-turboctc-nc-gguf",
@@ -500,26 +513,6 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
                 sha1: "baceebaaf85210f50463dfec059eb46ae6dbea8ea9a090500fbdee4f92b0c302",
             }],
             subdirectory: Some("granite-speech-5-nc"),
-        }),
-        "qwen3-asr-1.7b" => Some(ModelConfig {
-            repo: "handy-computer/Qwen3-ASR-1.7B-gguf",
-            branch: "main",
-            files: vec![ModelFile {
-                filename: "Qwen3-ASR-1.7B-F16.gguf",
-                remote_path: "Qwen3-ASR-1.7B-F16.gguf",
-                sha1: "edb09c29b8f73822c639168d5ef72aa2dccdf8b4e48fc4b8518885352ff62c71",
-            }],
-            subdirectory: Some("qwen3-asr-1.7b"),
-        }),
-        "qwen3-asr-0.6b" => Some(ModelConfig {
-            repo: "handy-computer/Qwen3-ASR-0.6B-gguf",
-            branch: "main",
-            files: vec![ModelFile {
-                filename: "Qwen3-ASR-0.6B-F16.gguf",
-                remote_path: "Qwen3-ASR-0.6B-F16.gguf",
-                sha1: "5c90e4b1a72a4c59cd12afa5ebb0cc8628848148f2b337d025cc5121ae4d2eea",
-            }],
-            subdirectory: Some("qwen3-asr-0.6b"),
         }),
 
         "nuextract3-4b-q4" => Some(ModelConfig {
@@ -558,8 +551,8 @@ mod tests {
     #[test]
     fn quantized_gguf_models_have_pinned_downloads() {
         for (id, repo) in [
-            ("qwen3-asr-1.7b-q8", "handy-computer/Qwen3-ASR-1.7B-gguf"),
-            ("parakeet-tdt-0.6b-v3", "handy-computer/parakeet-tdt-0.6b-v3-gguf"),
+            ("cohere-transcribe-2.0-nano", "handy-computer/cohere-transcribe-2.0-nano-gguf"),
+            ("cohere-transcribe-2.0", "handy-computer/cohere-transcribe-2.0-gguf"),
         ] {
             let config = get_model_config(id).expect("GGUF registry entry");
             assert_eq!(config.repo, repo);
@@ -577,8 +570,6 @@ mod tests {
                 "granite-speech-5-nc",
                 "handy-computer/granite-speech-5.0-470m-turboctc-nc-gguf",
             ),
-            ("qwen3-asr-1.7b", "handy-computer/Qwen3-ASR-1.7B-gguf"),
-            ("qwen3-asr-0.6b", "handy-computer/Qwen3-ASR-0.6B-gguf"),
             (
                 "granite-speech-5",
                 "handy-computer/granite-speech-5.0-470m-turboctc-gguf",
@@ -699,7 +690,7 @@ mod model_page_tests {
             Some("https://github.com/k2-fsa/sherpa-onnx/releases")
         );
         assert_eq!(model_page_url("no-such-model"), None);
-        for url in get_model_page_urls(vec!["granite-speech-5-nc".into(), "qwen3-asr-0.6b".into()]).values() {
+        for url in get_model_page_urls(vec!["granite-speech-5-nc".into(), "cohere-transcribe-2.0-nano".into()]).values() {
             assert!(!url.contains("/resolve/") && !url.ends_with(".gguf"), "{url}");
         }
     }
@@ -711,11 +702,11 @@ mod path_safety_tests {
 
     /// Every registered model, by id: the names the frontend downloads.
     const IDS: &[&str] = &[
+        "cohere-transcribe-2.0",
+        "cohere-transcribe-2.0-nano",
         "flowscribe-qwen3.5-0.8b-v3",
         "granite-speech-5-nc",
         "nuextract3-4b-q4",
-        "qwen3-asr-0.6b",
-        "qwen3-asr-1.7b",
         "whisper-base",
         "whisper-base-coreml",
         "whisper-base-en",

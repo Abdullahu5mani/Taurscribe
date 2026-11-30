@@ -1,4 +1,4 @@
-//! File drag-and-drop transcription (Whisper / Granite 5 / Qwen3).
+//! File drag-and-drop transcription (Whisper / Granite 5 / Cohere).
 //!
 //! **Speaker diarization (planned):** VAD segments are concatenated into one mono buffer
 //! before ASR, so speakers cannot be labeled yet. A future pipeline should keep
@@ -18,12 +18,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, State};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileProgressStatus {
+    #[serde(rename = "loading model")]
+    LoadingModel,
+    #[serde(rename = "decoding")]
+    Decoding,
+    #[serde(rename = "resampling")]
+    Resampling,
+    #[serde(rename = "detecting speech")]
+    DetectingSpeech,
+    #[serde(rename = "transcribing")]
+    Transcribing,
+    #[serde(rename = "finalizing")]
+    Finalizing,
+    #[serde(rename = "done")]
+    Done,
+    #[serde(rename = "error")]
+    Error,
+    #[serde(rename = "cancelled")]
+    Cancelled,
+    #[serde(rename = "paused")]
+    Paused,
+    #[serde(rename = "paused by user")]
+    PausedByUser,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FileTranscriptionProgress {
     pub path: String,
     pub job_id: Option<String>,
     pub percent: u8,
-    pub status: String, // "decoding" | "transcribing" | "done" | "error" | "cancelled"
+    pub status: FileProgressStatus,
     pub error: Option<String>,
     pub steps_started: Vec<String>,
     pub steps_completed: Vec<String>,
@@ -200,10 +226,6 @@ async fn reserve_file_job(
 }
 
 /// Transcribe an audio file using the currently active ASR engine.
-///
-/// macOS: wrapped in spawn_blocking because speech inference
-/// is synchronous and would block the AppKit main thread in Tauri 2.
-// Each argument is a field of the IPC call from the frontend.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn transcribe_file(
@@ -275,6 +297,79 @@ pub async fn transcribe_file(
     res
 }
 
+/// What a re-transcription saved.
+#[derive(Debug, Clone, Serialize)]
+pub struct Retranscription {
+    pub transcript: String,
+    pub engine: String,
+    pub model_id: String,
+    pub processing_time_ms: i64,
+}
+
+/// Transcribes a History entry's recording again with the loaded model (the
+/// same one or another the user switched to) and saves the result as the
+/// entry's text. A dictation whose transcription failed is retried this way.
+#[tauri::command]
+pub async fn retranscribe_transcript_history(
+    app: AppHandle,
+    state: State<'_, AudioState>,
+    id: i64,
+) -> Result<Retranscription, String> {
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        super::history::history_audio(&super::history::ensure_history_db()?, id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(String::from)?;
+    if !Path::new(&path).exists() {
+        return Err("This entry's recording is no longer on disk, so it can't be transcribed again.".into());
+    }
+    let engine = *state.active_engine.lock_or_recover();
+    let model_id = match engine {
+        ASREngine::Whisper => state.whisper.lock_or_recover().get_current_model().cloned(),
+        other => state
+            .gguf_snapshot(other)
+            .and_then(|s| if s.loaded { s.model_id } else { None }),
+    }
+    .ok_or("Load a speech model first (Load Model), then re-transcribe.")?;
+    let result = transcribe_file(
+        app,
+        state,
+        path,
+        Some(engine.id().to_string()),
+        Some(model_id.clone()),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    if result.transcript.trim().is_empty() {
+        return Err("No speech was recognized in this recording. The entry was left unchanged.".into());
+    }
+    let saved = Retranscription {
+        transcript: result.transcript,
+        engine: engine.id().to_string(),
+        model_id,
+        processing_time_ms: result.processing_time_ms,
+    };
+    let row = saved.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        super::history::replace_with_retranscription(
+            &super::history::ensure_history_db()?,
+            id,
+            &row.transcript,
+            &row.engine,
+            Some(&row.model_id),
+            row.processing_time_ms,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(String::from)?;
+    crate::meeting_sync::request_sync();
+    Ok(saved)
+}
+
 pub(crate) fn maybe_unload_after_file_batch(app: &AppHandle, state: &AudioState) {
     if state.auto_unload_seconds.load(Ordering::Relaxed) != 1 {
         return;
@@ -304,37 +399,40 @@ pub async fn finish_file_transcription_batch(app: AppHandle, state: State<'_, Au
         .map_err(|e| format!("finish_file_transcription_batch task failed: {e}"))
 }
 
-fn emit_progress(app: &AppHandle, path: &str, percent: u8, status: &str, error: Option<String>) {
+fn emit_progress(app: &AppHandle, path: &str, percent: u8, status: FileProgressStatus, error: Option<String>) {
     let (job_id, percent, timing, steps_started, steps_completed, model_id, backend) =
         match cancel_flags().lock_or_recover().get_mut(path) {
             Some(job) => {
-                let percent = if !matches!(status, "cancelled" | "error" | "done") {
+                let percent = if !matches!(
+                    status,
+                    FileProgressStatus::Cancelled | FileProgressStatus::Error | FileProgressStatus::Done
+                ) {
                     percent.max(job.last_percent)
                 } else {
                     percent
                 };
                 job.last_percent = percent;
                 let step = match status {
-                    "loading model" => Some("model"),
-                    "decoding" => Some("open"),
-                    "resampling" => Some("convert"),
-                    "detecting speech" => Some("speech"),
-                    "transcribing" => Some("recognize"),
-                    "finalizing" => Some("finalize"),
+                    FileProgressStatus::LoadingModel => Some("model"),
+                    FileProgressStatus::Decoding => Some("open"),
+                    FileProgressStatus::Resampling => Some("convert"),
+                    FileProgressStatus::DetectingSpeech => Some("speech"),
+                    FileProgressStatus::Transcribing => Some("recognize"),
+                    FileProgressStatus::Finalizing => Some("finalize"),
                     _ => None,
                 };
                 if let Some(step) = step {
                     push_step(&mut job.steps_started, step);
                 }
-                if status == "resampling" {
+                if status == FileProgressStatus::Resampling {
                     push_step(&mut job.steps_completed, "open");
                 }
-                if status == "finalizing" || status == "done" {
+                if status == FileProgressStatus::Finalizing || status == FileProgressStatus::Done {
                     for step in ["open", "convert", "speech", "recognize"] {
                         push_step(&mut job.steps_completed, step);
                     }
                 }
-                if status == "done" {
+                if status == FileProgressStatus::Done {
                     push_step(&mut job.steps_completed, "finalize");
                 }
                 (
@@ -355,7 +453,7 @@ fn emit_progress(app: &AppHandle, path: &str, percent: u8, status: &str, error: 
             path: path.to_string(),
             job_id,
             percent,
-            status: status.to_string(),
+            status,
             error,
             steps_started,
             steps_completed,
@@ -387,7 +485,7 @@ fn record_chunk_timing(app: &AppHandle, path: &str, samples: usize, elapsed: std
         job.timing.record(samples, elapsed);
         job.last_percent
     };
-    emit_progress(app, path, percent, "transcribing", None);
+    emit_progress(app, path, percent, FileProgressStatus::Transcribing, None);
 }
 
 fn wait_for_background(
@@ -403,7 +501,7 @@ fn wait_for_background(
         ensure_not_cancelled(app, path, cancel)?;
         let by_user = priority.user_paused();
         if reported != Some(by_user) {
-            emit_progress(app, path, 0, if by_user { "paused by user" } else { "paused" }, None);
+            emit_progress(app, path, 0, if by_user { FileProgressStatus::PausedByUser } else { FileProgressStatus::Paused }, None);
             reported = Some(by_user);
         }
         Ok(())
@@ -489,7 +587,7 @@ fn wait_for_file_turn(
 
 fn ensure_not_cancelled(app: &AppHandle, path: &str, cancel: &Arc<AtomicBool>) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
-        emit_progress(app, path, 0, "cancelled", Some("Cancelled by user".to_string()));
+        emit_progress(app, path, 0, FileProgressStatus::Cancelled, Some("Cancelled by user".to_string()));
         Err("Transcription cancelled".to_string())
     } else {
         Ok(())
@@ -564,7 +662,7 @@ fn transcribe_file_blocking(
             ASREngine::Whisper => {
                 let mut model = whisper.lock().map_err(|e| e.to_string())?;
                 if file_model_needs_load(expected_model_id, model.get_current_model().map(String::as_str))? {
-                    emit_progress(app, path, 0, "loading model", None);
+                    emit_progress(app, path, 0, FileProgressStatus::LoadingModel, None);
                     model.initialize(expected_model_id, force_cpu)?;
                 }
                 report_model(
@@ -573,11 +671,11 @@ fn transcribe_file_blocking(
                     model.get_backend().to_string(),
                 );
             }
-            ASREngine::Granite | ASREngine::Qwen3 | ASREngine::Parakeet => {
+            ASREngine::Granite | ASREngine::Cohere => {
                 let manager = engines.gguf(active_engine)?;
                 let mut model = manager.lock().map_err(|e| e.to_string())?;
                 if file_model_needs_load(expected_model_id, model.get_status().model_id.as_deref())? {
-                    emit_progress(app, path, 0, "loading model", None);
+                    emit_progress(app, path, 0, FileProgressStatus::LoadingModel, None);
                     model.initialize(expected_model_id, force_cpu)?;
                 }
                 let status = model.get_status();
@@ -587,7 +685,7 @@ fn transcribe_file_blocking(
     }
     ensure_not_cancelled(app, path, &cancel)?;
 
-    emit_progress(app, path, 5, "decoding", None);
+    emit_progress(app, path, 5, FileProgressStatus::Decoding, None);
 
     // Decode and transcribe bounded source windows. Keeping a whole imported
     // file (and then a second resampled/speech copy) can exhaust memory.
@@ -599,7 +697,7 @@ fn transcribe_file_blocking(
         || {
             ensure_not_cancelled(app, path, &cancel)?;
             if !conversion_reported {
-                emit_progress(app, path, 5, "resampling", None);
+                emit_progress(app, path, 5, FileProgressStatus::Resampling, None);
                 conversion_reported = true;
             }
             Ok(())
@@ -612,7 +710,7 @@ fn transcribe_file_blocking(
             }
             if let Some(total) = expected_frames.filter(|total| *total > 0) {
                 let percent = (53.0 + decoded_so_far as f64 / total as f64 * 42.0).min(95.0) as u8;
-                emit_progress(app, path, percent, "transcribing", None);
+                emit_progress(app, path, percent, FileProgressStatus::Transcribing, None);
             }
             Ok(())
         },
@@ -623,14 +721,14 @@ fn transcribe_file_blocking(
     ensure_not_cancelled(app, path, &cancel)?;
     let audio_duration_ms = (decoded_frames as f64 / sample_rate as f64 * 1000.0) as i64;
     let text = parts.join(" ");
-    emit_progress(app, path, 95, "finalizing", None);
+    emit_progress(app, path, 95, FileProgressStatus::Finalizing, None);
 
     let (custom_vocab, _) = crate::context::load_custom_vocabulary_from_settings();
     let cleaned = clean_transcript(&text);
     let final_text = crate::context::apply_custom_vocabulary_casing(&cleaned, &custom_vocab);
     let processing_time_ms = transcribe_start.elapsed().as_millis() as i64;
 
-    emit_progress(app, path, 100, "done", None);
+    emit_progress(app, path, 100, FileProgressStatus::Done, None);
 
     Ok(FileTranscriptionResult {
         transcript: final_text,
@@ -639,69 +737,12 @@ fn transcribe_file_blocking(
     })
 }
 
-/// Where to end a window: the quietest 20 ms frame in its last eighth, so the
-/// cut falls in a pause rather than through a word.
-fn quiet_cut(window: &[f32]) -> usize {
-    const FRAME: usize = 320; // 20 ms at 16 kHz
-    let search = window.len() / 8;
-    if search < FRAME {
-        return window.len();
-    }
-    let mut best = (f32::INFINITY, window.len());
-    let mut at = window.len() - search;
-    while at + FRAME <= window.len() {
-        let energy: f32 = window[at..at + FRAME].iter().map(|s| s * s).sum();
-        if energy < best.0 {
-            best = (energy, at + FRAME / 2);
-        }
-        at += FRAME;
-    }
-    best.1
-}
+mod windows;
+use windows::{stream_file_windows, transcribe_file_window};
 
-/// Keep only one resampled ASR window while decoding, including a final short
-/// window. Windows end at a quiet point (see `quiet_cut`), so they are up to
-/// `window_samples` long. The callback receives source-frame progress for the UI.
-fn stream_file_windows<F, C>(
-    path: &Path,
-    window_samples: usize,
-    mut check_cancelled: C,
-    mut on_window: F,
-) -> Result<(u64, u32), String>
-where
-    F: FnMut(Vec<f32>, u64, Option<u64>) -> Result<(), String>,
-    C: FnMut() -> Result<(), String>,
-{
-    if window_samples == 0 {
-        return Err("Audio window must not be empty".into());
-    }
-    let mut pending = Vec::<f32>::new();
-    let mut resampler: Option<audio_preprocess::StreamingResampler> = None;
-    let (frames, rate) = crate::audio_decode::decode_audio_mono_stream(
-        path,
-        |samples, source_rate, decoded_so_far, expected_frames| {
-            check_cancelled()?;
-            if resampler.is_none() {
-                resampler = Some(audio_preprocess::StreamingResampler::new(source_rate)?);
-            }
-            pending.extend_from_slice(&resampler.as_mut().unwrap().push(samples)?);
-            while pending.len() >= window_samples {
-                check_cancelled()?;
-                let cut = quiet_cut(&pending[..window_samples]);
-                on_window(pending.drain(..cut).collect(), decoded_so_far, expected_frames)?;
-            }
-            Ok(())
-        },
-    )?;
-    if let Some(mut resampler) = resampler {
-        pending.extend_from_slice(&resampler.finish()?);
-    }
-    if !pending.is_empty() {
-        check_cancelled()?;
-        on_window(pending, frames, Some(frames))?;
-    }
-    Ok((frames, rate))
-}
+#[cfg(test)]
+use windows::{prepare_file_window_edges, quiet_cut};
+
 
 #[cfg(test)]
 mod vm_feature_tests;
@@ -723,185 +764,6 @@ impl Drop for FileJobRegistration {
     }
 }
 
-fn prepare_file_window_edges(mono: &mut Vec<f32>) {
-    // DC bias raises the adaptive RMS floor; correct it before either gate.
-    audio_preprocess::remove_dc(mono);
-    audio_preprocess::trim_file_buffer_edges_16k(mono);
-}
-
-fn transcribe_file_window(
-    app: &AppHandle,
-    path: &str,
-    active_engine: ASREngine,
-    engines: &FileEngines,
-    cancel: &Arc<AtomicBool>,
-    mut mono: Vec<f32>,
-) -> Result<String, String> {
-    let whisper = &engines.whisper;
-    emit_progress(app, path, 20, "detecting speech", None);
-    prepare_file_window_edges(&mut mono);
-
-    ensure_not_cancelled(app, path, cancel)?;
-
-    emit_progress(app, path, 30, "detecting speech", None);
-
-    // ── Energy VAD: only feed detected speech to ASR (file drop) ───────────────
-    // Adaptive RMS thresholding finds speech regions; silent gaps are dropped.
-    let mono_samples = mono.len();
-    let mut speech_audio = crate::vad::assemble_speech_audio(&mono, Some(cancel)).map_err(|e| {
-        if e == "Transcription cancelled" {
-            emit_progress(app, path, 0, "cancelled", Some("Cancelled by user".to_string()));
-        }
-        e
-    })?;
-    drop(mono);
-
-    // Universal chain on speech-only buffer (HPF / RNNoise if noisy / level assist / clamp).
-    audio_preprocess::preprocess_assembled_speech_16k(&mut speech_audio);
-
-    if speech_audio.is_empty() {
-        log::info!(
-            "[FILE_TRANSCRIBE] No speech detected after VAD — skipping ASR ({}s audio)",
-            mono_samples as f32 / 16000.0
-        );
-        return Ok(String::new());
-    }
-
-    log::info!(
-        "[FILE_TRANSCRIBE] Assembled {:.1}s of speech from {:.1}s of audio ({} silence dropped)",
-        speech_audio.len() as f32 / 16000.0,
-        mono_samples as f32 / 16000.0,
-        if mono_samples > speech_audio.len() {
-            format!("{:.1}s", (mono_samples - speech_audio.len()) as f32 / 16000.0)
-        } else {
-            "none".to_string()
-        }
-    );
-
-    emit_progress(app, path, 50, "transcribing", None);
-
-    let (custom_vocab, context_bias_enabled) = crate::context::load_custom_vocabulary_from_settings();
-    emit_progress(app, path, 51, "transcribing", None);
-    // File jobs run on a worker thread. On macOS, active-window context uses
-    // the Accessibility API and must not be queried from this thread. Custom
-    // vocabulary remains safe and still provides the intended decoder bias.
-    let dynamic_prompt = crate::context::build_dynamic_prompt(&custom_vocab, None);
-    if context_bias_enabled {
-        log::info!("[FILE_TRANSCRIBE] Active-window context bias skipped for worker-thread file transcription");
-    }
-    emit_progress(app, path, 52, "transcribing", None);
-
-    let text = match active_engine {
-        // Whisper: chunked so the user can cancel between segments (long files).
-        ASREngine::Whisper => {
-            const WHISPER_CHUNK_SAMPLES: usize = 16000 * 180; // 3 minutes
-            let total_w = (speech_audio.len() + WHISPER_CHUNK_SAMPLES - 1).max(1) / WHISPER_CHUNK_SAMPLES;
-            let mut parts: Vec<String> = Vec::new();
-
-            for (i, raw_chunk) in speech_audio.chunks(WHISPER_CHUNK_SAMPLES).enumerate() {
-                ensure_not_cancelled(app, path, cancel)?;
-
-                let percent = 50 + ((i as f32 / total_w as f32) * 45.0) as u8;
-                emit_progress(app, path, percent, "transcribing", None);
-
-                crate::memory::maybe_log_process_memory_with_sizes(
-                    "file transcription whisper chunk",
-                    &[
-                        ("chunk_index", i + 1),
-                        ("total_chunks", total_w),
-                        ("chunk_samples", raw_chunk.len()),
-                        ("chunk_audio_bytes", std::mem::size_of_val(raw_chunk)),
-                    ],
-                );
-                let _priority = wait_for_background(app, path, cancel)?;
-                let mut w = whisper
-                    .try_lock()
-                    .map_err(|_| "Whisper engine is busy loading or processing another request".to_string())?;
-                emit_progress(app, path, 53, "transcribing", None);
-                let started = std::time::Instant::now();
-                let t = w.transcribe_audio_data(raw_chunk, dynamic_prompt.as_deref())?;
-                let elapsed = started.elapsed();
-                drop(w);
-                ensure_not_cancelled(app, path, cancel)?;
-                record_chunk_timing(app, path, raw_chunk.len(), elapsed);
-                if !t.trim().is_empty() {
-                    parts.push(t.trim().to_string());
-                }
-            }
-
-            parts.join(" ")
-        }
-
-        // Chunk-based engines use bounded windows so cancellation stays responsive.
-        ASREngine::Granite | ASREngine::Qwen3 | ASREngine::Parakeet => {
-            // transcribe.cpp checks a cancel only between runs (Qwen3) or between
-            // its internal windows (Granite and Parakeet, much faster), so these
-            // windows bound how long a cancel can take.
-            const GRANITE_CHUNK_SAMPLES: usize = 16000 * 60;
-            const QWEN3_CHUNK_SAMPLES: usize = 16000 * 30;
-            let chunk_samples = if matches!(active_engine, ASREngine::Qwen3) {
-                QWEN3_CHUNK_SAMPLES
-            } else {
-                GRANITE_CHUNK_SAMPLES
-            };
-            let ranges = super::recording::overlapping_audio_ranges(speech_audio.len(), chunk_samples);
-            let total_chunks = ranges.len().max(1);
-            let mut merged = String::new();
-
-            for (i, (start, end)) in ranges.into_iter().enumerate() {
-                let raw_chunk = &speech_audio[start..end];
-                ensure_not_cancelled(app, path, cancel)?;
-
-                let percent = 50 + ((i as f32 / total_chunks as f32) * 45.0) as u8;
-                emit_progress(app, path, percent, "transcribing", None);
-
-                crate::memory::maybe_log_process_memory_with_sizes(
-                    "file transcription chunk",
-                    &[
-                        ("chunk_index", i + 1),
-                        ("total_chunks", total_chunks),
-                        ("chunk_samples", raw_chunk.len()),
-                        ("chunk_audio_bytes", std::mem::size_of_val(raw_chunk)),
-                    ],
-                );
-
-                let _priority = wait_for_background(app, path, cancel)?;
-                emit_progress(app, path, percent, "transcribing", None);
-                let started = std::time::Instant::now();
-                let t = {
-                    let mut model = engines.gguf(active_engine)?.try_lock().map_err(|_| {
-                        format!(
-                            "{} engine is busy loading or processing another request",
-                            active_engine.label()
-                        )
-                    })?;
-                    model.transcribe_chunk_cancellable(raw_chunk, 16000, cancel)
-                };
-                let elapsed = started.elapsed();
-                // A cancel that aborted the run mid-chunk reports "cancelled" like
-                // one caught between chunks.
-                let t = match t {
-                    Err(e) if cancel.load(Ordering::Relaxed) => {
-                        ensure_not_cancelled(app, path, cancel)?;
-                        return Err(e);
-                    }
-                    other => other?,
-                };
-                // A cancel that arrived during the run still wins: discard the chunk
-                // rather than finishing the file.
-                ensure_not_cancelled(app, path, cancel)?;
-
-                record_chunk_timing(app, path, raw_chunk.len(), elapsed);
-
-                super::recording::append_transcript_with_word_overlap(&mut merged, &t);
-            }
-
-            merged
-        }
-    };
-
-    Ok(text)
-}
 
 #[cfg(test)]
 mod tests;

@@ -31,10 +31,10 @@ pub enum ASREngine {
     Whisper,
     /// Granite Speech 5 (fast, English).
     Granite,
-    Qwen3,
-    /// Parakeet TDT (fast, 25 European languages, punctuated). Older builds
-    /// used "parakeet" for Parakeet Nemotron, which ran on this same family.
-    Parakeet,
+    /// Cohere Transcribe 2 (14 languages, punctuated). It replaced Qwen3-ASR
+    /// and Parakeet, so settings that still name them load as Cohere.
+    #[serde(rename = "cohere2", alias = "qwen3", alias = "parakeet")]
+    Cohere,
 }
 
 impl ASREngine {
@@ -43,8 +43,7 @@ impl ASREngine {
         match self {
             ASREngine::Whisper => "whisper",
             ASREngine::Granite => "granite",
-            ASREngine::Qwen3 => "qwen3",
-            ASREngine::Parakeet => "parakeet",
+            ASREngine::Cohere => "cohere2",
         }
     }
 
@@ -53,16 +52,15 @@ impl ASREngine {
         match self {
             ASREngine::Whisper => "Whisper",
             ASREngine::Granite => "Granite",
-            ASREngine::Qwen3 => "Qwen3",
-            ASREngine::Parakeet => "Parakeet",
+            ASREngine::Cohere => "Cohere Transcribe",
         }
     }
 
     /// The recognizer tag FlowScribe was trained on (whisper, granite or
-    /// qwen3). Parakeet writes punctuated, cased text like Qwen3.
+    /// qwen3). Cohere writes punctuated, cased text like Qwen3-ASR did.
     pub fn flowscribe_tag(self) -> &'static str {
         match self {
-            ASREngine::Parakeet => "qwen3",
+            ASREngine::Cohere => "qwen3",
             engine => engine.id(),
         }
     }
@@ -72,8 +70,7 @@ impl ASREngine {
         match self {
             ASREngine::Whisper => "whisper_model",
             ASREngine::Granite => "granite_model",
-            ASREngine::Qwen3 => "qwen3_model",
-            ASREngine::Parakeet => "parakeet_model",
+            ASREngine::Cohere => "cohere2_model",
         }
     }
 }
@@ -242,5 +239,24 @@ mod setting_enum_tests {
         assert_eq!(CallAudioSource::parse("mic"), CallAudioSource::Mic);
         assert_eq!(CallAudioSource::parse("anything"), CallAudioSource::Mic);
         assert_eq!(CallAudioSource::DualChannel.as_str(), "dual_channel");
+    }
+}
+
+#[cfg(test)]
+mod engine_id_tests {
+    use super::ASREngine;
+
+    #[test]
+    fn cohere_round_trips_and_old_engines_load_as_cohere() {
+        let parse = |id: &str| serde_json::from_str::<ASREngine>(&format!("\"{id}\"")).unwrap();
+        assert_eq!(serde_json::to_string(&ASREngine::Cohere).unwrap(), "\"cohere2\"");
+        assert_eq!(ASREngine::Cohere.id(), "cohere2");
+        assert_eq!(ASREngine::Cohere.label(), "Cohere Transcribe");
+        assert_eq!(ASREngine::Cohere.model_setting(), "cohere2_model");
+        assert_eq!(parse("cohere2"), ASREngine::Cohere);
+        assert_eq!(parse("qwen3"), ASREngine::Cohere);
+        assert_eq!(parse("parakeet"), ASREngine::Cohere);
+        // "cohere" is the old Granite Speech 4 engine, not Cohere Transcribe 2.
+        assert_eq!(parse("cohere"), ASREngine::Whisper);
     }
 }

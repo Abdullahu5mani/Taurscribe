@@ -29,7 +29,8 @@ pub enum Dot {
     Green,
     /// Recording the call.
     Red,
-    /// Recording, but the app's own audio could not be isolated (all system audio).
+    /// Recording, but the app's own audio could not be isolated (all system audio);
+    /// also on the everyday icon while memory is low.
     Orange,
     /// Recording paused.
     Paused,
@@ -80,6 +81,13 @@ pub fn menu_status_line() -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Whether the tray shows a recording (running or paused).
+pub fn is_recording() -> bool {
+    STATUS
+        .lock()
+        .is_ok_and(|s| matches!(s.state, AppState::Recording | AppState::Paused))
 }
 
 /// Current call as (platform, process, pid).
@@ -172,10 +180,9 @@ pub fn render(app: &AppHandle) -> Result<(), String> {
         let _ = tray.set_title(Some(""));
     }
     let _ = template;
-    let tooltip = if hotkey_off(app) {
-        format!("Hotkey off while Settings is open\n{tooltip}")
-    } else {
-        tooltip
+    let tooltip = match crate::low_memory::tooltip_notice() {
+        Some(low) => format!("{tooltip}\n{low}"),
+        None => tooltip,
     };
     tray.set_tooltip(Some(format!("Taurscribe — {tooltip}")))
         .map_err(|e| format!("Failed to set tooltip: {e}"))?;
@@ -215,35 +222,7 @@ fn icon_id(app: &AppHandle, state: AppState) -> &'static str {
     }
 }
 
-/// Settings is open, so the dictation hotkey does nothing until it closes.
-pub fn hotkey_off(app: &AppHandle) -> bool {
-    app.try_state::<AudioState>()
-        .is_some_and(|s| s.hotkey_suppressed.load(Ordering::Relaxed))
-}
-
-/// A status icon with a dot (non-template so the dot keeps its colour).
-fn status_icon_with_dot(id: &str, dot: Dot) -> (Image<'static>, bool) {
-    let (base, _) = status_icon(id);
-    let (w, h) = (base.width(), base.height());
-    let mut rgba = base.rgba().to_vec();
-    #[cfg(target_os = "macos")]
-    for px in rgba.chunks_mut(4) {
-        // The macOS icons are black templates; grey reads on both bar colours.
-        if px[3] > 0 {
-            px[0] = 142;
-            px[1] = 142;
-            px[2] = 147;
-        }
-    }
-    draw_dot(&mut rgba, w, h, dot);
-    (Image::new_owned(rgba, w, h), false)
-}
-
 fn icon_for(app: &AppHandle, state: AppState, meeting: Option<&Meeting>) -> (Image<'static>, bool) {
-    // Idle with Settings open: the hotkey is off, so say so in the menu bar.
-    if meeting.is_none() && state == AppState::Ready && hotkey_off(app) {
-        return status_icon_with_dot(idle_kind(app), Dot::Paused);
-    }
     if let Some(m) = meeting {
         let dot = match state {
             AppState::Ready => Some(Dot::Green),
@@ -256,7 +235,45 @@ fn icon_for(app: &AppHandle, state: AppState, meeting: Option<&Meeting>) -> (Ima
             return meeting_icon(m, dot);
         }
     }
-    status_icon(icon_id(app, state))
+    let (icon, template) = status_icon(icon_id(app, state));
+    // Memory is low (Windows): an orange dot on the everyday icons. States
+    // with their own coloured icon (recording, done, errors) keep it.
+    if shows_low_memory_dot(state) && crate::low_memory::tray_notice().is_some() {
+        return (with_dot(icon, Dot::Orange), false);
+    }
+    (icon, template)
+}
+
+/// States whose icon gets the low-memory dot.
+fn shows_low_memory_dot(state: AppState) -> bool {
+    !matches!(
+        state,
+        AppState::Recording
+            | AppState::Paused
+            | AppState::Done
+            | AppState::NothingHeard
+            | AppState::PasteFailed
+            | AppState::Error
+            | AppState::MicBlocked
+    )
+}
+
+/// `base` with a status dot, drawn in colour (not as a template image).
+fn with_dot(base: Image<'static>, dot: Dot) -> Image<'static> {
+    let (w, h) = (base.width(), base.height());
+    let mut rgba = base.rgba().to_vec();
+    #[cfg(target_os = "macos")]
+    for px in rgba.chunks_mut(4) {
+        // macOS monochrome icons are black templates; once in colour they're
+        // drawn grey so they read on both light and dark menu bars.
+        if px[3] > 0 {
+            px[0] = 142;
+            px[1] = 142;
+            px[2] = 147;
+        }
+    }
+    draw_dot(&mut rgba, w, h, dot);
+    Image::new_owned(rgba, w, h)
 }
 
 #[cfg(target_os = "macos")]
@@ -319,20 +336,7 @@ fn meeting_icon(m: &Meeting, dot: Dot) -> (Image<'static>, bool) {
     }
     let _ = m;
     // Generic camera with the dot (non-template so the dot keeps its colour).
-    let (base, _) = status_icon("call");
-    let (w, h) = (base.width(), base.height());
-    let mut rgba = base.rgba().to_vec();
-    #[cfg(target_os = "macos")]
-    for px in rgba.chunks_mut(4) {
-        // The macOS camera is black (a template); draw it grey so it reads on both bars.
-        if px[3] > 0 {
-            px[0] = 142;
-            px[1] = 142;
-            px[2] = 147;
-        }
-    }
-    draw_dot(&mut rgba, w, h, dot);
-    (Image::new_owned(rgba, w, h), false)
+    (with_dot(status_icon("call").0, dot), false)
 }
 
 /// A status dot with a white ring in the bottom-right corner.
@@ -426,8 +430,7 @@ fn engine_name(app: &AppHandle) -> &'static str {
     {
         Some(crate::types::ASREngine::Whisper) => "Whisper",
         Some(crate::types::ASREngine::Granite) => "Granite Speech 5",
-        Some(crate::types::ASREngine::Qwen3) => "Qwen3-ASR",
-        Some(crate::types::ASREngine::Parakeet) => "Parakeet",
+        Some(crate::types::ASREngine::Cohere) => "Cohere Transcribe",
         None => "the speech model",
     }
 }
@@ -523,6 +526,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_low_memory_dot_leaves_coloured_states_alone() {
+        assert!(shows_low_memory_dot(AppState::Ready));
+        assert!(shows_low_memory_dot(AppState::LoadingModel));
+        assert!(shows_low_memory_dot(AppState::ProcessingSpeech));
+        for s in [AppState::Recording, AppState::Paused, AppState::Done, AppState::Error, AppState::PasteFailed] {
+            assert!(!shows_low_memory_dot(s), "{s:?}");
+        }
+    }
+
+    #[test]
     fn dot_is_drawn_bottom_right() {
         let px = 44u32;
         let mut rgba = vec![0u8; (px * px * 4) as usize];
@@ -547,24 +560,6 @@ mod tests {
         assert!(paused.chunks(4).any(|p| p == [255, 149, 0, 255]));
         // Only the bottom-right corner is touched.
         assert!(paused[..(px * px * 2) as usize].iter().all(|&b| b == 0));
-    }
-
-    #[test]
-    fn idle_with_settings_open_gets_a_coloured_icon_with_the_paused_badge() {
-        // The idle icon badged while the hotkey is off (icon_for): drawn in
-        // colour (not a template, so the dot keeps its orange) at the icon's size.
-        let (plain, _) = status_icon("ready");
-        let (badged, template) = status_icon_with_dot("ready", Dot::Paused);
-        assert!(!template);
-        assert_eq!((badged.width(), badged.height()), (plain.width(), plain.height()));
-        let (w, h) = (badged.width(), badged.height());
-        let rgba = badged.rgba();
-        let r = w as f32 * 0.22;
-        // The dot's centre, between the pause bars: orange.
-        let (x, y) = ((w as f32 - r - 0.5) as u32, (h as f32 - r - 0.5) as u32);
-        let i = ((y * w + x) * 4) as usize;
-        assert_eq!(&rgba[i..i + 4], &[255, 149, 0, 255]);
-        assert_ne!(rgba, plain.rgba());
     }
 
     #[test]

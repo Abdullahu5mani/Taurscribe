@@ -5,7 +5,7 @@ use crate::types::{AppState, CommandResult};
 use tauri::Emitter;
 
 /// Frees VRAM by unloading every ASR engine that still holds weights (Whisper / Granite /
-/// Qwen3). Does not depend on `active_engine`, which can disagree with actual load state.
+/// Cohere). Does not depend on `active_engine`, which can disagree with actual load state.
 /// Returns a comma-separated list of unloaded engines, or `"none"` if nothing was loaded.
 #[tauri::command]
 pub async fn unload_current_model(
@@ -35,6 +35,8 @@ pub async fn unload_current_model(
         ));
     }
     crate::memory::log_process_memory("unload_current_model start");
+    // Unloaded on purpose: a load refused for memory isn't retried after this.
+    crate::low_memory::clear_deferred_load();
     let unloaded = state.unload_all_loaded_asr()?;
     state.last_activity_timestamp.store(0, Ordering::Relaxed);
     crate::memory::trim_process_memory();

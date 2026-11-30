@@ -64,8 +64,8 @@ fn handle(msg: &Value) -> Option<Value> {
                     "serverInfo": { "name": "taurscribe", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": "Taurscribe transcripts on this computer (read-only). Use `search` to find \
                         dictations, file transcripts and meetings by words, `list_meetings` / `list_transcripts` \
-                        to browse by date, then `get_meeting` / `get_transcript` for full text. Dates are ISO \
-                        (YYYY-MM-DD) in UTC.",
+                        to browse by date, then `get_meeting` / `get_transcript` for full text. During a call, \
+                        `get_live_meeting` returns what has been said so far. Dates are ISO (YYYY-MM-DD) in UTC.",
                 }),
             )
         }
@@ -103,55 +103,10 @@ fn error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-// ── settings & database ─────────────────────────────────────────────────────
-
-/// Tauri's store keeps settings.json in the app data dir (data dir / identifier).
-pub fn settings_path() -> Option<std::path::PathBuf> {
-    Some(crate::test_profile::settings_dir().ok()?.join("settings.json"))
-}
-
-/// Removes a UTF-8 byte-order mark from settings.json, which Notepad and
-/// PowerShell 5 write. The store plugin can't parse a file that starts with
-/// one: the app then starts on default settings and saves `{}` over the file.
-/// Runs at startup, before the frontend loads the store.
-pub fn strip_settings_bom() {
-    if let Some(path) = settings_path() {
-        match strip_bom(&path) {
-            Ok(true) => log::info!("[SETTINGS] Removed a byte-order mark from {}", path.display()),
-            Ok(false) => {}
-            Err(e) => log::warn!(
-                "[SETTINGS] Could not check {} for a byte-order mark: {e}",
-                path.display()
-            ),
-        }
-    }
-}
-
-fn strip_bom(path: &std::path::Path) -> std::io::Result<bool> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") else {
-        return Ok(false);
-    };
-    crate::storage::write_atomic(path, rest)?;
-    Ok(true)
-}
-
-/// settings.json as JSON. It may start with a byte-order mark: this process (the
-/// MCP server) never runs `strip_settings_bom`, and the app reads some settings
-/// before it does.
-pub fn parse_settings(text: &str) -> Option<Value> {
-    serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()
-}
-
-/// The frontend's settings.json, read now. Every backend reader goes through
-/// here so a byte-order mark (Notepad adds one on save) is stripped everywhere.
-pub fn read_settings() -> Option<Value> {
-    parse_settings(&std::fs::read_to_string(settings_path()?).ok()?)
-}
+#[path = "settings_file.rs"]
+mod settings_file;
+pub use settings_file::{parse_settings, read_settings, settings_path, strip_settings_bom};
+pub(super) use settings_file::strip_bom;
 
 fn enabled() -> bool {
     read_settings()
@@ -257,7 +212,17 @@ fn tool_list() -> Value {
             "description": "People in the Speaker Vault (named callers recognised by voice across meetings), with \
                 how many meetings each was in and the latest ones.",
             "inputSchema": { "type": "object", "properties": {} },
-            "annotations": read_only,
+            "annotations": read_only.clone(),
+        },
+        {
+            "name": "get_live_meeting",
+            "description": "The meeting being recorded right now: what has been said so far, with times from the \
+                start of the recording. The live text is not split by speaker yet (that happens when the call ends) \
+                and may have small mistakes. Pass `since_seconds` to get only what was said after that point.",
+            "inputSchema": { "type": "object", "properties": {
+                "since_seconds": { "type": "number", "description": "Only text after this many seconds into the recording" },
+            } },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
         },
     ])
 }
@@ -294,8 +259,50 @@ fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<String, String
         "list_transcripts" => list_transcripts(db, s("kind").as_deref(), s("from"), s("to"), limit),
         "get_transcript" => get_transcript(db, id()?),
         "list_people" => list_people(db),
+        "get_live_meeting" => {
+            let since_ms = args.get("since_seconds").and_then(Value::as_f64).map(|s| (s.max(0.0) * 1000.0) as u64);
+            Ok(match crate::cli::live_meeting()? {
+                None => "Taurscribe isn't running, so there is no live meeting.".into(),
+                Some(v) => format_live_meeting(&v, since_ms),
+            })
+        }
         _ => Err(format!("unknown tool: {name}")),
     }
+}
+
+/// The live meeting as text: a header line, then one line per piece.
+fn format_live_meeting(v: &Value, since_ms: Option<u64>) -> String {
+    let live = &v["live"];
+    if live["active"].as_bool() != Some(true) {
+        return "No meeting is being recorded right now. Finished meetings are in `list_meetings`.".into();
+    }
+    let clock = |ms: u64| clock(ms as i64);
+    let what = match (v["app"].as_str(), v["title"].as_str()) {
+        (Some(app), Some(title)) => format!(" ({app}: {title})"),
+        (Some(app), None) => format!(" ({app})"),
+        _ => String::new(),
+    };
+    let mut out = format!("Meeting in progress{what}, {} recorded.", clock(live["position_ms"].as_u64().unwrap_or(0)));
+    if live["paused"].as_bool() == Some(true) {
+        out += " Live transcription is paused, so recent speech is not here yet; the full transcript is made when the call ends.";
+    }
+    if let (Some(done), Some(total)) = (live["catch_up_done_ms"].as_u64(), live["catch_up_total_ms"].as_u64()) {
+        out += &format!(" Catching up on {} of skipped audio ({} done).", clock(total), clock(done));
+    }
+    let mut lines = 0;
+    for piece in live["pieces"].as_array().into_iter().flatten() {
+        let (start, end) = (piece["start_ms"].as_u64().unwrap_or(0), piece["end_ms"].as_u64().unwrap_or(0));
+        let text = piece["text"].as_str().unwrap_or("").trim();
+        if text.is_empty() || since_ms.is_some_and(|since| end <= since) {
+            continue;
+        }
+        out += &format!("\n[{}] {text}", clock(start));
+        lines += 1;
+    }
+    if lines == 0 {
+        out += if since_ms.is_some() { "\nNothing new since then." } else { "\nNothing transcribed yet." };
+    }
+    out
 }
 
 /// `created_at` bounds for ISO dates ("to" includes that whole day).
@@ -837,6 +844,26 @@ mod tests {
     }
 
     #[test]
+    fn the_live_meeting_reads_as_timed_lines_and_says_when_there_is_none() {
+        let idle = json!({ "live": { "active": false, "pieces": [] } });
+        assert!(format_live_meeting(&idle, None).starts_with("No meeting is being recorded"));
+        let live = json!({
+            "app": "Zoom", "title": "Weekly sync",
+            "live": { "active": true, "paused": false, "position_ms": 125_000, "pieces": [
+                { "start_ms": 1_000, "end_ms": 4_000, "text": "Hi everyone.", "catch_up": false },
+                { "start_ms": 62_000, "end_ms": 70_000, "text": " Let's look at the budget. ", "catch_up": false },
+            ] },
+        });
+        assert_eq!(
+            format_live_meeting(&live, None),
+            "Meeting in progress (Zoom: Weekly sync), 2:05 recorded.\n[0:01] Hi everyone.\n[1:02] Let's look at the budget."
+        );
+        assert!(format_live_meeting(&live, Some(10_000)).ends_with("[1:02] Let's look at the budget."));
+        assert!(!format_live_meeting(&live, Some(10_000)).contains("Hi everyone"));
+        assert!(format_live_meeting(&live, Some(80_000)).ends_with("Nothing new since then."));
+    }
+
+    #[test]
     fn tool_calls_validate_arguments() {
         let d = db();
         assert!(call_tool(&d, "search", &json!({})).is_err());
@@ -952,6 +979,6 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
         assert!(handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let tools = handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
     }
 }

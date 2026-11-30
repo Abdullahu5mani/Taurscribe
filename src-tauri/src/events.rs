@@ -10,6 +10,8 @@ pub const AUDIO_FALLBACK: &str = "audio-fallback";
 pub const AUDIO_LEVEL: &str = "audio-level";
 pub const AUTO_RECORD_MEETINGS_CHANGED: &str = "auto-record-meetings-changed";
 pub const COMPUTE_BENCHMARK_PROGRESS: &str = "compute-benchmark-progress";
+/// One model of "Test the models on this computer": `{ model_id, stage, index, total, error }`.
+pub const SPEECH_BENCHMARK_PROGRESS: &str = "speech-benchmark-progress";
 pub const DOWNLOAD_PROGRESS: &str = "download-progress";
 pub const DUAL_AUDIO_LEVELS: &str = "dual-audio-levels";
 pub const FILE_TRANSCRIPTION_PAUSED: &str = "file-transcription-paused";
@@ -53,11 +55,11 @@ pub const RECORDING_MODEL_LOADING: &str = "recording-model-loading";
 pub const RECORDING_STATE: &str = "recording-state";
 pub const RECORDING_WRITE_ERROR: &str = "recording-write-error";
 pub const START_MEETING_RECORDING: &str = "start-meeting-recording";
+/// Tray → window: ignore this site's calls from now on (payload: the site).
+pub const IGNORE_MEETING_SITE: &str = "ignore-meeting-site";
 pub const STORAGE_MOVE_PROGRESS: &str = "storage-move-progress";
 pub const TRANSCRIPTION_CHUNK: &str = "transcription-chunk";
 pub const TRAY_LOAD_MODEL: &str = "tray-load-model";
-/// Tray menu: close Settings (which turns the hotkey back on).
-pub const CLOSE_SETTINGS: &str = "close-settings";
 pub const VOICE_ENROLLMENT_STATE: &str = "voice-enrollment-state";
 pub const WINDOW_HIDDEN: &str = "window-hidden";
 pub const WINDOW_RESTORED: &str = "window-restored";

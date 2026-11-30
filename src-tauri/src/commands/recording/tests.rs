@@ -2,33 +2,53 @@
 fn a_small_whisper_meeting_uses_granite_when_installed() {
     let granite = vec!["granite-speech-4".to_string(), "granite-speech-5-nc".to_string()];
     assert_eq!(
-        meeting_model_upgrade(ASREngine::Whisper, Some("tiny.en-q5_1"), &granite).as_deref(),
+        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("tiny.en-q5_1"), &granite).as_deref(),
         Some("granite-speech-5-nc")
     );
     assert_eq!(
-        meeting_model_upgrade(ASREngine::Whisper, Some("base.en-q5_1"), &granite[..1]).as_deref(),
+        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("base.en-q5_1"), &granite[..1]).as_deref(),
         Some("granite-speech-4")
     );
     assert_eq!(
-        meeting_model_upgrade(ASREngine::Whisper, None, &granite[1..]).as_deref(),
+        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, None, &granite[1..]).as_deref(),
         Some("granite-speech-5-nc")
     );
     assert_eq!(
-        meeting_model_upgrade(ASREngine::Whisper, Some("large-v3-turbo-q5_0"), &granite),
+        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("large-v3-turbo-q5_0"), &granite),
         None
     );
     assert_eq!(
-        meeting_model_upgrade(ASREngine::Whisper, Some("small.en-q5_1"), &granite),
+        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("small.en-q5_1"), &granite),
         None
     );
     assert_eq!(
-        meeting_model_upgrade(ASREngine::Qwen3, Some("qwen3-asr-0.6b"), &granite),
+        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Cohere, Some("cohere-transcribe-2.0-nano"), &granite),
         None
     );
     assert_eq!(
-        meeting_model_upgrade(ASREngine::Whisper, Some("tiny.en-q5_1"), &[]),
+        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("tiny.en-q5_1"), &[]),
         None
     );
+}
+
+#[test]
+fn the_final_meeting_model_defaults_to_cohere_2b_then_nano_and_live_keeps_the_live_transcript() {
+    use super::capture_plan::final_model_choice;
+    let both = vec!["cohere-transcribe-2.0-nano".to_string(), "cohere-transcribe-2.0".to_string()];
+    assert_eq!(final_model_choice(None, &both).as_deref(), Some("cohere-transcribe-2.0"));
+    assert_eq!(final_model_choice(None, &both[..1]).as_deref(), Some("cohere-transcribe-2.0-nano"));
+    assert_eq!(final_model_choice(None, &[]), None);
+    // Without Cohere, Granite (as Settings shows); a Granite live pass then keeps its transcript.
+    let granite = vec!["granite-speech-5-nc".to_string()];
+    assert_eq!(final_model_choice(None, &granite).as_deref(), Some("granite-speech-5-nc"));
+    assert_eq!(
+        super::capture_plan::CapturePlan::meeting_model_for(
+            ASREngine::Granite, Some("granite-speech-5-nc"), Some("granite-speech-5-nc"), &granite, &granite),
+        None
+    );
+    assert_eq!(final_model_choice(Some("live"), &both), None);
+    // A saved choice is passed on; meeting_model_for checks it is still installed.
+    assert_eq!(final_model_choice(Some("granite-speech-5"), &both).as_deref(), Some("granite-speech-5"));
 }
 
 #[test]
@@ -36,14 +56,16 @@ fn the_meeting_model_setting_wins_while_it_is_downloaded() {
     let granite = vec!["granite-speech-5-nc".to_string()];
     let installed = vec![
         "granite-speech-5-nc".to_string(),
-        "qwen3-asr-1.7b".to_string(),
+        "cohere-transcribe-2.0".to_string(),
         "large-v3-turbo-q5_0".to_string(),
         "tiny.en-q5_1".to_string(),
     ];
-    let pick = |engine, model, chosen| meeting_model_for(engine, model, chosen, &installed, &granite);
+    let pick = |engine, model, chosen| {
+        super::capture_plan::CapturePlan::meeting_model_for(engine, model, chosen, &installed, &granite)
+    };
     assert_eq!(
-        pick(ASREngine::Whisper, Some("tiny.en-q5_1"), Some("qwen3-asr-1.7b")),
-        Some((ASREngine::Qwen3, "qwen3-asr-1.7b".into()))
+        pick(ASREngine::Whisper, Some("tiny.en-q5_1"), Some("cohere-transcribe-2.0")),
+        Some((ASREngine::Cohere, "cohere-transcribe-2.0".into()))
     );
     assert_eq!(
         pick(ASREngine::Whisper, Some("tiny.en-q5_1"), Some("large-v3-turbo-q5_0")),
@@ -55,7 +77,7 @@ fn the_meeting_model_setting_wins_while_it_is_downloaded() {
     );
     // Already the preview model: nothing to swap.
     assert_eq!(
-        pick(ASREngine::Qwen3, Some("qwen3-asr-1.7b"), Some("qwen3-asr-1.7b")),
+        pick(ASREngine::Cohere, Some("cohere-transcribe-2.0"), Some("cohere-transcribe-2.0")),
         None
     );
     // A deleted choice falls back to automatic.
@@ -290,39 +312,33 @@ fn a_one_word_seam_keeps_the_earlier_windows_capitalization() {
 }
 
 #[test]
-#[ignore = "Requires installed Qwen3 0.6B; checks real speech across decode boundaries."]
-fn installed_qwen_keeps_words_across_dictation_and_file_chunk_boundaries() {
+#[ignore = "Requires installed Cohere Transcribe 2 Nano; checks real speech across decode boundaries."]
+fn installed_cohere_keeps_words_across_dictation_and_file_chunk_boundaries() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples");
     let mut speech = Vec::new();
     for name in ["jfk.wav", "otherjack.wav"] {
         let (audio, rate) = crate::audio_decode::decode_audio_mono_f32(&root.join(name)).unwrap();
         speech.extend(audio_preprocess::resample_mono_to_16k(&audio, rate).unwrap());
     }
-    let mut qwen = crate::gguf_asr::GgufAsrManager::qwen3();
-    qwen.initialize(Some("qwen3-asr-0.6b"), false).unwrap();
-    // These three offsets cut "leading" / "weeks" in the old 15 s preview.
+    let mut cohere = crate::gguf_asr::GgufAsrManager::cohere();
+    cohere.initialize(Some("cohere-transcribe-2.0-nano"), false).unwrap();
+    // These three offsets cut "leading" / "weeks" in an old 15 s preview.
     for lead_ms in [100, 400, 500] {
         let mut pcm = vec![0.0; lead_ms * 16];
         pcm.extend_from_slice(&speech);
         audio_preprocess::preprocess_assembled_speech_16k(&mut pcm);
-        let text = transcribe_final_pass_chunks(&pcm, ASREngine::Qwen3, None, |chunk| {
-            qwen.transcribe_chunk(chunk, 16000, None)
-        })
-        .unwrap();
-        eprintln!("Qwen3 final ({lead_ms} ms lead): {text}");
+        let text = transcribe_final_pass_chunks(&pcm, None, |chunk| cohere.transcribe_chunk(chunk, 16000, None)).unwrap();
+        eprintln!("Cohere final ({lead_ms} ms lead): {text}");
         assert!(text.to_lowercase().contains("weeks leading"), "{text}");
     }
     // The file path uses the same bounded, overlapping ranges and merger.
     let mut pcm = speech.repeat(2);
     audio_preprocess::preprocess_assembled_speech_16k(&mut pcm);
-    let text = transcribe_final_pass_chunks(&pcm, ASREngine::Qwen3, None, |chunk| {
-        qwen.transcribe_chunk(chunk, 16000, None)
-    })
-    .unwrap();
-    eprintln!("Qwen3 overlapping file: {text}");
+    let text = transcribe_final_pass_chunks(&pcm, None, |chunk| cohere.transcribe_chunk(chunk, 16000, None)).unwrap();
+    eprintln!("Cohere overlapping file: {text}");
     assert_eq!(text.to_lowercase().matches("weeks leading").count(), 2, "{text}");
     assert!(!text.to_lowercase().contains("country. our. evidence"), "{text}");
-    qwen.unload();
+    cohere.unload();
 }
 
 #[test]
@@ -338,10 +354,10 @@ fn failed_meeting_processing_keeps_only_the_original_recovery_audio() {
     crate::recording_recovery::mark_recording_kind(&source, "call").unwrap();
     let conn = crate::test_support::meetings_db();
     let whisper = Arc::new(Mutex::new(crate::whisper::WhisperManager::new()));
-    let error = process_meeting_at(
+    let error = super::capture_plan::process_meeting_at(
         &meetings,
         &conn,
-        RecordedMeeting {
+        super::capture_plan::RecordedMeeting {
             in_person: false,
             speakers: None,
             recording_path: source.to_str(),
@@ -432,8 +448,7 @@ fn finish_dictation_with_warnings(
     let finishing = Finishing {
         warnings,
         kind: RecordingKind::Dictation,
-        mode: CaptureMode::Dictation,
-        speakers: None,
+        finish: super::capture_plan::CapturePlan::resolve(CaptureMode::Dictation, None, None).finish(),
         meeting_info: None,
         path: path.to_str(),
         active_engine: ASREngine::Granite,
@@ -521,6 +536,28 @@ fn a_dictation_that_cannot_be_saved_keeps_its_recording() {
 }
 
 #[test]
+fn a_failed_transcription_is_saved_with_its_audio_for_a_retry() {
+    let path = temp_wav("failed", 3_000);
+    let mut saved_text = None;
+    let o = finish_dictation_with_warnings(
+        &path,
+        "",
+        true,
+        vec!["Final transcription failed; live text may be incomplete: decoder error".into()],
+        |text, _, _, _, _| {
+            // History copies the audio while the recording still exists.
+            assert!(path.exists());
+            saved_text = Some(text.to_string());
+            Ok(7)
+        },
+    );
+    assert_eq!(o.history, HistoryOutcome::Saved { id: 7 });
+    assert_eq!(saved_text.as_deref(), Some(""));
+    let _ = std::fs::remove_file(path.with_extension("warnings.json"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn too_short_and_silent_dictations_are_not_saved() {
     // Duration comes from the audio captured, not from how long Stop took.
     let short = temp_wav("short", MIN_DICTATION_MS as u32 - 50);
@@ -544,6 +581,13 @@ fn a_dictation_whose_final_pass_failed_keeps_its_recording() {
     assert_eq!(o.history, HistoryOutcome::Saved { id: 7 });
     assert!(path.exists());
     let _ = std::fs::remove_file(&path);
+}
+
+fn meeting_for_saving<M>(at_start: Option<M>, at_stop: Option<M>, meeting: bool) -> Option<M> {
+    let mode = if meeting { CaptureMode::Call } else { CaptureMode::Dictation };
+    super::capture_plan::CapturePlan::resolve(mode, None, None)
+        .finish()
+        .meeting_for_saving(at_start, at_stop)
 }
 
 #[test]
@@ -595,15 +639,15 @@ fn digital_silence_does_not_make_room_noise_fill_the_waveform() {
 }
 
 #[test]
-fn live_chunks_are_longer_for_qwen3() {
-    assert_eq!(live_chunk_samples(ASREngine::Qwen3, 16_000), 16_000 * 15);
+fn live_chunk_lengths_per_engine() {
+    assert_eq!(live_chunk_samples(ASREngine::Cohere, 16_000), 16_000 * 20);
     assert_eq!(live_chunk_samples(ASREngine::Granite, 16_000), 16_000 * 20);
     assert_eq!(live_chunk_samples(ASREngine::Whisper, 48_000), 48_000 * 6);
 }
 
 #[test]
-fn granite_and_parakeet_live_text_cuts_at_pauses_within_twenty_seconds() {
-    assert!(cuts_at_pauses(ASREngine::Parakeet) && cuts_at_pauses(ASREngine::Granite));
-    assert!(!cuts_at_pauses(ASREngine::Whisper) && !cuts_at_pauses(ASREngine::Qwen3));
-    assert_eq!(live_chunk_samples(ASREngine::Parakeet, 16_000), 20 * 16_000);
+fn granite_and_cohere_live_text_cuts_at_pauses_within_twenty_seconds() {
+    assert!(cuts_at_pauses(ASREngine::Cohere) && cuts_at_pauses(ASREngine::Granite));
+    assert!(!cuts_at_pauses(ASREngine::Whisper));
+    assert_eq!(live_chunk_samples(ASREngine::Cohere, 16_000), 20 * 16_000);
 }
