@@ -61,7 +61,7 @@ run("bun", ["run", "build"]);
 
 console.log(`build-macos: Building Rust binary${targetTriple ? ` for ${targetTriple}` : ""}...`);
 run("cargo", cargoArgs, { cwd: join(root, "src-tauri") });
-// Two ggml versions in one binary abort Qwen3-ASR loads (scripts/ggml-stack.ts).
+// Two ggml versions in one binary abort transcribe.cpp model loads (scripts/ggml-stack.ts).
 const binary = join(root, "src-tauri", "target", ...(targetTriple ? [targetTriple] : []), "release", "taurscribe");
 if (hasWhisperGgml(binary)) {
   console.error(`build-macos: ${binary} contains whisper.cpp's own ggml as well as the shared one. Run \`cargo clean -p whisper-rs-sys --release\` and build again.`);

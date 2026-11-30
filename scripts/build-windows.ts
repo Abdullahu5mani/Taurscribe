@@ -279,7 +279,7 @@ if (bundleOnly) {
   if (cargoBuild.status !== 0) {
     failAndExit("❌ Cargo build failed");
   }
-  // Two ggml versions in one exe abort Qwen3-ASR loads (scripts/ggml-stack.ts).
+  // Two ggml versions in one exe abort transcribe.cpp model loads (scripts/ggml-stack.ts).
   const exe = join(releaseDir, "taurscribe.exe");
   if (process.env.WHISPER_USE_SYSTEM_GGML === "ON" && existsSync(exe) && hasWhisperGgml(exe)) {
     failAndExit(`❌ ${exe} contains whisper.cpp's own ggml as well as the shared one. Run \`cargo clean -p whisper-rs-sys --release\` and build again.`);
@@ -294,6 +294,27 @@ if (!existsSync(releaseDir)) {
 stageLlamaDlls();
 
 stageGpuRuntimeDlls();
+
+// Upgrades leave an older CUDA version's libraries in the install folder: the
+// installer never removes files it no longer ships (one laptop carried 568 MB
+// of CUDA 12 from 2024 next to CUDA 13). The installer deletes them.
+{
+  const majors = readdirSync(releaseDir)
+    .map((file) => /^cudart64_(\d+)\.dll$/i.exec(file)?.[1])
+    .filter((major): major is string => !!major)
+    .map(Number);
+  if (majors.length > 0) {
+    const current = Math.max(...majors);
+    const stale: string[] = [];
+    for (let major = 10; major < current; major++) {
+      for (const base of ["cudart64_", "cublas64_", "cublasLt64_"]) stale.push(`${base}${major}.dll`);
+    }
+    const deletes = stale.map((name) => `  Delete "$INSTDIR\\${nsisString(name)}"`).join("\n");
+    writeFileSync(runtimeConfigPath, readFileSync(runtimeConfigPath, "utf8") +
+      `\n!macro TAURSCRIBE_DELETE_STALE_CUDA\n${deletes}\n!macroend\n`);
+    console.log(`   ✓ the installer removes CUDA ${10}-${current - 1} libraries left by older versions`);
+  }
+}
 
 // An online installer must fetch byte-identical libraries to those this app
 // linked against. A toolkit upgrade cannot silently use an older manifest.

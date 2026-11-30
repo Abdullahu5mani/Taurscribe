@@ -53,7 +53,7 @@ These are `#[ignore]`d with a reason and skipped by default. Run one with
 
 | Test | Needs |
 |---|---|
-| `jfk_asr_smoke` | Whisper and Granite models, or Qwen3-ASR |
+| `jfk_asr_smoke` | Whisper and Granite models, or Cohere Transcribe 2 |
 | `memory_engine_regression` | Whisper and Granite models; Metal on macOS. `TAURSCRIBE_MEMORY_REPORT=<file>` writes a JSON report, `TAURSCRIBE_MEMORY_FORCE_CPU=1` stays on the CPU |
 | `meeting_transcript_first` | Whisper and Granite; some cases need the public-room fixture, Nemotron, or a Windows GPU |
 | `meeting_playback_stress` | `ffmpeg` and `ffprobe` |
@@ -62,6 +62,11 @@ These are `#[ignore]`d with a reason and skipped by default. Run one with
 | `mic_accuracy`, `file_drop_accuracy` | `TAURSCRIBE_EVAL_MANIFEST` and at least one engine; `TAURSCRIBE_LIBRISPEECH_AUDIO_ROOT` if the manifest's paths moved |
 
 Models are found in the app's models folder, as the app finds them.
+
+One library test checks the Cohere loop guard on the meeting minute where Cohere
+Transcribe 2 Nano used to repeat "M" hundreds of times. It reads the Nano GGUF and
+the clip from fixed paths on the external SSD:
+`cargo test --release --lib cohere_nano_loop_guard -- --ignored --nocapture`.
 
 ## Running the real app in a test profile
 

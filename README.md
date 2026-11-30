@@ -67,16 +67,16 @@ You download only the models you want, from the Models tab. Every download is ch
 
 | Model | Size | Languages | Notes |
 |---|---|---|---|
+| **Cohere Transcribe 2** Nano / 2B | 528 MB / 2.4 GB | 14 languages, detected automatically | The default. Nano is fast; the 2B is more accurate on harder and non-English audio. Apache 2.0. |
 | **Granite Speech 5** (IBM) | 948 MB | English | Fast and accurate for dictation. Non-commercial license (CC BY-NC-SA 4.0). |
-| **Qwen3-ASR** 0.6B / 1.7B | 1.6 / 4.1 GB | Multilingual | Newer and still marked experimental. |
 | **Whisper** (OpenAI) | 31 MB – 2.9 GB | 99 languages | Runs on anything. On Apple Silicon it uses the Neural Engine for the encoder. |
 | **FlowScribe V3** | 1.5 GB | English | The cleanup model above. Optional. |
 | Speaker models | 28 MB + 199 MB | Any | Voiceprints (CAM++) and speaker separation (Nemotron 3) for meetings. |
 
-Granite and Qwen3-ASR run through [transcribe.cpp](https://github.com/LegendarySpy/transcribe.cpp), Whisper through [whisper.cpp](https://github.com/ggerganov/whisper.cpp), and FlowScribe through [llama.cpp](https://github.com/ggml-org/llama.cpp). They're all unquantized, except the Whisper sizes you choose to download quantized.
+Cohere and Granite run through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), Whisper through [whisper.cpp](https://github.com/ggerganov/whisper.cpp), and FlowScribe through [llama.cpp](https://github.com/ggml-org/llama.cpp). Cohere is 8-bit (Q8_0); the others are unquantized, except the Whisper sizes you choose to download quantized.
 
 <p align="center">
-  <img src="assets/readme/settings-models.png" width="640" alt="The Models tab with Granite Speech 5 and Qwen3-ASR" />
+  <img src="assets/readme/settings-models.png" width="640" alt="The Models tab" />
 </p>
 
 ## The rest of it
@@ -138,6 +138,6 @@ If you're working on the interface, `bun run dev` and then opening `http://local
 
 ## Thanks
 
-Taurscribe stands on a lot of other people's work: [whisper.cpp](https://github.com/ggerganov/whisper.cpp) and [llama.cpp](https://github.com/ggml-org/llama.cpp), [transcribe.cpp](https://github.com/LegendarySpy/transcribe.cpp), IBM's Granite Speech, the Qwen team, NVIDIA's Nemotron diarization model, 3D-Speaker's CAM++, and [Tauri](https://tauri.app).
+Taurscribe stands on a lot of other people's work: [whisper.cpp](https://github.com/ggerganov/whisper.cpp) and [llama.cpp](https://github.com/ggml-org/llama.cpp), [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), Cohere's Transcribe, IBM's Granite Speech, the Qwen team, NVIDIA's Nemotron diarization model, 3D-Speaker's CAM++, and [Tauri](https://tauri.app).
 
 Bug reports and ideas are welcome in [Issues](https://github.com/Abdullahu5mani/Taurscribe/issues).

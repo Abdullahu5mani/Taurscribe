@@ -109,7 +109,7 @@ if [ -n "$ORT_SO" ]; then
     -exec cp -f {} "$LIBS_DIR/" \; 2>/dev/null || true
 else
   echo "bundle-linux-solibs: WARNING - libonnxruntime.so not found in build output"
-  echo "Parakeet transcription will fail to load on the target system."
+  echo "Models that run on ONNX Runtime will fail to load on the target system."
 fi
 
 # ---- GPU flavor runtime -----------------------------------------------------

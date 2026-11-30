@@ -27,8 +27,8 @@
  * scripts/build-windows.ts calls ggmlStackEnv() itself. The prefix is cached
  * under target/ggml-stack/<key> and rebuilt only when its inputs change.
  *
- * macOS has the same conflict: Qwen3's unpadded attention mask aborts in
- * whisper.cpp's older ggml. Enable the matching ggml BLAS backend there too,
+ * macOS has the same conflict: transcribe.cpp models abort in whisper.cpp's
+ * older ggml (Qwen3-ASR's unpadded attention mask did, before Cohere replaced it). Enable the matching ggml BLAS backend there too,
  * because whisper-rs links it unconditionally on macOS.
  */
 
@@ -135,8 +135,8 @@ const OWN_GGML = /^cargo:rustc-link-search=.*[\\/]out[\\/]build[\\/]ggml\s*$/m;
  * whisper-rs-sys reads WHISPER_USE_SYSTEM_GGML and CMAKE_PREFIX_PATH but never
  * asks Cargo to watch them, so a build of it made before the shared prefix
  * existed is reused as it is: with whisper.cpp's own older ggml, which then wins
- * symbols at link time. On Windows that aborted every Qwen3-ASR load in the old
- * ggml's flash-attention mask assert. Removing such a build and its fingerprint
+ * symbols at link time. On Windows that aborted every Qwen3-ASR load (since
+ * replaced by Cohere) in the old ggml's flash-attention mask assert. Removing such a build and its fingerprint
  * makes Cargo run whisper-rs-sys's build script again, against the prefix.
  * Returns the build directories removed.
  */
