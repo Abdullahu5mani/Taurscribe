@@ -1,4 +1,4 @@
-// Settings › Meetings: the meeting model when the chosen one is gone, and the
+// Settings › Meetings: the live and final transcript models, and the
 // meeting audio permission card's "Could not verify" and Check again.
 import "./dom";
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -8,6 +8,7 @@ await installBackend();
 const { render, fireEvent, screen, waitFor, cleanup } = await import("@testing-library/react");
 const { MeetingsTab } = await import("../../src/components/settings/MeetingsTab");
 const { MeetingAudioPermissions } = await import("../../src/components/settings/MeetingAudioPermissions");
+const { resetMeetingLiveModel } = await import("../../src/utils/meetingLive");
 
 const models = [
     { id: "granite-speech-5", label: "Granite Speech 5", engine: "granite" as const, size_mb: 948 },
@@ -15,6 +16,7 @@ const models = [
 ];
 beforeEach(() => {
     backend.reset();
+    resetMeetingLiveModel();
     backend.handlers.set("get_audio_source_mode", () => "mic");
     backend.handlers.set("get_auto_record_meetings", () => false);
     backend.handlers.set("get_speaker_match_threshold", () => 0.6);
@@ -23,36 +25,76 @@ beforeEach(() => {
 });
 afterEach(() => cleanup());
 
-const meetingsTab = () => render(<MeetingsTab speakerModelDownloaded diarizationModelDownloaded onOpenModels={() => {}} speechModels={models} activeModelId="tiny.en-q5_1" />);
+const cohere = [
+    { id: "cohere-transcribe-2.0", label: "Cohere Transcribe 2", engine: "cohere2" as const, size_mb: 2350 },
+    { id: "cohere-transcribe-2.0-nano", label: "Cohere Transcribe 2 Nano", engine: "cohere2" as const, size_mb: 528 },
+];
+const meetingsTab = (speechModels = models) => render(<MeetingsTab speakerModelDownloaded diarizationModelDownloaded onOpenModels={() => {}} speechModels={speechModels} />);
 const loaded = () => waitFor(() => expect(backend.called("get_meeting_detection_status").length).toBe(1));
+const select = (id: string) => screen.getByTestId(id) as HTMLSelectElement;
+const LIVE = "settings-meeting-live-model-select", FINAL = "settings-meeting-model-select";
 
-test("a chosen meeting model that was deleted falls back to Automatic and the recommended model", async () => {
-    backend.handlers.set("get_meeting_transcription_model", () => "large-v3-turbo");
-    meetingsTab(); await loaded();
-    expect(screen.getByText("Automatic")).toBeTruthy();
-    expect((screen.getByTestId("meeting-model-custom-toggle") as HTMLInputElement).checked).toBe(false);
-    // Automatic picks Granite over a tiny dictation model.
-    expect(screen.getByTestId("settings-meeting-model-auto").textContent).toBe("Granite Speech 5");
-    expect(screen.queryByTestId("settings-meeting-model-select")).toBeNull();
+test("by default meetings are live on Granite and finished with Cohere Transcribe 2", async () => {
+    backend.handlers.set("get_meeting_transcription_model", () => null);
+    meetingsTab([...cohere, ...models]); await loaded();
+    expect(select(LIVE).value).toBe("granite-speech-5");
+    expect(select(FINAL).value).toBe("cohere-transcribe-2.0");
+    expect(select(LIVE).selectedOptions[0].textContent).toBe("Granite Speech 5 (default)");
+    expect(select(FINAL).selectedOptions[0].textContent).toBe("Cohere Transcribe 2 (default)");
+    expect([...select(FINAL).options].map(o => o.value)).toEqual(["live", "cohere-transcribe-2.0", "cohere-transcribe-2.0-nano", "granite-speech-5", "small.en-q5_1"]);
 });
 
-test("a chosen meeting model that is still downloaded stays chosen and can be changed", async () => {
+test("without the 2B the final default is Nano, then Granite, then keeping the live transcript", async () => {
+    backend.handlers.set("get_meeting_transcription_model", () => null);
+    meetingsTab([cohere[1], ...models]); await loaded();
+    expect(select(FINAL).value).toBe("cohere-transcribe-2.0-nano");
+    cleanup();
+    meetingsTab(); await waitFor(() => expect(backend.called("get_meeting_detection_status").length).toBe(2));
+    expect(select(FINAL).value).toBe("granite-speech-5");
+    cleanup();
+    meetingsTab([models[1]]); await waitFor(() => expect(backend.called("get_meeting_detection_status").length).toBe(3));
+    expect(select(FINAL).value).toBe("live");
+    expect(select(FINAL).selectedOptions[0].textContent).toBe("Keep the live transcript (default)");
+});
+
+test("choosing Keep the live transcript stores live", async () => {
+    backend.handlers.set("get_meeting_transcription_model", () => null);
+    meetingsTab([...cohere, ...models]); await loaded();
+    fireEvent.change(select(FINAL), { target: { value: "live" } });
+    await waitFor(() => expect(backend.settings.meeting_transcription_model).toBe("live"));
+    expect(backend.called("set_meeting_transcription_model").at(-1)?.args).toEqual({ modelId: "live" });
+    expect(select(FINAL).value).toBe("live");
+});
+
+test("a chosen live model is saved for the next meeting", async () => {
+    meetingsTab([...cohere, ...models]); await loaded();
+    fireEvent.change(select(LIVE), { target: { value: "cohere-transcribe-2.0-nano" } });
+    await waitFor(() => expect(backend.settings.meeting_live_model).toBe("cohere-transcribe-2.0-nano"));
+    expect(select(LIVE).value).toBe("cohere-transcribe-2.0-nano");
+});
+
+test("saved models that were deleted fall back to the defaults", async () => {
+    backend.handlers.set("get_meeting_transcription_model", () => "large-v3-turbo");
+    backend.settings.meeting_live_model = "cohere-transcribe-2.0";
+    meetingsTab(); await loaded();
+    expect(select(LIVE).value).toBe("granite-speech-5");
+    expect(select(FINAL).value).toBe("granite-speech-5");
+});
+
+test("a chosen final model that is still downloaded stays chosen and can be changed", async () => {
     backend.handlers.set("get_meeting_transcription_model", () => "small.en-q5_1");
     meetingsTab(); await loaded();
-    await waitFor(() => expect(screen.getByText("Your choice")).toBeTruthy());
-    const select = screen.getByTestId("settings-meeting-model-select") as HTMLSelectElement;
-    expect(select.value).toBe("small.en-q5_1");
-    expect([...select.options].map((o) => o.textContent)).toEqual(["Granite Speech 5 (recommended)", "Whisper Small"]);
-    fireEvent.change(select, { target: { value: "granite-speech-5" } });
+    await waitFor(() => expect(select(FINAL).value).toBe("small.en-q5_1"));
+    fireEvent.change(select(FINAL), { target: { value: "granite-speech-5" } });
     await waitFor(() => expect(backend.settings.meeting_transcription_model).toBe("granite-speech-5"));
     expect(backend.called("set_meeting_transcription_model").at(-1)?.args).toEqual({ modelId: "granite-speech-5" });
 });
 
-test("with no speech model downloaded the meeting model can't be chosen", async () => {
-    render(<MeetingsTab speakerModelDownloaded diarizationModelDownloaded onOpenModels={() => {}} speechModels={[]} activeModelId={null} />);
-    await loaded();
-    expect((screen.getByTestId("meeting-model-custom-toggle") as HTMLInputElement).disabled).toBe(true);
+test("with no speech model downloaded only the live transcript can be kept", async () => {
+    meetingsTab([]); await loaded();
+    expect(screen.queryByTestId(LIVE)).toBeNull();
     expect(screen.getByText(/Download a speech model first/)).toBeTruthy();
+    expect([...select(FINAL).options].map(o => o.value)).toEqual(["live"]);
 });
 
 test("the meeting audio card says when a permission could not be verified", async () => {

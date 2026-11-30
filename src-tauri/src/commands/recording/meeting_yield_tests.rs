@@ -1,3 +1,4 @@
+use super::capture_plan::meeting_turn;
 use super::*;
 use std::sync::atomic::AtomicBool;
 
@@ -10,7 +11,7 @@ fn a_meeting_pass_lets_a_dictation_in_between_chunks() {
     let meeting = {
         let cancel = cancel.clone();
         std::thread::spawn(move || {
-            transcribe_final_pass_chunks(&audio, ASREngine::Granite, Some(&cancel), |_| {
+            transcribe_final_pass_chunks(&audio, Some(&cancel), |_| {
                 let _turn = meeting_turn(Some(&cancel))?;
                 chunk_tx.send(()).unwrap();
                 go_rx.recv().unwrap();

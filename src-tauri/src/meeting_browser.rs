@@ -91,6 +91,30 @@ fn observations(pid: u32) -> Rooms {
     rooms
 }
 
+/// Words a participant sees while the host hasn't let them in yet. Zoom's web
+/// waiting room also carries its in-call toolbar (Leave, Participants), so the
+/// buttons alone would start a recording there. Not "waiting room": a host sees
+/// that in the participants pane during the call.
+const WAITING_TO_BE_ADMITTED: [&str; 5] = [
+    "will let you in soon",        // Zoom: "Please wait, the meeting host will let you in soon."
+    "we've let them know you're here", // Zoom, once the host has joined
+    "should let you in soon",      // Teams: "Someone in the meeting should let you in soon"
+    "asking to be let in",         // Meet
+    "waiting for the host to start", // Zoom, before the host arrives
+];
+
+/// The page's call state: waiting to be admitted wins over in-call buttons.
+fn page_state(platform: &str, labels: &[String], texts: &[String]) -> Option<bool> {
+    let waiting = texts.iter().any(|text| {
+        let text = text.to_lowercase().replace('’', "'");
+        WAITING_TO_BE_ADMITTED.iter().any(|phrase| text.contains(phrase))
+    });
+    if waiting {
+        return Some(false);
+    }
+    controls_state(platform, labels)
+}
+
 fn controls_state(platform: &str, labels: &[String]) -> Option<bool> {
     if platform == "zoom" {
         let labels: Vec<_> = labels.iter().map(|s| s.trim().to_lowercase()).collect();
@@ -234,6 +258,7 @@ fn observe(pid: u32) -> Rooms {
     let deadline = Instant::now() + Duration::from_millis(800);
     let mut queue = vec![(app, None::<String>, 0)];
     let mut buttons: HashMap<String, Vec<String>> = HashMap::new();
+    let mut texts: HashMap<String, Vec<String>> = HashMap::new();
     let mut pages: HashMap<String, (String, String)> = HashMap::new();
     let mut visited = 0;
     while let Some((element, mut room, depth)) = queue.pop() {
@@ -261,6 +286,13 @@ fn observe(pid: u32) -> Rooms {
                 (string_attribute(&element, "AXTitle").unwrap_or_default(), url.unwrap()),
             );
         }
+        if role == "AXStaticText" {
+            if let Some(url) = &room {
+                if let Some(text) = string_attribute(&element, "AXValue").filter(|s| !s.is_empty() && s.len() < 300) {
+                    texts.entry(url.clone()).or_default().push(text);
+                }
+            }
+        }
         if role == "AXButton" {
             if let Some(url) = &room {
                 for name in ["AXTitle", "AXDescription"] {
@@ -285,9 +317,9 @@ fn observe(pid: u32) -> Rooms {
         }
     }
     for (id, (title, url)) in pages {
-        let state = buttons
-            .get(&id)
-            .and_then(|labels| controls_state(super::classify_meeting_url(&url)?, labels));
+        let labels = buttons.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let page_texts = texts.get(&id).map(Vec::as_slice).unwrap_or_default();
+        let state = super::classify_meeting_url(&url).and_then(|platform| page_state(platform, labels, page_texts));
         rooms.insert(id, Room { title, url, state });
     }
     rooms
@@ -324,6 +356,20 @@ mod tests {
         rooms.get_mut("abc-defg-hij").unwrap().state = None;
         assert!(active_call_in(&rooms, "", "").is_none());
     }
+    #[test]
+    fn a_waiting_room_is_not_a_call_even_with_in_call_buttons() {
+        // Zoom's web waiting room, as seen on 2026-12-07: the toolbar is there.
+        let toolbar = labels(&["Leave", "Participants", "Exit"]);
+        let waiting = labels(&["Host has joined. We’ve let them know you’re here.", "Please wait, the meeting host will let you in soon."]);
+        assert_eq!(page_state("zoom", &toolbar, &waiting), Some(false));
+        assert_eq!(page_state("zoom", &toolbar, &labels(&["Please wait, the meeting host will let you in soon."])), Some(false));
+        assert_eq!(page_state("teams", &labels(&["Leave call"]), &labels(&["Someone in the meeting should let you in soon"])), Some(false));
+        assert_eq!(page_state("meet", &labels(&["Leave call"]), &labels(&["Asking to be let in…"])), Some(false));
+        // Admitted: the same buttons, and the host's own "Waiting room" pane text, are a call.
+        assert_eq!(page_state("zoom", &toolbar, &labels(&["Waiting room (1)", "Admit"])), Some(true));
+        assert_eq!(page_state("zoom", &toolbar, &[]), Some(true));
+    }
+
     #[test]
     fn preview_and_left_pages_are_not_calls() {
         for button in [

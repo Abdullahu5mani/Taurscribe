@@ -4,7 +4,9 @@
 //! only needed while the meeting is processed (diarization, transcription,
 //! voice samples); afterwards the user just listens to it. This mixes the two
 //! channels to mono, levelling each so a quiet caller is as audible as the local
-//! mic, and encodes 16 kbps Opus (~7 MB per hour).
+//! mic, and encodes 32 kbps Opus (~14 MB per hour). The levelling never lifts a
+//! channel's background noise above -50 dBFS: a quiet but noisy mic boosted to
+//! speech level plays mostly hiss (16 kbps also cut everything above ~4 kHz).
 //!
 //! The mono mix is stored as two identical channels. A mono track played on a
 //! surround output (Jump Desktop's 8-channel virtual device, for one) is routed
@@ -17,7 +19,9 @@
 
 use std::path::{Path, PathBuf};
 
-pub const PLAYBACK_BITRATE: i32 = 16_000;
+pub const PLAYBACK_BITRATE: i32 = 32_000;
+/// The loudest a channel's background noise may be after levelling (-50 dBFS).
+const NOISE_CEILING: f32 = 0.003_16;
 const OPUS_RATE: u32 = 48_000;
 /// The mono mix is written twice; see the module docs.
 const PLAYBACK_CHANNELS: u8 = 2;
@@ -207,27 +211,43 @@ fn measure_wav(path: &Path) -> Result<WavMeasure, String> {
         .iter_mut()
         .map(|channel| {
             channel.sort_by(|a, b| a.total_cmp(b));
-            let level = channel
-                .get((channel.len().saturating_sub(1)) * 95 / 100)
-                .copied()
-                .unwrap_or(0.0);
-            if level < 1e-4 {
-                1.0
-            } else {
-                (0.08 / level).clamp(0.25, 12.0)
-            }
+            level_gain(channel)
         })
         .collect();
     Ok((spec, gains, channel_rms, correlation, frames))
 }
 
+/// Gain for one channel from its sorted 20 ms levels: its speech (95th
+/// percentile) to a common level, but never so much that its noise floor
+/// (10th percentile) goes above `NOISE_CEILING`.
+fn level_gain(sorted: &[f32]) -> f32 {
+    let speech = sorted
+        .get(sorted.len().saturating_sub(1) * 95 / 100)
+        .copied()
+        .unwrap_or(0.0);
+    if speech < 1e-4 {
+        return 1.0;
+    }
+    let gain = (0.08 / speech).clamp(0.25, 12.0);
+    // A call channel is digitally silent between words: no floor, full boost.
+    let floor = sorted.get(sorted.len().saturating_sub(1) / 10).copied().unwrap_or(0.0);
+    if floor < 1e-5 {
+        gain
+    } else {
+        gain.min((NOISE_CEILING / floor).max(1.0))
+    }
+}
+
+/// Rounds off peaks above the knee so the mix never reaches full scale
+/// (Opus overshoots a little past its input, which then clips on playback).
 fn soft_limit(x: f32) -> f32 {
-    const KNEE: f32 = 0.8;
+    const KNEE: f32 = 0.7;
+    const CEILING: f32 = 0.89; // -1 dBFS
     let a = x.abs();
     if a <= KNEE {
         x
     } else {
-        x.signum() * (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh())
+        x.signum() * (KNEE + (CEILING - KNEE) * ((a - KNEE) / (CEILING - KNEE)).tanh())
     }
 }
 
@@ -778,8 +798,11 @@ mod tests {
             writer
                 .write_sample(if i < 48_000 * 5 { 0.3 * tone } else { 0.0 })
                 .unwrap();
+            // A quiet caller in half-second bursts over a faint (-70 dBFS) floor.
+            let burst = (i / 24_000) % 2 == 0;
+            let floor = 0.0003 * ((i * 7919 % 1000) as f32 / 500.0 - 1.0);
             writer
-                .write_sample(if i >= 48_000 * 5 { 0.01 * tone } else { 0.0 })
+                .write_sample(if i >= 48_000 * 5 { if burst { 0.01 * tone } else { floor } } else { 0.0 })
                 .unwrap();
         }
         writer.finalize().unwrap();
@@ -802,13 +825,34 @@ mod tests {
                 .collect();
             let rms = |region: &[f32]| (region.iter().map(|v| v * v).sum::<f32>() / region.len() as f32).sqrt();
             let mic = rms(&samples[48_000..48_000 * 4]);
-            let caller = rms(&samples[48_000 * 6..48_000 * 9]);
+            // One of the caller's bursts (6.0 to 6.5 s).
+            let caller = rms(&samples[48_000 * 6 + 2_400..48_000 * 6 + 21_600]);
             assert!(
                 (caller / mic) > 0.7 && (caller / mic) < 1.4,
                 "caller {caller} vs mic {mic}"
             );
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn levelling_does_not_lift_a_noisy_mic_into_hiss() {
+        // Clean quiet channel: speech at -40 dBFS, silence between.
+        let mut clean: Vec<f32> = (0..100).map(|i| if i % 2 == 0 { 0.01 } else { 0.0 }).collect();
+        clean.sort_by(|a, b| a.total_cmp(b));
+        assert!((level_gain(&clean) - 8.0).abs() < 0.01);
+        // Same speech, but hiss at -45 dBFS between words: boosting it 8x would
+        // put the hiss at -27 dBFS. It may not rise above -50 dBFS, so no boost.
+        let mut noisy: Vec<f32> = (0..100).map(|i| if i % 2 == 0 { 0.01 } else { 0.0056 }).collect();
+        noisy.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(level_gain(&noisy), 1.0);
+        // A loud channel is still turned down whatever its noise.
+        let mut loud: Vec<f32> = (0..100).map(|i| if i % 2 == 0 { 0.32 } else { 0.01 }).collect();
+        loud.sort_by(|a, b| a.total_cmp(b));
+        assert!((level_gain(&loud) - 0.25).abs() < 0.01);
+        // The limiter stays below -1 dBFS however hot the mix.
+        assert!(soft_limit(3.0) <= 0.89 && soft_limit(-3.0) >= -0.89);
+        assert_eq!(soft_limit(0.5), 0.5);
     }
 
     #[test]
@@ -867,7 +911,7 @@ mod tests {
         );
         let raw = std::fs::metadata(&wav).unwrap().len();
         assert!(
-            bytes.len() < 40_000 && (raw as usize) > bytes.len() * 50,
+            bytes.len() < 60_000 && (raw as usize) > bytes.len() * 50,
             "{} bytes from {}",
             bytes.len(),
             raw

@@ -124,7 +124,6 @@ fn inspect_recording_paths(paths: &[String]) -> RecordingInspection {
     result
 }
 
-// Each argument is a field of the IPC call from the frontend.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn import_meeting_recordings(
@@ -322,11 +321,7 @@ fn missing_import_model(
                 .unwrap_or_default(),
         ),
         _ => (
-            if engine == ASREngine::Qwen3 {
-                "Qwen3-ASR"
-            } else {
-                engine.label()
-            },
+            engine.label(),
             gguf.and_then(|g| g.lock().ok()?.list_available_models().ok())
                 .map(|m| m.into_iter().map(|m| m.id).collect())
                 .unwrap_or_default(),
@@ -351,8 +346,9 @@ fn missing_model_message(label: &str, model_id: Option<&str>, installed: &[Strin
 pub(crate) fn engine_for_model(model_id: Option<&str>, fallback: ASREngine) -> ASREngine {
     match model_id {
         Some(id) if id.starts_with("granite-") => ASREngine::Granite,
-        Some(id) if id.starts_with("qwen3-") => ASREngine::Qwen3,
-        Some(id) if id.starts_with("parakeet-") => ASREngine::Parakeet,
+        Some(id) if id.starts_with("cohere-transcribe-") => ASREngine::Cohere,
+        // Qwen3-ASR and Parakeet were replaced by Cohere.
+        Some(id) if id.starts_with("qwen3-") || id.starts_with("parakeet-") => ASREngine::Cohere,
         Some(_) => ASREngine::Whisper,
         None => fallback,
     }
@@ -693,12 +689,14 @@ mod pipeline_audio_tests {
                         && crate::meeting_transcript::can_overlap_diarization()
                     {
                         let audio = &pcm;
-                        worker = Some(scope.spawn(move || crate::neural_diarizer::diarize_16k(audio)));
+                        worker = Some(scope.spawn(move || {
+                            crate::neural_diarizer::diarize_16k_with_raw(audio).map(|(turns, _)| turns)
+                        }));
                     }
                 }
                 worker.map(|w| w.join().unwrap()).or_else(|| {
                     (std::env::var("TAURSCRIBE_MEMPROBE_NEURAL").as_deref() == Ok("1"))
-                        .then(|| crate::neural_diarizer::diarize_16k(&pcm))
+                        .then(|| crate::neural_diarizer::diarize_16k_with_raw(&pcm).map(|(turns, _)| turns))
                 })
             });
             // As the app on Apple Silicon: diarize and refine in its worker process.
@@ -826,18 +824,27 @@ mod missing_model_tests {
             ASREngine::Granite
         );
         assert_eq!(
+            engine_for_model(Some("cohere-transcribe-2.0-nano"), ASREngine::Whisper),
+            ASREngine::Cohere
+        );
+        assert_eq!(
+            engine_for_model(Some("cohere-transcribe-2.0"), ASREngine::Whisper),
+            ASREngine::Cohere
+        );
+        // Old Qwen3-ASR and Parakeet ids run on Cohere.
+        assert_eq!(
             engine_for_model(Some("qwen3-asr-1.7b"), ASREngine::Whisper),
-            ASREngine::Qwen3
+            ASREngine::Cohere
         );
         assert_eq!(
             engine_for_model(Some("parakeet-tdt-0.6b-v3"), ASREngine::Whisper),
-            ASREngine::Parakeet
+            ASREngine::Cohere
         );
         assert_eq!(
             engine_for_model(Some("small.en-q5_1"), ASREngine::Granite),
             ASREngine::Whisper
         );
-        assert_eq!(engine_for_model(None, ASREngine::Qwen3), ASREngine::Qwen3);
+        assert_eq!(engine_for_model(None, ASREngine::Cohere), ASREngine::Cohere);
     }
 
     use super::missing_model_message;

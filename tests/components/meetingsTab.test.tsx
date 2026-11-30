@@ -18,7 +18,7 @@ beforeEach(() => {
 });
 afterEach(() => cleanup());
 
-const view = () => render(<MeetingsTab speakerModelDownloaded diarizationModelDownloaded onOpenModels={() => {}} speechModels={[{ id: "granite-speech-5-nc", label: "Granite" }]} activeModelId="granite-speech-5-nc" />);
+const view = () => render(<MeetingsTab speakerModelDownloaded diarizationModelDownloaded onOpenModels={() => {}} speechModels={[{ id: "granite-speech-5-nc", label: "Granite" }]} />);
 const ready = () => waitFor(() => expect(backend.called("get_meeting_detection_status").length).toBe(1));
 
 test("turning on auto-record tells the backend and saves the setting", async () => {
@@ -66,14 +66,16 @@ test("the continue window and auto-record delay save their chosen values", async
     await waitFor(() => expect(backend.settings.meeting_autorecord_delay).toBe(10));
 });
 
-test("a chosen meeting model is applied and saved; Automatic clears it", async () => {
+test("Keep the live transcript stores live; choosing a model again is applied and saved", async () => {
     view(); await ready();
-    fireEvent.click(screen.getByTestId("meeting-model-custom-toggle"));
-    await waitFor(() => expect(backend.called("set_meeting_transcription_model").length).toBe(1));
-    expect(backend.called("set_meeting_transcription_model")[0].args).toEqual({ modelId: "granite-speech-5-nc" });
+    const select = screen.getByTestId("settings-meeting-model-select") as HTMLSelectElement;
+    expect(select.value).toBe("granite-speech-5-nc");
+    fireEvent.change(select, { target: { value: "live" } });
+    await waitFor(() => expect(backend.settings.meeting_transcription_model).toBe("live"));
+    expect(backend.called("set_meeting_transcription_model")[0].args).toEqual({ modelId: "live" });
+    fireEvent.change(select, { target: { value: "granite-speech-5-nc" } });
     await waitFor(() => expect(backend.settings.meeting_transcription_model).toBe("granite-speech-5-nc"));
-    fireEvent.click(screen.getByTestId("meeting-model-custom-toggle"));
-    await waitFor(() => expect(backend.settings.meeting_transcription_model).toBeNull());
+    expect(backend.called("set_meeting_transcription_model").at(-1)?.args).toEqual({ modelId: "granite-speech-5-nc" });
 });
 
 test("separating overlapping speech is on by default and saves when turned off", async () => {
@@ -83,4 +85,15 @@ test("separating overlapping speech is on by default and saves when turned off",
     fireEvent.click(toggle);
     await waitFor(() => expect(backend.settings.meeting_separate_overlaps).toBe(false));
     expect(toggle.checked).toBe(false);
+});
+
+test("call notifications are on by default, save when turned off, and grey out with detection", async () => {
+    view(); await ready();
+    const toggle = screen.getByTestId("meeting-call-alerts-toggle") as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(backend.settings.meeting_call_alerts).toBe(false));
+    expect(toggle.checked).toBe(false);
+    fireEvent.click(screen.getByTestId("meeting-detection-toggle"));
+    await waitFor(() => expect(toggle.disabled).toBe(true));
 });
