@@ -1,6 +1,5 @@
 import { createPortal } from "react-dom";
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import { IconX } from './Icons';
 import { Logo } from './Logo';
 import './SettingsModal.css';
@@ -19,7 +18,7 @@ import { StorageTab } from './settings/StorageTab';
 import { SyncTab } from './settings/SyncTab';
 import { SPEAKER_MODEL_ID, DIARIZATION_MODEL_ID, type DownloadableModel, type DownloadProgress } from './settings/types';
 import type { DictEntry, SnippetEntry } from '../hooks/usePersonalization';
-import { log } from "../utils/log";
+import { windowHasFocus } from '../utils/windowFocus';
 
 interface SettingsModalProps {
     appProfiles?: ReturnType<typeof useAppProfiles>;
@@ -81,11 +80,15 @@ interface SettingsModalProps {
     onCancelDownload: (id: string) => void;
     scrollTarget?: string;
     onScrollHandled?: () => void;
+    /** Switch dictation to a downloaded speech model (Settings catalog id). */
+    onUseSpeechModel?: (id: string) => void;
+    /** Why switching speech models is off for now. */
+    speechSwitchBlockedReason?: string;
     closeBehavior: 'tray' | 'quit';
     setCloseBehavior: (val: 'tray' | 'quit') => void;
 }
 
-type Tab = 'models' | 'storage' | 'sync' | 'recording' | 'meetings' | 'grammar' | 'text' | 'app' | 'about';
+export type Tab = 'models' | 'storage' | 'sync' | 'recording' | 'meetings' | 'grammar' | 'text' | 'app' | 'about';
 
 /** Sidebar order and wording. Tab ids stay stable (deep links, tests). */
 const TABS: { id: Tab; label: string; blurb: string; icon: React.ReactNode }[] = [
@@ -128,7 +131,7 @@ export function SettingsModal({
     customVocabulary, contextBiasEnabled,
     addVocabWord, removeVocabWord, addVocabPreset, clearVocab, setContextBiasEnabled,
     settingsModels, downloadProgress, onDownload, onDelete, onCancelDownload,
-    scrollTarget, onScrollHandled,
+    scrollTarget, onScrollHandled, onUseSpeechModel, speechSwitchBlockedReason,
     closeBehavior, setCloseBehavior,
 }: SettingsModalProps) {
     // Mounted already open (it is loaded on first use), start on the requested tab.
@@ -194,8 +197,6 @@ export function SettingsModal({
     useEffect(() => {
         if (!isOpen) return;
 
-        invoke('set_hotkey_suppressed', { suppressed: true }).catch(log.error);
-
         // Save current focus so we can restore it on close
         previousFocusRef.current = document.activeElement as HTMLElement;
 
@@ -207,9 +208,12 @@ export function SettingsModal({
         document.addEventListener('keydown', handleKeyDown);
         return () => {
             document.removeEventListener('keydown', handleKeyDown);
-            invoke('set_hotkey_suppressed', { suppressed: false }).catch(log.error);
-            // Restore focus when modal closes
-            previousFocusRef.current?.focus({ preventScroll: true });
+            // Restore focus when modal closes, only while this window has
+            // focus: Settings also closes behind your back (a hotkey dictation
+            // into another app, see useRecording), and focusing an element
+            // there may pull the window to the front (WebView2), so the
+            // dictation would be pasted into Taurscribe.
+            if (windowHasFocus()) previousFocusRef.current?.focus({ preventScroll: true });
         };
     }, [isOpen, handleKeyDown]);
 
@@ -234,6 +238,9 @@ export function SettingsModal({
                         onSelectLlmDevice={onSelectLlmDevice}
                         enableGrammarLM={enableGrammarLM}
                         transcriptionStyle={transcriptionStyle}
+                        activeSpeechModelId={activeSpeechModelId}
+                        onUseSpeechModel={onUseSpeechModel}
+                        speechSwitchBlockedReason={speechSwitchBlockedReason}
                     />
                 );
             case 'recording':
@@ -254,7 +261,6 @@ export function SettingsModal({
                         diarizationModelDownloaded={settingsModels.some(m => m.id === DIARIZATION_MODEL_ID && m.downloaded)}
                         onOpenModels={() => switchTab('models')}
                         speechModels={meetingSpeechModels}
-                        activeModelId={activeSpeechModelId}
                     />
                 );
             case 'grammar':
@@ -320,7 +326,11 @@ export function SettingsModal({
         if (!nav) return;
         const place = () => {
             const btn = nav.querySelector<HTMLElement>('.settings-nav-btn.active');
-            setNavMarker(btn ? { top: btn.offsetTop, height: btn.offsetHeight } : null);
+            const next = btn ? { top: btn.offsetTop, height: btn.offsetHeight } : null;
+            // The observer fires on every frame of a window resize, mostly
+            // with the marker where it was: keep the same object then, so
+            // the whole modal (and the open tab) doesn't re-render.
+            setNavMarker(prev => prev && next && prev.top === next.top && prev.height === next.height ? prev : next);
         };
         place();
         const ro = new ResizeObserver(place);
@@ -394,10 +404,6 @@ export function SettingsModal({
                             <div key={activeTab} className="settings-page-heading">
                                 <h2 id="settings-modal-title">{current.label}</h2>
                             </div>
-                            <span id="settings-hotkey-paused" data-testid="settings-hotkey-paused" className="settings-hotkey-paused" role="status" title="The dictation hotkey is turned off while Settings is open, so changing the hotkey can't start a recording. It turns back on when you close Settings.">
-                                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1" width="2.4" height="8" rx="0.8" fill="currentColor" /><rect x="6.1" y="1" width="2.4" height="8" rx="0.8" fill="currentColor" /></svg>
-                                Hotkey off while Settings is open
-                            </span>
                             <button
                                 type="button"
                                 id="settings-close-btn"

@@ -1,41 +1,8 @@
 /** Shared types for the Settings modal and its sub-components. */
 import catalog from '../../data/modelCatalog.json';
+import type { DownloadableModel } from '../../types/catalog';
 
-export interface DownloadableModel {
-    id: string;
-    name: string;
-    type: 'Whisper' | 'Granite' | 'LLM' | 'CoreML' | 'Qwen3' | 'Parakeet' | 'Speaker' | 'Audio';
-    size: string;
-    description: string;
-    downloaded: boolean;
-    verified?: boolean;
-    macosOnly?: boolean;
-    /** Hide unless running on Windows (e.g. NVIDIA CUDA-only download). */
-    windowsOnly?: boolean;
-    /**
-     * Full-precision Whisper model whose download bundles the CoreML ANE
-     * encoder (ggml-{stem}-encoder.mlmodelc) on Apple Silicon. The UI shows
-     * an "⚡ ANE Accelerated" badge for these when running on Apple Silicon.
-     */
-    aneCapable?: boolean;
-    /** Shown with a "Beta" badge: works, but still being evaluated. */
-    beta?: boolean;
-    /** No longer offered: shown only when downloaded, under "Older models", so it can be deleted. */
-    retired?: boolean;
-    /** The build for Apple Silicon Macs only. */
-    appleSiliconOnly?: boolean;
-    /** The build for every machine except Apple Silicon Macs. */
-    notAppleSilicon?: boolean;
-}
-
-export interface DownloadProgress {
-    bytes: number;
-    total: number;
-    status: string;
-    current_file?: number;
-    total_files?: number;
-    error?: string;
-}
+export type { DownloadableModel, DownloadProgress } from '../../types/catalog';
 
 /** Speaker recognition model (voiceprints / Speaker Vault). Must match model_registry.rs (checked by modelCatalog.test.ts). */
 export const SPEAKER_MODEL_ID = 'speaker-campplus-en';
@@ -58,10 +25,17 @@ export const MEETING_KEYS = {
     autoRecord: 'auto_record_meetings',
     autoRecordDelay: 'meeting_autorecord_delay',
     showBanner: 'meeting_show_banner',
+    /** Read by the backend (call_alert.rs, CALL_ALERTS_KEY); on unless set to false. */
+    callAlerts: 'meeting_call_alerts',
     copySpeakerLabel: 'meeting_copy_speaker_label',
     matchThreshold: 'speaker_match_threshold',
     continueMinutes: 'meeting_continue_minutes',
+    /** The final transcript model; 'live' keeps the live transcript (capture_plan.rs). */
     transcriptionModel: 'meeting_transcription_model',
+    /** The model a meeting's live transcript runs on (utils/meetingLive.ts); unset = Granite. */
+    liveModel: 'meeting_live_model',
+    /** Websites whose mic use is never a call (read by meeting_ignore.rs too). */
+    ignoredSites: 'meeting_ignored_sites',
     /** Read by the backend (diarization.rs, SEPARATE_OVERLAPS_KEY); on unless set to false. */
     separateOverlaps: 'meeting_separate_overlaps',
 } as const;

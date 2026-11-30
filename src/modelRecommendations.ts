@@ -44,13 +44,12 @@ export function hardwareVerdict(sys: SystemInfo | null, gpu: GpuReport | null, i
     return null;
   }
   if (sys.gpu_name && sys.gpu_name !== "Unknown") {
-    return { title: "GPU detected (no CUDA).", warn: true, text: "Whisper via CPU — consider downloading a smaller model." };
+    return { title: "GPU detected (no CUDA).", warn: true, text: "Speech runs on the processor here, so long recordings take longer." };
   }
-  return { text: "No GPU detected. Transcription will use the CPU — choose a small Whisper model for best performance." };
+  return { text: "No GPU detected. Transcription will use the processor, so long recordings take longer." };
 }
 
-export type WhisperTier = "Tiny" | "Base" | "Small" | "Medium" | "Large";
-export type RecommendationEngine = "whisper" | "granite" | "parakeet" | "qwen3";
+export type RecommendationEngine = "whisper" | "granite" | "cohere2";
 export type OnboardingUseCase = "quick_notes" | "coding" | "meetings" | "multilingual";
 
 export interface UseCaseOption {
@@ -76,7 +75,6 @@ export interface ModelRecommendation {
   backupModelId: string | null;
   backupLabel: string | null;
   hardwareLine: string;
-  whisperTier: WhisperTier | null;
 }
 
 export const ONBOARDING_USE_CASES: UseCaseOption[] = [
@@ -105,7 +103,7 @@ export const ONBOARDING_USE_CASES: UseCaseOption[] = [
     id: "multilingual",
     label: "Multilingual",
     shortLabel: "Languages",
-    description: "You switch languages often and need the safer multilingual Whisper path.",
+    description: "You switch languages often and want the language detected for you.",
     audience: "Flexible",
   },
 ];
@@ -113,14 +111,17 @@ export const ONBOARDING_USE_CASES: UseCaseOption[] = [
 const ENGINE_LABELS: Record<RecommendationEngine, string> = {
   whisper: "Whisper",
   granite: "Granite",
-  parakeet: "Parakeet",
-  qwen3: "Qwen3-ASR",
+  cohere2: "Cohere Transcribe",
 };
 
-/** The non-Whisper picks, by what they are best at (see the Open ASR leaderboard). */
-const GRANITE = { engine: "granite" as const, id: "granite-speech-5", label: "Granite Speech 5 (470M)" };
-const PARAKEET = { engine: "parakeet" as const, id: "parakeet-tdt-0.6b-v3", label: "Parakeet TDT 0.6B v3" };
-const QWEN3 = { engine: "qwen3" as const, id: "qwen3-asr-1.7b-q8", label: "Qwen3-ASR 1.7B (Q8)" };
+/**
+ * The non-Whisper picks. Measured on a Mac (AMI meetings / LibriSpeech
+ * dictation word error, speed): Cohere Nano 16.7% / 1.8% at 85× real time,
+ * Cohere 2B 17.5% / 1.5% at 32×, Granite 5 24.2% / 1.9% at 137×.
+ */
+const COHERE_NANO = { engine: "cohere2" as const, id: "cohere-transcribe-2.0-nano", label: "Cohere Transcribe 2 Nano" };
+const COHERE_2B = { engine: "cohere2" as const, id: "cohere-transcribe-2.0", label: "Cohere Transcribe 2" };
+const GRANITE = { engine: "granite" as const, id: "granite-speech-5", label: "Granite Speech 5" };
 type Pick = { engine: RecommendationEngine; id: string; label: string };
 
 function hasDiscreteGpu(sysInfo: SystemInfo | null): boolean {
@@ -148,39 +149,22 @@ function hardwareProfile(sysInfo: SystemInfo | null, isAppleSilicon: boolean) {
 }
 
 /** The one Whisper offered: Large V3 Turbo, full precision with the Neural
- *  Engine encoder on Apple Silicon, 5-bit everywhere else. Smaller sizes are
- *  retired; Parakeet is the fast choice now. */
-function whisperModelId(_tier: WhisperTier, _multilingual: boolean, isAppleSilicon: boolean): string {
+ *  Engine encoder on Apple Silicon, 5-bit everywhere else. */
+export function whisperModelIdFor(isAppleSilicon: boolean): string {
   return isAppleSilicon ? "whisper-large-v3-turbo" : "whisper-large-v3-turbo-q5_0";
 }
 
-function whisperLabel(_tier: WhisperTier, _multilingual: boolean): string {
-  return "Whisper Large V3 Turbo";
+/** A GPU (CUDA, Metal) with room for a 2.35 GB model runs Cohere Transcribe 2
+ *  (2B), the fewest dictation mistakes of the models here, at dictation speed. */
+export function cohere2bFitsMachine(sysInfo: SystemInfo | null, isAppleSilicon: boolean): boolean {
+  const profile = hardwareProfile(sysInfo, isAppleSilicon);
+  return profile.accelerated && profile.mediumHeadroom;
 }
 
-function modelTierForUseCase(
-  useCase: OnboardingUseCase,
-  profile: ReturnType<typeof hardwareProfile>,
-): WhisperTier {
-  if (useCase === "quick_notes") {
-    if (profile.mediumHeadroom) return "Small";
-    if (profile.entryHeadroom) return "Base";
-    return "Tiny";
-  }
-  if (useCase === "coding") {
-    if (profile.highHeadroom) return "Medium";
-    if (profile.mediumHeadroom) return "Small";
-    if (profile.entryHeadroom) return "Base";
-    return "Tiny";
-  }
-  if (useCase === "meetings") {
-    if (profile.highHeadroom) return "Medium";
-    if (profile.mediumHeadroom) return "Small";
-    return "Base";
-  }
-  if (profile.highHeadroom) return "Medium";
-  if (profile.mediumHeadroom) return "Small";
-  return "Base";
+/** Granite, the fastest English model, is offered for live text where a GPU runs it. */
+export function graniteFitsMachine(sysInfo: SystemInfo | null, isAppleSilicon: boolean): boolean {
+  const profile = hardwareProfile(sysInfo, isAppleSilicon);
+  return profile.accelerated && profile.entryHeadroom;
 }
 
 function hardwareLine(sysInfo: SystemInfo | null, profile: ReturnType<typeof hardwareProfile>): string {
@@ -194,23 +178,13 @@ function hardwareLine(sysInfo: SystemInfo | null, profile: ReturnType<typeof har
     return `Detected ${sysInfo.backend_hint} acceleration, so low-latency and mid-size models should feel responsive on this machine.`;
   }
   if (profile.veryLowMemory) {
-    return `Detected ${sysInfo.ram_total_gb.toFixed(0)} GB RAM with no acceleration, so smaller models are the safer starting point.`;
+    return `Detected ${sysInfo.ram_total_gb.toFixed(0)} GB RAM with no acceleration, so the lighter models are the safer starting point.`;
   }
   return `No strong accelerator was detected, so this recommendation prioritizes stable CPU-friendly models first.`;
 }
 
 export function getEngineLabel(engine: RecommendationEngine): string {
   return ENGINE_LABELS[engine];
-}
-
-export function getWhisperTierFromModelId(modelId: string | null | undefined): WhisperTier | null {
-  if (!modelId) return null;
-  if (modelId.includes("tiny")) return "Tiny";
-  if (modelId.includes("base")) return "Base";
-  if (modelId.includes("small")) return "Small";
-  if (modelId.includes("medium")) return "Medium";
-  if (modelId.includes("large")) return "Large";
-  return null;
 }
 
 export function computeModelRecommendation({
@@ -223,12 +197,10 @@ export function computeModelRecommendation({
   useCase: OnboardingUseCase;
 }): ModelRecommendation {
   const profile = hardwareProfile(sysInfo, isAppleSilicon);
-  const tier = modelTierForUseCase(useCase, profile);
   const useCaseLabel = ONBOARDING_USE_CASES.find((item) => item.id === useCase)?.label ?? "Quick Dictation";
   const baseHardwareLine = hardwareLine(sysInfo, profile);
 
-  const whisperPick = (t: WhisperTier, multilingual: boolean): Pick =>
-    ({ engine: "whisper", id: whisperModelId(t, multilingual, isAppleSilicon), label: whisperLabel(t, multilingual) });
+  const WHISPER: Pick = { engine: "whisper", id: whisperModelIdFor(isAppleSilicon), label: "Whisper Large V3 Turbo" };
   const build = (title: string, summary: string, primary: Pick, reasoning: string[], backup: Pick | null): ModelRecommendation => ({
     useCase,
     useCaseLabel,
@@ -244,121 +216,64 @@ export function computeModelRecommendation({
     backupModelId: backup?.id ?? null,
     backupLabel: backup?.label ?? null,
     hardwareLine: baseHardwareLine,
-    whisperTier: primary.engine === "whisper" ? getWhisperTierFromModelId(primary.id) : backup?.engine === "whisper" ? getWhisperTierFromModelId(backup.id) : null,
   });
-  // A GPU (CUDA, Metal) with room for a 2 GB model runs Qwen3-ASR 1.7B, the
-  // most accurate model Taurscribe can run, at dictation speed.
-  const qwenFits = profile.accelerated && profile.mediumHeadroom;
+  const largeFits = profile.accelerated && profile.mediumHeadroom;
 
+  // Cohere Transcribe 2 Nano is the default for every use: accurate, quick,
+  // and it detects which of its 14 languages is spoken.
   if (useCase === "quick_notes") {
-    if (profile.accelerated && profile.entryHeadroom) {
-      return build(
-        "Fast live dictation first",
-        "Granite gives the fastest English text on a GPU, with Parakeet as a punctuated alternative that also speaks 24 more languages.",
-        GRANITE,
-        [
-          "Best fit for short English dictation where sub-second feedback matters.",
-          "Your GPU runs it in well under a second for a typical dictation.",
-          "Parakeet writes punctuation and capitals itself if you'd rather not rely on clean-up.",
-        ],
-        PARAKEET,
-      );
-    }
     return build(
-      "Fast dictation without a GPU",
-      "Parakeet transcribes quickly on the processor alone, with punctuation and capitals, in English and 24 other European languages.",
-      PARAKEET,
+      "Fast, accurate dictation",
+      "Cohere Transcribe 2 Nano writes accurate text quickly and detects the language by itself.",
+      COHERE_NANO,
       [
-        "Among the fastest accurate models on the Open ASR leaderboard, and quick even without a GPU.",
-        "Writes punctuated, capitalised text, so dictation reads right away.",
-        "A small Whisper model is a fallback if you need a language Parakeet doesn't cover.",
+        "Few mistakes on everyday dictation, with punctuation and capitals.",
+        "Handles 14 languages without a setting.",
+        "Granite is quicker still if you only dictate in English.",
       ],
-      whisperPick(tier, false),
+      GRANITE,
     );
   }
 
   if (useCase === "coding") {
-    if (qwenFits && profile.highHeadroom) {
-      return build(
-        "Accuracy-first technical dictation",
-        "Qwen3-ASR is the most accurate model Taurscribe runs, which matters most for names, acronyms and technical terms.",
-        QWEN3,
-        [
-          "Top-five average error rate on the Open ASR leaderboard.",
-          "This machine has the GPU and memory to run it at dictation speed.",
-          "Parakeet is a faster switch when you want lower latency.",
-        ],
-        PARAKEET,
-      );
-    }
     return build(
       "Accurate technical dictation",
-      "Parakeet keeps proper casing and punctuation, which suits code-adjacent vocabulary, and stays fast on this machine.",
-      PARAKEET,
+      "Cohere Transcribe 2 Nano keeps casing and punctuation, which suits names, acronyms and technical terms.",
+      COHERE_NANO,
       [
-        "Writes capitalised, punctuated text with a low error rate.",
-        profile.highHeadroom
-          ? "Fast on this machine without needing a GPU."
-          : "Light enough to stay responsive on this machine.",
-        "An English Whisper model is a second opinion for unusual terms.",
+        "Few mistakes on English dictation.",
+        "About 85 times faster than real time on a recent Mac.",
+        largeFits
+          ? "Cohere Transcribe 2 makes slightly fewer mistakes, at about a third of the speed."
+          : "Granite is quicker if you want lower latency.",
       ],
-      whisperPick(tier, false),
+      largeFits ? COHERE_2B : GRANITE,
     );
   }
 
   if (useCase === "meetings") {
-    if (qwenFits) {
-      return build(
-        "Most accurate for longer captures",
-        "Qwen3-ASR gives the most accurate meeting transcripts Taurscribe can produce; Parakeet is a fast fallback.",
-        QWEN3,
-        [
-          "Lowest error rate of the models Taurscribe runs, including on conversational speech.",
-          "This GPU transcribes an hour-long meeting in a few minutes.",
-          "Parakeet is several times faster when you need a meeting back sooner.",
-        ],
-        PARAKEET,
-      );
-    }
     return build(
-      "Balanced for longer captures",
-      "Parakeet transcribes long recordings quickly on the processor alone, with punctuation, in 25 languages.",
-      PARAKEET,
+      "Accurate for longer captures",
+      "Cohere Transcribe 2 Nano made the fewest mistakes on meeting audio of the models Taurscribe runs.",
+      COHERE_NANO,
       [
-        "Keeps an hour-long meeting quick to transcribe without a GPU.",
-        "Punctuated output makes meeting notes readable without clean-up.",
-        "Multilingual Whisper covers languages Parakeet doesn't.",
+        "Fewest mistakes on recorded meetings in our tests.",
+        "Detects the language of each meeting by itself.",
+        "Granite is quicker for English-only meetings.",
       ],
-      whisperPick(tier, true),
+      GRANITE,
     );
   }
 
-  const multilingualTier = tier === "Tiny" ? "Base" : tier;
-  const fallbackTier = multilingualTier === "Medium" ? "Base" : multilingualTier;
-  if (qwenFits) {
-    return build(
-      "Accurate in many languages",
-      "Qwen3-ASR recognises around 30 languages and leads the multilingual results among models Taurscribe runs.",
-      QWEN3,
-      [
-        "Detects the language by itself, so switching languages needs no setting.",
-        "This machine has the GPU and memory to run it at dictation speed.",
-        "Multilingual Whisper covers rarer languages.",
-      ],
-      whisperPick(fallbackTier, true),
-    );
-  }
   return build(
-    "Safer multilingual baseline",
-    "A multilingual Whisper model keeps the app flexible when you switch languages or work with mixed-language audio.",
-    whisperPick(multilingualTier, true),
+    "Accurate in many languages",
+    "Cohere Transcribe 2 Nano recognises 14 languages and detects which one is spoken.",
+    COHERE_NANO,
     [
-      "Multilingual Whisper covers the most languages and runs on any computer.",
-      profile.mediumHeadroom
-        ? "This tier keeps a good balance between language coverage and responsiveness."
-        : "This smaller tier keeps the first-run download and CPU cost under control.",
-      "Parakeet is faster if your languages are among its 25 European ones.",
+      "Switching languages needs no setting.",
+      "Covers Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish and Vietnamese.",
+      "Whisper covers about 100 languages if yours isn't one of them.",
     ],
-    whisperPick(fallbackTier, true),
+    WHISPER,
   );
 }

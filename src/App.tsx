@@ -34,9 +34,12 @@ import { FileTranscriptionPanel } from "./components/FileTranscriptionPanel";
 import { QuickSettings } from "./components/QuickSettings";
 import { SyncButton } from "./components/SyncButton";
 import { EnginePicker } from "./components/EnginePicker";
+import { useSpeechMachine } from "./hooks/useSpeechMachine";
+import { speechChoices } from "./utils/speechChoices";
 import { MeetingBanner } from "./components/MeetingBanner";
 import { MeetingsPanel } from "./components/MeetingsPanel";
 import { speechModelChoices } from "./utils/meetingModel";
+import { ignoreSite } from "./utils/ignoredSites";
 import { useWindowLayout } from "./hooks/useWindowLayout";
 import { levelToPercent } from "./utils/audioLevel";
 import { useDualLevels } from "./hooks/useDualLevels";
@@ -45,6 +48,7 @@ import { SyncPairRequestCard } from "./components/SyncPairRequestCard";
 import { useDownloads } from "./hooks/useDownloads";
 import { useInitialLoad } from "./hooks/useInitialLoad";
 import { useHotkeyListeners } from "./hooks/useHotkeyListeners";
+import { useMeetingDictation } from "./hooks/meetingDictation";
 import { useModelsWatcher } from "./hooks/useModelsWatcher";
 import { useSyncedRef } from "./utils/useSyncedRef";
 import { DIARIZATION_MODEL_ID, MODELS } from "./components/settings/types";
@@ -54,7 +58,7 @@ import "./components/TitleBar.css";
 import "./App.css";
 import { IconFileText, IconBolt, IconEject, IconDownload, IconMic, IconVideo, IconLightbulb, IconSettings, IconSearch } from "./components/Icons";
 import { InPersonPanel } from "./components/InPersonPanel";
-import { getEngineForModelId } from "./utils/engineUtils";
+import { getEngineForModelId, whisperCatalogId, whisperListId } from "./utils/engineUtils";
 import { useAutoUnload, AUTO_UNLOAD_OPTIONS, formatTimeoutLabel } from "./hooks/useAutoUnload";
 import { useSlidingIndicator } from "./hooks/useSlidingIndicator";
 import { Menu } from "./components/Menu";
@@ -282,8 +286,7 @@ function App() {
   const {
     models, setModels, currentModel, setCurrentModel,
     graniteModels, setGraniteModels, currentGraniteModel, setCurrentGraniteModel,
-    qwen3Models, setQwen3Models, currentQwen3Model, setCurrentQwen3Model,
-    parakeetModels, setParakeetModels, currentParakeetModel, setCurrentParakeetModel,
+    cohere2Models, setCohere2Models, currentCohere2Model, setCurrentCohere2Model,
     refreshModels,
   } = useModels(setHeaderStatus);
 
@@ -304,6 +307,9 @@ function App() {
   // listener on every render (which would cause missed events).
   // NOTE: the ref is updated again after useEngineSwitch to include auto-load logic.
   const pendingAutoLoadModelIdRef = useRef<string | null>(null);
+  // The model setup chose but couldn't switch to yet (still downloading). Unlike
+  // a download from Settings, it becomes the model in use even on another engine.
+  const setupModelIdRef = useRef<string | null>(null);
   const onModelDownloadedImpl = makeDownloadStatusHandler(true);
   const onModelDownloadedRef = useRef(onModelDownloadedImpl);
   const onModelDownloaded = useCallback((id: string) => onModelDownloadedRef.current(id), []);
@@ -312,6 +318,7 @@ function App() {
     if (pendingAutoLoadModelIdRef.current === id) {
       pendingAutoLoadModelIdRef.current = null;
     }
+    if (setupModelIdRef.current === id) setupModelIdRef.current = null;
     await makeDownloadStatusHandler(false)(id);
   }, [makeDownloadStatusHandler]);
   const onDownloadFailedRef = useRef(onDownloadFailedImpl);
@@ -337,6 +344,7 @@ function App() {
     if (pendingAutoLoadModelIdRef.current === id) {
       pendingAutoLoadModelIdRef.current = null;
     }
+    if (setupModelIdRef.current === id) setupModelIdRef.current = null;
     handleCancelDownload(id);
   };
 
@@ -382,13 +390,12 @@ function App() {
 
   const {
     isRecording, isRecordingRef, isPaused, isProcessingTranscript, pendingDictations, waitingDictations, isVoiceEnrolling,
-    isDualChannelRecording, isInPersonRecording, getRecordingMs, getLiveTranscript, hotkeyMayStop,
+    isDualChannelRecording, isInPersonRecording, getRecordingMs, getLiveTranscript, hotkeyMayStop, overlaySession,
     handleStartRecording, handleStopRecording, handleTranscriptionChunk, handleCancelRecording,
     handleAddBookmark, handlePauseRecording, handleResumeRecording,
   } = useRecording({
     activeEngineRef: activeEngineForwarded,
-    models, graniteModels, qwen3Models, currentModel, currentGraniteModel, currentQwen3Model,
-    parakeetModels, currentParakeetModel,
+    models, graniteModels, cohere2Models, currentModel, currentGraniteModel, currentCohere2Model,
     asrBackend, isFileTranscribingRef: isFileJobTranscribingRef,
     setCurrentModel, setLoadedEngine: (e) => setLoadedEngineForwarded.current(e), enableGrammarLMRef,
     enableDenoiseRef, enableOverlayRef, muteBackgroundAudioRef, transcriptionStyleRef, setHeaderStatus, setTrayState, setIsSettingsOpen,
@@ -413,13 +420,12 @@ function App() {
     loadedEngine, setLoadedEngine,
     isLoading, setIsLoading, isLoadingRef,
     loadingTargetEngine,
-    handleModelChange, handleSwitchToWhisper, handleSwitchToGranite, handleSwitchToQwen3, handleSwitchToParakeet,
+    handleModelChange, handleSwitchToWhisper, handleSwitchToGranite, handleSwitchToCohere2,
     handleToggleAsrBackend,
   } = useEngineSwitch({
-    models, graniteModels, qwen3Models,
-    currentModel, currentGraniteModel, currentQwen3Model,
-    setCurrentModel, setCurrentGraniteModel, setCurrentQwen3Model,
-    parakeetModels, currentParakeetModel, setCurrentParakeetModel,
+    models, graniteModels, cohere2Models,
+    currentModel, currentGraniteModel, currentCohere2Model,
+    setCurrentModel, setCurrentGraniteModel, setCurrentCohere2Model,
     setBackendInfo, storeRef, setHeaderStatus, setTrayState, asrBackend,
     setAsrBackend, computeDevice, setComputeDevice,
     isRecordingRef: captureBusyRef,
@@ -429,10 +435,11 @@ function App() {
     setSessionNotice,
   });
 
-  const activeMeeting = useActiveMeeting();
+  // A recorded call stays the active call until it ends (see useActiveMeeting).
+  const activeMeeting = useActiveMeeting(isRecording && isDualChannelRecording);
   const recordingMeeting = useRecordingMeeting(activeMeeting, isRecording && isDualChannelRecording, {
     // The call ended and nobody chose to keep going: stop and process it.
-    onAutoStop: () => { void handleStopRecordingRef.current(); },
+    onAutoStop: () => { void handleStopRecordingRef.current("the call ended"); },
   });
 
   useTraySync({
@@ -464,7 +471,17 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the handler is read through its ref
   }, []);
 
-  const meetingSpeechModels = useMemo(() => speechModelChoices(models, graniteModels, qwen3Models, parakeetModels), [models, graniteModels, qwen3Models, parakeetModels]);
+  // Tray menu "Ignore Meetings from <site>": the backend can't write settings.json.
+  useEffect(() => {
+    const unlistenPromise = listen<string>(EVENTS.ignoreMeetingSite, (event) => {
+      if (event.payload) void ignoreSite(event.payload).catch(err => log.error("Failed to ignore the site:", err));
+    });
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  const meetingSpeechModels = useMemo(() => speechModelChoices(models, graniteModels, cohere2Models), [models, graniteModels, cohere2Models]);
 
   // Wire the forwarded refs so useRecording's handlers use the real values
   activeEngineForwarded.current = activeEngineRef.current;
@@ -490,7 +507,7 @@ function App() {
 
   // handleDeleteModel moved here so setLoadedEngine is in scope
   const handleDeleteModel = async (id: string, _name: string) => {
-    const isActiveModel = id === currentModel || id === currentGraniteModel || id === currentQwen3Model || id === currentParakeetModel;
+    const isActiveModel = id === currentModel || id === currentGraniteModel || id === currentCohere2Model;
     if (isFileTranscribing && isActiveModel) {
       throw new Error("Cannot delete the active model while a file is being transcribed.");
     }
@@ -500,7 +517,7 @@ function App() {
         throw new Error(result.error?.message ?? "Failed to delete model");
       }
       setSettingsModels(prev => prev.map(m => m.id === id ? { ...m, downloaded: false, verified: false } : m));
-      if (currentModel === id || currentGraniteModel === id || currentQwen3Model === id || currentParakeetModel === id) {
+      if (currentModel === id || currentGraniteModel === id || currentCohere2Model === id) {
         setLoadedEngine(null);
         setSessionNotice({
           level: "warning",
@@ -512,8 +529,7 @@ function App() {
       }
       if (currentModel === id) setCurrentModel(null);
       if (currentGraniteModel === id) setCurrentGraniteModel(null);
-      if (currentQwen3Model === id) setCurrentQwen3Model(null);
-      if (currentParakeetModel === id) setCurrentParakeetModel(null);
+      if (currentCohere2Model === id) setCurrentCohere2Model(null);
       await refreshModels(false);
     } catch (e) {
       log.error("Failed to delete model", e);
@@ -529,14 +545,12 @@ function App() {
   const asrModelCountsRef = useRef({
     whisper: 0,
     granite: 0,
-    qwen3: 0,
-    parakeet: 0,
+    cohere2: 0,
   });
   asrModelCountsRef.current = {
     whisper: models.length,
     granite: graniteModels.length,
-    qwen3: qwen3Models.length,
-    parakeet: parakeetModels.length,
+    cohere2: cohere2Models.length,
   };
   const isMeetingImportingRef = useSyncedRef(isMeetingImporting);
   const isMeetingRecordingRef = useSyncedRef(isDualChannelRecording || isInPersonRecording);
@@ -576,9 +590,8 @@ function App() {
   // Tray "Load Model" runs the same load as the Load button.
   const loadActiveEngineRef = useRef<() => void>(() => {});
   useEffect(() => {
-    const unlistenClose = listen(EVENTS.closeSettings, () => setIsSettingsOpen(false));
     const unlisten = listen(EVENTS.trayLoadModel, () => loadActiveEngineRef.current());
-    return () => { unlisten.then(fn => fn()); unlistenClose.then(fn => fn()); };
+    return () => { unlisten.then(fn => fn()); };
   }, []);
 
   // Window restored from the tray
@@ -598,8 +611,7 @@ function App() {
   useInitialLoad({
     setModels, setCurrentModel,
     setGraniteModels, setCurrentGraniteModel,
-    setQwen3Models, setCurrentQwen3Model,
-    setParakeetModels, setCurrentParakeetModel,
+    setCohere2Models, setCurrentCohere2Model,
     setSettingsModels,
     setLoadedEngine, setActiveEngine, activeEngineRef,
     isLoadingRef, setIsLoading, setLoadingMessage,
@@ -608,6 +620,9 @@ function App() {
     setCloseBehavior,
     storeRef,
   });
+
+  const meetingDictation = useMeetingDictation({ overlay: overlaySession, playErrorRef, setHeaderStatusRef });
+  const meetingDictationRef = useSyncedRef(meetingDictation);
 
   useHotkeyListeners({
     isRecordingRef,
@@ -620,6 +635,7 @@ function App() {
     handleStartRecordingRef,
     handleStopRecordingRef,
     hotkeyMayStopRef,
+    meetingDictationRef,
     handleTranscriptionChunkRef,
     playErrorRef,
     setHeaderStatusRef,
@@ -680,8 +696,7 @@ function App() {
   const handleLoadActiveEngine = () => {
     if (activeEngine === "whisper") void handleSwitchToWhisper();
     else if (activeEngine === "granite") void handleSwitchToGranite();
-    else if (activeEngine === "parakeet") void handleSwitchToParakeet();
-    else void handleSwitchToQwen3();
+    else void handleSwitchToCohere2();
   };
   loadActiveEngineRef.current = handleLoadActiveEngine;
 
@@ -737,8 +752,7 @@ function App() {
     loadedEngine,
     currentModel,
     currentGraniteModel,
-    currentQwen3Model,
-    currentParakeetModel,
+    currentCohere2Model,
     backendInfo,
     isLoading,
     isRecording,
@@ -755,23 +769,30 @@ function App() {
       const engineForModel = getEngineForModelId(id);
       const isExplicitSelection = pendingAutoLoadModelIdRef.current === id;
       if (isExplicitSelection) pendingAutoLoadModelIdRef.current = null;
+      const chosenInSetup = setupModelIdRef.current === id;
+      if (chosenInSetup) setupModelIdRef.current = null;
 
+      // Downloads are named by catalog id; Whisper loads by list id (a CoreML
+      // encoder download has none and loads nothing).
+      const whisperId = engineForModel === 'whisper' ? whisperListId(id) : null;
+      if (engineForModel === 'whisper' && !whisperId) return;
+      const load = () => engineForModel === 'whisper' ? handleModelChange(whisperId!)
+        : engineForModel === 'granite' ? handleSwitchToGranite(id)
+        : handleSwitchToCohere2(id);
+      if (chosenInSetup && engineForModel && !isLoadingRef.current) {
+        await load();
+        return;
+      }
       if (engineForModel && engineForModel === activeEngineRef.current && !isLoadingRef.current) {
         if (isExplicitSelection) {
-          if (engineForModel === 'whisper') await handleModelChange(id);
-          else if (engineForModel === 'granite') await handleSwitchToGranite(id);
-          else if (engineForModel === 'parakeet') await handleSwitchToParakeet(id);
-          else await handleSwitchToQwen3(id);
+          await load();
           return;
         }
         if (loadedEngine) return;
-        if (engineForModel === 'whisper') handleModelChange(id);
-        else if (engineForModel === 'granite') handleSwitchToGranite(id);
-        else if (engineForModel === 'parakeet') handleSwitchToParakeet(id);
-        else handleSwitchToQwen3(id);
+        void load();
       }
     };
-  }, [handleModelChange, handleSwitchToGranite, handleSwitchToQwen3, handleSwitchToParakeet, loadedEngine, refreshModels, makeDownloadStatusHandler, activeEngineRef, isLoadingRef]);
+  }, [handleModelChange, handleSwitchToGranite, handleSwitchToCohere2, loadedEngine, refreshModels, makeDownloadStatusHandler, activeEngineRef, isLoadingRef]);
 
 
 
@@ -789,20 +810,17 @@ function App() {
     }
   }, [isRecording, isDualChannelRecording, isInPersonRecording]);
 
-  /** The chosen model of the active engine. */
-  const activeSpeechModelId = { whisper: currentModel, granite: currentGraniteModel, qwen3: currentQwen3Model, parakeet: currentParakeetModel }[activeEngine];
+  const activeSpeechModelId = { whisper: currentModel, granite: currentGraniteModel, cohere2: currentCohere2Model }[activeEngine];
 
   // --- Derived UI state ---
   const noWhisperModel = models.length === 0;
   const noGraniteModel = graniteModels.length === 0;
-  const noQwen3Model = qwen3Models.length === 0;
-  const noParakeetModel = parakeetModels.length === 0;
-  const noAnyAsrModel = noWhisperModel && noGraniteModel && noQwen3Model && noParakeetModel;
+  const noCohere2Model = cohere2Models.length === 0;
+  const noAnyAsrModel = noWhisperModel && noGraniteModel && noCohere2Model;
   const activeEngineHasNoModel =
     (activeEngine === "whisper" && noWhisperModel) ||
     (activeEngine === "granite" && noGraniteModel) ||
-    (activeEngine === "qwen3" && noQwen3Model) ||
-    (activeEngine === "parakeet" && noParakeetModel);
+    (activeEngine === "cohere2" && noCohere2Model);
   const noModel = activeEngineHasNoModel;
   const noLlm = llmStatus === "Not Downloaded";
   const downloadProgressKeys = useMemo(() => Object.keys(downloadProgress), [downloadProgress]);
@@ -814,12 +832,8 @@ function App() {
     () => downloadProgressKeys.some((key) => key.startsWith("granite")),
     [downloadProgressKeys],
   );
-  const isQwen3Downloading = useMemo(
-    () => downloadProgressKeys.some((key) => key.startsWith("qwen3")),
-    [downloadProgressKeys],
-  );
-  const isParakeetDownloading = useMemo(
-    () => downloadProgressKeys.some((key) => key.startsWith("parakeet")),
+  const isCohere2Downloading = useMemo(
+    () => downloadProgressKeys.some((key) => key.startsWith("cohere-transcribe")),
     [downloadProgressKeys],
   );
   const recordBtnBusy = isLoading || isProcessingTranscript || isVoiceEnrolling;
@@ -868,28 +882,19 @@ function App() {
       const m = graniteModels.find(x => x.id === currentGraniteModel) ?? graniteModels[0];
       return { label, color, model: beautifyModelName(m.display_name) };
     }
-    if (activeEngine === "parakeet") {
-      const label = "Parakeet";
-      const color = "var(--parakeet-color)";
-      if (isLoading && loadingTargetEngine === "parakeet") return { label, color, model: "Loading…" };
-      if (isParakeetDownloading) return { label, color, model: "Downloading…" };
-      if (parakeetModels.length === 0) return { label, color, model: "No model" };
-      const m = parakeetModels.find(x => x.id === currentParakeetModel) ?? parakeetModels[0];
-      return { label, color, model: m.display_name };
-    }
-    const label = "Qwen3-ASR";
-    const color = "#a78bfa";
-    if (isLoading && loadingTargetEngine === "qwen3") return { label, color, model: "Loading…" };
-    if (isQwen3Downloading) return { label, color, model: "Downloading…" };
-    if (qwen3Models.length === 0) return { label, color, model: "No model" };
-    const m = qwen3Models.find(x => x.id === currentQwen3Model) ?? qwen3Models[0];
+    const label = "Cohere Transcribe";
+    const color = "var(--cohere-color)";
+    if (isLoading && loadingTargetEngine === "cohere2") return { label, color, model: "Loading…" };
+    if (isCohere2Downloading) return { label, color, model: "Downloading…" };
+    if (cohere2Models.length === 0) return { label, color, model: "No model" };
+    const m = cohere2Models.find(x => x.id === currentCohere2Model) ?? cohere2Models[0];
     return { label, color, model: m.display_name };
-  }, [activeEngine, isLoading, loadingTargetEngine, isWhisperDownloading, isGraniteDownloading, isQwen3Downloading, isParakeetDownloading,
-      models, currentModel, graniteModels, currentGraniteModel, qwen3Models, currentQwen3Model, parakeetModels, currentParakeetModel]);
+  }, [activeEngine, isLoading, loadingTargetEngine, isWhisperDownloading, isGraniteDownloading, isCohere2Downloading,
+      models, currentModel, graniteModels, currentGraniteModel, cohere2Models, currentCohere2Model]);
 
   // The family name is enough everywhere but Settings; the full model name is
   // in the tooltip. Whisper adds its size only when there's more than one.
-  const engineShortName = activeEngine === "qwen3" ? "Qwen3"
+  const engineShortName = activeEngine === "cohere2" ? "Cohere"
     : activeEngine === "whisper" && models.length > 1 && !/…|^No model$|^None$/.test(engineChipMeta.model)
       ? `Whisper ${engineChipMeta.model.replace(/^Whisper\s*/i, "")}`
       : engineChipMeta.label;
@@ -910,12 +915,8 @@ function App() {
         const m = graniteModels.find(x => x.id === selectedOrLoadedModelId) ?? graniteModels.find(x => x.id === currentGraniteModel) ?? graniteModels[0];
         return m ? beautifyModelName(m.display_name) : engineChipMeta.model;
       }
-      if (activeEngine === "parakeet") {
-        const m = parakeetModels.find(x => x.id === selectedOrLoadedModelId) ?? parakeetModels.find(x => x.id === currentParakeetModel) ?? parakeetModels[0];
-        return m ? m.display_name : engineChipMeta.model;
-      }
-      const m = qwen3Models.find(x => x.id === selectedOrLoadedModelId) ?? qwen3Models.find(x => x.id === currentQwen3Model) ?? qwen3Models[0];
-      return m ? beautifyModelName(m.display_name) : engineChipMeta.model;
+      const m = cohere2Models.find(x => x.id === selectedOrLoadedModelId) ?? cohere2Models.find(x => x.id === currentCohere2Model) ?? cohere2Models[0];
+      return m ? m.display_name : engineChipMeta.model;
     };
 
     const backend = activeModelLoaded
@@ -950,10 +951,8 @@ function App() {
     currentModel,
     graniteModels,
     currentGraniteModel,
-    qwen3Models,
-    currentQwen3Model,
-    parakeetModels,
-    currentParakeetModel,
+    cohere2Models,
+    currentCohere2Model,
     engineChipMeta.model,
     backendInfo,
     asrBackend,
@@ -1008,7 +1007,7 @@ function App() {
   const setupCurrentModel = useMemo(() => {
     const id = activeSpeechModelId;
     if (!id) return undefined;
-    const settingsId = activeEngine === "whisper" && !id.startsWith("whisper-") ? `whisper-${id.replace(/\./g, "-")}` : id;
+    const settingsId = activeEngine === "whisper" ? whisperCatalogId(id) : id;
     const entry = settingsModels.find(m => m.id === settingsId);
     if (!entry?.downloaded) return undefined;
     const name = entry.name.toLowerCase().includes(entry.type.toLowerCase()) ? entry.name : `${entry.type} ${entry.name}`;
@@ -1023,7 +1022,7 @@ function App() {
     return () => { unlisten.forEach(p => p.then(fn => fn()).catch(() => {})); };
   }, []);
 
-  const handleSetupComplete = useCallback(({ openSettings, useCase, modelId, uses, enableFlowScribe }: SetupResult) => {
+  const handleSetupComplete = useCallback(({ openSettings, useCase, modelId, pendingModelId, uses, enableFlowScribe }: SetupResult) => {
     storeRef.current?.set("setup_complete", true);
     storeRef.current?.set("onboarding_use_case", useCase);
     if (uses) storeRef.current?.set("onboarding_uses", uses);
@@ -1037,16 +1036,33 @@ function App() {
     // to it also saves it as the active engine.
     if (modelId) {
       const engine = getEngineForModelId(modelId);
-      if (engine === "whisper") void handleModelChange(modelId);
+      const whisperId = engine === "whisper" ? whisperListId(modelId) : null;
+      if (whisperId) void handleModelChange(whisperId);
       else if (engine === "granite") void handleSwitchToGranite(modelId);
-      else if (engine === "qwen3") void handleSwitchToQwen3(modelId);
-      else if (engine === "parakeet") void handleSwitchToParakeet(modelId);
+      else if (engine === "cohere2") void handleSwitchToCohere2(modelId);
     }
+    setupModelIdRef.current = pendingModelId ?? null;
     if (openSettings) {
       setSettingsInitialTab("models");
       setIsSettingsOpen(true);
     }
-  }, [handleModelChange, handleSwitchToGranite, handleSwitchToQwen3, handleSwitchToParakeet, enableGrammarLM, setEnableGrammarLM]);
+  }, [handleModelChange, handleSwitchToGranite, handleSwitchToCohere2, enableGrammarLM, setEnableGrammarLM]);
+
+  // "Use" on a downloaded speech model in Settings › Models (a catalog id).
+  const handleUseSpeechModel = useCallback((modelId: string) => {
+    const engine = getEngineForModelId(modelId);
+    const whisperId = engine === "whisper" ? whisperListId(modelId) : null;
+    if (whisperId) void handleModelChange(whisperId);
+    else if (engine === "granite") void handleSwitchToGranite(modelId);
+    else if (engine === "cohere2") void handleSwitchToCohere2(modelId);
+  }, [handleModelChange, handleSwitchToGranite, handleSwitchToCohere2]);
+
+  // The three speech choices for this computer, as Settings › Models shows them.
+  const speechMachine = useSpeechMachine();
+  const speechOffer = useMemo(
+    () => speechMachine ? speechChoices(settingsModels, speechMachine) : undefined,
+    [speechMachine, settingsModels],
+  );
 
   useEffect(() => {
     (window as Window & { __TAURSCRIBE_TEST__?: Record<string, (...args: never[]) => unknown> }).__TAURSCRIBE_TEST__ = {
@@ -1058,8 +1074,9 @@ function App() {
       startDualRecording: () => handleStartRecording(false, "dual_channel"),
       stopRecording: () => handleStopRecording(),
       openSettings: () => setIsSettingsOpen(true),
+      completeSetup: (result: SetupResult) => handleSetupComplete(result),
     };
-  }, [activeMeeting, isRecording, isDualChannelRecording, navMode, handleStartRecording, handleStopRecording]);
+  }, [activeMeeting, isRecording, isDualChannelRecording, navMode, handleStartRecording, handleStopRecording, handleSetupComplete]);
 
   const silencePresence = usePresence(showSilenceWarning && isRecording && !isPaused && !isDualChannelRecording && !isInPersonRecording, EXIT_MS);
 
@@ -1275,7 +1292,7 @@ function App() {
                 ) : (
                   (activeEngine === "whisper" ? !noWhisperModel :
                    activeEngine === "granite" ? !noGraniteModel :
-                   !noQwen3Model) && (
+                   !noCohere2Model) && (
                     <button
                       type="button"
                       id="model-load-btn"
@@ -1302,26 +1319,23 @@ function App() {
                   currentModel={currentModel}
                   graniteModels={graniteModels}
                   currentGraniteModel={currentGraniteModel}
-                  qwen3Models={qwen3Models}
-                  currentQwen3Model={currentQwen3Model}
-                  parakeetModels={parakeetModels}
-                  currentParakeetModel={currentParakeetModel}
-                  isParakeetDownloading={isParakeetDownloading}
-                  onSelectParakeetModel={(id) => { void handleSwitchToParakeet(id); }}
+                  cohere2Models={cohere2Models}
+                  currentCohere2Model={currentCohere2Model}
                   downloadProgress={downloadProgress}
                   isWhisperDownloading={isWhisperDownloading}
                   isGraniteDownloading={isGraniteDownloading}
-                  isQwen3Downloading={isQwen3Downloading}
+                  isCohere2Downloading={isCohere2Downloading}
                   disabled={isRecording || isMeetingImporting}
                   onSelectWhisperModel={(id) => handleModelChange(id)}
                   onSelectGraniteModel={(id) => { void handleSwitchToGranite(id); }}
-                  onSelectQwen3Model={(id) => { void handleSwitchToQwen3(id); }}
+                  onSelectCohere2Model={(id) => { void handleSwitchToCohere2(id); }}
                   onUnload={handleEjectModel}
                   unloadDisabled={modelUnloadBusy || isUnloadingModel || engineSelectionState?.can_unload_asr !== true}
                   onOpenDownloads={openModelSettingsForEngine}
                   onClose={() => setIsEnginePickerOpen(false)}
-                  autoUnloadTimeout={autoUnloadTimeout}
-                  onUpdateAutoUnloadTimeout={handleUpdateAutoUnloadTimeout}
+                  choices={speechOffer?.choices}
+                  moreModels={speechOffer?.more}
+                  onDownload={handleDownloadWithCoreml}
                 />
               )}
             </div>
@@ -1576,8 +1590,7 @@ function App() {
                 asrBackend={asrBackend}
                 currentModel={currentModel}
                 currentGraniteModel={currentGraniteModel}
-                currentQwen3Model={currentQwen3Model}
-                currentParakeetModel={currentParakeetModel}
+                currentCohere2Model={currentCohere2Model}
                 isModelLoading={isLoading}
                 isVoiceEnrolling={isVoiceEnrolling}
                 isVisible={navMode === "files"}
@@ -1647,21 +1660,17 @@ function App() {
                       ? "No Whisper model downloaded"
                       : activeEngine === "granite"
                         ? "Granite not downloaded"
-                        : activeEngine === "parakeet"
-                          ? "Parakeet not downloaded"
-                          : "Qwen3-ASR not downloaded"}
+                        : "Cohere Transcribe not downloaded"}
                 </h2>
                 <p className="empty-state-body">
                   {noAnyAsrModel ? (
-                    <>Download a <strong>Whisper</strong>, <strong>Granite</strong>, <strong>Parakeet</strong> or <strong>Qwen3-ASR</strong> model to start transcribing. Parakeet is a fast start on any computer.</>
+                    <>Download a <strong>Cohere Transcribe</strong>, <strong>Granite</strong> or <strong>Whisper</strong> model to start transcribing. Cohere Transcribe 2 Nano is a good start on most computers.</>
                   ) : activeEngine === "whisper" ? (
-                    <>You're on the <strong>Whisper</strong> engine but haven't downloaded it yet. Download Whisper from Settings, or switch to <strong>Parakeet</strong> for faster dictation in English and 24 other languages.</>
+                    <>You're on the <strong>Whisper</strong> engine but haven't downloaded it yet. Download Whisper from Settings, or switch to <strong>Cohere Transcribe</strong> for faster dictation in 14 languages.</>
                   ) : activeEngine === "granite" ? (
                     <>You're on the <strong>Granite</strong> engine but Granite Speech 5 isn't downloaded yet. Switch to Whisper if you already have a model, or download Granite from Settings.</>
-                  ) : activeEngine === "parakeet" ? (
-                    <>You're on the <strong>Parakeet</strong> engine but its model isn't downloaded yet. Download Parakeet from Settings or switch to another installed engine.</>
                   ) : (
-                    <>You're on the <strong>Qwen3-ASR</strong> engine but the model isn't downloaded yet. Download Qwen3-ASR from Settings or switch to another installed engine.</>
+                    <>You're on the <strong>Cohere Transcribe</strong> engine but its model isn't downloaded yet. Download Cohere Transcribe from Settings or switch to another installed engine.</>
                   )}
                 </p>
                 {!noAnyAsrModel && (
@@ -1767,6 +1776,11 @@ function App() {
               onDownload={handleDownloadWithCoreml}
               onDelete={handleDeleteModel}
               onCancelDownload={handleCancelDownloadWithSelection}
+              onUseSpeechModel={handleUseSpeechModel}
+              speechSwitchBlockedReason={isRecording ? "Stop recording first."
+                : isMeetingImporting ? "Wait for the meeting import to finish."
+                : isLoading ? "Wait for the model to finish loading."
+                : undefined}
               closeBehavior={closeBehavior}
               setCloseBehavior={setCloseBehavior}
             />

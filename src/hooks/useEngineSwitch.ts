@@ -2,27 +2,43 @@ import type { TrayState } from "../utils/tray";
 import { useState, useRef, startTransition } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Store } from "@tauri-apps/plugin-store";
-import type { ModelInfo, GraniteModelInfo, Qwen3ModelInfo } from "./useModels";
-import type { DownloadProgress } from "../components/settings/types";
+import type { ModelInfo, GraniteModelInfo, Cohere2ModelInfo } from "./useModels";
+import type { DownloadProgress } from "../types/catalog";
 import type { EngineSelectionState, SessionNotice } from "../types/session";
+import { STATUS_COMMAND, type EngineId, type EngineStatus } from "../types/engine";
 import { loadEngineModel } from "../utils/engineLoader";
+import { ENGINES } from "../utils/engines";
+import { bestInstalledModel } from "./useModels";
 import { log } from "../utils/log";
 
-export type ASREngine = "whisper" | "granite" | "qwen3" | "parakeet";
+export type ASREngine = EngineId;
+
+// Download statuses during which a model's files are still being fetched,
+// checked or removed, so it can't be loaded yet. "finalizing" is left out: the
+// download is complete and its completion handler is the one loading it.
+const DOWNLOAD_BUSY = new Set(["starting", "downloading", "copying", "extracting", "verifying", "cancelling", "deleting"]);
+/**
+ * Whether a load of `prefix`'s engine has to wait for a download. A named
+ * model (a finished download, a pick from the installed list) is complete, so
+ * it never waits: the progress map can still show its last "downloading" tick
+ * until the next render, and another model of the family may still be
+ * downloading. A load of whatever is selected waits while any is busy.
+ */
+function engineDownloadBusy(progress: Record<string, DownloadProgress>, prefix: string, named?: string): boolean {
+    if (named) return false;
+    return Object.entries(progress).some(([id, p]) => id.startsWith(prefix) && DOWNLOAD_BUSY.has(p?.status));
+}
 
 interface UseEngineSwitchParams {
     models: ModelInfo[];
     graniteModels: GraniteModelInfo[];
-    qwen3Models: Qwen3ModelInfo[];
+    cohere2Models: Cohere2ModelInfo[];
     currentModel: string | null;
     currentGraniteModel: string | null;
-    currentQwen3Model: string | null;
+    currentCohere2Model: string | null;
     setCurrentModel: (id: string) => void;
     setCurrentGraniteModel: (id: string) => void;
-    setCurrentQwen3Model: (id: string) => void;
-    parakeetModels?: Qwen3ModelInfo[];
-    currentParakeetModel?: string | null;
-    setCurrentParakeetModel?: (id: string) => void;
+    setCurrentCohere2Model: (id: string) => void;
     setBackendInfo: (info: string) => void;
     storeRef: React.RefObject<Store | null>;
     setHeaderStatus: (msg: string, dur?: number, isProcessing?: boolean) => void;
@@ -39,23 +55,22 @@ interface UseEngineSwitchParams {
     setSessionNotice?: (notice: SessionNotice | null) => void;
 }
 
+type ListedModel = { id: string; display_name?: string };
+
 /**
- * Manages the active ASR engine (Whisper / Granite / Qwen3-ASR / Parakeet),
+ * Manages the active ASR engine (Whisper / Granite / Cohere Transcribe),
  * loading state, and engine-switch handlers.
  */
 export function useEngineSwitch({
     models,
     graniteModels,
-    qwen3Models,
+    cohere2Models,
     currentModel,
     currentGraniteModel,
-    currentQwen3Model,
+    currentCohere2Model,
     setCurrentModel,
     setCurrentGraniteModel,
-    setCurrentQwen3Model,
-    parakeetModels = [],
-    currentParakeetModel = null,
-    setCurrentParakeetModel,
+    setCurrentCohere2Model,
     setBackendInfo,
     storeRef,
     setHeaderStatus,
@@ -80,6 +95,37 @@ export function useEngineSwitch({
     // Ref prevents double-switch when state updates are async
     const isLoadingRef = useRef(false);
     const activeEngineRef = useRef(activeEngine);
+
+    const lists: Record<EngineId, ListedModel[]> = {
+        whisper: models,
+        granite: graniteModels,
+        cohere2: cohere2Models,
+    };
+    const selected: Record<EngineId, string | null> = {
+        whisper: currentModel,
+        granite: currentGraniteModel,
+        cohere2: currentCohere2Model,
+    };
+    const selectModel: Record<EngineId, (id: string) => void> = {
+        whisper: setCurrentModel,
+        granite: setCurrentGraniteModel,
+        cohere2: setCurrentCohere2Model,
+    };
+    const modelName = (engine: EngineId, id: string) => lists[engine].find(m => m.id === id)?.display_name || id;
+
+    const reloadReady = (engine: EngineId) => {
+        const id = selected[engine];
+        const count = lists[engine].length;
+        const when = ENGINES[engine].reloadWhen;
+        if (when === "selected") return !!id;
+        if (when === "selected-or-list") return !!(id || count > 0);
+        return count > 0;
+    };
+    const reloadModelId = (engine: EngineId) => {
+        const id = selected[engine];
+        if (ENGINES[engine].reloadWhen === "selected") return id ?? "";
+        return id || lists[engine][0]?.id || "";
+    };
 
     // ── Loading lifecycle wrapper ─────────────────────────────────────────
     // Handles the identical boilerplate that surrounded every engine-load:
@@ -144,225 +190,148 @@ export function useEngineSwitch({
         }
     };
 
-    // ── Whisper ───────────────────────────────────────────────────────────
-    const handleModelChange = async (modelId: string) => {
+    // Choosing an engine whose model isn't installed yet still saves the
+    // choice, so a restart (or a later download) doesn't fall back to Whisper.
+    const persistEngine = (engine: ASREngine) => {
+        const store = storeRef.current;
+        if (!store) return;
+        void store.set("active_engine", engine).then(() => store.save())
+            .catch(e => log.warn("Failed to save the active engine:", e));
+    };
+
+    const remember = async (engine: EngineId, modelId: string) => {
+        if (!storeRef.current) return;
+        await storeRef.current.set(ENGINES[engine].storeKey, modelId);
+        await storeRef.current.set("active_engine", engine);
+        await storeRef.current.save();
+    };
+
+    const failLoad = (engine: EngineId, error: unknown) => {
+        const spec = ENGINES[engine];
+        setHeaderStatus(spec.loadError(error), 5000);
+        setSessionPhase?.("error");
+        if (!spec.loadErrorTitle) return;
+        setSessionNotice?.({
+            level: "error",
+            code: "model_load_failed",
+            title: spec.loadErrorTitle,
+            message: String(error),
+            sticky: true,
+        });
+    };
+
+    // Whisper reloads when its tab is active but the model is unloaded, and a
+    // loaded id is left alone. The other engines ask their status command.
+    const whisperLoadedId = async () => {
+        try {
+            return await invoke<string | null>(STATUS_COMMAND.whisper);
+        } catch {
+            return undefined;
+        }
+    };
+
+    const loadWhisper = async (modelId: string) => {
         if (isRecordingRef.current) return;
         // Same UI selection can be "unloaded" in VRAM — only skip if Whisper already holds this id.
         if (modelId === currentModel && activeEngine === "whisper") {
-            try {
-                const loadedId = (await invoke("get_current_model")) as string | null;
-                if (loadedId === modelId) return;
-            } catch {
-                /* proceed to load */
-            }
+            const loadedId = await whisperLoadedId();
+            if (loadedId === modelId) return;
         }
         if (isLoading || isLoadingRef.current) {
             log.debug("[LOADING] Skipping handleModelChange — already loading");
             return;
         }
 
-        const displayName = models.find(m => m.id === modelId)?.display_name || modelId;
-
-        await withEngineLoad("whisper", `Loading ${displayName}...`, async () => {
+        const spec = ENGINES.whisper;
+        const displayName = modelName("whisper", modelId);
+        await withEngineLoad("whisper", spec.loadingMessage(displayName), async () => {
             await loadEngineModel("whisper", modelId, asrBackend === "gpu");
-
             if (activeEngine !== "whisper") {
                 setActiveEngine("whisper");
                 activeEngineRef.current = "whisper";
-                setHeaderStatus(`Switched to Whisper (${modelId})`);
+                setHeaderStatus(spec.switchedTo({ displayName, modelId }));
             } else {
-                setHeaderStatus(`Switched model to ${modelId}`);
+                setHeaderStatus(spec.switchedModel?.(modelId) ?? spec.switchedTo({ displayName, modelId }));
             }
             setSessionNotice?.(null);
-
             setCurrentModel(modelId);
             setLoadedEngine("whisper");
-
-            if (storeRef.current) {
-                await storeRef.current.set("whisper_model", modelId);
-                await storeRef.current.set("active_engine", "whisper");
-                await storeRef.current.save();
-            }
-
-            const backend = await invoke("get_backend_info");
-            setBackendInfo(backend as string);
-        }).catch(e => {
-            setHeaderStatus(`Error switching model: ${e}`, 5000);
-            setSessionPhase?.("error");
-            setSessionNotice?.({
-                level: "error",
-                code: "model_load_failed",
-                title: "Whisper failed to load",
-                message: String(e),
-                sticky: true,
-            });
-        });
+            await remember("whisper", modelId);
+            setBackendInfo(await invoke<string>("get_backend_info"));
+        }).catch(e => failLoad("whisper", e));
     };
 
-    const handleSwitchToWhisper = async () => {
+    const activateWhisper = async () => {
         if (isRecordingRef.current) return;
         if (isLoading || isLoadingRef.current) {
             log.debug("[LOADING] Skipping handleSwitchToWhisper — already loading");
             return;
         }
-        // After unload, active tab is still Whisper — must reload, not return (Granite/Qwen3 already check `loaded`).
+        // After unload, active tab is still Whisper — must reload, not return.
         if (activeEngine === "whisper") {
-            try {
-                const loadedId = (await invoke("get_current_model")) as string | null;
-                if (loadedId != null && loadedId !== "") return;
-            } catch {
-                /* proceed with loading attempt */
-            }
+            const loadedId = await whisperLoadedId();
+            if (loadedId != null && loadedId !== "") return;
         }
-
-        if (!currentModel && models.length > 0) {
-            await handleModelChange(models[0].id);
-        } else if (currentModel) {
-            await handleModelChange(currentModel);
-        } else {
+        const best = bestInstalledModel(models);
+        if (!currentModel && best) await loadWhisper(best);
+        else if (currentModel) await loadWhisper(currentModel);
+        else {
             setActiveEngine("whisper");
             activeEngineRef.current = "whisper";
+            persistEngine("whisper");
         }
     };
 
-    // ── Granite ──────────────────────────────────────────────────────────
-    const handleSwitchToGranite = async (targetModelOverride?: string) => {
+    const loadFamily = async (engine: Exclude<EngineId, "whisper">, modelId?: string) => {
+        const spec = ENGINES[engine];
         if (isRecordingRef.current || isLoadingRef.current) return;
         const progress = downloadProgressRef.current ?? {};
-        const graniteDownloading = graniteModels.some(m => progress[m.id]) ||
-            Object.keys(progress).some(k => k.startsWith("granite"));
-        if (graniteDownloading) {
-            setHeaderStatus("Granite is still downloading — please wait", 3000);
+        if (spec.downloadingNotice && engineDownloadBusy(progress, spec.downloadPrefix, modelId)) {
+            setHeaderStatus(spec.downloadingNotice, 3000);
             return;
         }
-        if (graniteModels.length === 0) {
-            setActiveEngine("granite");
-            activeEngineRef.current = "granite";
+        // Nothing installed still saves the choice. A named model (a just-finished
+        // download) loads even when this render's list doesn't have it yet.
+        if (lists[engine].length === 0 && !modelId) {
+            setActiveEngine(engine);
+            activeEngineRef.current = engine;
+            persistEngine(engine);
             return;
         }
         if (isLoading || isLoadingRef.current) {
-            log.debug("[LOADING] Skipping handleSwitchToGranite — already loading");
+            if (spec.skipLog) log.debug(spec.skipLog);
             return;
         }
-
-        const targetModel = targetModelOverride || currentGraniteModel || graniteModels[0].id;
-        const displayName = graniteModels.find(m => m.id === targetModel)?.display_name || targetModel;
-
-        if (activeEngine === "granite") {
-            try {
-                const pStatus = await invoke("get_granite_status") as { loaded: boolean; model_id?: string | null };
-                if (pStatus.loaded && pStatus.model_id === targetModel) return;
-            } catch {
-                // proceed with loading attempt
-            }
+        const target = modelId || selected[engine] || lists[engine][0]?.id;
+        if (!target) return;
+        const displayName = modelName(engine, target);
+        if (activeEngine === engine) {
+            const status = await invoke<EngineStatus>(STATUS_COMMAND[engine]).catch(() => null);
+            if (status?.loaded && status.model_id === target) return;
         }
-
-        await withEngineLoad("granite", `Loading ${displayName}...`, async () => {
-            await loadEngineModel("granite", targetModel, asrBackend === "gpu");
-
-            setCurrentGraniteModel(targetModel);
-            setActiveEngine("granite");
-            activeEngineRef.current = "granite";
-            setLoadedEngine("granite");
+        await withEngineLoad(engine, spec.loadingMessage(displayName), async () => {
+            await loadEngineModel(engine, target, asrBackend === "gpu");
+            selectModel[engine](target);
+            setActiveEngine(engine);
+            activeEngineRef.current = engine;
+            setLoadedEngine(engine);
             setSessionNotice?.(null);
-
-            if (storeRef.current) {
-                await storeRef.current.set("granite_model", targetModel);
-                await storeRef.current.set("active_engine", "granite");
-                await storeRef.current.save();
-            }
-
-            setHeaderStatus(`Switched to ${displayName}`);
-            const backend = await invoke("get_backend_info");
-            setBackendInfo(backend as string);
-        }).catch(e => {
-            setHeaderStatus(`Error switching to Granite: ${e}`, 5000);
-            setSessionPhase?.("error");
-            setSessionNotice?.({
-                level: "error",
-                code: "model_load_failed",
-                title: "Granite failed to load",
-                message: String(e),
-                sticky: true,
-            });
-        });
-    };
-
-    const handleSwitchToQwen3 = async (targetModelOverride?: string) => {
-        if (isRecordingRef.current || isLoadingRef.current) return;
-        const progress = downloadProgressRef.current ?? {};
-        if (Object.keys(progress).some(key => key.startsWith("qwen3"))) {
-            setHeaderStatus("Qwen3-ASR is still downloading — please wait", 3000);
-            return;
-        }
-        if (qwen3Models.length === 0) {
-            setActiveEngine("qwen3");
-            activeEngineRef.current = "qwen3";
-            return;
-        }
-        if (isLoading || isLoadingRef.current) return;
-        const targetModel = targetModelOverride || currentQwen3Model || qwen3Models[0].id;
-        if (activeEngine === "qwen3") {
-            const status = await invoke<{ loaded: boolean; model_id?: string }>("get_qwen3_status").catch(() => null);
-            if (status?.loaded && status.model_id === targetModel) return;
-        }
-        await withEngineLoad("qwen3", "Loading Qwen3-ASR...", async () => {
-            await loadEngineModel("qwen3", targetModel, asrBackend === "gpu");
-            setCurrentQwen3Model(targetModel);
-            setActiveEngine("qwen3");
-            activeEngineRef.current = "qwen3";
-            setLoadedEngine("qwen3");
-            setSessionNotice?.(null);
-            if (storeRef.current) {
-                await storeRef.current.set("qwen3_model", targetModel);
-                await storeRef.current.set("active_engine", "qwen3");
-                await storeRef.current.save();
-            }
+            await remember(engine, target);
             setBackendInfo(await invoke<string>("get_backend_info"));
-            setHeaderStatus("Switched to Qwen3-ASR");
-        }).catch(error => {
-            setHeaderStatus(`Error switching to Qwen3-ASR: ${error}`, 5000);
-            setSessionPhase?.("error");
-        });
+            setHeaderStatus(spec.switchedTo({ displayName, modelId: target }));
+        }).catch(error => failLoad(engine, error));
     };
 
-    const handleSwitchToParakeet = async (targetModelOverride?: string) => {
-        if (isRecordingRef.current || isLoadingRef.current) return;
-        const progress = downloadProgressRef.current ?? {};
-        if (Object.keys(progress).some(key => key.startsWith("parakeet"))) {
-            setHeaderStatus("Parakeet is still downloading — please wait", 3000);
-            return;
-        }
-        if (parakeetModels.length === 0) {
-            setActiveEngine("parakeet");
-            activeEngineRef.current = "parakeet";
-            return;
-        }
-        if (isLoading || isLoadingRef.current) return;
-        const targetModel = targetModelOverride || currentParakeetModel || parakeetModels[0].id;
-        if (activeEngine === "parakeet") {
-            const status = await invoke<{ loaded: boolean; model_id?: string }>("get_parakeet_status").catch(() => null);
-            if (status?.loaded && status.model_id === targetModel) return;
-        }
-        await withEngineLoad("parakeet", "Loading Parakeet...", async () => {
-            await loadEngineModel("parakeet", targetModel, asrBackend === "gpu");
-            setCurrentParakeetModel?.(targetModel);
-            setActiveEngine("parakeet");
-            activeEngineRef.current = "parakeet";
-            setLoadedEngine("parakeet");
-            setSessionNotice?.(null);
-            if (storeRef.current) {
-                await storeRef.current.set("parakeet_model", targetModel);
-                await storeRef.current.set("active_engine", "parakeet");
-                await storeRef.current.save();
-            }
-            setBackendInfo(await invoke<string>("get_backend_info"));
-            setHeaderStatus("Switched to Parakeet");
-        }).catch(error => {
-            setHeaderStatus(`Error switching to Parakeet: ${error}`, 5000);
-            setSessionPhase?.("error");
-        });
+    /** One switch. A missing model id activates the engine's saved or best model. */
+    const switchTo = (engine: EngineId, modelId?: string) => {
+        if (engine === "whisper") return modelId === undefined ? activateWhisper() : loadWhisper(modelId);
+        return loadFamily(engine, modelId);
     };
+
+    const handleModelChange = (modelId: string) => switchTo("whisper", modelId);
+    const handleSwitchToWhisper = () => switchTo("whisper");
+    const handleSwitchToGranite = (modelId?: string) => switchTo("granite", modelId);
+    const handleSwitchToCohere2 = (modelId?: string) => switchTo("cohere2", modelId);
 
     // ── CPU / GPU hot-swap ────────────────────────────────────────────────
     /**
@@ -379,11 +348,8 @@ export function useEngineSwitch({
         const useGpu = newBackend === "gpu";
         const label = deviceLabel ?? (useGpu ? "GPU" : "CPU");
         const engine = activeEngineRef.current;
-        const hasModel =
-            (engine === "whisper" && !!currentModel) ||
-            (engine === "granite" && !!(currentGraniteModel || graniteModels.length > 0)) ||
-            (engine === "qwen3" && qwen3Models.length > 0) ||
-            (engine === "parakeet" && parakeetModels.length > 0);
+        const spec = ENGINES[engine];
+        const hasModel = reloadReady(engine);
 
         // Heavy-path: reload active model on the new backend via withEngineLoad
         await withEngineLoad(engine, hasModel ? `Reloading on ${label}...` : `Selecting ${label}...`, async () => {
@@ -393,36 +359,13 @@ export function useEngineSwitch({
                 setHeaderStatus(`ASR backend set to ${label}`);
                 return;
             }
-            if (engine === "whisper") {
-                const displayName = models.find(m => m.id === currentModel)?.display_name || currentModel;
-                setLoadingMessage(`Reloading ${displayName} on ${label}...`);
-                await loadEngineModel("whisper", currentModel ?? "", useGpu);
-                setLoadedEngine("whisper");
-                const info = await invoke("get_backend_info");
-                setBackendInfo(info as string);
-                setHeaderStatus(`Whisper running on ${label}`);
-                setSessionNotice?.(null);
-            } else if (engine === "granite") {
-                const targetModel = currentGraniteModel || graniteModels[0]?.id;
-                await loadEngineModel("granite", targetModel, useGpu);
-                setLoadedEngine("granite");
-                const info = await invoke("get_backend_info");
-                setBackendInfo(info as string);
-                setHeaderStatus(`Granite running on ${label}`);
-                setSessionNotice?.(null);
-            } else if (engine === "qwen3") {
-                const qid = currentQwen3Model || qwen3Models[0]?.id;
-                await loadEngineModel("qwen3", qid, useGpu);
-                setLoadedEngine("qwen3");
-                setBackendInfo(await invoke<string>("get_backend_info"));
-                setHeaderStatus(`Qwen3-ASR running on ${label}`);
-            } else if (engine === "parakeet") {
-                const pid = currentParakeetModel || parakeetModels[0]?.id;
-                await loadEngineModel("parakeet", pid, useGpu);
-                setLoadedEngine("parakeet");
-                setBackendInfo(await invoke<string>("get_backend_info"));
-                setHeaderStatus(`Parakeet running on ${label}`);
-            }
+            const target = reloadModelId(engine);
+            if (spec.reloadingOn) setLoadingMessage(spec.reloadingOn(modelName(engine, target), label));
+            await loadEngineModel(engine, target, useGpu);
+            setLoadedEngine(engine);
+            setBackendInfo(await invoke<string>("get_backend_info"));
+            setHeaderStatus(spec.runningOn(label));
+            if (spec.clearsNoticeOnReload) setSessionNotice?.(null);
         }).catch(e => {
             setHeaderStatus(`Failed to switch to ${label}: ${e}`, 5000);
             setSessionPhase?.("error");
@@ -452,8 +395,7 @@ export function useEngineSwitch({
         handleModelChange,
         handleSwitchToWhisper,
         handleSwitchToGranite,
-        handleSwitchToQwen3,
-        handleSwitchToParakeet,
+        handleSwitchToCohere2,
         handleToggleAsrBackend,
     };
 }

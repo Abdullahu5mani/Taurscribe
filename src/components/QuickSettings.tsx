@@ -27,7 +27,7 @@ interface QuickSettingsProps {
     // Tone / transcription style
     transcriptionStyle: string;
     setTranscriptionStyle: (val: string) => void;
-    // ASR hardware backend (Whisper/Granite/Qwen3 — GPU or CPU)
+    // ASR hardware backend (Whisper/Granite/Cohere Transcribe — GPU or CPU)
     backendInfo: string;
     asrBackend: "gpu" | "cpu";
     /** The chosen GPU ("auto" or an id); matters only with more than one GPU. */
@@ -261,7 +261,7 @@ function QuickSettingsComponent({
                 {/* ── Speech engine hardware (hidden on macOS: always Metal) ── */}
                 {!isMac && (
                   <>
-                    <Section label="Speech engine" info="Where the speech-recognition engine (Whisper, Granite, Parakeet, Qwen3) runs. A GPU is much faster." />
+                    <Section label="Speech engine" info="Where the speech-recognition engine (Whisper, Granite, Cohere Transcribe) runs. A GPU is much faster." />
                     {showPicker ? (
                         <div className="qs-select-row">
                             <select

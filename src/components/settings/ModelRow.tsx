@@ -14,11 +14,30 @@ interface ModelRowProps {
     showAneBadge?: boolean;
     /** Model id → its repository page (Hugging Face, or GitHub releases). */
     pageUrls?: Record<string, string>;
+    /** What the row is called instead of the model's own name ("Fast"); the model's name moves to the line below. */
+    title?: string;
+    /** Marks the row "Recommended for this computer". */
+    recommended?: boolean;
+    /** The speech model dictation uses now. */
+    inUse?: boolean;
+    /** Switch dictation to this model; shown once it is downloaded. */
+    onUse?: () => void;
+    /** Why switching is off for now ("Stop recording first."). */
+    useBlockedReason?: string;
 }
 
 type DeletePhase = 'idle' | 'confirm' | 'deleting' | 'deleted';
 
-export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCancelDownload, showAneBadge, pageUrls }: ModelRowProps) {
+const SPEECH_TYPES: DownloadableModel['type'][] = ['Whisper', 'Granite', 'Cohere'];
+
+export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCancelDownload, showAneBadge, pageUrls, title, recommended, inUse, onUse, useBlockedReason }: ModelRowProps) {
+    // The exact model, with its family when the name leaves it out ("Whisper Large V3 Turbo").
+    const exactName = model.name.toLowerCase().includes(model.type.toLowerCase()) || !SPEECH_TYPES.includes(model.type)
+        ? model.name : `${model.type} ${model.name}`;
+    // Older models have no plain name: they keep their exact one.
+    const friendly = model.friendlyName ?? exactName;
+    const heading = title ?? friendly;
+    const [showDetails, setShowDetails] = useState(false);
     const progress = downloadProgress[model.id];
     const pageUrl = pageUrls?.[model.id];
     const pageLabel = pageUrl?.startsWith('https://github.com/') ? 'GitHub' : 'Hugging Face';
@@ -78,7 +97,12 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
         >
             <div className="model-info">
                 <div className="model-title-row">
-                    <h3>{model.name}</h3>
+                    <h3>{heading}</h3>
+                    {recommended && (
+                        <span className="model-group-badge model-group-badge--pick" data-testid={`model-recommended-badge-${model.id}`}>
+                            Recommended for this computer
+                        </span>
+                    )}
                     {model.beta && (
                         <span
                             className="model-group-badge model-group-badge--warn"
@@ -89,31 +113,53 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
                         </span>
                     )}
                 </div>
+                <p className="model-desc">{model.tagline ?? model.description}</p>
                 <div className="model-meta">
-                    <span className={`model-tag ${tagClass}`}>{model.type}</span>
+                    {/* Under a plain title ("Fast") the model behind it is small print. */}
+                    {heading !== friendly && <span className="model-meta-name">{SPEECH_TYPES.includes(model.type) ? `uses ${friendly}` : friendly}</span>}
                     <span>{model.size}</span>
-                    {showAneBadge && (
-                        <span className="model-meta-ane"
-                            title="Downloads with the Apple Neural Engine encoder on this Mac — up to 85x real-time">
-                            Neural Engine
-                        </span>
-                    )}
-                    {pageUrl && (
-                        <button
-                            type="button"
-                            className="model-page-link"
-                            id={`model-page-${model.id}`}
-                            data-testid={`model-page-${model.id}`}
-                            title={pageUrl.replace('https://', '')}
-                            aria-label={`Open ${model.name} on ${pageLabel}`}
-                            onClick={() => { openUrl(pageUrl).catch(() => {}); }}
-                        >
-                            {pageLabel}
-                            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8" /></svg>
-                        </button>
-                    )}
+                    <button
+                        type="button"
+                        className="model-page-link model-details-toggle"
+                        id={`model-details-toggle-${model.id}`}
+                        data-testid={`model-details-toggle-${model.id}`}
+                        aria-expanded={showDetails}
+                        aria-controls={`model-details-${model.id}`}
+                        onClick={() => setShowDetails(v => !v)}
+                    >
+                        Details
+                        <svg className={showDetails ? 'is-open' : undefined} width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+                    </button>
                 </div>
-                <p className="model-desc">{model.description}</p>
+                {showDetails && (
+                    <div className="model-details" id={`model-details-${model.id}`} data-testid={`model-details-${model.id}`}>
+                        <div className="model-meta">
+                            {!exactName.toLowerCase().includes(model.type.toLowerCase()) && <span className={`model-tag ${tagClass}`}>{model.type}</span>}
+                            <span>{exactName}</span>
+                            {showAneBadge && (
+                                <span className="model-meta-ane"
+                                    title="Downloads with the Apple Neural Engine encoder on this Mac — up to 85x real-time">
+                                    Neural Engine
+                                </span>
+                            )}
+                            {pageUrl && (
+                                <button
+                                    type="button"
+                                    className="model-page-link"
+                                    id={`model-page-${model.id}`}
+                                    data-testid={`model-page-${model.id}`}
+                                    title={pageUrl.replace('https://', '')}
+                                    aria-label={`Open ${model.name} on ${pageLabel}`}
+                                    onClick={() => { openUrl(pageUrl).catch(() => {}); }}
+                                >
+                                    {pageLabel}
+                                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8" /></svg>
+                                </button>
+                            )}
+                        </div>
+                        <p className="model-desc">{model.details ?? model.description}</p>
+                    </div>
+                )}
                 {deleteError && (
                     <p
                         id={`model-delete-error-${model.id}`}
@@ -240,6 +286,25 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
                                 </div>
                             ) : (
                                 <>
+                                    {inUse && (
+                                        <span className="model-in-use" data-testid={`model-in-use-badge-${model.id}`}>
+                                            <IconCheck size={14} /> In use
+                                        </span>
+                                    )}
+                                    {onUse && !inUse && (
+                                        <button
+                                            type="button"
+                                            id={`model-use-btn-${model.id}`}
+                                            data-testid={`model-use-btn-${model.id}`}
+                                            className="download-btn model-use-btn"
+                                            onClick={onUse}
+                                            disabled={!!useBlockedReason}
+                                            title={useBlockedReason ?? `Use ${friendly} for dictation`}
+                                            aria-label={`Use ${exactName} for dictation`}
+                                        >
+                                            Use
+                                        </button>
+                                    )}
                                     <button
                                         type="button"
                                         id={`model-delete-btn-${model.id}`}
@@ -252,7 +317,8 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
                                         <IconTrash size={16} />
                                     </button>
 
-                                    <button
+                                    {/* A row that can be put to use leads with Use / In use; only a failed check is worth a badge there. */}
+                                    {(!onUse || !model.verified) && <button
                                         type="button"
                                         id={`model-status-badge-${model.id}`}
                                         data-testid={`model-status-badge-${model.id}`}
@@ -266,7 +332,7 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
                                         ) : (
                                             <><IconWarning size={14} /> Installed</>
                                         )}
-                                    </button>
+                                    </button>}
                                 </>
                             )
                         ) : (

@@ -3,11 +3,13 @@ import type { TrayState } from "../utils/tray";
 import { useState, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { ModelInfo, GraniteModelInfo, Qwen3ModelInfo } from "./useModels";
+import type { ModelInfo, GraniteModelInfo, Cohere2ModelInfo } from "./useModels";
 import type { ASREngine } from "./useEngineSwitch";
 import { wordsUsed } from "../utils/learnedWords";
 import { applyDictionary, applySnippets } from "./usePersonalization";
 import { isEngineModelLoaded } from "../utils/engineLoader";
+import { meetingLiveChoice } from "../utils/meetingModel";
+import { loadMeetingLiveModel } from "../utils/meetingLive";
 import { ensureMeetingPermissions, permissionNotice } from "../utils/meetingPermissions";
 import type { DictEntry, SnippetEntry } from "./usePersonalization";
 import type { CommandResult, RecordingOutcome, SessionNotice } from "../types/session";
@@ -15,18 +17,21 @@ import { isMac } from "../utils/hotkey";
 import { log } from "../utils/log";
 import { afterTextNotice, pasteFailure, preview, storeFinalText } from "../utils/dictationOutcome";
 import { EVENTS } from "../events";
+import { windowHasFocus } from "../utils/windowFocus";
+import { DictationQueue, pasteDictation, type StopOutcome } from "./dictationQueue";
+import { OverlaySession } from "./overlaySession";
+
+export type { StopOutcome };
 
 interface UseRecordingParams {
     profilesRef?: React.RefObject<AppProfile[]>;
     activeEngineRef: React.RefObject<ASREngine>;
     models: ModelInfo[];
     graniteModels: GraniteModelInfo[];
-    qwen3Models: Qwen3ModelInfo[];
+    cohere2Models: Cohere2ModelInfo[];
     currentModel: string | null;
     currentGraniteModel: string | null;
-    currentQwen3Model: string | null;
-    parakeetModels?: Qwen3ModelInfo[];
-    currentParakeetModel?: string | null;
+    currentCohere2Model: string | null;
     asrBackend: "gpu" | "cpu";
     isFileTranscribingRef?: React.RefObject<boolean>;
     setCurrentModel: (id: string) => void;
@@ -59,27 +64,6 @@ interface UseRecordingParams {
 /** `recording-model-loading`: a model loading beside a recording that already started. */
 type BackgroundLoadResult = { loading: boolean; model_id?: string; error?: string };
 
-type OverlayPhase =
-    | "recording"
-    | "paused"
-    | "transcribing"
-    | "correcting"
-    | "done"
-    | "too_short"
-    | "nothing_heard"
-    | "paste_failed"
-    | "cancelled"
-    | "hidden";
-
-const TERMINAL_OVERLAY_PHASES = new Set<OverlayPhase>([
-    "done",
-    "too_short",
-    "nothing_heard",
-    "paste_failed",
-    "cancelled",
-    "hidden",
-]);
-
 /**
  * Manages recording state and the start/stop recording handlers,
  * including post-processing (grammar LM).
@@ -105,12 +89,10 @@ export function useRecording({
     activeEngineRef,
     models,
     graniteModels,
-    qwen3Models,
+    cohere2Models,
     currentModel,
     currentGraniteModel,
-    currentQwen3Model,
-    parakeetModels = [],
-    currentParakeetModel = null,
+    currentCohere2Model,
     asrBackend,
     isFileTranscribingRef,
     setCurrentModel,
@@ -161,22 +143,11 @@ export function useRecording({
     const pauseResumeOperationRef = useRef<number | null>(null);
     const recordingStartTimeRef = useRef(0);
     const hotkeySessionRef = useRef(false);
-    const overlayHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const overlaySessionIdRef = useRef(0);
-    const overlayTerminalRef = useRef(false);
-    const overlayBatchActiveRef = useRef(false);
-    const overlayCommandChainRef = useRef<Promise<void>>(Promise.resolve());
+    const startingRef = useRef(false);
     const liveTranscriptRef = useRef("");
     const callAudioNoticeRef = useRef<string | null>(null);
     const pausedAtRef = useRef<number | null>(null);
     const totalPausedMsRef = useRef(0);
-
-    const clearPendingOverlayHide = () => {
-        if (overlayHideTimerRef.current !== null) {
-            clearTimeout(overlayHideTimerRef.current);
-            overlayHideTimerRef.current = null;
-        }
-    };
 
     const getEffectiveRecordingMs = () => {
         const pauseMs = isPausedRef.current && pausedAtRef.current
@@ -197,150 +168,39 @@ export function useRecording({
         setIsProcessingTranscript(processing);
     };
 
-    const queueOverlayCommand = (sessionId: number, command: () => Promise<void>) => {
-        const queued = overlayCommandChainRef.current
-            .catch(() => { })
-            .then(async () => {
-                if (sessionId !== overlaySessionIdRef.current) return;
-                await command();
-            });
-        overlayCommandChainRef.current = queued.catch(() => { });
-        return queued;
-    };
-
-    // Dictations stopped but not yet pasted. A new dictation may start while
-    // earlier ones are still being transcribed; their text is pasted in the
-    // order they were spoken, each waiting for the one before it.
-    const pendingClipsRef = useRef(0);
     const [pendingDictations, setPendingDictations] = useState(0);
-    // Of those, the ones whose text is ready and only waits to paste: behind a
-    // newer recording (nothing pastes while one is held) or an earlier paste.
-    const waitingClipsRef = useRef(0);
     const [waitingDictations, setWaitingDictations] = useState(0);
-    const pasteTurnRef = useRef<Promise<void>>(Promise.resolve());
-    const lastOverlayRef = useRef<{ phase: OverlayPhase; text?: string; ms?: number; words?: string[] } | null>(null);
-
-    /** Earlier dictations not yet pasted, as the overlay counts them. */
-    const queuedClips = () =>
-        Math.max(0, pendingClipsRef.current - (isRecordingRef.current ? 0 : 1));
-    /** Of `queuedClips`, those already transcribed and waiting to paste. */
-    const waitingClips = () => Math.min(waitingClipsRef.current, queuedClips());
-
     const activeProfileRef = useRef<AppProfile | null>(null);
     const targetContextRef = useRef("");
-    const emitOverlayState = async (phase: OverlayPhase, text?: string, ms?: number, words?: string[]) => {
-        if ((!hotkeySessionRef.current && !overlayBatchActiveRef.current) || !enableOverlayRef.current) return;
-        // Completion belongs to the whole queue. An older clip must not turn
-        // the newer capture or its unfinished processing into "Pasted".
-        if (TERMINAL_OVERLAY_PHASES.has(phase) && (pendingClipsRef.current > 0 || isRecordingRef.current || startingRef.current)) {
-            phase = isRecordingRef.current ? (isPausedRef.current ? "paused" : "recording") : "transcribing";
-            text = undefined; ms = undefined; words = undefined;
-            overlayTerminalRef.current = false;
-        } else if (isRecordingRef.current && phase !== "recording" && phase !== "paused") {
-            refreshOverlayQueue();
-            return;
-        }
-        const isTerminal = TERMINAL_OVERLAY_PHASES.has(phase);
-        if (overlayTerminalRef.current && !isTerminal) return;
-        const sessionId = overlaySessionIdRef.current;
-        const engine = activeEngineRef.current;
-        const profile = activeProfileRef.current?.name;
-        const queued = queuedClips();
-        const waiting = waitingClips();
-        lastOverlayRef.current = { phase, text, ms, words };
-        return queueOverlayCommand(sessionId, async () => {
-            // State first: a window shown before it draws its last dictation's result.
-            await invoke("set_overlay_state", { phase, text, ms, engine, profile, queued, waiting, words }).catch(() => { });
-            await invoke("show_overlay").catch(() => { });
+    const presentationRef = useRef<{ queue: DictationQueue; overlay: OverlaySession } | null>(null);
+    if (!presentationRef.current) {
+        let queue!: DictationQueue;
+        const overlay = new OverlaySession(
+            {
+                enableOverlayRef, activeEngineRef, hotkeySessionRef, isRecordingRef, isPausedRef,
+                startingRef, activeProfileRef,
+            },
+            {
+                pending: () => queue.pendingCount(),
+                queued: () => queue.queued(),
+                waiting: () => queue.waitingShown(),
+            },
+        );
+        queue = new DictationQueue({
+            blockers: { isRecordingRef, meetingSessionRef, startingRef, startEventGenerationRef },
+            onCounts: (pending, waiting) => {
+                setPendingDictations(pending);
+                setWaitingDictations(waiting);
+            },
+            onChanged: () => overlay.refresh(),
         });
-    };
-
-    /** Re-sends the overlay's current state when the queue count changes. */
-    const refreshOverlayQueue = () => {
-        const last = lastOverlayRef.current;
-        if (!last || (!hotkeySessionRef.current && !overlayBatchActiveRef.current) || !enableOverlayRef.current) return;
-        const sessionId = overlaySessionIdRef.current;
-        const engine = activeEngineRef.current;
-        const profile = activeProfileRef.current?.name;
-        const queued = queuedClips();
-        const waiting = waitingClips();
-        void queueOverlayCommand(sessionId, async () => {
-            await invoke("set_overlay_state", { ...last, engine, profile, queued, waiting }).catch(() => { });
-        });
-    };
-
-    /**
-     * Joins the paste queue: `turn` resolves when every earlier dictation has
-     * pasted (or given up) and no newer one is being recorded, so a paste never
-     * lands while the hotkey is held; `finish` must run once, on every path.
-     */
-    const queueClip = () => {
-        const previous = pasteTurnRef.current;
-        let release = () => { };
-        pasteTurnRef.current = new Promise<void>((resolve) => { release = resolve; });
-        pendingClipsRef.current += 1;
-        setPendingDictations(pendingClipsRef.current);
-        let finished = false;
-        let waiting = false;
-        const setWaiting = (value: boolean) => {
-            if (waiting === value || (value && finished)) return;
-            waiting = value;
-            waitingClipsRef.current += value ? 1 : -1;
-            setWaitingDictations(waitingClipsRef.current);
-            refreshOverlayQueue();
-        };
-        const blocked = () => (isRecordingRef.current && !meetingSessionRef.current) ||
-            (startingRef.current && startEventGenerationRef.current === null);
-        // Called once the clip has its text. Counts as waiting to paste only
-        // while something holds it: an earlier paste or a newer recording.
-        const turn = async () => {
-            let earlierPasted = false;
-            void previous.then(() => { earlierPasted = true; });
-            await Promise.resolve();
-            if (!earlierPasted || blocked()) setWaiting(true);
-            await previous;
-            // A backend-confirmed Start may still be awaiting its command
-            // reply after Stop. It no longer owns a pending capture, so it
-            // must not prevent the stopped clip from finishing its paste.
-            while (blocked()) {
-                setWaiting(true);
-                await new Promise((resolve) => setTimeout(resolve, 60));
-            }
-            setWaiting(false);
-        };
-        const finish = () => {
-            if (finished) return;
-            setWaiting(false);
-            finished = true;
-            pendingClipsRef.current -= 1;
-            setPendingDictations(pendingClipsRef.current);
-            release();
-            refreshOverlayQueue();
-        };
-        return { turn, finish };
-    };
-
-    const hideOverlay = (sessionId = overlaySessionIdRef.current) => {
-        const engine = activeEngineRef.current;
-        return queueOverlayCommand(sessionId, async () => {
-            // Re-check when the serialized command actually executes.
-            if (pendingClipsRef.current > 0 || isRecordingRef.current || startingRef.current) return;
-            await invoke("hide_overlay").catch(() => { });
-            if (sessionId !== overlaySessionIdRef.current || pendingClipsRef.current > 0 || isRecordingRef.current || startingRef.current) return;
-            overlayBatchActiveRef.current = false;
-            await invoke("set_overlay_state", { phase: "hidden", engine }).catch(() => { });
-        });
-    };
-
-    const scheduleOverlayHide = (delay: number) => {
-        clearPendingOverlayHide();
-        if (pendingClipsRef.current > 0 || isRecordingRef.current || startingRef.current) return;
-        const sessionId = overlaySessionIdRef.current;
-        overlayHideTimerRef.current = setTimeout(() => {
-            overlayHideTimerRef.current = null;
-            void hideOverlay(sessionId);
-        }, delay);
-    };
+        presentationRef.current = { queue, overlay };
+    }
+    const { queue, overlay } = presentationRef.current;
+    const emitOverlayState: OverlaySession["emit"] = (phase, text, ms, words) => overlay.emit(phase, text, ms, words);
+    const hideOverlay = (sessionId?: number) => overlay.hide(sessionId);
+    const scheduleOverlayHide = (delay: number) => overlay.scheduleHide(delay);
+    const clearPendingOverlayHide = () => overlay.clearPendingHide();
 
     const resetRecordingSession = () => {
         liveTranscriptRef.current = "";
@@ -510,21 +370,27 @@ export function useRecording({
                 return;
             }
         }
+        // A meeting's live transcript runs on the model picked in Settings ›
+        // Meetings (Granite by default), whichever engine dictation uses. The
+        // next dictation asks for its own engine again.
+        let meetingLive: { engine: ASREngine; id: string } | null = null;
+        if (isMeeting) {
+            const saved = await loadMeetingLiveModel();
+            if (!isCurrent()) return;
+            meetingLive = meetingLiveChoice(saved, models, graniteModels, cohere2Models);
+        }
         setIsDualChannelRecording(isDual);
         setIsInPersonRecording(isInPerson);
         meetingSessionRef.current = isMeeting;
-        if (fromHotkey) {
-            overlayBatchActiveRef.current = enableOverlayRef.current;
-            overlaySessionIdRef.current += 1;
-            overlayTerminalRef.current = false;
-        }
-        const currentEngine = activeEngineRef.current;
+        if (fromHotkey) overlay.beginHotkeyBatch();
+        const currentEngine: ASREngine = meetingLive?.engine ?? activeEngineRef.current;
+        const liveId = (engine: ASREngine) => meetingLive?.engine === engine ? meetingLive.id : null;
 
         // Make sure the active engine's model is loaded (utils/engineLoader.ts).
         const engineSetup = {
             whisper: {
                 installed: models,
-                selected: (currentModel ?? "").trim(),
+                selected: liveId("whisper") ?? (currentModel ?? "").trim(),
                 select: setCurrentModel as ((id: string) => void) | null,
                 label: "Whisper model",
                 missingHeader: "No Whisper models installed! Please download one.",
@@ -535,7 +401,7 @@ export function useRecording({
             },
             granite: {
                 installed: graniteModels,
-                selected: currentGraniteModel ?? "",
+                selected: liveId("granite") ?? currentGraniteModel ?? "",
                 select: null,
                 label: "Granite",
                 missingHeader: "No Granite models installed!",
@@ -544,21 +410,18 @@ export function useRecording({
                     message: "Download Granite from Settings or switch to another installed engine before recording.",
                 },
             },
-            qwen3: {
-                installed: qwen3Models,
-                selected: currentQwen3Model ?? "",
+            cohere2: {
+                installed: cohere2Models,
+                // The default is named before it is downloaded: then the installed one records.
+                selected: liveId("cohere2")
+                    ?? (cohere2Models.some(m => m.id === currentCohere2Model) ? currentCohere2Model ?? "" : ""),
                 select: null,
-                label: "Qwen3-ASR",
-                missingHeader: "No Qwen3-ASR model installed. Download it from Settings.",
-                missingNotice: null,
-            },
-            parakeet: {
-                installed: parakeetModels,
-                selected: currentParakeetModel ?? "",
-                select: null,
-                label: "Parakeet",
-                missingHeader: "No Parakeet model installed. Download it from Settings.",
-                missingNotice: null,
+                label: "Cohere Transcribe",
+                missingHeader: "No Cohere Transcribe model installed. Download it from Settings.",
+                missingNotice: {
+                    title: "Cohere Transcribe is not installed",
+                    message: "Download Cohere Transcribe from Settings or switch to another installed engine before recording.",
+                },
             },
         }[currentEngine];
         if (engineSetup.installed.length === 0) {
@@ -618,22 +481,20 @@ export function useRecording({
             earlyBackgroundLoadRef.current = null;
             startInFlightGenerationRef.current = generation;
             startEventGenerationRef.current = null;
-            let result: CommandResult<string>;
-            try {
-                const startArgs = {
-                    denoise: enableDenoiseRef.current,
-                    modelId: targetModel, useGpu: asrBackend === "gpu",
-                    engine: currentEngine, backgroundLoad,
-                    profileVocabulary: activeProfileRef.current?.vocabulary,
-                    audioSource: isDual ? "dual_channel" : isInPerson ? "in_person" : "mic",
-                    speakers: isInPerson ? speakers : undefined,
-                };
-                // Pressed again right after a stop: the last dictation's
-                // microphone takes a moment to close. Wait for it (its
-                // transcription carries on alongside) rather than failing.
-                // Opening the microphone waits on macOS's audio service. When
-                // that hangs (it has: only `sudo killall coreaudiod` helped),
-                // say so instead of looking stuck.
+            const startArgs = {
+                denoise: enableDenoiseRef.current,
+                modelId: targetModel, useGpu: asrBackend === "gpu",
+                engine: currentEngine, backgroundLoad,
+                profileVocabulary: activeProfileRef.current?.vocabulary,
+                audioSource: isDual ? "dual_channel" : isInPerson ? "in_person" : "mic",
+                speakers: isInPerson ? speakers : undefined,
+            };
+            // Pressed again right after a stop: the last dictation's
+            // microphone takes a moment to close. Wait for it (its
+            // transcription carries on alongside) rather than failing.
+            // Opening the microphone waits on the system audio service. When
+            // that hangs, say so instead of looking stuck.
+            const invokeStartWhenIdle = async (args: typeof startArgs, isCurrent: () => boolean) => {
                 const slowStart = setTimeout(() => {
                     if (!isCurrent()) return;
                     setHeaderStatus("Still opening the microphone…", 60_000);
@@ -642,8 +503,7 @@ export function useRecording({
                 try {
                     for (let attempt = 0; ; attempt++) {
                         try {
-                            result = await invoke<CommandResult<string>>("start_recording", startArgs);
-                            break;
+                            return await invoke<CommandResult<string>>("start_recording", args);
                         } catch (error) {
                             if (attempt >= 30 || !String(error).includes("starting or finishing") || !isCurrent()) throw error;
                             await new Promise((resolve) => setTimeout(resolve, 50));
@@ -652,6 +512,10 @@ export function useRecording({
                 } finally {
                     clearTimeout(slowStart);
                 }
+            };
+            let result: CommandResult<string>;
+            try {
+                result = await invokeStartWhenIdle(startArgs, isCurrent);
             } finally {
                 if (startInFlightGenerationRef.current === generation) startInFlightGenerationRef.current = null;
             }
@@ -684,6 +548,10 @@ export function useRecording({
             if (isProcessingTranscriptRef.current) setProcessingTranscript(false);
             setIsRecording(true);
             isRecordingRef.current = true;
+            // Settings left open and forgotten: a hotkey dictation closes it,
+            // so the app isn't sitting on Settings when you come back. Not while
+            // this window has focus: you may be dictating into a Settings field.
+            if (fromHotkey && !windowHasFocus()) setIsSettingsOpen(false);
             setIsDualChannelRecording(isDual);
             setIsInPersonRecording(isInPerson);
             setSessionPhase?.("recording");
@@ -810,7 +678,6 @@ export function useRecording({
     // One start at a time: a second start request (a duplicate tray/hotkey event
     // arriving while the first is still loading a model or opening devices) used
     // to start overlapping recordings.
-    const startingRef = useRef(false);
     const handleStartRecording = async (fromHotkey = false, audioSource?: string, speakers?: number) => {
         if (isVoiceEnrollingRef.current) {
             setHeaderStatus("Finish setting up your voice before recording", 4000);
@@ -878,8 +745,9 @@ export function useRecording({
         }
     };
 
-    const handleStopRecording = async () => {
-        if (isProcessingTranscriptRef.current) return;
+    /** `reason`: why it stops when the user didn't press Stop, written to the log. */
+    const handleStopRecording = async (reason?: string): Promise<StopOutcome> => {
+        if (isProcessingTranscriptRef.current) return { kind: "busy" };
         recordingGenerationRef.current += 1;
         const wasRecording = isRecordingRef.current;
         const wasMeeting = meetingSessionRef.current;
@@ -917,7 +785,7 @@ export function useRecording({
         // A meeting is never pasted, and its stop only returns once the whole
         // meeting is transcribed: it must not hold dictations behind it in the
         // paste queue or count as a clip in the overlay.
-        const clip = wasMeeting ? { turn: async () => { }, finish: () => { } } : queueClip();
+        const clip = wasMeeting ? queue.ignore() : queue.join();
         settlePauseWindow();
         // Taken now: the time spent processing after Stop is not recording time.
         const recordedMsAtStop = getEffectiveRecordingMs();
@@ -933,10 +801,10 @@ export function useRecording({
             // The tray only shows progress: stopping doesn't wait for it.
             ui.tray(meetingSessionRef.current ? "processing_meeting" : "processing_speech").catch(() => { });
             // Capture may have stopped elsewhere and a new session started. Stop only this one.
-            if (superseded()) return;
+            if (superseded()) return { kind: "superseded" };
             if (currentEngine === "whisper") ui.header("Processing transcription...", 15_000, true);
 
-            const stopResult = await invoke<CommandResult<RecordingOutcome>>("stop_recording");
+            const stopResult = await invoke<CommandResult<RecordingOutcome>>("stop_recording", typeof reason === "string" ? { reason } : undefined);
             if (!stopResult.ok || !stopResult.data) {
                 throw stopResult.error ?? new Error("Failed to stop recording");
             }
@@ -971,7 +839,7 @@ export function useRecording({
                     ui.notice(null);
                     ui.header(captureWarning, 6000);
                     if (isOverlay) hideOverlay();
-                    return;
+                    return { kind: "meeting_saved" };
                 }
                 await ui.tray("done", undefined, "Meeting saved to Meetings");
                 ui.phase(captureNotice ? "warning" : "idle");
@@ -980,7 +848,7 @@ export function useRecording({
                 if (isOverlay) {
                     hideOverlay();
                 }
-                return;
+                return { kind: "meeting_saved" };
             }
 
             // Apply custom dictionary substitutions (before grammar LLM)
@@ -1001,9 +869,9 @@ export function useRecording({
                 setStopProcessing(false);
                 await ui.tray("nothing_heard", undefined, tray);
                 ui.phase("warning");
-                ui.notice(captureNotice ?? notice);
+                ui.notice(notice.code === "transcription_failed" ? notice : captureNotice ?? notice);
                 if (showOverlay) {
-                    overlayTerminalRef.current = true;
+                    overlay.armTerminal();
                     await emitOverlayState(overlayPhase);
                     await new Promise(resolve => setTimeout(resolve, overlayMs));
                 }
@@ -1017,7 +885,19 @@ export function useRecording({
                     message: "Hold the hotkey a little longer so the app has enough speech to process.",
                     sticky: true,
                 }, 1000);
-                return;
+                return { kind: "too_short" };
+            }
+            // Speech was there but transcription failed: the backend kept the
+            // audio in History, where it can be transcribed again.
+            if (!finalTrans.trim() && outcome.history.status === "saved") {
+                await endWithoutText("nothing_heard", "Transcription failed — re-transcribe it from History", "Transcription failed", {
+                    level: "warning",
+                    code: "transcription_failed",
+                    title: "Transcription failed",
+                    message: [captureWarning, "Your recording is saved in History: open it and choose Re-transcribe, with this model or another one you load."].filter(Boolean).join(" "),
+                    sticky: true,
+                }, 1100);
+                return { kind: "nothing_heard" };
             }
             if (!finalTrans.trim()) {
                 await endWithoutText("nothing_heard", "Nothing was heard — check your mic input or try again", "Nothing heard — check your microphone", {
@@ -1027,7 +907,7 @@ export function useRecording({
                     message: "Check the selected microphone, input level, or background noise and try again.",
                     sticky: true,
                 }, 1100);
-                return;
+                return { kind: "nothing_heard" };
             }
 
             if (enableGrammarLMRef.current && sessionProfile?.style !== "Original") {
@@ -1070,25 +950,15 @@ export function useRecording({
             // Capture paste result without blocking history/unmute — a failed
             // paste means the transcript is still shown in the UI, just not
             // inserted into the target app.
-            let pasteError: string | null = null;
             let usedWords: string[] = [];
             // Earlier dictations paste first, and nothing pastes while a newer
-            // one is being recorded.
-            await clip.turn();
-            try {
-                // A meeting started after this dictation stopped. Preserve the
-                // result in history without typing into the meeting window.
-                if (superseded() && isRecordingRef.current && meetingSessionRef.current) {
-                    throw new Error("Paste skipped because a new meeting is recording; transcript saved in history");
-                }
-                const typeResult = await invoke<CommandResult<null>>("type_text", { text: finalTrans });
-                if (!typeResult.ok) {
-                    pasteError = typeResult.error?.code ?? typeResult.error?.message ?? "paste_failed";
-                }
-            } catch (e) {
-                pasteError = String(e);
-                log.warn("[INSERT] type_text failed:", pasteError);
-            }
+            // one is being recorded. A meeting that started after this stop
+            // keeps the text in history and does not type into the meeting window.
+            const pasteError = await pasteDictation(
+                clip,
+                finalTrans,
+                () => superseded() && isRecordingRef.current && meetingSessionRef.current,
+            );
             clip.finish();
 
             // The text is in the target app: say so now. Saving to history
@@ -1096,7 +966,7 @@ export function useRecording({
             if (!pasteError) {
                 playPaste?.();
                 if (showOverlay) {
-                    overlayTerminalRef.current = true;
+                    overlay.armTerminal();
                     // Names the replacements and vocabulary terms this dictation used.
                     usedWords = wordsUsed(recognizedTrans, finalTrans, dictionaryRef.current ?? [], vocabularyRef?.current ?? []);
                     await emitOverlayState("done", preview(finalTrans), totalMs, usedWords.length ? usedWords : undefined);
@@ -1113,8 +983,7 @@ export function useRecording({
             const activeModelId =
                 currentEngine === "whisper" ? currentModel :
                 currentEngine === "granite" ? currentGraniteModel :
-                currentEngine === "qwen3" ? currentQwen3Model :
-                currentEngine === "parakeet" ? currentParakeetModel : null;
+                currentEngine === "cohere2" ? (cohere2Models.some(m => m.id === currentCohere2Model) ? currentCohere2Model : cohere2Models[0]?.id ?? null) : null;
             const history = await storeFinalText({
                 outcome, text: finalTrans, grammarApplied, processingTimeMs: totalMs, durationMs: recordingDurationMs,
                 engine: currentEngine, modelId: activeModelId ?? null, profileName: sessionProfile?.name,
@@ -1136,7 +1005,7 @@ export function useRecording({
                     sticky: true,
                 });
                 if (showOverlay) {
-                    overlayTerminalRef.current = true;
+                    overlay.armTerminal();
                     await emitOverlayState("paste_failed", finalTrans);
                 }
                 if (isOverlay) {
@@ -1155,15 +1024,18 @@ export function useRecording({
 
             setStopProcessing(false);
             await ui.tray("ready");
+            return pasteError ? { kind: "paste_failure", text: finalTrans } : { kind: "text", text: finalTrans };
         } catch (e) {
-            if (superseded()) return;
+            if (superseded()) return { kind: "superseded" };
             log.error("Stop recording failed:", e);
             const error = e as { code?: string; message?: string };
             const errStr = String(error.message ?? e);
             // A native stop-state event confirms teardown even when final processing fails.
             // Without that event a gate/IPC rejection may have left capture running.
+            let restored = false;
             if (!stopAccepted && error.code !== "not_recording" && !errStr.includes("Not recording")
                 && eventVersion === recordingEventVersionRef.current && wasRecording) {
+                restored = true;
                 setIsRecording(true);
                 isRecordingRef.current = true;
                 setIsPaused(wasPaused);
@@ -1176,27 +1048,28 @@ export function useRecording({
                 if (muteBackgroundAudioRef.current && !isRecordingRef.current) {
                     await invoke("unmute_system_audio").catch(() => {});
                 }
-                if (superseded()) return;
+                if (superseded()) return { kind: "superseded" };
                 playError?.();
                 setSessionPhase?.("error");
                 showNotice(commandErrorToNotice(error, "Recording failed to stop cleanly"));
             }
             setStopProcessing(false);
             await setTrayState(isRecordingRef.current ? (isPausedRef.current ? "paused" : "recording") : "ready");
-            if (superseded()) return;
+            if (superseded()) return { kind: "superseded" };
             if (isRecordingRef.current) setSessionPhase?.(isPausedRef.current ? "paused" : "recording");
             if (isOverlay && !isRecordingRef.current) {
-                overlayTerminalRef.current = true;
+                overlay.armTerminal();
                 hideOverlay();
             }
+            return { kind: "failed", restored };
         } finally {
             clip.finish();
-            if (overlayBatchActiveRef.current && !overlayHideTimerRef.current) scheduleOverlayHide(1500);
+            if (overlay.batchActive && !overlay.hasPendingHide()) scheduleOverlayHide(1500);
             if (session === recordingSessionRef.current) {
                 if (muteBackgroundAudioRef.current && !isRecordingRef.current) {
                     invoke("unmute_system_audio").catch(e => log.warn("unmute_system_audio failed:", e));
                 }
-                if (!startingRef.current && pendingClipsRef.current === 0) hotkeySessionRef.current = false;
+                if (!startingRef.current && queue.pendingCount() === 0) hotkeySessionRef.current = false;
             }
         }
     };
@@ -1237,7 +1110,7 @@ export function useRecording({
             });
 
             if (showOverlay) {
-                overlayTerminalRef.current = true;
+                overlay.armTerminal();
                 await emitOverlayState("cancelled");
                 await new Promise((resolve) => setTimeout(resolve, 900));
             }
@@ -1254,8 +1127,8 @@ export function useRecording({
             if (isCurrent()) {
                 setProcessingTranscript(false);
                 if (isOverlay) hideOverlay();
-                if (pendingClipsRef.current === 0) hotkeySessionRef.current = false;
-                if (overlayBatchActiveRef.current) scheduleOverlayHide(1500);
+                if (queue.pendingCount() === 0) hotkeySessionRef.current = false;
+                if (overlay.batchActive) scheduleOverlayHide(1500);
             }
         }
     };
@@ -1275,7 +1148,7 @@ export function useRecording({
         liveTranscriptRef.current = nextTranscript;
         setSessionTranscript?.(nextTranscript);
 
-        if (hotkeySessionRef.current && enableOverlayRef.current && !overlayTerminalRef.current) {
+        if (hotkeySessionRef.current && enableOverlayRef.current && !overlay.terminal) {
             const phase = isRecordingRef.current ? "recording" : "transcribing";
             emitOverlayState(phase, nextTranscript)?.catch(() => { });
         }
@@ -1322,5 +1195,6 @@ export function useRecording({
         handleStopRecording,
         handleCancelRecording,
         handleTranscriptionChunk,
+        overlaySession: overlay,
     };
 }

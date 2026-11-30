@@ -3,9 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { clearWebStorage } from "../utils/webStorage";
 import { Store } from "@tauri-apps/plugin-store";
 import { MODELS, MEETING_KEYS } from "../components/settings/types";
-import type { DownloadableModel } from "../components/settings/types";
-import type { ModelInfo, GraniteModelInfo, Qwen3ModelInfo } from "./useModels";
+import type { DownloadableModel } from "../types/catalog";
+import { fallbackModel } from "./useModels";
+import type { ModelInfo, GraniteModelInfo, Cohere2ModelInfo } from "./useModels";
 import type { ASREngine } from "./useEngineSwitch";
+import { ENGINE_IDS, type EngineId } from "../types/engine";
+import { ENGINES } from "../utils/engines";
 import type { EngineSelectionState } from "../types/session";
 import { loadEngineModel } from "../utils/engineLoader";
 import { LOAD_MODEL_ON_LAUNCH_KEY } from "./useAutoUnload";
@@ -18,10 +21,8 @@ interface UseInitialLoadParams {
     setCurrentModel: (id: string | null) => void;
     setGraniteModels: (models: GraniteModelInfo[]) => void;
     setCurrentGraniteModel: (id: string | null) => void;
-    setQwen3Models: (models: Qwen3ModelInfo[]) => void;
-    setCurrentQwen3Model: (id: string | null) => void;
-    setParakeetModels?: (models: Qwen3ModelInfo[]) => void;
-    setCurrentParakeetModel?: (id: string | null) => void;
+    setCohere2Models: (models: Cohere2ModelInfo[]) => void;
+    setCurrentCohere2Model: (id: string | null) => void;
     setSettingsModels: React.Dispatch<React.SetStateAction<DownloadableModel[]>>;
 
     // Engine/loading state setters
@@ -55,10 +56,8 @@ export function useInitialLoad({
     setCurrentModel,
     setGraniteModels,
     setCurrentGraniteModel,
-    setQwen3Models,
-    setCurrentQwen3Model,
-    setParakeetModels,
-    setCurrentParakeetModel,
+    setCohere2Models,
+    setCurrentCohere2Model,
     setSettingsModels,
     setLoadedEngine,
     setActiveEngine,
@@ -78,6 +77,15 @@ export function useInitialLoad({
 
         async function loadInitialData() {
             let startHidden = false;
+            let windowShown = false;
+            // Shown once, as soon as there is something to show: before a
+            // saved model loads (its loading state is part of the window),
+            // else at the end. Never while "start hidden" holds.
+            const showWindow = () => {
+                if (cancelled || startHidden || windowShown) return;
+                windowShown = true;
+                invoke("show_main_window").catch(() => {});
+            };
 
             // First thing after a factory reset, before anything reads it.
             try {
@@ -114,34 +122,31 @@ export function useInitialLoad({
                 if (cancelled) return;
                 setGraniteModels(pModels);
 
-                const qModels = (await invoke("list_qwen3_models")) as Qwen3ModelInfo[];
+                const cModels = ((await invoke("list_cohere2_models")) ?? []) as Cohere2ModelInfo[];
                 if (cancelled) return;
-                setQwen3Models(qModels);
-
-                const parakeetList = ((await invoke("list_parakeet_models").catch(() => [])) ?? []) as Qwen3ModelInfo[];
-                if (cancelled) return;
-                setParakeetModels?.(parakeetList);
+                setCohere2Models(cModels);
 
                 const engineState = await invoke<EngineSelectionState>("get_engine_selection_state");
                 if (cancelled) return;
 
-                const validWhisperModel = engineState.active_engine === "whisper" && engineState.selected_model_id && modelList.some((m) => m.id === engineState.selected_model_id)
-                    ? engineState.selected_model_id
-                    : modelList[0]?.id ?? null;
-                const validGraniteModel = engineState.active_engine === "granite" && engineState.selected_model_id && pModels.some((m) => m.id === engineState.selected_model_id)
-                    ? engineState.selected_model_id
-                    : pModels[0]?.id ?? null;
-                const validQwen3Model = engineState.active_engine === "qwen3" && engineState.selected_model_id && qModels.some((m) => m.id === engineState.selected_model_id)
-                    ? engineState.selected_model_id
-                    : qModels[0]?.id ?? null;
-
-                setCurrentModel(validWhisperModel);
-                setCurrentGraniteModel(validGraniteModel);
-                setCurrentQwen3Model(validQwen3Model);
-                const validParakeetModel = engineState.active_engine === "parakeet" && engineState.selected_model_id && parakeetList.some((m) => m.id === engineState.selected_model_id)
-                    ? engineState.selected_model_id
-                    : parakeetList[0]?.id ?? null;
-                setCurrentParakeetModel?.(validParakeetModel);
+                const listsByEngine: Record<EngineId, { id: string }[]> = {
+                    whisper: modelList, granite: pModels, cohere2: cModels,
+                };
+                const applyCurrent: Record<EngineId, (id: string | null) => void> = {
+                    whisper: setCurrentModel,
+                    granite: setCurrentGraniteModel,
+                    cohere2: setCurrentCohere2Model,
+                };
+                // The backend's selection counts only for the engine it says is active.
+                // Every other engine falls back to its largest installed model
+                // (Cohere Transcribe: its default, see fallbackModel).
+                const chosen = (engine: EngineId) => {
+                    const list = listsByEngine[engine];
+                    return engineState.active_engine === engine && engineState.selected_model_id && list.some((m) => m.id === engineState.selected_model_id)
+                        ? engineState.selected_model_id
+                        : fallbackModel(engine, list);
+                };
+                for (const engine of ENGINE_IDS) applyCurrent[engine](chosen(engine));
                 if (engineState.loaded_engine) {
                     setLoadedEngine(engineState.loaded_engine);
                 }
@@ -160,8 +165,12 @@ export function useInitialLoad({
                     const setupComplete = saved<boolean>("setup_complete");
                     if (!cancelled) setShowSetupWizard(setupComplete !== true);
                     // "Start hidden": stay in the background (tray / Dock) until the
-                    // user opens the window. Never before setup is done.
-                    startHidden = setupComplete === true && saved<boolean>("start_hidden") === true;
+                    // user opens the window. Never before setup is done, and
+                    // never without a way back: with the tray icon off, only
+                    // macOS still has one (its Dock icon). Same rule as lib.rs.
+                    const hasDock = (navigator.platform ?? "").toLowerCase().includes("mac");
+                    startHidden = setupComplete === true && saved<boolean>("start_hidden") === true
+                        && (saved<boolean>("show_tray_icon") !== false || hasDock);
 
                     // Restore saved hotkey binding
                     const savedHotkey = saved<{ keys: string[] }>("hotkey_binding");
@@ -204,41 +213,49 @@ export function useInitialLoad({
                     if (savedMeetingModel) invoke("set_meeting_transcription_model", { modelId: savedMeetingModel }).catch(() => {});
 
                     const rawSavedEngine = saved<string>("active_engine") || null;
-                    // Migrate retired engine names without discarding a current Granite selection.
-                    // "parakeet" was once Parakeet Nemotron (now Granite); the
-                    // current Parakeet engine always saves its model alongside.
-                    const retiredParakeet = rawSavedEngine === "parakeet" && !saved<string>("parakeet_model");
-                    if (rawSavedEngine === "cohere" || retiredParakeet) {
-                        await loadedStore.set("active_engine", retiredParakeet ? "granite" : "whisper");
+                    // Migrate retired engine names. "cohere" is an old Granite 4 id,
+                    // not Cohere Transcribe: it goes to Whisper. Qwen3-ASR
+                    // and Parakeet were replaced by Cohere Transcribe, so either
+                    // becomes "cohere2" and their saved models are dropped.
+                    const retiredForCohere2 = rawSavedEngine === "qwen3" || rawSavedEngine === "parakeet";
+                    if (rawSavedEngine === "cohere") {
+                        await loadedStore.set("active_engine", "whisper");
                         await loadedStore.delete("cohere_model");
+                    }
+                    if (retiredForCohere2) await loadedStore.set("active_engine", "cohere2");
+                    const retiredModelKeys = ["qwen3_model", "parakeet_model"].filter(key => snapshot.has(key));
+                    for (const key of retiredModelKeys) await loadedStore.delete(key);
+                    if (rawSavedEngine === "cohere" || retiredForCohere2 || retiredModelKeys.length > 0) {
                         await loadedStore.save();
                     }
                     savedEngine = rawSavedEngine === "cohere" ? "whisper"
-                        : retiredParakeet ? "granite"
+                        : retiredForCohere2 ? "cohere2"
                         : (rawSavedEngine as ASREngine | null);
-                    if (savedEngine) {
-                        setActiveEngine(savedEngine);
-                        activeEngineRef.current = savedEngine;
-                    }
+                    // Without a saved choice, follow the backend's engine (it
+                    // survives a window reload) rather than the Whisper default.
+                    const startEngine = savedEngine ?? engineState.loaded_engine ?? (engineState.active_engine as ASREngine | undefined) ?? "whisper";
+                    setActiveEngine(startEngine);
+                    activeEngineRef.current = startEngine;
 
                     // Every engine remembers its own choice, even when another
                     // engine was active at shutdown. Restoring only the active
                     // one caused a later switch to overwrite the other choices.
-                    const [savedWhisper, savedGranite, savedQwen3, savedParakeet] = await Promise.all([
+                    const [savedWhisper, savedGranite, savedCohere2] = await Promise.all([
                         saved<string>("whisper_model"),
                         saved<string>("granite_model"),
-                        saved<string>("qwen3_model"),
-                        saved<string>("parakeet_model"),
+                        saved<string>("cohere2_model"),
                     ]);
                     if (cancelled) return;
-                    const restoredWhisper = savedWhisper && modelList.some(m => m.id === savedWhisper) ? savedWhisper : validWhisperModel;
-                    const restoredGranite = savedGranite && pModels.some(m => m.id === savedGranite) ? savedGranite : validGraniteModel;
-                    const restoredQwen3 = savedQwen3 && qModels.some(m => m.id === savedQwen3) ? savedQwen3 : validQwen3Model;
-                    setCurrentModel(restoredWhisper);
-                    setCurrentGraniteModel(restoredGranite);
-                    setCurrentQwen3Model(restoredQwen3);
-                    const restoredParakeet = savedParakeet && parakeetList.some(m => m.id === savedParakeet) ? savedParakeet : validParakeetModel;
-                    setCurrentParakeetModel?.(restoredParakeet);
+                    const savedModel: Record<EngineId, string | undefined> = {
+                        whisper: savedWhisper, granite: savedGranite, cohere2: savedCohere2,
+                    };
+                    const restored: Partial<Record<EngineId, string | null>> = {};
+                    for (const engine of ENGINE_IDS) {
+                        const savedId = savedModel[engine];
+                        const id = savedId && listsByEngine[engine].some(m => m.id === savedId) ? savedId : chosen(engine);
+                        restored[engine] = id;
+                        applyCurrent[engine](id);
+                    }
 
                     const savedAsrBackend = saved<"gpu" | "cpu">("asr_backend");
                     const useGpuPref = savedAsrBackend !== "cpu";
@@ -257,29 +274,37 @@ export function useInitialLoad({
                         if (cancelled) return;
                     }
 
-                    if (savedEngine === "whisper" && restoredWhisper) {
-                        const targetWhisper = restoredWhisper;
-                        const alreadyOk = engineState.loaded_engine === "whisper" && engineState.loaded_model_id === targetWhisper;
-                        setCurrentModel(targetWhisper);
-                        if (alreadyOk) {
-                            setLoadedEngine("whisper");
+                    const launchEngine = (engine: string | null): engine is EngineId =>
+                        engine === "whisper" || engine === "granite" || engine === "cohere2";
+                    const loadOnLaunch = async (engine: EngineId) => {
+                        const target = restored[engine];
+                        if (!target) return;
+                        // Cohere's default is named before it is downloaded; nothing to load yet.
+                        if (engine === "cohere2" && !listsByEngine.cohere2.some(m => m.id === target)) return;
+                        const spec = ENGINES[engine];
+                        // Whisper still selects its model when the tab is active but the
+                        // weights are already loaded, and when launch loading is off.
+                        if (engine === "whisper") {
+                            applyCurrent.whisper(target);
+                            if (engineState.loaded_engine === "whisper" && engineState.loaded_model_id === target) {
+                                setLoadedEngine("whisper");
+                                return;
+                            }
                         }
-                    } else if (savedEngine === "granite" && restoredGranite && loadOnStartup) {
-                        const targetModel = restoredGranite;
-
+                        if (!loadOnStartup) return;
                         isLoadingRef.current = true;
                         setIsLoading(true);
-                        setLoadingMessage(`Loading Granite (${targetModel})...`);
+                        setLoadingMessage(spec.launchLoading(target));
                         try {
+                            if (engine === "granite" && cancelled) return;
+                            await loadEngineModel(engine, target, useGpuPref);
                             if (cancelled) return;
-                            await loadEngineModel("granite", targetModel, useGpuPref);
-                            if (cancelled) return;
-                            setCurrentGraniteModel(targetModel);
-                            setLoadedEngine("granite");
-                            setHeaderStatus("Granite model loaded");
+                            applyCurrent[engine](target);
+                            setLoadedEngine(engine);
+                            setHeaderStatus(spec.launchLoaded);
                         } catch (e) {
-                            if (cancelled) return;
-                            setHeaderStatus(`Failed to auto-load Granite: ${e instanceof Error ? e.message : e}`, 5000);
+                            if (engine === "granite" && cancelled) return;
+                            if (!cancelled) setHeaderStatus(`${spec.launchFailed}: ${e instanceof Error ? e.message : e}`, 5000);
                         } finally {
                             if (!cancelled) {
                                 isLoadingRef.current = false;
@@ -287,47 +312,9 @@ export function useInitialLoad({
                                 setLoadingMessage("");
                             }
                         }
-                    } else if (savedEngine === "qwen3" && restoredQwen3 && loadOnStartup) {
-                        const target = restoredQwen3;
-                        isLoadingRef.current = true;
-                        setIsLoading(true);
-                        setLoadingMessage("Loading Qwen3-ASR...");
-                        try {
-                            await loadEngineModel("qwen3", target, useGpuPref);
-                            if (cancelled) return;
-                            setCurrentQwen3Model(target);
-                            setLoadedEngine("qwen3");
-                            setHeaderStatus("Qwen3-ASR model loaded");
-                        } catch (e) {
-                            if (!cancelled) setHeaderStatus(`Failed to auto-load Qwen3-ASR: ${e instanceof Error ? e.message : e}`, 5000);
-                        } finally {
-                            if (!cancelled) {
-                                isLoadingRef.current = false;
-                                setIsLoading(false);
-                                setLoadingMessage("");
-                            }
-                        }
-                    } else if (savedEngine === "parakeet" && restoredParakeet && loadOnStartup) {
-                        const target = restoredParakeet;
-                        isLoadingRef.current = true;
-                        setIsLoading(true);
-                        setLoadingMessage("Loading Parakeet...");
-                        try {
-                            await loadEngineModel("parakeet", target, useGpuPref);
-                            if (cancelled) return;
-                            setCurrentParakeetModel?.(target);
-                            setLoadedEngine("parakeet");
-                            setHeaderStatus("Parakeet model loaded");
-                        } catch (e) {
-                            if (!cancelled) setHeaderStatus(`Failed to auto-load Parakeet: ${e instanceof Error ? e.message : e}`, 5000);
-                        } finally {
-                            if (!cancelled) {
-                                isLoadingRef.current = false;
-                                setIsLoading(false);
-                                setLoadingMessage("");
-                            }
-                        }
-                    }
+                    };
+                    showWindow();
+                    if (launchEngine(savedEngine)) await loadOnLaunch(savedEngine);
                 } catch (storeErr) {
                     log.warn("Store load failed:", storeErr);
                     if (!cancelled) setShowSetupWizard(true);
@@ -346,7 +333,7 @@ export function useInitialLoad({
             } finally {
                 if (!cancelled) {
                     setIsInitialLoading(false);
-                    if (!startHidden) invoke("show_main_window").catch(() => {});
+                    showWindow();
                 }
             }
         }

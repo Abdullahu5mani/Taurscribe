@@ -1,3 +1,5 @@
+import { classifyModelId } from "./engineUtils";
+
 /**
  * Formats a model size in MB to a human-readable string.
  */
@@ -51,9 +53,14 @@ export function beautifyModelName(rawName: string): string {
  *   whisper-base-q5_1           → "Base"
  *   granite-tdt-0.6b-v2        → "TDT 0.6b V2"
  *   cohere-speech-3b-a800m     → "3b A800m"
+ *   cohere-transcribe-2.0-nano → "Nano"
+ *   cohere-transcribe-2.0      → "2B"
  */
 export function formatModelDisplay(modelId: string | null | undefined): string | null {
     if (!modelId) return null;
+    // Cohere Transcribe's sizes are named, not numbered.
+    if (/^cohere-transcribe-[\d.]+-nano$/.test(modelId)) return 'Nano';
+    if (/^cohere-transcribe-[\d.]+$/.test(modelId)) return '2B';
 
     const m = modelId
         .replace(/^whisper-/, '')
@@ -80,15 +87,10 @@ export function formatModelDisplay(modelId: string | null | undefined): string |
 
 /**
  * The family name a model is shown by outside Settings: "Granite",
- * "Parakeet", "Whisper", "Qwen3". The full name goes in a tooltip.
+ * "Cohere Transcribe", "Whisper", and for old history "Parakeet", "Qwen3", "Cohere". The full name goes in a tooltip.
+ * The label comes from the same id table as `getEngineForModelId`.
  */
 export function engineShortName(modelId: string | null | undefined): string | null {
     if (!modelId) return null;
-    const id = modelId.toLowerCase();
-    if (id.startsWith("granite")) return "Granite";
-    if (id.startsWith("parakeet") || id.includes("nemotron") || id.includes("tdt") || id.includes("ctc")) return "Parakeet";
-    if (id.startsWith("qwen")) return "Qwen3";
-    if (id.startsWith("whisper") || id.startsWith("ggml") || id.startsWith("distil")) return "Whisper";
-    if (id.startsWith("cohere")) return "Cohere";
-    return null;
+    return classifyModelId(modelId).label;
 }

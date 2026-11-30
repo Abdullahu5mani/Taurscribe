@@ -31,9 +31,9 @@ from test_ui_full import (
 from voiceprint_check import build_clip
 
 
-ENGINES = ("Whisper", "Granite", "Qwen3-ASR")
-ENGINE_KEYS = {"Whisper": "whisper", "Granite": "granite", "Qwen3-ASR": "qwen3"}
-SETTING_KEYS = {"Whisper": "whisper_model", "Granite": "granite_model", "Qwen3-ASR": "qwen3_model"}
+ENGINES = ("Whisper", "Granite", "Cohere Transcribe")
+ENGINE_KEYS = {"Whisper": "whisper", "Granite": "granite", "Cohere Transcribe": "cohere2"}
+SETTING_KEYS = {"Whisper": "whisper_model", "Granite": "granite_model", "Cohere Transcribe": "cohere2_model"}
 
 
 def history_ids() -> set[int]:
@@ -77,7 +77,7 @@ def main() -> int:
     app.go("mic")
 
     original_engine = json.loads((APP_SUPPORT / "settings.json").read_text()).get("active_engine", "whisper")
-    original_picker = {"whisper": "Whisper", "granite": "Granite", "qwen3": "Qwen3-ASR"}.get(original_engine, "Whisper")
+    original_picker = {"whisper": "Whisper", "granite": "Granite", "cohere2": "Cohere Transcribe"}.get(original_engine, "Whisper")
     original_label = selected_model_label(app, original_picker)
 
     source, words = build_clip("1089", "134691", 20)

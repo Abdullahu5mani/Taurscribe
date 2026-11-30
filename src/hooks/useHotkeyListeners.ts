@@ -3,6 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import type { ASREngine } from "./useEngineSwitch";
 import { EVENTS } from "../events";
+import { createMeetingDictation, type MeetingDictationController } from "./meetingDictation";
+import { OverlaySession } from "./overlaySession";
 
 interface UseHotkeyListenersParams {
     // Recording state refs
@@ -18,14 +20,19 @@ interface UseHotkeyListenersParams {
     asrModelCountsRef: MutableRefObject<{
         whisper: number;
         granite: number;
-        qwen3: number;
+        cohere2: number;
     }>;
 
     // Stable handler refs (always point to latest closure)
     handleStartRecordingRef: React.RefObject<(fromHotkey?: boolean) => Promise<void>>;
-    handleStopRecordingRef: React.RefObject<() => Promise<void>>;
+    handleStopRecordingRef: React.RefObject<(reason?: string) => Promise<unknown>>;
     /** False while recording a meeting the hotkey didn't start (useRecording.hotkeyMayStop). */
     hotkeyMayStopRef?: React.RefObject<() => boolean>;
+    /**
+     * Meeting dictation, sharing the recording hook's overlay session.
+     * When omitted, this effect owns a controller of its own.
+     */
+    meetingDictationRef?: React.RefObject<MeetingDictationController | null>;
     handleTranscriptionChunkRef: React.RefObject<(text: string) => void>;
     playErrorRef: React.RefObject<() => void>;
     setHeaderStatusRef: React.RefObject<(msg: string, dur?: number) => void>;
@@ -60,6 +67,7 @@ export function useHotkeyListeners({
     handleStartRecordingRef,
     handleStopRecordingRef,
     hotkeyMayStopRef,
+    meetingDictationRef,
     handleTranscriptionChunkRef,
     playErrorRef,
     setHeaderStatusRef,
@@ -81,8 +89,6 @@ export function useHotkeyListeners({
      * start never ends a recording the key is held down for again.
      */
     const wantRecordingRef = useRef(false);
-    /** A dictation into a recorded call is running (meeting_dictation.rs). */
-    const meetingDictatingRef = useRef(false);
     const overlayFeedbackHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     useEffect(() => {
@@ -99,6 +105,7 @@ export function useHotkeyListeners({
         let unlistenLengthLimit: (() => void) | undefined;
         let unlistenModelUnloaded: (() => void) | undefined;
         let unlistenAudioLevel: (() => void) | undefined;
+        let unlistenMeetingLive: (() => void) | undefined;
 
         const SILENCE_THRESHOLD = 0.02;
         const SILENCE_DELAY_MS = 3000;
@@ -132,47 +139,28 @@ export function useHotkeyListeners({
         // being recorded, a press (and a hold-to-talk release) must not end that
         // recording. `taurscribe stop` / `toggle` still do: they say so explicitly.
         const meetingBlocksHotkey = () => isRecordingRef.current && hotkeyMayStopRef?.current?.() === false;
-        const fromCli = (event?: { payload?: unknown }) =>
-            (event?.payload as { source?: string } | null | undefined)?.source === "cli";
-        const sayMeetingIsRecording = () => {
-            playErrorRef.current?.();
-            setHeaderStatusRef.current?.("A meeting is being recorded. Stop it in Meetings to dictate.", 4000);
-        };
-
-        // Dictating during a recorded call (meeting_dictation.rs): the call's own
-        // capture supplies your mic, and the text is pasted as usual.
-        const overlay = (phase: string) => {
-            if (!enableOverlayRef.current) return;
-            if (phase !== "hidden") invoke("show_overlay").catch(() => {});
-            invoke("set_overlay_state", { phase, engine: activeEngineRef.current }).catch(() => {});
-            if (phase === "hidden") invoke("hide_overlay").catch(() => {});
-        };
-        const startMeetingDictation = async () => {
-            try {
-                await invoke("start_meeting_dictation");
-                meetingDictatingRef.current = true;
-                overlay("recording");
-            } catch {
-                sayMeetingIsRecording();
-            }
-        };
-        const finishMeetingDictation = async () => {
-            meetingDictatingRef.current = false;
-            overlay("transcribing");
-            try {
-                const text = (await invoke<string | null>("stop_meeting_dictation")) ?? "";
-                if (!text.trim()) {
-                    overlay("nothing_heard");
-                } else {
-                    const pasted = await invoke<{ ok?: boolean }>("type_text", { text });
-                    overlay(pasted && pasted.ok === false ? "paste_failed" : "done");
-                }
-            } catch (e) {
-                overlay("hidden");
-                setHeaderStatusRef.current?.(`Couldn't transcribe that dictation: ${String(e)}`, 5000);
-                return;
-            }
-            setTimeout(() => overlay("hidden"), 1400);
+        const fromCli = (event?: { payload?: { source?: string } | null }) =>
+            event?.payload?.source === "cli";
+        const ownedMeeting = meetingDictationRef ? null : createMeetingDictation({
+            overlay: new OverlaySession(
+                {
+                    enableOverlayRef,
+                    activeEngineRef,
+                    hotkeySessionRef: { current: false },
+                    isRecordingRef,
+                    isPausedRef: { current: false },
+                    startingRef: { current: false },
+                    activeProfileRef: { current: null },
+                },
+                { pending: () => 0, queued: () => 0, waiting: () => 0 },
+            ),
+            playError: () => playErrorRef.current?.(),
+            setHeaderStatus: (msg, dur) => setHeaderStatusRef.current?.(msg, dur),
+        });
+        const meeting = () => {
+            const controller = meetingDictationRef?.current ?? ownedMeeting;
+            if (!controller) throw new Error("Meeting dictation controller is not ready");
+            return controller;
         };
 
         const setup = async () => {
@@ -204,10 +192,8 @@ export function useHotkeyListeners({
 
                 const eng = activeEngineRef.current;
                 const counts = asrModelCountsRef.current;
-                const noModelsForEngine =
-                    (eng === "whisper" && counts.whisper === 0) ||
-                    (eng === "granite" && counts.granite === 0) ||
-                    (eng === "qwen3" && counts.qwen3 === 0);
+                // Every engine: a missing count is no model.
+                const noModelsForEngine = (counts[eng] ?? 0) === 0;
                 if (noModelsForEngine) {
                     wantRecordingRef.current = false;
                     playErrorRef.current?.();
@@ -238,7 +224,7 @@ export function useHotkeyListeners({
                 stopInProgressRef.current = true;
                 // The stop ends the recording at once; its transcription and
                 // paste run on, and a new dictation may start meanwhile.
-                let stopping: Promise<void> | undefined;
+                let stopping: Promise<unknown> | undefined;
                 try {
                     stopping = handleStopRecordingRef.current?.();
                 } finally {
@@ -251,7 +237,7 @@ export function useHotkeyListeners({
 
             const handleStartHotkey = async () => {
                 if (meetingBlocksHotkey()) {
-                    if (!meetingDictatingRef.current) await startMeetingDictation();
+                    await meeting().press();
                     return;
                 }
                 wantRecordingRef.current = true;
@@ -261,10 +247,10 @@ export function useHotkeyListeners({
             };
             const unsub1 = await listen(EVENTS.hotkeyStartRecording, handleStartHotkey);
 
-            const handleStopHotkey = async (event?: { payload?: unknown }) => {
+            const handleStopHotkey = async (event?: { payload?: { source?: string } | null }) => {
                 // During a recorded call: ends a dictation into it (hold-to-talk release).
                 if (meetingBlocksHotkey() && !fromCli(event)) {
-                    if (meetingDictatingRef.current) await finishMeetingDictation();
+                    await meeting().release();
                     return;
                 }
                 wantRecordingRef.current = false;
@@ -272,11 +258,10 @@ export function useHotkeyListeners({
                 if (!isRecordingRef.current) return;
                 await stopNow();
             };
-            const unsub2 = await listen(EVENTS.hotkeyStopRecording, handleStopHotkey);
-            const unsubToggle = await listen(EVENTS.hotkeyToggleRecording, async (event) => {
+            const unsub2 = await listen<{ source?: string } | null>(EVENTS.hotkeyStopRecording, handleStopHotkey);
+            const unsubToggle = await listen<{ source?: string } | null>(EVENTS.hotkeyToggleRecording, async (event) => {
                 if (meetingBlocksHotkey() && !fromCli(event)) {
-                    if (meetingDictatingRef.current) await finishMeetingDictation();
-                    else await startMeetingDictation();
+                    await meeting().toggle();
                     return;
                 }
                 // Mid start or stop, each press flips what was asked for;
@@ -285,6 +270,10 @@ export function useHotkeyListeners({
                 const want = !(busy ? wantRecordingRef.current : isRecordingRef.current);
                 if (want) await handleStartHotkey();
                 else await handleStopHotkey(event);
+            });
+
+            const unsubMeetingLive = await listen<{ active?: boolean }>(EVENTS.meetingLiveStatus, (event) => {
+                if (event.payload?.active === false) meeting().meetingEnded();
             });
 
             const unsub3 = await listen<{ text: string }>(EVENTS.transcriptionChunk, (event) => {
@@ -408,11 +397,12 @@ export function useHotkeyListeners({
                 unlistenLengthLimit = unsubLengthLimit;
                 unlistenModelUnloaded = unsub8;
                 unlistenAudioLevel = unsub9;
+                unlistenMeetingLive = unsubMeetingLive;
                 // Lets the `taurscribe` CLI know dictation events will now be heard.
                 invoke("cli_ui_ready").catch(() => {});
             } else {
                 unsub1(); unsub2(); unsubToggle(); unsub3(); unsub4();
-                unsub5(); unsub6(); unsubWriteError(); unsubAudioDropped(); unsubLengthLimit(); unsub8(); unsub9();
+                unsub5(); unsub6(); unsubWriteError(); unsubAudioDropped(); unsubLengthLimit(); unsub8(); unsub9(); unsubMeetingLive();
             }
         };
 
@@ -432,6 +422,7 @@ export function useHotkeyListeners({
             unlistenLengthLimit?.();
             unlistenModelUnloaded?.();
             unlistenAudioLevel?.();
+            unlistenMeetingLive?.();
         };
     }, []); // eslint-disable-line react-hooks/exhaustive-deps -- listeners subscribe once and read state through refs
 }

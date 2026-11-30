@@ -363,9 +363,9 @@ def section_settings(app: App, report: UIReport) -> None:
     app.open_settings("Models")
     for opt in ("Immediately", "5 minutes", "15 minutes", "30 minutes", "1 hour", "Never"):
         report.check(app.has(opt, "AXButton"), f"Memory retention option '{opt}'")
-    for sec in ("WHISPER", "PARAKEET", "QWEN3-ASR", "POST-PROCESSING", "SPEAKER RECOGNITION", "BUILT INTO THE APP"):
+    for sec in ("WHISPER", "COHERE TRANSCRIBE", "POST-PROCESSING", "SPEAKER RECOGNITION", "BUILT INTO THE APP"):
         report.check(app.has(sec), f"Models tab lists {sec}")
-    for gone in ("GRANITE", "Granite", "Parakeet TDT"):
+    for gone in ("GRANITE", "Granite", "Parakeet TDT", "Qwen3-ASR"):
         report.check(not app.has(gone), f"Models tab no longer offers {gone}")
     for pick in ("Whisper model tier", "Whisper model language", "Whisper model quantization"):
         e = app.find(pick, "AXPopUpButton")
@@ -515,7 +515,7 @@ def section_dictation(app: App, report: UIReport) -> None:
     app.go("mic")
     use_local_mic(_R())
     try:
-        for engine in ("Whisper", "Granite", "Qwen3-ASR"):
+        for engine in ("Whisper", "Granite", "Cohere Transcribe"):
             for label in installed_models(app, engine):
                 name = label[len("Select model "):].split(", size")[0]
                 if not load_model(app, report, engine, label):
@@ -528,7 +528,7 @@ def section_dictation(app: App, report: UIReport) -> None:
                 if not row:
                     report.check(False, f"{engine} · {name}: dictation produces a transcript", "no history row within 120s")
                     continue
-                engine_key = {"Qwen3-ASR": "qwen3"}.get(engine, engine.lower())
+                engine_key = {"Cohere Transcribe": "cohere2"}.get(engine, engine.lower())
                 report.check(engine_key in (row[2] or "").lower(), f"{engine} · {name}: saved under the selected engine",
                              f"engine={row[2]} model={row[3]}")
                 cov = coverage(words, row[1])
@@ -662,8 +662,8 @@ def section_downloads(app: App, report: UIReport) -> None:
                 download_model(app, report, enc[len("Model "):])
 
     # Cancel part-way: partial files must be removed and the card must reset.
-    card = "Parakeet Nemotron Streaming (INT4)"
-    folder = MODELS_DIR / "parakeet-nemotron"
+    card = "Cohere Transcribe 2"
+    folder = MODELS_DIR / "cohere-transcribe-2.0"
     if card_state(app, card) != "verified":
         press_in_card(app, card, "Download ")
         grew = app.wait(lambda: (card_percent(app, card) or 0) >= 3, 180, every=2)
@@ -676,8 +676,7 @@ def section_downloads(app: App, report: UIReport) -> None:
         report.check(not leftovers and not partials, f"{card}: partial files removed after cancel",
                      f"left: {leftovers[:5] + [str(p) for p in partials[:5]]}")
 
-    for card in ("Parakeet Nemotron Streaming (INT4)", "Parakeet Nemotron Streaming (Apple Silicon MLX)",
-                 "Qwen3 Apple Silicon (MLX)", "LLM FlowScribe Qwen 2.5 0.5B V2"):
+    for card in ("Cohere Transcribe 2 Nano", "LLM FlowScribe Qwen 2.5 0.5B V2"):
         download_model(app, report, card)
     report.check(not app.has("Model Qwen3 Universal (ONNX)"),
                  "Unpublished Qwen3 ONNX model is not offered for download")
@@ -701,7 +700,7 @@ def delete_model(app: App, report: UIReport, card: str, folder: Optional[Path] =
 
 def section_download_cancel(app: App, report: UIReport) -> None:
     """Delete a model, start it again, cancel at once, then download it for real."""
-    card, folder = "Parakeet Nemotron Streaming (INT4)", MODELS_DIR / "parakeet-nemotron"
+    card, folder = "Cohere Transcribe 2 Nano", MODELS_DIR / "cohere-transcribe-2.0-nano"
     if card_state_open(app, card) == "verified":
         delete_model(app, report, card, folder)
     press_in_card(app, card, "Download ")
@@ -715,7 +714,7 @@ def section_download_cancel(app: App, report: UIReport) -> None:
     time.sleep(2)
     left = [str(p.relative_to(MODELS_DIR)) for p in folder.rglob("*") if p.is_file()] if folder.exists() else []
     staging = [p.name for p in MODELS_DIR.iterdir()
-               if p.name.startswith("parakeet-nemotron") and p.name not in ("parakeet-nemotron", "parakeet-nemotron-mlx")]
+               if p.name.startswith("cohere-transcribe-2.0-nano") and p.name != "cohere-transcribe-2.0-nano"]
     report.check(not left and not staging, f"{card}: no partial files left after cancel", f"{left[:5]} {staging}")
     download_model(app, report, card)
     app.close_settings()

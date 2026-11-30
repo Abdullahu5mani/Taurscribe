@@ -8,15 +8,30 @@ import { lazy, Suspense, useState } from "react";
 // The colour, radius and stacking tokens every component stylesheet uses.
 import "../App.css";
 import "../components/TitleBar.css";
-import { SettingsModal } from "../components/SettingsModal";
+import { SettingsModal, type Tab } from "../components/SettingsModal";
 import { SetupWizard } from "../components/SetupWizard";
 import { MODELS } from "../components/settings/types";
 import { DEMO_DEVICES, DEMO_SPEEDS } from "./deviceFixtures";
 // Last, as in App.tsx: the paper-and-ink layer sits over every component style.
 import "../identity.css";
 
+function settingsTab(segment: string): Tab {
+  switch (segment) {
+    case "models": case "storage": case "sync": case "recording":
+    case "meetings": case "grammar": case "text": case "app": case "about":
+      return segment;
+    default:
+      return "app";
+  }
+}
+
 const FAKE: Record<string, unknown> = {
   benchmark_compute_devices: { ok: true, data: DEMO_SPEEDS },
+  // Our M-series numbers, for the model test's results.
+  benchmark_speech_models: { ok: true, error: null, data: [
+    { model_id: "cohere-transcribe-2.0-nano", engine: "cohere2", backend: "MTL0", load_ms: 1516, dictation_ms: 102, realtime_factor: 83, wer: 0, error: null },
+    { model_id: "whisper-large-v3-turbo", engine: "whisper", backend: "Metal", load_ms: 2100, dictation_ms: 480, realtime_factor: 21, wer: 0.05, error: null },
+  ] },
   get_meeting_detection_status: { is_watching: true, active_meetings_count: 0, active_meetings: [] },
   get_audio_source_mode: "mic",
   get_auto_record_meetings: false,
@@ -38,6 +53,7 @@ const FAKE: Record<string, unknown> = {
   get_hotkey: { keys: ["ControlLeft", "AltLeft"], mode: "hold" },
   list_input_devices: ["MacBook Pro Microphone", "AirPods Pro"],
   get_platform: "macos",
+  get_align_status: { supported: true, enabled: true, downloaded: true, model_bytes: 100_000 },
   is_apple_silicon: true,
   get_system_info: { cpu_name: "Apple M4", cpu_cores: 10, ram_total_gb: 16, gpu_name: "Apple M4", cuda_available: false, vram_gb: null, backend_hint: "Metal" },
   get_storage_locations: [
@@ -45,6 +61,14 @@ const FAKE: Record<string, unknown> = {
     { area: "recordings", path: "/Users/me/Library/Application Support/Taurscribe/meetings", default_path: "/Users/me/Library/Application Support/Taurscribe/meetings", is_custom: false, is_other_drive: false, is_removable: false, available: true, used_bytes: 184e6, free_bytes: 96e9, drive_name: "Macintosh HD" },
   ],
   measure_storage_speed: { path: "", write_mb_s: 742, read_mb_s: 868 },
+  get_storage_breakdown: { app_bytes: 221e6, models_bytes: 7.1e9, recordings_bytes: 184e6, data_bytes: 46e6 },
+  get_download_status: [
+    { id: "granite-speech-5", downloaded: true, verified: true, size_on_disk: 948e6 },
+    { id: "cohere-transcribe-2.0-nano", downloaded: true, verified: true, size_on_disk: 528e6 },
+    { id: "whisper-large-v3-turbo", downloaded: true, verified: true, size_on_disk: 1.62e9 },
+    { id: "speaker-campplus-en", downloaded: true, verified: true, size_on_disk: 28e6 },
+    { id: "diarization-nemotron3", downloaded: true, verified: true, size_on_disk: 199e6 },
+  ],
   "plugin:store|load": 1,
   "plugin:store|get": [null, false],
 };
@@ -83,6 +107,7 @@ export function Preview({ view }: { view: string }) {
   const [open, setOpen] = useState(true);
   const [asrBackend, setAsrBackend] = useState<"gpu" | "cpu">("gpu");
   const [computeDevice, setComputeDevice] = useState("auto");
+  const [activeSpeechModelId, setActiveSpeechModelId] = useState("granite-speech-5");
   if (view.split("?")[0] === "app") return <Suspense fallback={null}><DemoApp /></Suspense>;
   installFakeTauri();
   const noop = () => {};
@@ -106,7 +131,7 @@ export function Preview({ view }: { view: string }) {
       />
     );
   }
-  const tab = (view.split("/")[1] || "app") as never;
+  const tab = settingsTab(view.split("/")[1] || "app");
   return (
     <div style={{ height: "100vh", background: "#000" }}>
       <button type="button" id="preview-open-settings-btn" data-testid="preview-open-settings-btn" style={{ margin: 20 }} onClick={() => setOpen(true)}>Open settings</button>
@@ -128,6 +153,7 @@ export function Preview({ view }: { view: string }) {
         settingsModels={MODELS.map((m, i) => ({ ...m, downloaded: i % 3 === 0 }))}
         downloadProgress={{}}
         onDownload={noop} onDelete={async () => {}} onCancelDownload={noop}
+        activeSpeechModelId={activeSpeechModelId} onUseSpeechModel={setActiveSpeechModelId}
         closeBehavior="tray" setCloseBehavior={noop}
       />
     </div>

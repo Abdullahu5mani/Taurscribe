@@ -11,14 +11,14 @@ export const SETTINGS_FILE = "settings.json";
  */
 export const SETTING_KEYS = [
     "active_engine", "app_profiles", "asr_backend", "auto_unload_timeout_secs", "close_behavior",
-    "compute_device", "context_bias_enabled", "custom_dictionary", "custom_vocabulary", "enable_denoise",
+    "cohere2_model", "compute_device", "context_bias_enabled", "custom_dictionary", "custom_vocabulary", "enable_denoise",
     "enable_grammar_lm", "enable_overlay", "granite_model", "hotkey_binding", "input_device",
     "keep_gpu_ready", "llm_backend", "llm_compute_device", "load_model_on_launch", "mcp_enabled",
-    "meeting_history_limit", "mute_background_audio", "onboarding_use_case", "parakeet_model", "qwen3_model", "setup_complete",
-    "show_tray_icon", "snippets", "sound_muted", "sound_volume", "start_hidden", "transcription_style",
+    "meeting_history_limit", "mute_background_audio", "onboarding_use_case", "setup_complete",
+    "show_tray_icon", "snippets", "sound_muted", "sound_volume", "speech_benchmark", "start_hidden", "transcription_style",
     "whisper_language", "whisper_model",
     // Retired, still read once to migrate older settings.
-    "cohere_model", "onboarding_uses",
+    "cohere_model", "onboarding_uses", "parakeet_model", "qwen3_model",
     ...Object.values(MEETING_KEYS),
 ] as const;
 export type SettingKey = (typeof SETTING_KEYS)[number];

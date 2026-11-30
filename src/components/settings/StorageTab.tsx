@@ -37,8 +37,8 @@ const COPY: Record<Area, { title: string; desc: string }> = {
     },
 };
 
-/** A 4.1 GB model (Qwen3-ASR 1.7B) is the largest one people usually load. */
-const REFERENCE_MODEL_GB = 4.1;
+/** A 2.35 GB model (Cohere Transcribe 2) is the largest one people usually load. */
+const REFERENCE_MODEL_GB = 2.35;
 
 export function formatBytes(bytes: number) {
     if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;

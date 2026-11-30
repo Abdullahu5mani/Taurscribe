@@ -69,7 +69,6 @@
   --whisper-color: #6895d2;           /* OpenAI blue-steel */
   --whisper-glow:  rgba(104, 149, 210, 0.25);
   --granite-color: #3ecfa5;          /* NVIDIA teal */
-  --parakeet-color: #f2c14e;         /* Parakeet: warm yellow */
   --granite-glow:  rgba(62, 207, 165, 0.25);
   --cohere-color:  #0f62fe;          /* Cohere blue */
   --cohere-glow:   rgba(15, 98, 254, 0.25);
@@ -265,7 +264,7 @@
   --processing-rgb: 168, 98, 10;
   --granite-color:  #1b8a6b;
   --whisper-color:  #3d6fb3;
-  --parakeet-color: #a07510;
+  --cohere-color:   #0b4fd1;
   --modal-backdrop: rgba(28, 27, 25, 0.32);
   --modal-shadow:   0 24px 64px -16px rgba(28, 27, 25, 0.28);
   --logo-nib:       #1c1b19;
@@ -1904,14 +1903,10 @@ button.auto-unload-timer-btn--active {
 }
 
 .feed-badge-engine--cohere,
+.feed-badge-engine--cohere2,
 .feed-badge-engine--granite {
   color: var(--cohere-color);
   border-color: rgba(15, 98, 254, 0.4);
-}
-
-.feed-badge-engine--parakeet {
-  color: var(--parakeet-color);
-  border-color: rgba(242, 193, 78, 0.4);
 }
 
 .feed-badge-llm {

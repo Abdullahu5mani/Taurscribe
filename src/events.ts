@@ -9,6 +9,7 @@ export const EVENTS = {
   audioLevel: "audio-level",
   autoRecordMeetingsChanged: "auto-record-meetings-changed",
   computeBenchmarkProgress: "compute-benchmark-progress",
+  speechBenchmarkProgress: "speech-benchmark-progress",
   downloadProgress: "download-progress",
   dualAudioLevels: "dual-audio-levels",
   fileTranscriptionPaused: "file-transcription-paused",
@@ -49,11 +50,11 @@ export const EVENTS = {
   recordingState: "recording-state",
   recordingWriteError: "recording-write-error",
   startMeetingRecording: "start-meeting-recording",
+  /** Tray menu: ignore this site's calls from now on (payload: the site). */
+  ignoreMeetingSite: "ignore-meeting-site",
   storageMoveProgress: "storage-move-progress",
   transcriptionChunk: "transcription-chunk",
   trayLoadModel: "tray-load-model",
-  /** Tray menu: close Settings (turning the hotkey back on). */
-  closeSettings: "close-settings",
   voiceEnrollmentState: "voice-enrollment-state",
   windowHidden: "window-hidden",
   windowRestored: "window-restored",

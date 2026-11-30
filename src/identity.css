@@ -142,11 +142,9 @@ html .quick-settings .qs-header { background: var(--bg-elevated); }
 @media (prefers-reduced-motion: reduce) { html .quick-settings { transition: none; } }
 
 /* ── Light theme: notices on paper with a rule, not stock tints ────────── */
-html .settings-sheet .sync-request,
-html .settings-hotkey-paused {
+html .settings-sheet .sync-request {
   background: transparent; border: 0; border-left: 2px solid var(--brand); border-radius: 0; padding-left: 10px;
 }
-html .settings-hotkey-paused { border-left-color: var(--warning-text); color: var(--text-secondary); }
 
 /* ── The Mic page: one sheet, ruled, no boxes ──────────────────────────── */
 html .output-area--feed { background: transparent; border-radius: 0; border-top: 1px solid var(--rule); }
@@ -171,7 +169,7 @@ html .settings-sheet .ghost-btn.storage-primary,
 html .settings-sheet .ghost-btn.storage-primary:hover { background: var(--text-primary); border-color: var(--text-primary); color: var(--bg-primary); }
 
 /* ── Engines are metadata, not categories: no engine hues anywhere. ─────── */
-html .feed-badge-engine--whisper, html .feed-badge-engine--granite, html .feed-badge-engine--parakeet, html .file-meta-badge--engine, html .eng-chip-backend--cuda, html .eng-chip-backend--directml, html .eng-chip-backend--gpu-pref, html .eng-chip-backend--cpu, html .eng-chip-backend--cpu-pref {
+html .feed-badge-engine--whisper, html .feed-badge-engine--granite, html .feed-badge-engine--cohere2, html .file-meta-badge--engine, html .eng-chip-backend--cuda, html .eng-chip-backend--directml, html .eng-chip-backend--gpu-pref, html .eng-chip-backend--cpu, html .eng-chip-backend--cpu-pref {
   color: var(--text-muted);
   border-color: var(--border-color);
   background: transparent;

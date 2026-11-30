@@ -9,7 +9,7 @@ import {
   releaseAudioPlayback,
 } from "../utils/audioPlayback";
 import { useDialogFocus } from "../hooks/useDialogFocus";
-import { IconBook, IconCopy, IconX } from "./Icons";
+import { IconBook, IconCopy, IconRetry, IconX } from "./Icons";
 import "./LibraryTools.css";
 import { copyText } from "../utils/clipboard";
 import { leavingClass, useLeaving } from "./Presence";
@@ -34,6 +34,7 @@ export function TranscriptReview({
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [audioMissing, setAudioMissing] = useState(false);
+  const [retranscribing, setRetranscribing] = useState(false);
   const busyRef = useRef(false);
   const [rememberOpen, setRememberOpen] = useState(false);
   const [correction, setCorrection] = useState<Correction>({
@@ -117,6 +118,41 @@ export function TranscriptReview({
       if (alive.current) setBusy(false);
     }
   };
+  /** Transcribes the kept recording again with the loaded model and saves it. */
+  const retranscribe = async () => {
+    if (!record || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setRetranscribing(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await invoke<{ transcript: string; engine: string; model_id: string }>(
+        "retranscribe_transcript_history",
+        { id },
+      );
+      if (!alive.current) return;
+      setRecord({
+        ...record,
+        transcript: result.transcript,
+        original_transcript: result.transcript,
+        cleaned_transcript: null,
+        engine: result.engine,
+        model_id: result.model_id,
+      });
+      setDraft(result.transcript);
+      setNotice(`Re-transcribed with ${result.model_id} and saved.`);
+      onChanged?.();
+    } catch (e) {
+      if (alive.current) setError(String(e));
+    } finally {
+      busyRef.current = false;
+      if (alive.current) {
+        setBusy(false);
+        setRetranscribing(false);
+      }
+    }
+  };
   const remember = async () => {
     if (!onRemember || busyRef.current) return;
     busyRef.current = true;
@@ -187,7 +223,7 @@ export function TranscriptReview({
                       timeStyle: "short",
                     })}
                   </span>
-                  <span>{record.engine === "qwen3" ? "Qwen3-ASR" : record.engine.charAt(0).toUpperCase() + record.engine.slice(1)}</span>
+                  <span>{record.engine === "qwen3" ? "Qwen3-ASR" : record.engine === "cohere2" ? "Cohere Transcribe" : record.engine.charAt(0).toUpperCase() + record.engine.slice(1)}</span>
                   {record.processing_time_ms != null && record.kind !== "file" && <span>Response time: {record.processing_time_ms} ms</span>}
                   {record.grammar_llm_used && <span>Cleanup applied</span>}
                   {record.kind === "file" && <span className="library-pill">File</span>}
@@ -435,6 +471,19 @@ export function TranscriptReview({
               <IconCopy size={12} aria-hidden="true" />
               Copy text
             </button>
+            {audioPath && !audioMissing && (
+              <button
+                type="button"
+                id="review-retranscribe"
+                data-testid="review-retranscribe"
+                disabled={busy}
+                title="Transcribe this recording again with the model that is loaded now"
+                onClick={() => void retranscribe()}
+              >
+                <IconRetry size={12} aria-hidden="true" />
+                {retranscribing ? "Re-transcribing…" : "Re-transcribe"}
+              </button>
+            )}
             <span className="library-footer-spacer" />
             {dirty && (
               <button

@@ -546,7 +546,7 @@ const MIN_PLACED_SHARE: f32 = 0.8;
 
 /// Word times for a whole clip of 16 kHz mono `pcm` and its transcript, one
 /// unit per whitespace-separated word, for decoders that return no word times
-/// (Granite, Qwen3-ASR). The clip is the turn, starting from proportional
+/// (Granite, Cohere). The clip is the turn, starting from proportional
 /// estimates. `None` when the model is unavailable, the clip is too short for
 /// its words, or too few words were placed.
 pub fn time_clip(pcm: &[f32], text: &str) -> Option<Vec<crate::meeting_transcript::TimedText>> {

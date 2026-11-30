@@ -1,0 +1,23 @@
+/* "Test the models on this computer": setup step and Settings › Models. */
+.bench { display: flex; flex-direction: column; gap: 12px; }
+.bench-copy { margin: 0; font-size: 13px; line-height: 1.5; color: var(--text-secondary); }
+.bench-meta { font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.bench-error { font-size: 12px; color: var(--error-light); }
+
+.bench-list { display: flex; flex-direction: column; gap: 8px; }
+.bench-line { display: flex; align-items: center; gap: 12px; font-size: 13px; }
+.bench-name { flex: 1; min-width: 0; }
+.bench-bar { flex: none; width: 120px; height: 4px; border-radius: 2px; background: rgba(var(--ink-rgb), 0.08); overflow: hidden; }
+.bench-bar > span { display: block; height: 100%; background: var(--brand); transition: width 0.3s linear; }
+
+.bench-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.bench-table th { text-align: left; font-weight: 500; color: var(--text-muted); padding: 6px 8px 6px 0; border-bottom: 1px solid var(--border-color); }
+.bench-table td { padding: 7px 8px 7px 0; border-bottom: 1px solid var(--border-color); color: var(--text-primary); }
+
+.bench-recs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.bench-recs li { display: grid; grid-template-columns: 170px 1fr; column-gap: 12px; row-gap: 2px; font-size: 13px; }
+.bench-rec-label { color: var(--text-secondary); }
+.bench-rec-model { font-weight: 600; color: var(--text-primary); }
+.bench-rec-why { grid-column: 2; font-size: 12px; color: var(--text-muted); }
+
+.bench-actions { display: flex; gap: 8px; justify-content: flex-end; }
