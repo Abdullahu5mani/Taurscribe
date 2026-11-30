@@ -28,8 +28,8 @@
 .meetings-panel--workspace .meeting-filter-bar { padding:20px 14px 14px; gap:10px; }
 .meetings-panel--workspace .meeting-search-input { padding:10px 30px; font-size:13px; border-radius:4px; border:1px solid var(--meeting-border); background:var(--bg-tertiary); color:var(--meeting-ink); }
 .meetings-panel--workspace .meeting-search-input::placeholder { color:var(--text-muted); }
-.meeting-library-filters { display:flex; gap:8px; }
-.meeting-library-filters select { width:50%; min-width:0; color:var(--meeting-muted); padding:7px; border:1px solid var(--meeting-border); background:transparent; border-radius:4px; font-size:12px; }
+.meeting-library-filters { display:flex; flex-wrap:wrap; gap:8px; }
+.meeting-library-filters select { flex:1 1 40%; min-width:0; color:var(--meeting-muted); padding:7px; border:1px solid var(--meeting-border); background:transparent; border-radius:4px; font-size:12px; }
 .meetings-panel--workspace .meeting-cards-list { padding:0 8px 12px; gap:0; height:auto; min-height:0; }
 .meetings-panel--workspace .meeting-list-card { padding:14px 12px; border:0; border-bottom:1px solid var(--meeting-border); border-radius:0; background:transparent; box-shadow:none; transition:background .12s; transform:none; }
 .meetings-panel--workspace .meeting-list-card:hover { background:var(--bg-tertiary); transform:none; }
@@ -83,9 +83,15 @@
 .turn-speaker-link:hover { color:var(--meeting-accent); text-decoration:underline; }
 .meetings-panel--workspace button.turn-time-stamp { font-size:11px; padding:2px 5px; border:0; background:none; color:var(--meeting-muted); cursor:pointer; }
 .meetings-panel--workspace .turn-text { font-size:15px; line-height:1.75; color:var(--meeting-ink); margin:0; max-width:72ch; font-family:var(--font-sans, sans-serif); }
-.meeting-panel-intro { padding:14px 0 16px; }
-.meeting-panel-intro h2 { font-size:18px; margin:0 0 5px; font-weight:600; }
-.meeting-panel-intro p { color:var(--meeting-muted); margin:0; font-size:13px; }
+/* The explanation and its button share a row; in a narrow window the button
+   drops below the text with a gap instead of touching it. */
+.meeting-panel-intro { padding:14px 0 16px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 16px; }
+.meeting-panel-intro p { color:var(--meeting-muted); margin:0; font-size:13px; flex:1 1 240px; min-width:0; }
+.meeting-panel-intro > button { flex:none; white-space:nowrap; }
+/* "N speakers need names." with its button, the same way. */
+.meeting-action-name-prompt { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 12px; margin-top:8px; }
+.meeting-action-name-prompt > span { flex:1 1 180px; min-width:0; }
+.meeting-action-name-prompt > button { white-space:nowrap; }
 .meeting-speaker-cards { display:grid; grid-template-columns:1fr; gap:0; }
 .meeting-speaker-card { border:0; border-bottom:1px solid var(--meeting-border); border-radius:0; background:none; padding:20px 0; }
 .meeting-speaker-card-heading { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:18px; }

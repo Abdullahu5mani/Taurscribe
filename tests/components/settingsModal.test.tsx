@@ -1,9 +1,10 @@
 import "./dom";
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Profiler } from "react";
 import { backend, installBackend } from "./backend";
 
 await installBackend();
-const { render, fireEvent, screen, cleanup } = await import("@testing-library/react");
+const { render, fireEvent, screen, cleanup, act } = await import("@testing-library/react");
 const { SettingsModal } = await import("../../src/components/SettingsModal");
 
 beforeEach(() => backend.reset());
@@ -44,4 +45,28 @@ test("Tab from the last control wraps to the first, keeping focus inside", () =>
 test("closed, it renders no dialog", () => {
     render(<SettingsModal {...props({ isOpen: false })} />);
     expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("a window resize that leaves the nav marker in place doesn't re-render the modal", () => {
+    const callbacks: (() => void)[] = [];
+    const Real = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+        constructor(cb: () => void) { callbacks.push(cb); }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+        let commits = 0;
+        render(<Profiler id="settings" onRender={() => commits++}><SettingsModal {...props()} /></Profiler>);
+        expect(callbacks.length).toBeGreaterThan(0);
+        // Every frame of a drag-resize fires the observer. React may render
+        // once more after the first unchanged update before it bails out.
+        act(() => callbacks.forEach(cb => cb()));
+        const before = commits;
+        for (let frame = 0; frame < 10; frame++) act(() => callbacks.forEach(cb => cb()));
+        expect(commits).toBe(before);
+    } finally {
+        globalThis.ResizeObserver = Real;
+    }
 });
