@@ -271,13 +271,13 @@ test("empty recognized text does not create a history entry", async () => {
 test("changing models mid-batch: the current file keeps its model, queued files take the new one", async () => {
     const h = fixture(); drop("/a.wav", "/b.wav"); await h.settle();
     expect(jobs[0].args).toMatchObject({ expectedEngine: "granite", expectedModelId: "granite-test" });
-    h.setProps({ activeEngine: "qwen3", currentQwen3Model: "qwen-test", asrBackend: "gpu" }); await h.settle();
+    h.setProps({ activeEngine: "cohere2", currentCohere2Model: "cohere-test", asrBackend: "gpu" }); await h.settle();
     expect(text(h.handle.current)).toContain("Queued files will use the model you just picked");
     jobs[0].resolve(result()); await h.settle();
     expect(calls.find(c => c.cmd === "save_transcript_history")?.args).toMatchObject({ engine: "granite", modelId: "granite-test" });
-    expect(jobs[1].args).toMatchObject({ expectedEngine: "qwen3", expectedModelId: "qwen-test", useGpu: true });
+    expect(jobs[1].args).toMatchObject({ expectedEngine: "cohere2", expectedModelId: "cohere-test", useGpu: true });
     jobs[1].resolve(result()); await h.settle();
-    expect(calls.filter(c => c.cmd === "save_transcript_history")[1]?.args).toMatchObject({ engine: "qwen3", modelId: "qwen-test" });
+    expect(calls.filter(c => c.cmd === "save_transcript_history")[1]?.args).toMatchObject({ engine: "cohere2", modelId: "cohere-test" });
 });
 
 test("progress and drag subscriptions arriving after unmount are both removed", async () => {
@@ -461,4 +461,72 @@ test("deleting a fetched search result clears its text and stale search response
     late.resolve([hit]); await h.settle();
     expect(byTestId(h, "file-history-row-10")).toBeUndefined();
     expect(text(h.handle.current).replace(/\s+/g, " ")).not.toContain(record.transcript);
+});
+
+test("a dropped or picked path is queued, the next file waits, and the open row shows its transcript", async () => {
+    const h = fixture();
+    drop("/lectures/one.wav", "/lectures/two.wav"); await h.settle();
+    expect(jobs.map(job => job.args.path)).toEqual(["/lectures/one.wav"]);
+    expect(text(cards(h.handle.current)[1])).toContain("Queued");
+    pickerResult = ["/lectures/three.wav"];
+    await byLabel(h.handle.current, "Browse audio files").props.onClick(); await h.settle();
+    expect(jobs).toHaveLength(1);
+    expect(cards(h.handle.current)).toHaveLength(3);
+    expect(text(cards(h.handle.current)[2])).toContain("Queued");
+    const openName = () => nodes(detail(h.handle.current)).find(n => n.props?.originalName).props.originalName;
+    expect(openName()).toBe("one.wav");
+    jobs[0].resolve(result("Words from the first file")); await h.settle();
+    expect(jobs.map(job => job.args.path)).toEqual(["/lectures/one.wav", "/lectures/two.wav"]);
+    expect(openName()).toBe("one.wav");
+    expect(text(detail(h.handle.current))).toContain("Words from the first file");
+    expect(text(cards(h.handle.current)[2])).toContain("Queued");
+});
+
+test("the row you selected stays open after another file finishes", async () => {
+    const h = fixture();
+    drop("/lectures/one.wav", "/lectures/two.wav"); await h.settle();
+    const selects = () => nodes(h.handle.current).filter(n => String(n.props?.["data-testid"] ?? "").startsWith("file-select-"));
+    selects()[1].props.onClick(); await h.settle();
+    expect(text(detail(h.handle.current))).toContain("Waiting for the files ahead of it");
+    const openName = () => nodes(detail(h.handle.current)).find(n => n.props?.originalName).props.originalName;
+    expect(openName()).toBe("two.wav");
+    jobs[0].resolve(result("Words from the first file")); await h.settle();
+    expect(jobs.map(job => job.args.path)).toEqual(["/lectures/one.wav", "/lectures/two.wav"]);
+    expect(openName()).toBe("two.wav");
+    expect(text(detail(h.handle.current))).not.toContain("Words from the first file");
+    nodes(h.handle.current).find(n => n.props?.["data-testid"] === `file-select-${jobs[0].args.jobId}`).props.onClick(); await h.settle();
+    expect(text(detail(h.handle.current))).toContain("Words from the first file");
+});
+
+test("selecting a finished file follows it onto its history row and keeps that transcript open", async () => {
+    historyRows = [saved(1, { transcript: "Older unrelated transcript", audio_source: "older.wav" })];
+    const h = fixture(); await h.settle();
+    drop("/finished.wav"); await h.settle();
+    jobs[0].resolve(result("Words from this session")); await h.settle();
+    nodes(h.handle.current).find(n => n.props?.["data-testid"] === `file-select-${jobs[0].args.jobId}`).props.onClick(); await h.settle();
+    expect(text(detail(h.handle.current))).toContain("Words from this session");
+    historyRows = [
+        saved(1, { transcript: "Older unrelated transcript", audio_source: "older.wav" }),
+        saved(7, { transcript: "Words stored in history", audio_source: "finished.wav", source_path: "/finished.wav", job_id: jobs[0].args.jobId }),
+    ];
+    h.setProps({ libraryRefreshKey: 1 }); await h.settle();
+    expect(cards(h.handle.current)).toHaveLength(0);
+    expect(nodes(h.handle.current).find(n => n.props?.["data-testid"] === "file-history-row-7").props["aria-current"]).toBe("true");
+    expect(nodes(h.handle.current).find(n => n.props?.["data-testid"] === "file-history-row-1").props["aria-current"]).toBeUndefined();
+    expect(text(detail(h.handle.current))).toContain("Words stored in history");
+    expect(text(detail(h.handle.current))).not.toContain("Words from this session");
+    expect(text(detail(h.handle.current))).not.toContain("Older unrelated transcript");
+});
+
+test("pause leaves the transcribing file and the queued file in place, and says so", async () => {
+    const h = fixture(); drop("/long.wav", "/next.wav"); await h.settle();
+    const pauseButton = () => nodes(h.handle.current).find(n => n.props?.["data-testid"] === "file-queue-pause-all");
+    await pauseButton().props.onClick(); await h.settle();
+    progress(0, 40, "paused by user"); flushFrames(); await h.settle();
+    expect(jobs.map(job => job.args.path)).toEqual(["/long.wav"]);
+    expect(cards(h.handle.current)).toHaveLength(2);
+    expect(text(cards(h.handle.current)[0])).toContain("Paused — press Resume to continue");
+    expect(text(cards(h.handle.current)[1])).toContain("Queued");
+    expect(text(detail(h.handle.current))).toContain("Paused — press Resume to continue");
+    expect(text(pauseButton())).toBe("Resume");
 });

@@ -11,7 +11,7 @@ let saved: Record<string, unknown>;
 let storeFails: boolean;
 let backendFails: boolean;
 let granite = [{ id: "granite-speech-5-nc" }, { id: "granite-speech-5-q4" }];
-let qwen: { id: string }[] = [];
+let cohere: { id: string }[] = [];
 let engineState: any;
 let holdLoad: Promise<void> | null;
 let loadError: string | null;
@@ -28,8 +28,8 @@ mock.module("@tauri-apps/api/core", () => ({
             case "get_download_status": return [];
             case "list_models": return [{ id: "base.en" }, { id: "small.en" }];
             case "list_granite_models": return granite;
-            case "list_qwen3_models": return qwen;
-            case "init_qwen3": case "switch_model": return { ok: true, data: "loaded" };
+            case "list_cohere2_models": return cohere;
+            case "init_cohere2": case "switch_model": return { ok: true, data: "loaded" };
             case "get_engine_selection_state": return engineState;
             case "init_granite":
                 if (holdLoad) await holdLoad;
@@ -63,7 +63,7 @@ const params = () => {
     return {
         setModels: set("models"), setCurrentModel: set("currentModel"),
         setGraniteModels: set("graniteModels"), setCurrentGraniteModel: set("currentGranite"),
-        setQwen3Models: set("qwen3Models"), setCurrentQwen3Model: set("currentQwen3"),
+        setCohere2Models: set("cohere2Models"), setCurrentCohere2Model: set("currentCohere2"),
         setSettingsModels: () => {},
         setLoadedEngine: set("loadedEngine"), setActiveEngine: set("activeEngine"),
         activeEngineRef: { current: "whisper" as any }, isLoadingRef: { current: false },
@@ -91,21 +91,21 @@ beforeEach(() => {
     loadError = null;
     resetJustRan = false;
     granite = [{ id: "granite-speech-5-nc" }, { id: "granite-speech-5-q4" }];
-    qwen = [];
+    cohere = [];
     engineState = { active_engine: "whisper", selected_model_id: null, loaded_engine: null, loaded_model_id: null };
 });
 
-for (const active of ["granite", "qwen3"] as const) {
+for (const active of ["granite", "cohere2"] as const) {
     test(`immediate-unload mode restores ${active} without loading weights at startup`, async () => {
-        qwen = [{ id: "qwen-small" }];
+        cohere = [{ id: "cohere-transcribe-2.0-nano" }];
         saved = { setup_complete: true, active_engine: active, granite_model: "granite-speech-5-q4",
-            qwen3_model: "qwen-small", auto_unload_timeout_secs: 1 };
+            cohere2_model: "cohere-transcribe-2.0-nano", auto_unload_timeout_secs: 1 };
         const view = await launch();
         expect(state.activeEngine).toBe(active);
         expect(state.currentGranite).toBe("granite-speech-5-q4");
-        expect(state.currentQwen3).toBe("qwen-small");
+        expect(state.currentCohere2).toBe("cohere-transcribe-2.0-nano");
         expect(invoked("init_granite")).toHaveLength(0);
-        expect(invoked("init_qwen3")).toHaveLength(0);
+        expect(invoked("init_cohere2")).toHaveLength(0);
         expect(invoked("select_idle_asr_engine")[0].args).toEqual({ engine: active });
         expect(state.initialLoading).toBe(false);
         view.unmount();
@@ -168,11 +168,54 @@ test("a saved model that was deleted falls back to an installed one", async () =
 });
 
 test("a retired engine name is migrated instead of lost", async () => {
-    saved = { setup_complete: true, active_engine: "parakeet", cohere_model: "x" };
+    // "cohere" is an old Granite 4 id, not Cohere Transcribe: it goes to Whisper.
+    saved = { setup_complete: true, active_engine: "cohere", cohere_model: "x" };
+    await launch();
+    expect(saved.active_engine).toBe("whisper");
+    expect("cohere_model" in saved).toBe(false);
+    expect(state.activeEngine).toBe("whisper");
+});
+
+for (const retired of ["qwen3", "parakeet"] as const) {
+    test(`a saved ${retired} engine becomes Cohere Transcribe and its old model choices are dropped`, async () => {
+        cohere = [{ id: "cohere-transcribe-2.0-nano" }];
+        saved = { setup_complete: true, active_engine: retired, qwen3_model: "qwen3-asr-1.7b-q8", parakeet_model: "parakeet-tdt-0.6b-v3" };
+        await launch();
+        expect(saved.active_engine).toBe("cohere2");
+        expect("qwen3_model" in saved).toBe(false);
+        expect("parakeet_model" in saved).toBe(false);
+        expect(state.activeEngine).toBe("cohere2");
+        expect(state.currentCohere2).toBe("cohere-transcribe-2.0-nano");
+        expect(invoked("init_cohere2")[0].args).toMatchObject({ modelId: "cohere-transcribe-2.0-nano" });
+    });
+}
+
+test("a model-less parakeet engine also becomes Cohere Transcribe, and nothing loads before its download", async () => {
+    saved = { setup_complete: true, active_engine: "parakeet" };
+    await launch();
+    expect(saved.active_engine).toBe("cohere2");
+    expect(state.activeEngine).toBe("cohere2");
+    // Nothing downloaded: the default is named so Settings shows what a download would load.
+    expect(state.currentCohere2).toBe("cohere-transcribe-2.0-nano");
+    expect(invoked("init_cohere2")).toHaveLength(0);
+    expect(statuses.some((msg) => msg.startsWith("Failed"))).toBe(false);
+});
+
+test("leftover Qwen3-ASR and Parakeet model choices are dropped even when another engine is active", async () => {
+    saved = { setup_complete: true, active_engine: "granite", qwen3_model: "qwen3-asr-1.7b-q8" };
     await launch();
     expect(saved.active_engine).toBe("granite");
-    expect("cohere_model" in saved).toBe(false);
-    expect(state.activeEngine).toBe("granite");
+    expect("qwen3_model" in saved).toBe(false);
+});
+
+test("Cohere's fallback prefers the downloaded Nano, then any downloaded Cohere model", async () => {
+    cohere = [{ id: "cohere-transcribe-2.0" }, { id: "cohere-transcribe-2.0-nano" }];
+    saved = { setup_complete: true, active_engine: "whisper" };
+    await launch();
+    expect(state.currentCohere2).toBe("cohere-transcribe-2.0-nano");
+    cohere = [{ id: "cohere-transcribe-2.0" }];
+    await launch();
+    expect(state.currentCohere2).toBe("cohere-transcribe-2.0");
 });
 
 test("unreadable settings open setup instead of a broken app", async () => {
@@ -222,35 +265,39 @@ test("closing during startup stops the sequence: no late state, no window", asyn
     expect(state.isLoading).toBe(true);
     view.unmount();
     const before = { ...state };
+    // The window was shown before the model load began (its loading state is
+    // part of the window); closing mid-load must not show it again.
+    const shownBefore = invoked("show_main_window").length;
     release();
     for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
     expect(state).toEqual(before);
-    expect(invoked("show_main_window")).toHaveLength(0);
+    expect(invoked("show_main_window")).toHaveLength(shownBefore);
 });
 
-for (const active of ["whisper", "granite", "qwen3"] as const) {
+for (const active of ["whisper", "granite", "cohere2"] as const) {
     test(`startup restores every installed model choice when ${active} is active`, async () => {
-        qwen = [{ id: "qwen-small" }, { id: "qwen-large" }];
-        saved = { setup_complete: true, active_engine: active, whisper_model: "small.en", granite_model: "granite-speech-5-q4", qwen3_model: "qwen-large" };
+        cohere = [{ id: "cohere-transcribe-2.0-nano" }, { id: "cohere-transcribe-2.0" }];
+        saved = { setup_complete: true, active_engine: active, whisper_model: "small.en", granite_model: "granite-speech-5-q4", cohere2_model: "cohere-transcribe-2.0" };
         const view = await launch();
         expect(state.currentModel).toBe("small.en");
         expect(state.currentGranite).toBe("granite-speech-5-q4");
-        expect(state.currentQwen3).toBe("qwen-large");
+        expect(state.currentCohere2).toBe("cohere-transcribe-2.0");
         expect(saved.whisper_model).toBe("small.en");
-        expect(invoked("switch_model")).toHaveLength(0);
+        // Load-on-launch preloads the active engine's model, Whisper included.
+        expect(invoked("switch_model")).toHaveLength(active === "whisper" ? 1 : 0);
         expect(invoked("init_granite")).toHaveLength(active === "granite" ? 1 : 0);
-        expect(invoked("init_qwen3")).toHaveLength(active === "qwen3" ? 1 : 0);
+        expect(invoked("init_cohere2")).toHaveLength(active === "cohere2" ? 1 : 0);
         view.unmount();
     });
 }
 
 test("missing inactive model choices fall back to installed models without changing saved preferences", async () => {
-    qwen = [{ id: "qwen-small" }];
-    saved = { setup_complete: true, active_engine: "whisper", whisper_model: "small.en", granite_model: "deleted-granite", qwen3_model: "deleted-qwen" };
+    cohere = [{ id: "cohere-transcribe-2.0" }];
+    saved = { setup_complete: true, active_engine: "whisper", whisper_model: "small.en", granite_model: "deleted-granite", cohere2_model: "deleted-cohere" };
     const view = await launch();
     expect(state.currentModel).toBe("small.en");
     expect(state.currentGranite).toBe("granite-speech-5-nc");
-    expect(state.currentQwen3).toBe("qwen-small");
+    expect(state.currentCohere2).toBe("cohere-transcribe-2.0");
     expect(saved.granite_model).toBe("deleted-granite");
     expect(invoked("init_granite")).toHaveLength(0);
     view.unmount();

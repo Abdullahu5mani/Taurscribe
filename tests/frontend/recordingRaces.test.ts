@@ -42,8 +42,8 @@ function fixture(options: { grammar?: boolean; mute?: boolean } = {}) {
     const phases: string[] = [], notices: any[] = [], transcripts: string[] = [], headers: string[] = [];
     const noop = () => {};
     const hook = renderHook(() => useRecording({
-        activeEngineRef: { current: "granite" }, models: [], graniteModels: [{ id: "granite-test" }], qwen3Models: [],
-        currentModel: null, currentGraniteModel: "granite-test", currentQwen3Model: null, asrBackend: "cpu",
+        activeEngineRef: { current: "granite" }, models: [], graniteModels: [{ id: "granite-test" }], cohere2Models: [],
+        currentModel: null, currentGraniteModel: "granite-test", currentCohere2Model: null, asrBackend: "cpu",
         setCurrentModel: noop, setLoadedEngine: noop, enableGrammarLMRef: { current: options.grammar ?? false },
         enableDenoiseRef: { current: true }, enableOverlayRef: { current: false },
         muteBackgroundAudioRef: { current: options.mute ?? false }, transcriptionStyleRef: { current: "Clean" },
@@ -257,4 +257,5 @@ test("a dictation pastes while the stopped meeting before it is still being tran
     meeting.resolve({ ...stopped(), data: { ...stopped().data, kind: "meeting", transcript: "meeting text" } });
     await meetingStop; await h.settle();
     expect(calls.filter(c => c === "type_text")).toHaveLength(1);
+    expect(argumentsByCommand.get("type_text").text).toBe("final text");
 });

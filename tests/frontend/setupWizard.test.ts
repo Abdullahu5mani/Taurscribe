@@ -39,7 +39,7 @@ mock.module("@tauri-apps/plugin-store", () => ({
     Store: { load: async () => ({ get: async (k: string) => saved.get(k), set: async (k: string, v: unknown) => { saved.set(k, v); }, save: async () => {} }) },
 }));
 mock.module("@tauri-apps/plugin-dialog", () => ({ ...realDialog, open: async () => null }));
-const { SetupWizard, primaryUseCase, downloadState, FLOWSCRIBE_MODEL_ID, ACTION_ITEMS_MODEL_ID } = await import("../../src/components/SetupWizard");
+const { SetupWizard, primaryUseCase, downloadState, finalPassModels, FLOWSCRIBE_MODEL_ID, ACTION_ITEMS_MODEL_ID, LIVE_MODEL_ID, FINAL_MODEL_ID } = await import("../../src/components/SetupWizard");
 const { DIARIZATION_MODEL_ID, SPEAKER_MODEL_ID } = await import("../../src/components/settings/types");
 
 const nodes = (root: any): any[] => {
@@ -331,6 +331,65 @@ test("meetings: detection and auto-record are applied and saved; action items do
     expect(downloads).toEqual([ACTION_ITEMS_MODEL_ID]);
 });
 
+test("meetings: the live transcript can be turned off, Granite offered for it, and the end-of-call pass chosen", async () => {
+    props.settingsModels = [
+        { id: "whisper-large-v3-turbo", name: "Whisper Large v3 Turbo", type: "Whisper", size: "1.6 GB", downloaded: false },
+        { id: "whisper-tiny", name: "Whisper Tiny", type: "Whisper", size: "75 MB", downloaded: false },
+        { id: LIVE_MODEL_ID, name: "Granite Speech 5", type: "Granite", size: "1 GB", downloaded: false },
+        { id: FINAL_MODEL_ID, name: "Cohere Transcribe 2 Nano", type: "Cohere", size: "528 MB", downloaded: false },
+        { id: "cohere-transcribe-2.0", name: "Cohere Transcribe 2", type: "Cohere", size: "2.35 GB", downloaded: false },
+    ];
+    const view = await openWizard();
+    currentStep(view.handle.current).props.setUses(["meetings"]);
+    await view.settle();
+    await walk(view, 3);
+    let step = await renderStep(currentStep(view.handle.current));
+    // Live text is on by default; turning it off is applied and saved.
+    expect(byTest(step.handle.current, "wizard-toggle-live-transcript").props["aria-checked"]).toBe(true);
+    byTest(step.handle.current, "wizard-toggle-live-transcript").props.onClick();
+    await step.settle();
+    expect(calls.filter((c) => c.cmd === "set_meeting_live_default").at(-1)?.args).toEqual({ on: false });
+    expect(saved.get("meeting_live_transcript")).toBe(false);
+    // Meetings alone picks Cohere Transcribe 2 Nano for dictation; on a GPU, Granite is offered for faster live text.
+    expect(FINAL_MODEL_ID).toBe("cohere-transcribe-2.0-nano");
+    expect(textOf(step.handle.current)).toContain("Cohere Transcribe 2 Nano");
+    byTest(step.handle.current, "wizard-use-granite").props.onClick();
+    await view.settle();
+    expect(downloads).toEqual([LIVE_MODEL_ID]);
+    step = await renderStep(currentStep(view.handle.current));
+    expect(byTest(step.handle.current, "wizard-live-granite")).toBeUndefined();
+    expect(textOf(step.handle.current)).toMatch(/Written by\s+Granite Speech 5\s*,/);
+    // Keeping the live transcript is the default; transcribing again suggests Cohere Transcribe 2 Nano.
+    expect(byTest(step.handle.current, "wizard-final-keep").props["aria-checked"]).toBe(true);
+    byTest(step.handle.current, "wizard-final-redo").props.onClick();
+    await view.settle();
+    expect(calls.filter((c) => c.cmd === "set_meeting_transcription_model").at(-1)?.args).toEqual({ modelId: FINAL_MODEL_ID });
+    expect(saved.get("meeting_transcription_model")).toBe(FINAL_MODEL_ID);
+    expect(downloads).toEqual([LIVE_MODEL_ID, FINAL_MODEL_ID]);
+    step = await renderStep(currentStep(view.handle.current));
+    const select = byTest(step.handle.current, "wizard-final-model");
+    expect(select.props.value).toBe(FINAL_MODEL_ID);
+    // Picking the live model itself says the live transcript is kept.
+    select.props.onChange({ target: { value: LIVE_MODEL_ID } });
+    await view.settle();
+    step = await renderStep(currentStep(view.handle.current));
+    expect(byTest(step.handle.current, "wizard-final-same")).toBeDefined();
+    byTest(step.handle.current, "wizard-final-keep").props.onClick();
+    await view.settle();
+    expect(saved.get("meeting_transcription_model")).toBe("live");
+});
+
+test("the end-of-call models are the capable ones for this platform, the recommended one first", () => {
+    const list = finalPassModels([
+        { id: "whisper-tiny", type: "Whisper" }, { id: "whisper-large-v3", type: "Whisper" },
+        { id: "granite-speech-5", type: "Granite" }, { id: "cohere-transcribe-2.0", type: "Cohere" },
+        { id: FINAL_MODEL_ID, type: "Cohere" },
+        { id: "old", type: "Granite", retired: true }, { id: "mac-only", type: "Cohere", macosOnly: true },
+        { id: "speaker", type: "Speaker" },
+    ] as any, "windows", false).map((m) => m.id);
+    expect(list).toEqual([FINAL_MODEL_ID, "cohere-transcribe-2.0", "granite-speech-5", "whisper-large-v3"]);
+});
+
 const permissionsStep = async (withMeetings = false) => {
     platform = "macos";
     const view = await openWizard();
@@ -396,6 +455,56 @@ test("permissions: Accessibility refused opens System Settings; granted later as
     } finally { jest.useRealTimers(); }
 });
 
+test("skipping permissions still advances", async () => {
+    platform = "macos";
+    perms = { mic: "denied", acc: false, input: false };
+    const view = await openWizard();
+    expect(await walk(view, 2)).toEqual(["StepUses", "StepSetup", "StepPermissions"]);
+    const step = await renderStep(currentStep(view.handle.current));
+    expect(textOf(byTest(step.handle.current, "wizard-perm-next-btn"))).toContain("Skip for now");
+    byTest(step.handle.current, "wizard-perm-next-btn").props.onClick();
+    await view.settle();
+    expect(currentStep(view.handle.current).type.name).toBe("StepDictation");
+});
+
+test("the model already in use is not switched, and the speech model you choose is the one that is saved", async () => {
+    props.currentModel = { id: "whisper-tiny", name: "Whisper Tiny (Multilingual)" };
+    props.settingsModels = [{ id: "whisper-tiny", name: "Tiny (Multilingual)", downloaded: true }];
+    const shownModel = (root: any) => nodes(root).map(n => String(n.props?.["data-testid"] ?? "")).find(id => id.startsWith("wizard-model-"))?.slice("wizard-model-".length);
+    const kept = await openWizard();
+    await walk(kept, 1);
+    let step = await renderStep(currentStep(kept.handle.current));
+    expect(byTest(step.handle.current, "wizard-keep-current-model").props["aria-checked"]).toBe(true);
+    expect(shownModel(step.handle.current)).toBe("whisper-tiny");
+    await walk(kept, 2);
+    let ready = await renderStep(currentStep(kept.handle.current));
+    byTest(ready.handle.current, "wizard-ready-launch-btn").props.onClick();
+    expect(results[0].modelId).toBeUndefined();
+    expect(downloads).toEqual([]);
+
+    results = [];
+    const switched = await openWizard();
+    await walk(switched, 1);
+    step = await renderStep(currentStep(switched.handle.current));
+    byTest(step.handle.current, "wizard-use-recommended-model").props.onClick();
+    await switched.settle();
+    step = await renderStep(currentStep(switched.handle.current));
+    const chosen = shownModel(step.handle.current);
+    expect(chosen).toBeTruthy();
+    expect(chosen).not.toBe("whisper-tiny");
+    props = { ...props, settingsModels: [...props.settingsModels, { id: chosen, name: "Chosen speech model", downloaded: true }] };
+    switched.rerender(); await switched.settle();
+    step = await renderStep(currentStep(switched.handle.current));
+    expect(shownModel(step.handle.current)).toBe(chosen);
+    byTest(step.handle.current, "wizard-setup-next-btn").props.onClick();
+    expect(downloads).toEqual([]);
+    await switched.settle();
+    await walk(switched, 1);
+    ready = await renderStep(currentStep(switched.handle.current));
+    byTest(ready.handle.current, "wizard-ready-launch-btn").props.onClick();
+    expect(results[0].modelId).toBe(chosen);
+});
+
 test("the Try step offers Finish and restart once permissions need it, after downloads finish", async () => {
     const view = await openWizard();
     await walk(view, 3);
@@ -406,4 +515,47 @@ test("the Try step offers Finish and restart once permissions need it, after dow
     ready = await renderStep({ ...step, props: { ...step.props, restartNeeded: true, downloading: false, onRestart: () => restarted++ } });
     byTest(ready.handle.current, "wizard-try-restart-btn").props.onClick();
     expect(restarted).toBe(1);
+});
+
+test("the three speech models download ticked, and the model test comes just before Try", async () => {
+    props.settingsModels = [
+        { id: "granite-speech-5", name: "Granite Speech 5", type: "Granite", size: "948 MB", downloaded: false },
+        { id: "cohere-transcribe-2.0-nano", name: "Cohere Transcribe 2 Nano", type: "Cohere", size: "528 MB", downloaded: false },
+        { id: "cohere-transcribe-2.0", name: "Cohere Transcribe 2", type: "Cohere", size: "2.35 GB", downloaded: false },
+    ];
+    const view = await openWizard();
+    expect(railSteps(view.handle.current)).toEqual(["uses", "setup", "dictation", "benchmark", "try"]);
+    await walk(view, 1);
+    let step = await renderStep(currentStep(view.handle.current));
+    const primary = currentStep(view.handle.current).props.primary.id;
+    const others = ["granite-speech-5", "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0"].filter(id => id !== primary);
+    for (const id of others) {
+        expect(textOf(byTest(step.handle.current, `wizard-model-${id}`))).toMatch(/MB|GB/);
+        expect(byTest(step.handle.current, `wizard-toggle-model-${id}`).props["aria-checked"]).toBe(true);
+    }
+    // Untick one: it is not downloaded and not tested.
+    byTest(step.handle.current, `wizard-toggle-model-${others[0]}`).props.onClick();
+    await view.settle();
+    step = await renderStep(currentStep(view.handle.current));
+    byTest(step.handle.current, "wizard-setup-next-btn").props.onClick();
+    expect(downloads.sort()).toEqual([primary, others[1]].sort());
+
+    props = { ...props, downloadProgress: { [others[1]]: { status: "downloading", bytes: 1, total: 4 } },
+        settingsModels: props.settingsModels.map((m: any) => m.id === primary ? { ...m, downloaded: true } : m) };
+    view.rerender(); await view.settle();
+    await walk(view, 1);
+    const bench = currentStep(view.handle.current);
+    expect(bench.type.name).toBe("StepBenchmark");
+    expect(bench.props.models.map((m: any) => m.id).sort()).toEqual([primary, others[1]].sort());
+    expect(bench.props.pending.map((m: any) => [m.id, m.state.label])).toEqual([[others[1], "25%"]]);
+
+    // "Use these" picks the dictation model setup finishes on.
+    bench.props.onUseDictation(others[1]);
+    bench.props.onNext();
+    await view.settle();
+    props = { ...props, downloadProgress: {}, settingsModels: props.settingsModels.map((m: any) => ({ ...m, downloaded: true })) };
+    view.rerender(); await view.settle();
+    const ready = await renderStep(currentStep(view.handle.current));
+    byTest(ready.handle.current, "wizard-ready-launch-btn").props.onClick();
+    expect(results[0].modelId).toBe(others[1]);
 });

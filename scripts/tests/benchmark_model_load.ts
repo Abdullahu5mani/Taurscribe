@@ -15,7 +15,7 @@ for (let i = 0; i < args.length; i += 2) {
 }
 const engine = options.engine ?? "granite";
 const rounds = Number(options.rounds ?? 3);
-if (!["granite", "whisper", "qwen3"].includes(engine)) throw Error("Unknown engine");
+if (!["granite", "whisper", "cohere2"].includes(engine)) throw Error("Unknown engine");
 if (!Number.isInteger(rounds) || rounds < 1 || rounds > 20) throw Error("rounds must be 1–20");
 if (!options.audio || !options.model || !options.output) throw Error("--audio, --model and --output are required");
 const config = { engine, model: options.model, audio: options.audio, device: options.device, rounds };
@@ -40,7 +40,7 @@ async function benchmark(config: any) {
         return result;
     };
     const load = async (family: string, model: string, gpuEnabled: boolean) => check(await invoke(
-        family === "whisper" ? "switch_model" : family === "granite" ? "init_granite" : "init_qwen3",
+        family === "whisper" ? "switch_model" : family === "granite" ? "init_granite" : "init_cohere2",
         { modelId: model, useGpu: gpuEnabled },
     ));
     const runs: any[] = [];

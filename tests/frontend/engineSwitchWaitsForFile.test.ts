@@ -16,9 +16,9 @@ test("a model picked while a file transcribes loads after that file, holding the
     const noop = () => {};
     const fileRunning = { current: true };
     const h = renderHook(() => useEngineSwitch({
-        models: [{ id: "whisper-old" }, { id: "whisper-new" }], graniteModels: [], qwen3Models: [],
-        currentModel: "whisper-old", currentGraniteModel: null, currentQwen3Model: null,
-        setCurrentModel: noop, setCurrentGraniteModel: noop, setCurrentQwen3Model: noop,
+        models: [{ id: "whisper-old" }, { id: "whisper-new" }], graniteModels: [], cohere2Models: [],
+        currentModel: "whisper-old", currentGraniteModel: null, currentCohere2Model: null,
+        setCurrentModel: noop, setCurrentGraniteModel: noop, setCurrentCohere2Model: noop,
         setBackendInfo: noop, setHeaderStatus: noop, setTrayState: async () => {},
         storeRef: { current: null }, asrBackend: "gpu", setAsrBackend: noop,
         isRecordingRef: { current: false }, isFileTranscribingRef: fileRunning, downloadProgressRef: { current: {} },

@@ -40,7 +40,7 @@ beforeEach(() => {
         isFileTranscribingRef: { current: false },
         isMeetingImportingRef: { current: false },
         enableOverlayRef: { current: true },
-        asrModelCountsRef: { current: { whisper: 1, granite: 0, qwen3: 0 } },
+        asrModelCountsRef: { current: { whisper: 1, granite: 0, cohere2: 0 } },
         handleStartRecordingRef: { current: async () => { events.push("start"); if (startGate) await startGate; refs.isRecordingRef.current = true; } },
         handleStopRecordingRef: { current: async () => { events.push("stop"); if (stopGate) await stopGate; refs.isRecordingRef.current = false; } },
         handleTranscriptionChunkRef: { current: () => {} },
@@ -297,15 +297,37 @@ test("the toggle hotkey dictates during a meeting recording it didn't start, wit
 test("`taurscribe stop` still ends a meeting recording, and the hotkey ends one it started", async () => {
     refs.isRecordingRef.current = true;
     refs.hotkeyMayStopRef = { current: () => false };
-    await mount();
+    const cli = await mount();
     await fire("hotkey-stop-recording", { source: "cli" });
     expect(events).toEqual(["stop"]);
 
     refs.isRecordingRef.current = true;
-    refs.hotkeyMayStopRef.current = () => true;
+    await fire("hotkey-toggle-recording", { source: "cli" });
+    expect(events).toEqual(["stop", "stop"]);
+    expect(invoked).not.toContain("start_meeting_dictation");
+    cli.unmount();
+
+    // Anything that is not exactly source "cli" still hits the meeting block.
+    for (const payload of [undefined, null, {}, { source: "hotkey" }, { source: "CLI" }, { source: "" }, "cli"]) {
+        events.length = 0;
+        invoked.length = 0;
+        refs.isRecordingRef.current = true;
+        refs.hotkeyMayStopRef = { current: () => false };
+        const view = await mount();
+        await fire("hotkey-stop-recording", payload);
+        await fire("hotkey-toggle-recording", payload);
+        expect(events).toEqual([]);
+        expect(invoked).toContain("start_meeting_dictation");
+        view.unmount();
+    }
+
+    events.length = 0;
+    refs.isRecordingRef.current = true;
+    refs.hotkeyMayStopRef = { current: () => true };
+    await mount();
     await wait(360);
     await fire("hotkey-toggle-recording");
-    expect(events).toEqual(["stop", "stop"]);
+    expect(events).toEqual(["stop"]);
 });
 
 const withSilenceClock = async (check: (clock: { advance: (ms: number) => void; pending: () => number; warnings: boolean[] }) => Promise<void>) => {

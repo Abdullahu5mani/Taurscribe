@@ -1,6 +1,7 @@
 import { beforeEach, expect, mock, test } from "bun:test";
 import { renderHook } from "./hookHarness";
 import type { FileHistoryRecord } from "../../src/types/fileHistory";
+import type { SaveTranscriptHistoryArgs } from "../../src/types/transcript";
 
 type Call = { cmd: string; args?: Record<string, unknown> };
 let calls: Call[] = [];
@@ -126,12 +127,13 @@ test("save uses actual source filename and preserves model and completion time o
     };
     await saveFileHistory(completed);
     await saveFileHistory(completed);
-    expect(calls[0]).toEqual({ cmd: "save_transcript_history", args: {
+    const savedArgs = {
         transcript: completed.transcript, engine: "granite", durationMs: 5400,
         processingTimeMs: 450, grammarLlmUsed: false, modelId: "granite-speech-5-nc",
         audioSource: "Project notes 音声.m4a", sourcePath: completed.path,
-        importMethod: "drop", completedAt: completed.completedAt,
-    } });
+        importMethod: "drop" as const, completedAt: completed.completedAt,
+    } satisfies SaveTranscriptHistoryArgs;
+    expect(calls[0]).toEqual({ cmd: "save_transcript_history", args: savedArgs });
     expect(calls[1]).toEqual(calls[0]);
 });
 
@@ -152,9 +154,44 @@ test("failed saves remain retryable and empty transcripts create no history", as
 
 test("legacy entries show unknown import method instead of guessing", () => {
     expect(importMethodLabel(null)).toBe("Unknown (older entry)");
-    expect(importMethodLabel("future_method")).toBe("Unknown (older entry)");
+    expect(importMethodLabel("future_method" as never)).toBe("Unknown (older entry)");
     expect(importMethodLabel("drop")).toBe("Dragged and dropped");
     expect(importMethodLabel("picker")).toBe("Selected with file picker");
+});
+
+test("a meeting save sends the same history fields, and jobId only when the file has an id", async () => {
+    respond = () => null;
+    await saveFileHistory({
+        id: "job-9",
+        path: "/Meetings/standup.wav",
+        transcript: "We decided.",
+        engine: "cohere2",
+        modelId: "cohere-transcribe-2.0-nano",
+        audioDurationMs: 8000,
+        processingTimeMs: 900,
+        importMethod: "meeting",
+        completedAt: "2026-10-01T12:00:00.000Z",
+    });
+    expect(calls[0]).toEqual({ cmd: "save_transcript_history", args: {
+        transcript: "We decided.",
+        engine: "cohere2",
+        durationMs: 8000,
+        grammarLlmUsed: false,
+        processingTimeMs: 900,
+        modelId: "cohere-transcribe-2.0-nano",
+        audioSource: "standup.wav",
+        sourcePath: "/Meetings/standup.wav",
+        importMethod: "meeting",
+        completedAt: "2026-10-01T12:00:00.000Z",
+        jobId: "job-9",
+    } });
+    calls = [];
+    await saveFileHistory({ path: "/Meetings/standup.wav", transcript: "We decided.", engine: "cohere2", importMethod: "meeting" });
+    expect(calls[0].cmd).toBe("save_transcript_history");
+    expect(calls[0].args).not.toHaveProperty("jobId");
+    expect(importMethodLabel("drop")).toBe("Dragged and dropped");
+    expect(importMethodLabel("picker")).toBe("Selected with file picker");
+    expect(importMethodLabel("meeting")).toBe("Moved from Meetings");
 });
 
 test("Files rejects microphone and meeting rows even if a response contains them", async () => {

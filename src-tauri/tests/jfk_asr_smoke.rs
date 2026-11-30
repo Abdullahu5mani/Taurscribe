@@ -4,7 +4,7 @@
 //! - The checked-in `taurscribe-runtime/samples/jfk.wav` (or `JFK_WAV` override)
 //! - **Whisper**: at least one installed ggml model in Taurscribe's models dir
 //! - **Granite**: an installed Granite GGUF bundle in the same models dir
-//! - **Qwen3**: an installed Qwen3-ASR GGUF bundle for its separate test
+//! - **Cohere**: an installed Cohere Transcribe 2 GGUF bundle for its separate test
 //!
 //! The smoke test is `#[ignore]` by default. Run with:
 //!   cargo test jfk_audio_through_whisper_and_granite -- --ignored --nocapture
@@ -126,22 +126,22 @@ fn jfk_pcm16_preprocessed_for_asr() -> Result<Vec<f32>, String> {
 // ── Smoke test ────────────────────────────────────────────────────────────────
 
 #[test]
-#[ignore = "Needs an installed Qwen3-ASR model. Run with --ignored --nocapture."]
-fn jfk_audio_through_qwen3() {
+#[ignore = "Needs an installed Cohere Transcribe 2 model. Run with --ignored --nocapture."]
+fn jfk_audio_through_cohere() {
     let pcm = jfk_pcm16_preprocessed_for_asr().unwrap_or_else(|e| panic!("{e}"));
-    let mut manager = GgufAsrManager::qwen3();
-    let models = manager.list_available_models().expect("list installed Qwen3 models");
+    let mut manager = GgufAsrManager::cohere();
+    let models = manager.list_available_models().expect("list installed Cohere models");
     assert!(
         !models.is_empty(),
-        "install a Qwen3-ASR model before explicitly running this test"
+        "install a Cohere Transcribe 2 model before explicitly running this test"
     );
     for model in models {
-        manager.initialize(Some(&model.id), false).expect("initialize Qwen3");
-        eprintln!("Qwen3 model: {}; backend: {}", model.id, manager.get_status().backend);
+        manager.initialize(Some(&model.id), false).expect("initialize Cohere");
+        eprintln!("Cohere model: {}; backend: {}", model.id, manager.get_status().backend);
         let result = manager.transcribe_chunk(&pcm, 16000, None);
         manager.unload();
         assert!(!manager.get_status().loaded);
-        check_transcript(&model.id, &result.expect("transcribe Qwen3 fixture")).unwrap();
+        check_transcript(&model.id, &result.expect("transcribe Cohere fixture")).unwrap();
     }
 }
 

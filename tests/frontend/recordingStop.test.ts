@@ -49,8 +49,8 @@ function stop(outcome: Partial<RecordingOutcome>) {
     const { handle } = renderHook(() =>
         useRecording({
             activeEngineRef: { current: "granite" },
-            models: [], graniteModels: [], qwen3Models: [],
-            currentModel: null, currentGraniteModel: "granite-speech-5-nc", currentQwen3Model: null,
+            models: [], graniteModels: [], cohere2Models: [],
+            currentModel: null, currentGraniteModel: "granite-speech-5-nc", currentCohere2Model: null,
             asrBackend: "gpu",
             setCurrentModel: noop, setLoadedEngine: noop,
             enableGrammarLMRef: { current: false },

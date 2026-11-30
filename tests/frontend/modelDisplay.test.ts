@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { beautifyModelName, formatModelDisplay, formatSize } from "../../src/utils/modelDisplay";
+import { beautifyModelName, engineShortName, formatModelDisplay, formatSize } from "../../src/utils/modelDisplay";
 import { getEngineForModelId } from "../../src/utils/engineUtils";
 import { levelToPercent } from "../../src/utils/audioLevel";
 import { formatTimeoutLabel } from "../../src/hooks/useAutoUnload";
@@ -36,6 +36,8 @@ describe("formatModelDisplay", () => {
     ["whisper-base-q5_1", "Base"],
     ["whisper-tiny-en-coreml", "Tiny EN"],
     ["granite-tdt-0.6b-v2", "TDT 0.6b V2"],
+    ["cohere-transcribe-2.0-nano", "Nano"],
+    ["cohere-transcribe-2.0", "2B"],
   ])("%s -> %s", (id, label) => {
     expect(formatModelDisplay(id)).toBe(label);
   });
@@ -58,9 +60,32 @@ test("formatSize switches to GB at 1024 MB", () => {
 test("getEngineForModelId maps id prefixes to engines", () => {
   expect(getEngineForModelId("whisper-base-en")).toBe("whisper");
   expect(getEngineForModelId("granite-speech-5-nc")).toBe("granite");
-  expect(getEngineForModelId("qwen3-asr-0.6b")).toBe("qwen3");
+  expect(getEngineForModelId("cohere-transcribe-2.0-nano")).toBe("cohere2");
+  expect(getEngineForModelId("cohere-transcribe-2.0")).toBe("cohere2");
+  // Retired engines and the old Cohere speech ids only label history; nothing loads them.
+  expect(getEngineForModelId("qwen3-asr-0.6b")).toBeNull();
+  expect(getEngineForModelId("parakeet-tdt-0.6b-v3")).toBeNull();
+  expect(getEngineForModelId("cohere-speech-3b-a800m")).toBeNull();
   expect(getEngineForModelId("flowscribe-qwen3.5-0.8b-v3")).toBeNull();
   expect(getEngineForModelId("")).toBeNull();
+});
+
+test("engine short names keep Whisper for ggml and distil, Granite for granite-tdt, old Qwen3 and Parakeet history, and Cohere", () => {
+  expect(engineShortName("ggml-small.en.bin")).toBe("Whisper");
+  expect(engineShortName("ggml-large-v3-turbo.bin")).toBe("Whisper");
+  expect(engineShortName("distil-medium.en")).toBe("Whisper");
+  expect(engineShortName("distil-large-v3")).toBe("Whisper");
+  expect(engineShortName("granite-tdt-0.6b-v2")).toBe("Granite");
+  expect(engineShortName("qwen3-asr-0.6b")).toBe("Qwen3");
+  expect(engineShortName("qwen-asr")).toBe("Qwen3");
+  expect(engineShortName("parakeet-tdt-0.6b-v3")).toBe("Parakeet");
+  expect(engineShortName("cohere-speech-3b-a800m")).toBe("Cohere");
+  expect(engineShortName("cohere-transcribe-2.0-nano")).toBe("Cohere Transcribe");
+});
+
+test("granite-tdt stays the granite engine", () => {
+  expect(getEngineForModelId("granite-tdt-0.6b-v2")).toBe("granite");
+  expect(getEngineForModelId("granite-tdt-0.6b-v3")).toBe("granite");
 });
 
 describe("levelToPercent", () => {

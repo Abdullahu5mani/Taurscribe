@@ -3,9 +3,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   computeModelRecommendation,
-  getWhisperTierFromModelId,
   hardwareVerdict,
   ONBOARDING_USE_CASES,
+  cohere2bFitsMachine,
+  graniteFitsMachine,
+  whisperModelIdFor,
   type GpuReport,
   type SystemInfo,
 } from "../../src/modelRecommendations";
@@ -53,9 +55,10 @@ describe("computeModelRecommendation", () => {
           expect(registryIds.has(rec.backupModelId)).toBe(true);
           expect(rec.backupEngine).not.toBeNull();
         }
-        if (rec.primaryEngine === "whisper") {
-          expect(getWhisperTierFromModelId(rec.primaryModelId)).toBe(rec.whisperTier);
-        }
+        // Whisper is always this machine's one build, whatever the use.
+        if (rec.primaryEngine === "whisper") expect(rec.primaryModelId).toBe(whisperModelIdFor(apple));
+        // No advice names a model size that is no longer offered.
+        expect([rec.summary, rec.hardwareLine, ...rec.primaryReasoning].join(" ")).not.toMatch(/small Whisper|smaller model|this tier/i);
         // Apple Silicon uses full-precision weights (CoreML encoder); others use quantized ones.
         const ids = [rec.primaryModelId, rec.backupModelId].filter((id): id is string => !!id && id.startsWith("whisper"));
         for (const id of ids) expect(/-q\d/.test(id)).toBe(!apple);
@@ -66,39 +69,39 @@ describe("computeModelRecommendation", () => {
   test("multilingual never recommends English-only models", () => {
     for (const [, info, apple] of machines) {
       const rec = computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase: "multilingual" });
-      expect(["whisper", "qwen3"]).toContain(rec.primaryEngine);
+      expect(["whisper", "cohere2"]).toContain(rec.primaryEngine);
       expect(rec.primaryModelId).not.toContain("-en");
       expect(rec.primaryEngine).not.toBe("granite");
       expect(rec.backupModelId ?? "").not.toContain("-en");
     }
   });
 
-  test("more memory never picks a smaller coding model", () => {
-    const order = ["Tiny", "Base", "Small", "Medium", "Large"];
-    let prev = -1;
-    for (const ram of [4, 8, 16, 32]) {
-      const rec = computeModelRecommendation({ sysInfo: sys(ram), isAppleSilicon: false, useCase: "coding" });
-      const tier = order.indexOf(rec.whisperTier ?? "");
-      expect(tier).toBeGreaterThanOrEqual(prev);
-      prev = tier;
+  test("Cohere Transcribe 2 Nano is the pick for every use on every machine; Granite is the fast English backup", () => {
+    for (const [, info, apple] of machines) {
+      for (const { id: useCase } of ONBOARDING_USE_CASES) {
+        const rec = computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase });
+        expect(rec.primaryModelId).toBe("cohere-transcribe-2.0-nano");
+        expect(rec.primaryEngineLabel).toBe("Cohere Transcribe");
+      }
+      expect(computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase: "quick_notes" }).backupModelId).toBe("granite-speech-5");
+      expect(computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase: "meetings" }).backupModelId).toBe("granite-speech-5");
+      expect(computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase: "multilingual" }).backupEngine).toBe("whisper");
     }
   });
 
-  test("fast dictation: Granite with a GPU, Parakeet on the processor alone", () => {
-    const cpu = computeModelRecommendation({ sysInfo: sys(8), isAppleSilicon: false, useCase: "quick_notes" });
-    expect(cpu.primaryModelId).toBe("parakeet-tdt-0.6b-v3");
-    expect(cpu.backupEngine).toBe("whisper");
-    const mac = computeModelRecommendation({ sysInfo: sys(16), isAppleSilicon: true, useCase: "quick_notes" });
-    expect(mac.primaryModelId).toBe("granite-speech-5");
-    expect(mac.backupEngine).toBe("parakeet");
+  test("coding backs up with Cohere Transcribe 2 (2B) only where a GPU has room for it", () => {
+    const cuda = sys(32, { gpu_name: "RTX 4090", cuda_available: true, vram_gb: 24, backend_hint: "CUDA" });
+    expect(computeModelRecommendation({ sysInfo: cuda, isAppleSilicon: false, useCase: "coding" }).backupModelId).toBe("cohere-transcribe-2.0");
+    for (const ram of [4, 8, 16, 32]) {
+      expect(computeModelRecommendation({ sysInfo: sys(ram), isAppleSilicon: false, useCase: "coding" }).backupModelId).toBe("granite-speech-5");
+    }
   });
 
-  test("Qwen3-ASR only where a GPU has room for it", () => {
-    const cuda = sys(32, { gpu_name: "RTX 4090", cuda_available: true, vram_gb: 24, backend_hint: "CUDA" });
-    for (const useCase of ["coding", "meetings", "multilingual"] as const) {
-      expect(computeModelRecommendation({ sysInfo: cuda, isAppleSilicon: false, useCase }).primaryModelId).toBe("qwen3-asr-1.7b-q8");
-      for (const ram of [4, 8, 16, 32]) {
-        expect(computeModelRecommendation({ sysInfo: sys(ram), isAppleSilicon: false, useCase }).primaryEngine).not.toBe("qwen3");
+  test("no advice names a retired engine or the old language counts", () => {
+    for (const [, info, apple] of machines) {
+      for (const { id: useCase } of ONBOARDING_USE_CASES) {
+        const rec = computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase });
+        expect([rec.title, rec.summary, ...rec.primaryReasoning, rec.primaryLabel, rec.backupLabel ?? ""].join(" ")).not.toMatch(/Parakeet|Qwen|24 other|25 languages/);
       }
     }
   });
@@ -113,11 +116,27 @@ describe("computeModelRecommendation", () => {
   });
 });
 
-test("getWhisperTierFromModelId", () => {
-  expect(getWhisperTierFromModelId("whisper-large-v3-turbo-q5_0")).toBe("Large");
-  expect(getWhisperTierFromModelId("whisper-small-en")).toBe("Small");
-  expect(getWhisperTierFromModelId("granite-speech-5-nc")).toBeNull();
-  expect(getWhisperTierFromModelId(null)).toBeNull();
+test("Cohere Transcribe 2 (2B) fits a GPU with room for it, and nothing else", () => {
+  expect(cohere2bFitsMachine(sys(32, { gpu_name: "RTX 4090", cuda_available: true, vram_gb: 24, backend_hint: "CUDA" }), false)).toBe(true);
+  expect(cohere2bFitsMachine(sys(8, { backend_hint: "Metal" }), true)).toBe(true);
+  for (const ram of [4, 8, 16, 32]) expect(cohere2bFitsMachine(sys(ram), false)).toBe(false);
+  expect(cohere2bFitsMachine(null, false)).toBe(false);
+});
+
+test("Granite is offered for live text where a GPU runs it", () => {
+  expect(graniteFitsMachine(sys(32, { gpu_name: "RTX 4090", cuda_available: true, vram_gb: 24, backend_hint: "CUDA" }), false)).toBe(true);
+  expect(graniteFitsMachine(sys(16, { backend_hint: "Metal" }), true)).toBe(true);
+  for (const ram of [4, 8, 16]) expect(graniteFitsMachine(sys(ram), false)).toBe(false);
+  expect(graniteFitsMachine(null, false)).toBe(false);
+});
+
+test("the labels are the plain names Settings uses, without sizes or quantization", () => {
+  const cuda = sys(32, { gpu_name: "RTX 4090", cuda_available: true, vram_gb: 24, backend_hint: "CUDA" });
+  const labels = ONBOARDING_USE_CASES.flatMap(({ id: useCase }) => [cuda, sys(8)].flatMap((info) => {
+    const rec = computeModelRecommendation({ sysInfo: info, isAppleSilicon: false, useCase });
+    return [rec.primaryLabel, rec.backupLabel ?? ""];
+  }));
+  for (const label of labels) expect(label).not.toMatch(/\(|Q\d|F16|470M|TDT/);
 });
 
 test("one current build of each speech model per kind of machine, and every recommendation is one of them", () => {
@@ -125,9 +144,11 @@ test("one current build of each speech model per kind of machine, and every reco
     { id: string; type: string; retired?: boolean; appleSiliconOnly?: boolean; notAppleSilicon?: boolean }[];
   const offered = (apple: boolean) => catalog.filter(m => !m.retired && !(m.appleSiliconOnly && !apple) && !(m.notAppleSilicon && apple));
   for (const apple of [true, false]) {
-    for (const type of ["Whisper", "Granite", "Parakeet", "Qwen3"]) {
+    for (const type of ["Whisper", "Granite"]) {
       expect(offered(apple).filter(m => m.type === type)).toHaveLength(1);
     }
+    // Cohere Transcribe 2 comes in two sizes: Nano and 2B.
+    expect(offered(apple).filter(m => m.type === "Cohere").map(m => m.id).sort()).toEqual(["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"]);
     const ids = new Set(offered(apple).map(m => m.id));
     for (const [, info] of machines) {
       for (const { id: useCase } of ONBOARDING_USE_CASES) {
@@ -172,6 +193,10 @@ describe("hardwareVerdict", () => {
     // A Mac never offers another build, even if the report says one exists.
     expect(hardwareVerdict(mac, { ...apple, better_build_available: true }, true)).toBeNull();
     expect(hardwareVerdict(sys(8, { gpu_name: "Unknown" }), null, false)?.title).toBeUndefined();
+    // The models it used to point at ("a small Whisper model") are no longer offered.
+    for (const info of [sys(8, { gpu_name: "Unknown" }), sys(16, { gpu_name: "Intel Arc" })]) {
+      expect(hardwareVerdict(info, null, false)?.text).not.toMatch(/small Whisper|smaller model/);
+    }
     expect(hardwareVerdict(null, null, false)).toBeNull();
   });
 });

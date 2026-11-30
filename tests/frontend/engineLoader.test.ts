@@ -32,12 +32,15 @@ describe("isEngineModelLoaded", () => {
     expect(await isEngineModelLoaded("whisper", "small.en")).toBe(false);
   });
 
-  test("granite and qwen3 read their status commands", async () => {
+  test("granite and cohere2 read their status commands", async () => {
     responses.get_granite_status = { loaded: true, model_id: "granite-speech-5-nc" };
-    responses.get_qwen3_status = { loaded: false, model_id: null };
     expect(await isEngineModelLoaded("granite", "granite-speech-5-nc")).toBe(true);
-    expect(await isEngineModelLoaded("qwen3", "qwen3-asr-0.6b")).toBe(false);
-    expect(calls.map((c) => c.cmd)).toEqual(["get_granite_status", "get_qwen3_status"]);
+    responses.get_cohere2_status = { loaded: false, model_id: null };
+    expect(await isEngineModelLoaded("cohere2", "cohere-transcribe-2.0-nano")).toBe(false);
+    responses.get_cohere2_status = { loaded: true, model_id: "cohere-transcribe-2.0-nano" };
+    expect(await isEngineModelLoaded("cohere2", "cohere-transcribe-2.0-nano")).toBe(true);
+    expect(await isEngineModelLoaded("cohere2", "cohere-transcribe-2.0")).toBe(false);
+    expect(calls.map((c) => c.cmd)).toEqual(["get_granite_status", "get_cohere2_status", "get_cohere2_status", "get_cohere2_status"]);
   });
 });
 
@@ -45,14 +48,16 @@ describe("loadEngineModel", () => {
   test("calls the engine's load command with model and backend", async () => {
     responses.switch_model = { ok: true, data: "Backend: Metal", error: null };
     responses.init_granite = { ok: true, data: "Granite loaded", error: null };
-    responses.init_qwen3 = { ok: true, data: "Qwen3 loaded", error: null };
+    responses.init_cohere2 = { ok: true, data: "Cohere loaded", error: null };
     expect(await loadEngineModel("whisper", "small.en", true)).toBe("Backend: Metal");
     await loadEngineModel("granite", "granite-speech-5-nc", false);
-    await loadEngineModel("qwen3", "qwen3-asr-0.6b", true);
+    await loadEngineModel("cohere2", "cohere-transcribe-2.0-nano", true);
+    await loadEngineModel("cohere2", "cohere-transcribe-2.0", false);
     expect(calls).toEqual([
       { cmd: "switch_model", args: { modelId: "small.en", useGpu: true } },
       { cmd: "init_granite", args: { modelId: "granite-speech-5-nc", useGpu: false } },
-      { cmd: "init_qwen3", args: { modelId: "qwen3-asr-0.6b", useGpu: true } },
+      { cmd: "init_cohere2", args: { modelId: "cohere-transcribe-2.0-nano", useGpu: true } },
+      { cmd: "init_cohere2", args: { modelId: "cohere-transcribe-2.0", useGpu: false } },
     ]);
   });
 
@@ -62,18 +67,18 @@ describe("loadEngineModel", () => {
     expect(err).toBeInstanceOf(Error);
     expect(err).toMatchObject({ code: "model_missing", message: "not downloaded" });
     expect(`${err}`).toBe("EngineLoadError: not downloaded");
-    responses.init_qwen3 = { ok: false, data: null, error: null };
-    await expect(loadEngineModel("qwen3", "x", true)).rejects.toMatchObject({ code: "model_load_failed" });
+    responses.init_cohere2 = { ok: false, data: null, error: null };
+    await expect(loadEngineModel("cohere2", "x", true)).rejects.toMatchObject({ code: "model_load_failed" });
   });
 });
 
 describe("ensureEngineModel", () => {
   test("does nothing when the model is already loaded", async () => {
-    responses.get_qwen3_status = { loaded: true, model_id: "qwen3-asr-0.6b" };
+    responses.get_cohere2_status = { loaded: true, model_id: "cohere-transcribe-2.0-nano" };
     let loading = false;
-    expect(await ensureEngineModel("qwen3", "qwen3-asr-0.6b", true, () => (loading = true))).toBe("already");
+    expect(await ensureEngineModel("cohere2", "cohere-transcribe-2.0-nano", true, () => (loading = true))).toBe("already");
     expect(loading).toBe(false);
-    expect(calls.map((c) => c.cmd)).toEqual(["get_qwen3_status"]);
+    expect(calls.map((c) => c.cmd)).toEqual(["get_cohere2_status"]);
   });
 
   test("loads when a different model or none is loaded", async () => {
