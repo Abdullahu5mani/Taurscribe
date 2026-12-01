@@ -90,7 +90,14 @@ function cmakeDefines(features: string[], target: string): string[] {
     "-DTRANSCRIBE_BUILD_SHARED=OFF",
     "-DTRANSCRIBE_USE_OPENMP=OFF",
   ];
-  if (features.includes("gpu-nvidia")) d.push("-DTRANSCRIBE_CUDA=ON");
+  if (features.includes("gpu-nvidia")) {
+    d.push("-DTRANSCRIBE_CUDA=ON");
+    // CMake reads CUDAARCHS, not this variable, so pass it on. Without it ggml
+    // builds its whole default list; since ggml 0.6.0 that includes Blackwell
+    // FP8 kernels MSVC spent hours on (one compile was stopped after 2 h).
+    const arch = process.env.CMAKE_CUDA_ARCHITECTURES?.trim();
+    if (arch) d.push(`-DCMAKE_CUDA_ARCHITECTURES=${arch}`);
+  }
   if (features.includes("gpu-vulkan")) d.push("-DTRANSCRIBE_VULKAN=ON");
   if (features.includes("gpu-amd")) d.push("-DTRANSCRIBE_HIP=ON");
   if (target.endsWith("apple-darwin")) {
