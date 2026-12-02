@@ -6,8 +6,8 @@ compares them on real audio.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import math
-import re
 
 import numpy as np
 
@@ -25,6 +25,7 @@ VOCAB = 31  # 0 pad, 1 "no word", 2-27 a-z, 28 apostrophe, 29 digit, 30 other
 EPS = 1e-6
 
 
+@lru_cache(maxsize=1)
 def mel_filters() -> np.ndarray:
     """(NMEL, NFFT//2+1) triangular filters on the HTK mel scale, area-normalised."""
     def hz_to_mel(f):
@@ -47,6 +48,7 @@ def mel_filters() -> np.ndarray:
     return fb.astype(np.float32)
 
 
+@lru_cache(maxsize=1)
 def hann() -> np.ndarray:
     n = np.arange(WIN, dtype=np.float64)
     return (0.5 - 0.5 * np.cos(2.0 * math.pi * n / WIN)).astype(np.float32)
@@ -70,10 +72,14 @@ def log_mel_np(pcm: np.ndarray, center_sample: int) -> np.ndarray:
     if b > a:
         buf[a - lo:b - lo] = pcm[a:b]
     idx = (starts - lo)[:, None] + np.arange(WIN)[None, :]
-    frames = buf[idx] * hann()[None, :]
+    frames = buf[idx] * _HANN[None, :]
     spec = np.fft.rfft(frames, n=NFFT, axis=1)
     power = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
-    return np.log(power @ mel_filters().T + EPS).astype(np.float32)
+    return np.log(power @ _MEL_FILTERS_T + EPS).astype(np.float32)
+
+
+_HANN = hann()
+_MEL_FILTERS_T = mel_filters().T
 
 
 def char_id(c: str) -> int:
@@ -116,6 +122,3 @@ def seed_estimates(words: list[str], start: float, end: float) -> list[tuple[flo
         out.append((at, e))
         at = e
     return out
-
-
-TOKEN = re.compile(r"\S+")

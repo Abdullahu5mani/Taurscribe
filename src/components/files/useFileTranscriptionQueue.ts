@@ -102,9 +102,7 @@ export function useFileTranscriptionQueue({
                     engine,
                     modelId: model,
                     status: "queued",
-                    progress: 0,
                     transcript: "",
-                    expanded: false,
                 };
             });
             return [...prev, ...newItems];
@@ -127,9 +125,6 @@ export function useFileTranscriptionQueue({
 
                 // The command result owns terminal state and transcript data.
                 // A progress event can arrive before that result is delivered.
-                const nextStatus: FileItem["status"] = "processing";
-
-                const nextProgress = payload.status === "cancelled" ? 0 : Math.max(file.progress, payload.percent);
                 const nextError = payload.status === "cancelled"
                     ? payload.error ?? "Cancelled"
                     : payload.error;
@@ -144,8 +139,6 @@ export function useFileTranscriptionQueue({
                 const backend = payload.backend ?? file.backend;
 
                 if (
-                    file.status === nextStatus &&
-                    file.progress === nextProgress &&
                     file.error === nextError && file.phase === payload.status &&
                     file.transcribedAudioMs === audioMs && file.transcriptionTimeMs === timeMs &&
                     file.backend === backend && file.stepsStarted?.join() === stepsStarted.join() && file.stepsCompleted?.join() === stepsCompleted.join()
@@ -156,8 +149,6 @@ export function useFileTranscriptionQueue({
                 changed = true;
                 return {
                     ...file,
-                    progress: nextProgress,
-                    status: nextStatus,
                     error: nextError,
                     phase: payload.status,
                     stepsStarted, stepsCompleted, backend,
@@ -208,7 +199,6 @@ export function useFileTranscriptionQueue({
                 steps_started: [...new Set([...(previous?.steps_started ?? []), ...(event.payload.steps_started ?? [])])],
                 steps_completed: [...new Set([...(previous?.steps_completed ?? []), ...(event.payload.steps_completed ?? [])])],
                 backend: event.payload.backend ?? previous?.backend,
-                percent: Math.max(previous?.percent ?? 0, event.payload.percent),
                 transcribed_audio_ms: timing?.transcribed_audio_ms,
                 transcription_time_ms: timing?.transcription_time_ms,
             });
@@ -256,7 +246,7 @@ export function useFileTranscriptionQueue({
         processingRef.current = true;
         activeFileRef.current = { id: queued.id, path: queued.path };
         setFiles(prev =>
-            prev.map(f => f.id === queued.id ? { ...f, engine: queued.engine, modelId: queued.modelId, status: "processing", progress: 5, phase: undefined, stepsStarted: [], stepsCompleted: [], backend: undefined, transcribedAudioMs: undefined, transcriptionTimeMs: undefined } : f)
+            prev.map(f => f.id === queued.id ? { ...f, engine: queued.engine, modelId: queued.modelId, status: "processing", phase: undefined, stepsStarted: [], stepsCompleted: [], backend: undefined, transcribedAudioMs: undefined, transcriptionTimeMs: undefined } : f)
         );
 
         try {
@@ -272,7 +262,6 @@ export function useFileTranscriptionQueue({
             const completed = {
                 ...queued,
                 status: "done" as const,
-                progress: 100,
                 transcript: result.transcript,
                 completedAt: new Date().toISOString(),
                 audioDurationMs: result.audio_duration_ms,
@@ -310,7 +299,6 @@ export function useFileTranscriptionQueue({
                         ? {
                               ...f,
                               status: cancelled ? "cancelled" : "error",
-                              progress: 0,
                               error: cancelled ? "Cancelled" : msg,
                           }
                         : f
@@ -366,12 +354,9 @@ export function useFileTranscriptionQueue({
                         ...f,
                         id: crypto.randomUUID(),
                         status: "queued",
-                        progress: 0,
                         phase: undefined, stepsStarted: [], stepsCompleted: [], backend: undefined,
                         transcribedAudioMs: undefined, transcriptionTimeMs: undefined,
                         transcript: "",
-                        expanded: false,
-                        detailsExpanded: false,
                         audioDurationMs: undefined,
                         processingTimeMs: undefined,
                         error: undefined,

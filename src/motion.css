@@ -28,8 +28,6 @@
 @keyframes ts-sync-beat { 50% { box-shadow: 0 0 0 4px rgba(var(--brand-rgb), 0.18); } }
 
 /* ── Dialogs: the backdrop fades, only the box grows; both reverse on close ── */
-:root {
-}
 @media (prefers-reduced-motion: no-preference) {
   html .delete-meeting-overlay,
   html .speaker-naming-overlay,

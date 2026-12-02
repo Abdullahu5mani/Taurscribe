@@ -65,6 +65,7 @@ export function reportLine(r: SyncReport | null): string | null {
 export function SyncFolderCard() {
     const [status, setStatus] = useState<SyncStatus | null>(null);
     const [busy, setBusy] = useState(false);
+    const [syncing, setSyncing] = useState(false);
     const [error, setError] = useState('');
     const [showProblems, setShowProblems] = useState(false);
     const [, tick] = useState(0);
@@ -121,19 +122,22 @@ export function SyncFolderCard() {
 
     const syncNow = async () => {
         setError('');
-        setStatus(s => s && { ...s, running: true });
+        setSyncing(true);
         try {
             show(await invoke<SyncStatus>('sync_meetings_now'));
         } catch (e) {
             setError(String(e));
+        } finally {
+            setSyncing(false);
         }
     };
 
     if (!status) return null;
     const on = !!status.folder;
+    const running = syncing || status.running;
     const problems = status.last_report?.problems ?? [];
     const chip = !on ? { text: 'Off', tone: '' }
-        : status.running ? { text: 'Syncing…', tone: '' }
+        : running ? { text: 'Syncing…', tone: '' }
         : status.last_error ? { text: 'Can’t sync', tone: ' storage-chip--error' }
         : status.last_sync ? { text: `Synced ${syncedAgo(status.last_sync)}`, tone: '' }
         : { text: 'Waiting to sync', tone: '' };
@@ -155,10 +159,10 @@ export function SyncFolderCard() {
                     <div className="storage-path-row">
                         <code className="storage-path" title={status.folder!}>{`‎${status.folder}‎`}</code>
                         <div className="storage-actions">
-                            <button id="sync-now" data-testid="sync-now" type="button" className="ghost-btn" onClick={() => void syncNow()} disabled={busy || status.running}>
-                                {status.running ? <><span className="storage-spinner" /> Syncing…</> : 'Sync now'}
+                            <button id="sync-now" data-testid="sync-now" type="button" className="ghost-btn" onClick={() => void syncNow()} disabled={busy || running}>
+                                {running ? <><span className="storage-spinner" /> Syncing…</> : 'Sync now'}
                             </button>
-                            <button id="sync-change" data-testid="sync-change" type="button" className="ghost-btn" onClick={() => void choose()} disabled={busy || status.running}>Change…</button>
+                            <button id="sync-change" data-testid="sync-change" type="button" className="ghost-btn" onClick={() => void choose()} disabled={busy || running}>Change…</button>
                             <button id="sync-stop" data-testid="sync-stop" type="button" className="ghost-btn" onClick={() => { void invoke('sync_setup_disable').catch(() => {}); void apply(null, status.include_audio); }} disabled={busy}>Stop syncing</button>
                         </div>
                     </div>

@@ -60,10 +60,13 @@ def long_store(src: Path, seconds: float) -> Path:
             utts.append((offset, n)); ids.append(store.ids[cur[0]] + f"+{len(cur)}"); offset += n
         for u in order:
             if cur and store.ids[cur[0]].rsplit("-", 1)[0] != store.ids[u].rsplit("-", 1)[0]:
-                cur = []
+                # Keep trailing/short chapter speech instead of discarding it.
+                flush(); cur = []
             cur.append(u)
             if sum(int(store.utts[x][1]) for x in cur) >= seconds * SR:
                 flush(); cur = []
+        if cur:
+            flush()
     np.save(out / "utts.npy", np.array(utts, dtype=np.int64))
     np.save(out / "words.npy", np.array(words, dtype=np.float32))
     (out / "words.txt").write_text("\n".join(texts) + "\n")

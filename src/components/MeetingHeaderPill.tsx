@@ -65,7 +65,7 @@ export function MeetingHeaderPill({
     .replace(/\.app$/i, "")
     .replace(/\.exe$/i, "");
 
-  const isRecordingCall = isRecording && (isDualChannelRecording || Boolean(meeting));
+  const isRecordingCall = isRecording && isDualChannelRecording;
 
   return (
     <div

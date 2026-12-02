@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { ActionItem } from "../types/meetings";
 import { QuickSpeakerNames, type UnnamedSpeaker } from "./QuickSpeakerNames";
+import { isPlaceholderName } from "./SpeakerNamingDialog";
 import { EVENTS } from "../events";
 
 export function mergeActionDrafts(existing: ActionItem[], drafts: ActionItem[]): ActionItem[] {
@@ -66,7 +67,7 @@ export function unnamedSpeakers(turns: { speaker_id: string; speaker_name: strin
   const found = new Map<string, UnnamedSpeaker>();
   for (const t of turns) {
     const name = t.speaker_name.trim();
-    if (t.speaker_id === "background" || !(!name || /^(speaker\s*\d+|unknown|remote( participant)?)$/i.test(name))) continue;
+    if (t.speaker_id === "background" || !isPlaceholderName(name)) continue;
     const text = (t.text ?? "").trim(), old = found.get(t.speaker_id);
     if (!old || text.length > old.sample.length) {
       found.set(t.speaker_id, { speaker_id: t.speaker_id, name: name || "Unknown", sample: text.length > 140 ? `${text.slice(0, 137).trimEnd()}…` : text, start_ms: t.start_ms ?? 0 });

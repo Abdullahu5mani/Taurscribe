@@ -1,11 +1,10 @@
-import { claimAudioPlayback } from "../utils/audioPlayback";
 import { createPortal } from "react-dom";
 import React, { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { SpeakerVaultRecord } from "../types/meetings";
 import { IconX, IconPlay, IconStop, IconTrash, IconCheck, IconUsers, IconRefresh, IconSearch } from "./Icons";
 import { useSpeakerModelInstalled } from "../hooks/useSpeakerModelInstalled";
+import { toggleSnippetPlayback } from "../utils/snippetPlayback";
 import { VoiceBankPanel } from "./VoiceBankPanel";
 import { Menu } from "./Menu";
 
@@ -81,40 +80,19 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
     };
 
     const handlePlaySnippet = (speaker: SpeakerVaultRecord) => {
-        if (playingSnippetId === speaker.id) {
-            stopAudio();
-            return;
-        }
-        stopAudio();
-        if (!speaker.snippet_path) return;
-
-        try {
-            const assetUrl = convertFileSrc(speaker.snippet_path);
-            const audio = new Audio(assetUrl);
-            audioRef.current = audio;
-            setPlayingSnippetId(speaker.id);
-
-            audio.onended = () => {
-                if (audioRef.current !== audio) return;
+        toggleSnippetPlayback({
+            id: speaker.id,
+            snippetPath: speaker.snippet_path,
+            playingId: playingSnippetId,
+            setPlayingId: setPlayingSnippetId,
+            audioRef,
+            stopAudio,
+            onPlayError: (err) => {
+                log.error("Failed to play audio snippet:", err);
                 setPlayingSnippetId(null);
-                audioRef.current = null;
-            };
-
-            audio.onerror = () => {
-                if (audioRef.current !== audio) return;
-                setPlayingSnippetId(null);
-                audioRef.current = null;
-            };
-
-            claimAudioPlayback(audio, () => { if (audioRef.current === audio) { audioRef.current = null; setPlayingSnippetId(null); } });
-            audio.play().catch((e) => {
-                if (audioRef.current !== audio) return;
-                log.error("Failed to play audio snippet:", e);
-                setPlayingSnippetId(null);
-            });
-        } catch (e) {
-            log.error("Failed to load snippet:", e);
-        }
+            },
+            loadErrorMessage: "Failed to load snippet:",
+        });
     };
 
     const handleStartRename = (speaker: SpeakerVaultRecord) => {

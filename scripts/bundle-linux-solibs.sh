@@ -68,15 +68,51 @@ find "$LIBS_DIR" -name "*.so" -o -name "*.so.*" | xargs rm -f 2>/dev/null || tru
 
 # ---- Copy llama-cpp shared libs ---------------------------------------------
 # llama-cpp-sys-2 builds libllama.so and libggml*.so into its build output dir.
+# Multiple llama-cpp-sys-2-<hash> directories can remain after dependency or
+# feature changes; sort candidates newest-first by libllama.so* mtime and pick
+# the first that provides every llama/ggml soname the binary needs.
+REQUIRED_LLAMA_SONAMES=()
+while IFS= read -r need; do
+  [ -n "$need" ] && REQUIRED_LLAMA_SONAMES+=("$need")
+done < <(patchelf --print-needed "$BINARY" 2>/dev/null | grep -E '^lib(llama|ggml).*\.so' || true)
+
+LLAMA_SEARCH_BASES=("$BUILD_BASE/release/build")
+if [ "$TARGET_DIR" != "$BUILD_BASE" ]; then
+  LLAMA_SEARCH_BASES+=("$TARGET_DIR/release/build")
+fi
+
 LLAMA_BUILD_DIR=""
-for candidate in \
-    "$BUILD_BASE/release/build/llama-cpp-sys-2-"*/out/lib \
-    "$TARGET_DIR/release/build/llama-cpp-sys-2-"*/out/lib; do
-  if [ -d "$candidate" ]; then
+while IFS=$'\t' read -r _mtime candidate; do
+  [ -d "$candidate" ] || continue
+  need_ok=1
+  for need in "${REQUIRED_LLAMA_SONAMES[@]+"${REQUIRED_LLAMA_SONAMES[@]}"}"; do
+    if [ ! -e "$candidate/$need" ]; then
+      found_versioned=0
+      for match in "$candidate/${need}".*; do
+        if [ -e "$match" ]; then
+          found_versioned=1
+          break
+        fi
+      done
+      if [ "$found_versioned" = "0" ]; then
+        need_ok=0
+        break
+      fi
+    fi
+  done
+  if [ "$need_ok" = "1" ]; then
     LLAMA_BUILD_DIR="$candidate"
     break
   fi
-done
+done < <(
+  for build_base in "${LLAMA_SEARCH_BASES[@]}"; do
+    for candidate in "$build_base/llama-cpp-sys-2-"*/out/lib; do
+      [ -d "$candidate" ] || continue
+      mtime=$(find -L "$candidate" -maxdepth 1 -name 'libllama.so*' -printf '%T@\n' 2>/dev/null | LC_ALL=C sort -rn | head -n 1 || true)
+      [ -n "$mtime" ] && printf '%s\t%s\n' "$mtime" "$candidate"
+    done
+  done | LC_ALL=C sort -t $'\t' -k1,1nr
+)
 
 if [ -n "$LLAMA_BUILD_DIR" ]; then
   echo "bundle-linux-solibs: Copying llama-cpp libs from $LLAMA_BUILD_DIR"

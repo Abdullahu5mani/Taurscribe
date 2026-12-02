@@ -32,7 +32,6 @@
 @media (prefers-reduced-motion: reduce) { .app-menu, .app-menu--leaving { animation: none; } }
 .app-menu-separator { height: 1px; margin: 4px 6px; background: var(--border-color, rgba(var(--ink-rgb), 0.08)); }
 .app-menu > [role^="menuitem"] { display: flex; align-items: center; gap: 8px; }
-.app-menu-shortcut { margin-left: auto; padding-left: 16px; font-size: 11px; color: var(--text-muted); }
 /* Icons, page links and the back row (Menu `page`). */
 .app-menu-icon { flex-shrink: 0; color: var(--text-secondary); }
 .app-menu-danger .app-menu-icon { color: inherit; }

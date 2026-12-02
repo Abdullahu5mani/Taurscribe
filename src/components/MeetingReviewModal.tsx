@@ -1,11 +1,10 @@
 import { createPortal } from "react-dom";
-import { claimAudioPlayback } from "../utils/audioPlayback";
 import React, { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { MeetingDetailRecord, ActionItem } from "../types/meetings";
 import { IconX, IconCheck, IconPlay, IconStop, IconUsers, IconListCheck, IconTag, IconVideo } from "./Icons";
 import { useSpeakerModelInstalled } from "../hooks/useSpeakerModelInstalled";
+import { toggleSnippetPlayback } from "../utils/snippetPlayback";
 import "./MeetingReviewModal.css";
 import { log } from "../utils/log";
 import { leavingClass, useLeaving } from "./Presence";
@@ -63,7 +62,6 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
                 setCategory(detail.category || "General");
                 setActionItems(detail.action_items || []);
 
-                // Collect distinct speaker names
                 const names: Record<string, string> = {};
                 for (const turn of detail.turns) {
                     names[turn.speaker_id] = turn.speaker_name;
@@ -92,40 +90,19 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
     };
 
     const handlePlaySnippet = (speakerId: string, snippetPath?: string | null) => {
-        if (playingSnippetSpeakerId === speakerId) {
-            stopAudio();
-            return;
-        }
-        stopAudio();
-        if (!snippetPath) return;
-
-        try {
-            const assetUrl = convertFileSrc(snippetPath);
-            const audio = new Audio(assetUrl);
-            audioRef.current = audio;
-            setPlayingSnippetSpeakerId(speakerId);
-
-            audio.onended = () => {
-                if (audioRef.current !== audio) return;
-                setPlayingSnippetSpeakerId(null);
-                audioRef.current = null;
-            };
-
-            audio.onerror = () => {
-                if (audioRef.current !== audio) return;
-                setPlayingSnippetSpeakerId(null);
-                audioRef.current = null;
-            };
-
-            claimAudioPlayback(audio, () => { if (audioRef.current === audio) { audioRef.current = null; setPlayingSnippetSpeakerId(null); } });
-            audio.play().catch((e) => {
-                if (audioRef.current !== audio) return;
-                log.error("Failed to play snippet audio:", e);
+        toggleSnippetPlayback({
+            id: speakerId,
+            snippetPath,
+            playingId: playingSnippetSpeakerId,
+            setPlayingId: setPlayingSnippetSpeakerId,
+            audioRef,
+            stopAudio,
+            onPlayError: (err) => {
+                log.error("Failed to play snippet audio:", err);
                 stopAudio();
-            });
-        } catch (e) {
-            log.error("Failed to load snippet audio:", e);
-        }
+            },
+            loadErrorMessage: "Failed to load snippet audio:",
+        });
     };
 
     const toggleActionItem = (index: number) => {
@@ -192,7 +169,6 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
 
     if (!meetingId || !meeting || meeting.id !== meetingId) return null;
 
-    // Filter distinct remote speakers with snippets
     const remoteSpeakers = Array.from(
         new Map(
             meeting.turns
@@ -232,7 +208,6 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
                 </div>
 
                 <div className="review-body">
-                    {/* Category Selection */}
                     <div className="review-section">
                         <span className="review-section-title">
                             <IconTag size={13} />
@@ -254,7 +229,6 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
                         </div>
                     </div>
 
-                    {/* Remote Speakers & 3s Snippets */}
                     {remoteSpeakers.length > 0 && (
                         <div className="review-section">
                             <span className="review-section-title">
@@ -314,7 +288,6 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
                         </div>
                     )}
 
-                    {/* Action Items Checklist */}
                     {actionItems.length > 0 && (
                         <div className="review-section">
                             <span className="review-section-title">

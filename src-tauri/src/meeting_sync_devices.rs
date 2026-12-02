@@ -69,11 +69,8 @@ pub fn this_device() -> DeviceInfo {
             .filter(|id| bundle_dir_name(id) == *id);
         let id = saved.unwrap_or_else(|| {
             let id = format!("d{:016x}", rand::random::<u64>());
-            if let Some(p) = &path {
-                let _ = write_atomic(
-                    p,
-                    &serde_json::to_vec(&DeviceFile { id: id.clone() }).unwrap_or_default(),
-                );
+            if let (Some(p), Ok(bytes)) = (&path, serde_json::to_vec(&DeviceFile { id: id.clone() })) {
+                let _ = write_atomic(p, &bytes);
             }
             id
         });
@@ -96,6 +93,15 @@ fn device_path(root: &Path, id: &str) -> PathBuf {
     root.join("devices").join(format!("{}.json", bundle_dir_name(id)))
 }
 
+fn upsert_device(conn: &Connection, id: &str, name: &str, platform: &str, color: Option<&str>) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO sync_devices(id,name,platform,color) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(id) DO UPDATE SET name=?2, platform=?3, color=?4",
+        params![id, name, platform, valid_color(color)],
+    )?;
+    Ok(())
+}
+
 /// Reads every computer's file (writing this one's the first time) and keeps
 /// a copy of the names in the database, for when the folder isn't there.
 pub(super) fn sync_devices(
@@ -111,7 +117,7 @@ pub(super) fn sync_devices(
             updated_at: chrono::Utc::now().to_rfc3339(),
             ..me.clone()
         };
-        write_atomic(&mine, &serde_json::to_vec_pretty(&fresh).map_err(|e| e.to_string())?)?;
+        write_atomic(&mine, &serde_json::to_vec_pretty(&fresh)?)?;
     }
     let mut found = Vec::new();
     if let Ok(entries) = std::fs::read_dir(root.join("devices")) {
@@ -131,11 +137,7 @@ pub(super) fn sync_devices(
     }
     let tx = conn.unchecked_transaction()?;
     for d in &found {
-        tx.execute(
-            "INSERT INTO sync_devices(id,name,platform,color) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(id) DO UPDATE SET name=?2, platform=?3, color=?4",
-            params![d.id, d.name.trim(), d.platform, valid_color(d.color.as_deref())],
-        )?;
+        upsert_device(&tx, &d.id, d.name.trim(), &d.platform, d.color.as_deref())?;
     }
     tx.commit()?;
     Ok(())
@@ -211,16 +213,7 @@ fn edit_device(
         .ok_or("That computer isn't in the sync folder.")?;
     change(&mut edited);
     edited.updated_at = chrono::Utc::now().to_rfc3339();
-    write_atomic(&path, &serde_json::to_vec_pretty(&edited).map_err(|e| e.to_string())?)?;
-    conn.execute(
-        "INSERT INTO sync_devices(id,name,platform,color) VALUES(?1,?2,?3,?4)
-         ON CONFLICT(id) DO UPDATE SET name=?2, platform=?3, color=?4",
-        params![
-            edited.id,
-            edited.name,
-            edited.platform,
-            valid_color(edited.color.as_deref())
-        ],
-    )?;
+    write_atomic(&path, &serde_json::to_vec_pretty(&edited)?)?;
+    upsert_device(conn, &edited.id, &edited.name, &edited.platform, edited.color.as_deref())?;
     Ok(())
 }

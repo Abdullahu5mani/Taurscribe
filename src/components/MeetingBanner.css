@@ -4,11 +4,12 @@
     justify-content: space-between;
     gap: 16px;
     padding: 10px 16px;
-    margin: 8px 16px 12px 16px;
-    background: linear-gradient(135deg, rgba(13, 13, 13, 0.95), rgba(13, 13, 13, 0.95));
-    border: 1px solid rgba(var(--brand-rgb), 0.35);
+    margin: 8px 0 12px 0;
+    background: var(--modal-bg);
+    border: 1px solid var(--brand);
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3), 0 0 15px rgba(var(--brand-rgb), 0.15);
-    border-radius: 5px;
+    border-radius: 8px;
+    color: var(--text-primary);
     animation: meetingBannerSlideDown 0.3s cubic-bezier(0.16, 1, 0.3, 1);
     backdrop-filter: blur(12px);
     z-index: var(--z-banner);

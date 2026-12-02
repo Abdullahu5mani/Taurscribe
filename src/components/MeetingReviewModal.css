@@ -109,10 +109,11 @@
     gap: 20px;
 }
 
-.review-section {
+.meeting-review-modal .review-section {
     display: flex;
     flex-direction: column;
     gap: 10px;
+    margin-bottom: 18px;
 }
 
 .review-section-title {

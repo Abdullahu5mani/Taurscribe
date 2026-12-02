@@ -127,14 +127,3 @@
 .dict-empty-icon {
   font-size: var(--font-md);
 }
-
-.dict-tab-note {
-  font-size: var(--font-sm);
-  color: var(--text-muted);
-  margin-top: 16px;
-  text-align: center;
-}
-
-.dict-tab-note strong {
-  color: var(--text-secondary);
-}

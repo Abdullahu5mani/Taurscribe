@@ -6,6 +6,7 @@ const off = { folder: null, include_audio: true, running: false, last_sync: null
 let current: any = off;
 let calls: { cmd: string; args: any }[] = [];
 let failSet: string | null = null;
+let failSync: string | null = null;
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: string, args: any) => {
     calls.push({ cmd, args });
@@ -21,6 +22,7 @@ mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: st
         return current;
     }
     if (cmd === "sync_meetings_now") {
+        if (failSync) throw failSync;
         current = { ...current, last_sync: new Date().toISOString(), last_report: { exported: 1, imported: 2, updated: 0, removed: 0, conflicts: 1, problems: ["broken: couldn't read meeting.json"] } };
         return current;
     }
@@ -34,7 +36,7 @@ const { SyncFolderCard, reportLine, syncedAgo } = await import("../../src/compon
 const nodes = (x: any): any[] => !x || typeof x !== "object" ? [] : Array.isArray(x) ? x.flatMap(nodes) : [x, ...nodes(x.props?.children)];
 const by = (view: any, id: string) => nodes(view.handle.current).find(n => n.props?.["data-testid"] === id);
 const text = (node: any): string => typeof node === "string" ? node : Array.isArray(node) ? node.map(text).join("") : node?.props ? text(node.props.children) : "";
-beforeEach(() => { current = off; calls = []; failSet = null; });
+beforeEach(() => { current = off; calls = []; failSet = null; failSync = null; });
 /** "Use a folder I already sync…" lives in the setup panel; the card hands it `choose`. */
 const chooseFolder = (view: any) => nodes(view.handle.current).find((n: any) => typeof n.type === "function" && n.props?.onChooseFolder).props.onChooseFolder();
 
@@ -57,6 +59,17 @@ test("sync now reports what changed and lists skipped items on request", async (
     expect(text(by(view, "sync-problems-toggle"))).toBe("1 item in the folder was skipped");
     by(view, "sync-problems-toggle").props.onClick(); await view.settle();
     expect(text(by(view, "sync-problems"))).toContain("broken: couldn't read meeting.json");
+    view.unmount();
+});
+
+test("a failed sync now shows the error and unlocks Sync now", async () => {
+    current = { ...off, folder: "/Sync" };
+    failSync = "sync daemon unavailable";
+    const view = renderHook(() => SyncFolderCard()); await view.settle();
+    by(view, "sync-now").props.onClick(); await view.settle();
+    expect(text(by(view, "sync-set-error"))).toContain("sync daemon unavailable");
+    expect(text(by(view, "sync-state"))).not.toBe("Syncing…");
+    expect(by(view, "sync-now").props.disabled).toBe(false);
     view.unmount();
 });
 

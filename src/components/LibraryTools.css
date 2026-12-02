@@ -313,8 +313,7 @@
 .library-dialog input[type="date"] { color-scheme: dark; }
 .library-dialog input[type="checkbox"] { width: auto; }
 
-.library-muted,
-.library-hint {
+.library-muted {
   margin: 0;
   font-size: 12px;
   line-height: 1.5;
@@ -619,7 +618,12 @@
 
 .review-audio audio { display: block; width: 100%; height: 34px; }
 
-.review-section { margin-bottom: 18px; }
+.library-dialog--review .review-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 18px;
+}
 
 .review-section-head {
   display: flex;
@@ -866,7 +870,6 @@
 .bookmark-add input:focus { border-color: var(--ink-30); }
 .bookmark-add input:disabled { opacity: 0.4; }
 .meeting-bookmarks .bookmark-add button { height: 28px; padding: 0 10px; font-variant-numeric: tabular-nums; }
-.meeting-bookmarks .library-hint { margin-top: 6px; font-size: 11px; }
 
 .meeting-bookmark-live kbd {
   font-size: 10px;

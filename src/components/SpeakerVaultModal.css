@@ -17,9 +17,6 @@
 }
 
 .speaker-vault-modal {
-    width: 580px;
-    max-width: 90vw;
-    max-height: 80vh;
     background: var(--modal-bg);
     border: 1px solid var(--modal-border);
     border-radius: var(--radius-xl);
@@ -408,7 +405,6 @@
   .vault-header, .vault-body, .vault-footer { padding: 12px; }
   .vault-item, .voicebank-row { flex-wrap: wrap; }
   .voicebank-actions { width: 100%; justify-content: flex-end; }
-  .vault-actions { flex-wrap: wrap; }
 }
 
 .speaker-preview-body p { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }

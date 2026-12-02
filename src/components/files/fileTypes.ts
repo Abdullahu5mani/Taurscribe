@@ -9,7 +9,6 @@ export interface FileItem {
     engine: string;
     modelId?: string | null;
     status: "queued" | "processing" | "done" | "error" | "cancelled";
-    progress: number;
     phase?: string;
     stepsStarted?: string[];
     stepsCompleted?: string[];
@@ -19,8 +18,6 @@ export interface FileItem {
     transcript: string;
     audioDurationMs?: number;
     processingTimeMs?: number;
-    expanded: boolean;
-    detailsExpanded?: boolean;
     error?: string;
     historyError?: string;
     historySaving?: boolean;

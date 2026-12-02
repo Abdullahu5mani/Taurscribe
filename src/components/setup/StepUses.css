@@ -23,23 +23,8 @@
 .wz-use:hover { border-color: var(--border-hover); }
 .wz-use:active { transform: scale(0.99); }
 .wz-use--on { border-color: rgba(var(--brand-rgb), 0.7); background: rgba(var(--brand-rgb), 0.07); }
-.wz-use-icon { color: var(--text-secondary); margin-bottom: 4px; }
-.wz-use--on .wz-use-icon { color: var(--brand); }
 .wz-use-title { font-size: 14px; font-weight: 600; }
 .wz-use-body { font-size: 12.5px; line-height: 1.45; color: var(--text-secondary); }
-.wz-use-tick {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  width: 18px;
-  height: 18px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  border: 1px solid var(--border-hover);
-}
-.wz-use--on .wz-use-tick { border-color: transparent; background: var(--brand); color: var(--brand-ink); }
-
 
 /* Step 1: a ruled checklist with notes in the margin. */
 .wz-uses { display: flex; flex-direction: column; gap: 0; max-width: 560px; border-top: 1px solid var(--border-color); }

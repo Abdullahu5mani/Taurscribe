@@ -492,17 +492,7 @@ impl Refiner {
                     if a == 0 { 0 } else { path[2 * a - 1] },
                     if i == n { frames } else { path[2 * i] },
                 );
-                let weights: Vec<f64> = words[a..i].iter().map(|w| (w.chars().count() + 1) as f64).collect();
-                let total: f64 = weights.iter().sum();
-                let mut at = 0.0;
-                let fr: Vec<f64> = weights
-                    .iter()
-                    .map(|w| {
-                        let f = at;
-                        at += w / total;
-                        f
-                    })
-                    .collect();
+                let fr = start_fractions(&words[a..i]);
                 for (j, x) in place(&cum, lo, hi, &fr).into_iter().enumerate().skip(1) {
                     seeds[a + j] = x.round_ties_even() as i64;
                 }

@@ -49,6 +49,3 @@ export function LiveTranscriptDemo() {
     </div>
   );
 }
-
-// ─────────────────────────────────────────────────────────────────
-// 5 — MEETINGS

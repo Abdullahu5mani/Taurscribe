@@ -114,23 +114,3 @@
   color: var(--text-muted);
   margin: 0;
 }
-
-.hotkey-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin-top: 8px;
-}
-
-.hotkey-step {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.hotkey-step-num {
-  font-family: var(--font-display);
-  font-size: var(--font-sm);
-  color: var(--text-muted);
-  min-width: 20px;
-}
