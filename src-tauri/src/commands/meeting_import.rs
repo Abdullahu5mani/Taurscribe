@@ -159,7 +159,7 @@ pub async fn import_meeting_recordings(
     let gguf = state.gguf_manager(engine);
     // Fail here, before the job starts, so a missing model is one clear message
     // rather than a "processing failed" card for every file in a batch.
-    if let Some(problem) = missing_import_model(engine, model_id.as_deref(), gguf.as_ref()) {
+    if let Some(problem) = missing_import_model(engine, model_id.as_deref(), gguf.as_ref())? {
         return Err(problem);
     }
     let activity = state.last_activity_timestamp.clone();
@@ -307,27 +307,31 @@ fn import_model_id(
     }
 }
 
-/// Why an import can't start: the speech model it would use isn't downloaded.
+/// Why an import can't start: the speech model it would use isn't downloaded,
+/// or checking the installed models failed.
 fn missing_import_model(
     engine: ASREngine,
     model_id: Option<&str>,
     gguf: Option<&std::sync::Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let (label, installed): (&str, Vec<String>) = match engine {
         ASREngine::Whisper => (
             "Whisper",
-            crate::whisper::WhisperManager::list_available_models()
-                .map(|m| m.into_iter().map(|m| m.id).collect())
-                .unwrap_or_default(),
+            crate::whisper::WhisperManager::list_available_models()?
+                .into_iter()
+                .map(|m| m.id)
+                .collect(),
         ),
-        _ => (
-            engine.label(),
-            gguf.and_then(|g| g.lock().ok()?.list_available_models().ok())
-                .map(|m| m.into_iter().map(|m| m.id).collect())
-                .unwrap_or_default(),
-        ),
+        _ => {
+            let manager = gguf
+                .ok_or("Speech engine unavailable")?
+                .lock()
+                .map_err(|e| e.to_string())?;
+            let models = manager.list_available_models()?;
+            (engine.label(), models.into_iter().map(|m| m.id).collect())
+        }
     };
-    missing_model_message(label, model_id, &installed)
+    Ok(missing_model_message(label, model_id, &installed))
 }
 
 fn missing_model_message(label: &str, model_id: Option<&str>, installed: &[String]) -> Option<String> {
@@ -413,7 +417,7 @@ pub async fn reseparate_meeting_speakers(
     );
     let whisper = state.whisper.clone();
     let gguf = state.gguf_manager(engine);
-    if let Some(problem) = missing_import_model(engine, model_id.as_deref(), gguf.as_ref()) {
+    if let Some(problem) = missing_import_model(engine, model_id.as_deref(), gguf.as_ref())? {
         return Err(problem.replace("import again", "re-transcribe"));
     }
     let activity = state.last_activity_timestamp.clone();
@@ -864,5 +868,22 @@ mod missing_model_tests {
         assert!(missing_model_message("Granite", Some("granite-other"), &installed)
             .unwrap()
             .contains("\"granite-other\" isn't downloaded"));
+    }
+
+    #[test]
+    fn engine_unavailable_or_poisoned_is_an_error_not_missing_models() {
+        use super::{missing_import_model, ASREngine};
+        let missing_engine = missing_import_model(ASREngine::Granite, None, None).unwrap_err();
+        assert!(!missing_engine.contains("is downloaded"), "{missing_engine}");
+
+        let poisoned = std::sync::Arc::new(std::sync::Mutex::new(crate::gguf_asr::GgufAsrManager::granite()));
+        let clone = poisoned.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = clone.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        let lock_err = missing_import_model(ASREngine::Granite, None, Some(&poisoned)).unwrap_err();
+        assert!(!lock_err.contains("is downloaded"), "{lock_err}");
     }
 }

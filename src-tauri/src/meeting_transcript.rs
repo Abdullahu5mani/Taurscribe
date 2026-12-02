@@ -195,7 +195,7 @@ pub fn chunk_ranges(pcm: &[f32]) -> Vec<(usize, usize)> {
                     };
                     energy(*a).total_cmp(&energy(*b))
                 })
-                .unwrap_or(target)
+                .expect("cut window is non-empty")
         };
         ranges.push((start, end));
         start = end;

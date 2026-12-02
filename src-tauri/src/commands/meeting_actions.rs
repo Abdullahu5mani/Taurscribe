@@ -147,6 +147,62 @@ fn sources(conn: &rusqlite::Connection, meeting_id: i64) -> AppResult<Vec<Source
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(result)
 }
+struct NuExtractErrors {
+    invalid_request: &'static str,
+    busy: &'static str,
+    cancelled: &'static str,
+}
+
+fn load_turns(conn: &rusqlite::Connection, meeting_id: i64, empty_error: &str) -> AppResult<Vec<SourceTurn>> {
+    let turns = sources(conn, meeting_id)?;
+    if turns.is_empty() {
+        return Err(empty_error.into());
+    }
+    Ok(turns)
+}
+
+async fn run_nuextract<P, T>(
+    app: &tauri::AppHandle,
+    state: &AudioState,
+    request_id: String,
+    errors: NuExtractErrors,
+    load: impl FnOnce(&rusqlite::Connection) -> AppResult<P> + Send + 'static,
+    infer: impl FnOnce(P) -> AppResult<T> + Send + 'static,
+) -> AppResult<T>
+where
+    T: Send + 'static,
+{
+    if request_id.is_empty() || request_id.len() > 128 {
+        return Err(errors.invalid_request.into());
+    }
+    let transition = state.begin_recording_transition()?;
+    let operation = state.begin_exclusive_model_operation()?;
+    {
+        let mut active = ACTIVE.lock()?;
+        if active.is_some() {
+            return Err(errors.busy.into());
+        }
+        let mut pending = PENDING_CANCEL.lock()?;
+        if let Some(index) = pending.iter().position(|id| id == &request_id) {
+            pending.remove(index);
+            return Err(errors.cancelled.into());
+        }
+        CANCEL.store(false, Ordering::Release);
+        *active = Some(request_id);
+    }
+    let job = ActiveJob;
+    make_room(app, state, &operation);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_job, _transition, _operation) = (job, transition, operation);
+        let input = {
+            let conn = super::meetings::open_connection()?;
+            load(&conn)?
+        }; // Never hold a database lock during inference.
+        infer(input)
+    })
+    .await?
+}
+
 #[tauri::command]
 pub async fn generate_meeting_action_items(
     app: tauri::AppHandle,
@@ -155,52 +211,40 @@ pub async fn generate_meeting_action_items(
     request_id: String,
     use_gpu: Option<bool>,
 ) -> AppResult<DraftResult> {
-    if request_id.is_empty() || request_id.len() > 128 {
-        return Err("Invalid generation request".into());
-    }
-    let transition = state.begin_recording_transition()?;
-    let operation = state.begin_exclusive_model_operation()?;
-    {
-        let mut active = ACTIVE.lock()?;
-        if active.is_some() {
-            return Err("Action-item generation is already running".into());
-        }
-        let mut pending = PENDING_CANCEL.lock()?;
-        if let Some(index) = pending.iter().position(|id| id == &request_id) {
-            pending.remove(index);
-            return Err("Action-item generation cancelled".into());
-        }
-        CANCEL.store(false, Ordering::Release);
-        *active = Some(request_id.clone());
-    }
-    let job = ActiveJob;
-    make_room(&app, &state, &operation);
-    tauri::async_runtime::spawn_blocking(move || {
-        let (_job, _transition, _operation) = (job, transition, operation);
-        let conn = super::meetings::open_connection()?;
-        let date: String = conn.query_row("SELECT created_at FROM meetings WHERE id=?1", [meeting_id], |r| {
-            r.get(0)
-        })?;
-        let turns = sources(&conn, meeting_id)?;
-        drop(conn); // Never hold a database lock during inference.
-        if turns.is_empty() {
-            return Err("This meeting has no transcript to extract actions from".into());
-        }
-        Ok(action_extraction::extract(
-            meeting_id,
-            &date,
-            &turns,
-            use_gpu.unwrap_or(true),
-            &CANCEL,
-            |passage, total| {
-                let _ = app.emit(
-                    crate::events::MEETING_ACTION_PROGRESS,
-                    serde_json::json!({"request_id":request_id,"passage":passage,"total":total}),
-                );
-            },
-        )?)
-    })
-    .await?
+    let progress_app = app.clone();
+    let progress_id = request_id.clone();
+    run_nuextract(
+        &app,
+        &state,
+        request_id,
+        NuExtractErrors {
+            invalid_request: "Invalid generation request",
+            busy: "Action-item generation is already running",
+            cancelled: "Action-item generation cancelled",
+        },
+        move |conn| {
+            let date: String =
+                conn.query_row("SELECT created_at FROM meetings WHERE id=?1", [meeting_id], |r| r.get(0))?;
+            let turns = load_turns(conn, meeting_id, "This meeting has no transcript to extract actions from")?;
+            Ok((date, turns))
+        },
+        move |(date, turns)| {
+            Ok(action_extraction::extract(
+                meeting_id,
+                &date,
+                &turns,
+                use_gpu.unwrap_or(true),
+                &CANCEL,
+                |passage, total| {
+                    let _ = progress_app.emit(
+                        crate::events::MEETING_ACTION_PROGRESS,
+                        serde_json::json!({"request_id":progress_id,"passage":passage,"total":total}),
+                    );
+                },
+            )?)
+        },
+    )
+    .await
 }
 /// Suggest a name for a meeting with NuExtract3. The caller decides whether to use it.
 #[tauri::command]
@@ -211,41 +255,19 @@ pub async fn suggest_meeting_title(
     request_id: String,
     use_gpu: Option<bool>,
 ) -> AppResult<String> {
-    if request_id.is_empty() || request_id.len() > 128 {
-        return Err("Invalid suggestion request".into());
-    }
-    let transition = state.begin_recording_transition()?;
-    let operation = state.begin_exclusive_model_operation()?;
-    {
-        let mut active = ACTIVE.lock()?;
-        if active.is_some() {
-            return Err("NuExtract3 is busy with another request".into());
-        }
-        let mut pending = PENDING_CANCEL.lock()?;
-        if let Some(index) = pending.iter().position(|id| id == &request_id) {
-            pending.remove(index);
-            return Err("Name suggestion cancelled.".into());
-        }
-        CANCEL.store(false, Ordering::Release);
-        *active = Some(request_id.clone());
-    }
-    let job = ActiveJob;
-    make_room(&app, &state, &operation);
-    tauri::async_runtime::spawn_blocking(move || {
-        let (_job, _transition, _operation) = (job, transition, operation);
-        let conn = super::meetings::open_connection()?;
-        let turns = sources(&conn, meeting_id)?;
-        drop(conn); // Never hold a database lock during inference.
-        if turns.is_empty() {
-            return Err("This meeting has no transcript to name it from".into());
-        }
-        Ok(action_extraction::suggest_title(
-            &turns,
-            use_gpu.unwrap_or(true),
-            &CANCEL,
-        )?)
-    })
-    .await?
+    run_nuextract(
+        &app,
+        &state,
+        request_id,
+        NuExtractErrors {
+            invalid_request: "Invalid suggestion request",
+            busy: "NuExtract3 is busy with another request",
+            cancelled: "Name suggestion cancelled.",
+        },
+        move |conn| load_turns(conn, meeting_id, "This meeting has no transcript to name it from"),
+        move |turns| Ok(action_extraction::suggest_title(&turns, use_gpu.unwrap_or(true), &CANCEL)?),
+    )
+    .await
 }
 /// Write a short summary of a meeting with NuExtract3. The caller decides whether to save it.
 #[tauri::command]
@@ -256,37 +278,19 @@ pub async fn summarize_meeting(
     request_id: String,
     use_gpu: Option<bool>,
 ) -> AppResult<Vec<String>> {
-    if request_id.is_empty() || request_id.len() > 128 {
-        return Err("Invalid summary request".into());
-    }
-    let transition = state.begin_recording_transition()?;
-    let operation = state.begin_exclusive_model_operation()?;
-    {
-        let mut active = ACTIVE.lock()?;
-        if active.is_some() {
-            return Err("NuExtract3 is busy with another request".into());
-        }
-        let mut pending = PENDING_CANCEL.lock()?;
-        if let Some(index) = pending.iter().position(|id| id == &request_id) {
-            pending.remove(index);
-            return Err("Summary cancelled.".into());
-        }
-        CANCEL.store(false, Ordering::Release);
-        *active = Some(request_id.clone());
-    }
-    let job = ActiveJob;
-    make_room(&app, &state, &operation);
-    tauri::async_runtime::spawn_blocking(move || {
-        let (_job, _transition, _operation) = (job, transition, operation);
-        let conn = super::meetings::open_connection()?;
-        let turns = sources(&conn, meeting_id)?;
-        drop(conn);
-        if turns.is_empty() {
-            return Err("This meeting has no transcript to summarise".into());
-        }
-        Ok(action_extraction::summarize(&turns, use_gpu.unwrap_or(true), &CANCEL)?)
-    })
-    .await?
+    run_nuextract(
+        &app,
+        &state,
+        request_id,
+        NuExtractErrors {
+            invalid_request: "Invalid summary request",
+            busy: "NuExtract3 is busy with another request",
+            cancelled: "Summary cancelled.",
+        },
+        move |conn| load_turns(conn, meeting_id, "This meeting has no transcript to summarise"),
+        move |turns| Ok(action_extraction::summarize(&turns, use_gpu.unwrap_or(true), &CANCEL)?),
+    )
+    .await
 }
 
 pub(super) fn save_summary_in(conn: &rusqlite::Connection, meeting_id: i64, summary: &[String]) -> AppResult<()> {

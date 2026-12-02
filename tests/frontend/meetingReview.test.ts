@@ -44,11 +44,7 @@ class FakeAudio {
 const { MeetingReviewModal } = await import("../../src/components/MeetingReviewModal");
 const nodes = (root: any): any[] => root == null || typeof root !== "object" ? []
     : Array.isArray(root) ? root.flatMap(nodes) : [root, ...nodes(root.props?.children)];
-const byTest = (root: any, id: string) => {
-    const found = nodes(root).find(node => node.props?.["data-testid"] === id);
-    expect(found).toBeDefined();
-    return found;
-};
+const byTest = (root: any, id: string) => nodes(root).find(node => node.props?.["data-testid"] === id);
 const render = (initial = 1) => {
     let id: number | null = initial;
     const view = renderHook(() => MeetingReviewModal({ meetingId: id,
@@ -85,7 +81,9 @@ test("failed review save keeps edits visible and retries the same payload", asyn
     invokeOverride = cmd => cmd === "save_meeting_review" ? Promise.reject(new Error("Disk full")) : undefined;
     await byTest(view.handle.current, "meeting-review-save-btn").props.onClick(); await view.settle();
     expect(byTest(view.handle.current, "meeting-review-title-input").props.value).toBe("Keep my edits");
-    byTest(view.handle.current, "meeting-review-save-error");
+    const errorText = byTest(view.handle.current, "meeting-review-save-error").props.children;
+    expect(errorText).toContain("Your edits are still here");
+    expect(errorText).toContain("Disk full");
     expect(closed).toEqual([]); expect(viewed).toEqual([]);
     invokeOverride = null;
     await byTest(view.handle.current, "meeting-review-save-btn").props.onClick(); await view.settle();
@@ -184,7 +182,7 @@ test("blank speaker edits stay blank while unchanged and empty renames are omitt
 test("uninstalled recognition model is explained without blocking per-meeting review", async () => {
     modelInstalled = false;
     const view = render(); await view.settle();
-    byTest(view.handle.current, "meeting-review-speaker-model-note");
+    expect(byTest(view.handle.current, "meeting-review-speaker-model-note").props.children).toContain("Names apply to this meeting only.");
     await byTest(view.handle.current, "meeting-review-save-btn").props.onClick();
     expect(saves()).toHaveLength(1);
 });
