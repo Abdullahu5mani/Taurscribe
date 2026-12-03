@@ -156,12 +156,13 @@ int main(void) {
            (unsigned long)final_ws, ws_drop, ws_drop / 1024.0,
            (unsigned long)final_pf, pf_drop, pf_drop / 1024.0);
 
-    if (pf_drop > 100000) {
+    if (pf_drop > 100000 || ws_drop > 100000) {
         printf("✓ [Windows PASS] Process working set & committed pages dropped cleanly!\n");
         return 0;
     } else {
-        printf("Notice: Wine simulated memory working set drop: %ld KB\n", ws_drop);
-        return 0;
+        fprintf(stderr, "✗ [Windows FAIL] Insufficient memory reclaim (WorkingSet drop: %ld KB, Pagefile drop: %ld KB; expected > 100000 KB).\n",
+                ws_drop, pf_drop);
+        return 1;
     }
 }
 EOF

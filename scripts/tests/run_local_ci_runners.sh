@@ -44,27 +44,9 @@ else
 fi
 
 header "STAGE 3: macOS (Apple Silicon aarch64-apple-darwin) Runner"
-info "Step 3a: Rust release binary compilation"
-(
-  cd src-tauri
-  CI="true" NO_STRIP="true" MACOSX_DEPLOYMENT_TARGET="13.4" CMAKE_OSX_DEPLOYMENT_TARGET="13.4" \
-    cargo build --release --target aarch64-apple-darwin
-)
-pass "Rust aarch64 binary compiled"
-
-info "Step 3b: Copy binary to expected release location"
-mkdir -p src-tauri/target/release
-cp src-tauri/target/aarch64-apple-darwin/release/taurscribe src-tauri/target/release/taurscribe
-chmod +x src-tauri/target/release/taurscribe
-pass "Binary copied to src-tauri/target/release/"
-
-info "Step 3c: Pre-bundle macOS dylibs with dylibbundler"
-TAURI_BUILD_TARGET=aarch64-apple-darwin bun scripts/bundle-macos-dylibs.ts
-pass "Shared libraries bundled into macos-dylibs/"
-
-info "Step 3d: Tauri application and DMG bundle"
-CI="true" MACOSX_DEPLOYMENT_TARGET="13.4" CMAKE_OSX_DEPLOYMENT_TARGET="13.4" \
-  bun run tauri build --target aarch64-apple-darwin
+info "Building and bundling via scripts/build-macos.ts (shared ggml stack + dual-ggml check)"
+MACOSX_DEPLOYMENT_TARGET="14.0" CMAKE_OSX_DEPLOYMENT_TARGET="14.0" \
+  bun scripts/build-macos.ts --target aarch64-apple-darwin
 APP_PATH="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Taurscribe.app"
 DMG_PATH=$(ls src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg 2>/dev/null | head -n 1 || true)
 if [ -d "$APP_PATH" ] && [ -n "$DMG_PATH" ]; then

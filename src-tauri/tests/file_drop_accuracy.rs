@@ -25,26 +25,14 @@ use taurscribe_lib::audio_decode;
 use taurscribe_lib::audio_preprocess;
 use taurscribe_lib::gguf_asr::GgufAsrManager;
 use taurscribe_lib::librispeech_wer;
-use taurscribe_lib::utils::clean_transcript;
 use taurscribe_lib::vad::assemble_speech_audio;
 use taurscribe_lib::whisper::WhisperManager;
 
-// ── Manifest ──────────────────────────────────────────────────────────────────
-
-#[derive(serde::Deserialize)]
-struct ManifestRow {
-    utt_id: String,
-    flac_path: String,
-    ref_text: String,
-}
-
-fn load_manifest(path: &str) -> Vec<ManifestRow> {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("Cannot read manifest {path}: {e}"));
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("Bad manifest line: {e}\n{l}")))
-        .collect()
-}
+#[path = "support/eval_common.rs"]
+mod eval_common;
+use eval_common::{
+    load_manifest, print_wer_summary, transcribe_granite_chunked, transcribe_whisper_chunked, wer,
+};
 
 // ── File preprocessing ────────────────────────────────────────────────────────
 
@@ -78,48 +66,6 @@ fn prepare_file_audio(path: &Path) -> Result<Vec<f32>, String> {
     }
 
     Ok(speech)
-}
-
-// ── Engine helpers (same chunk sizes as transcribe_file_blocking) ─────────────
-
-const WHISPER_CHUNK_SAMPLES: usize = 16000 * 180; // 3 minutes
-const STREAM_CHUNK_SAMPLES: usize = 16000 * 15; // 15 seconds
-
-fn transcribe_whisper(w: &mut WhisperManager, pcm: &[f32]) -> Result<String, String> {
-    let parts: Vec<String> = pcm
-        .chunks(WHISPER_CHUNK_SAMPLES)
-        .map(|chunk| w.transcribe_audio_data(chunk, None))
-        .collect::<Result<_, _>>()?;
-    Ok(clean_transcript(&parts.join(" ")))
-}
-
-fn transcribe_granite(p: &mut GgufAsrManager, pcm: &[f32]) -> Result<String, String> {
-    let parts: Vec<String> = pcm
-        .chunks(STREAM_CHUNK_SAMPLES)
-        .map(|chunk| p.transcribe_chunk(chunk, 16000, None))
-        .collect::<Result<_, _>>()?;
-    Ok(clean_transcript(&parts.join(" ")))
-}
-
-// ── Stats helpers ─────────────────────────────────────────────────────────────
-
-fn median(mut xs: Vec<f64>) -> f64 {
-    if xs.is_empty() {
-        return f64::NAN;
-    }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mid = xs.len() / 2;
-    if xs.len() % 2 == 1 {
-        xs[mid]
-    } else {
-        (xs[mid - 1] + xs[mid]) / 2.0
-    }
-}
-
-fn wer(ref_text: &str, hyp: &str) -> f64 {
-    let r = librispeech_wer::normalize_for_wer(ref_text);
-    let h = librispeech_wer::normalize_for_wer(hyp);
-    librispeech_wer::word_error_rate(&r, &h)
 }
 
 // ── Test ──────────────────────────────────────────────────────────────────────
@@ -165,7 +111,7 @@ fn file_drop_accuracy() {
                                 panic!("[whisper] {} audio error: {e}", row.utt_id);
                             }
                         };
-                        let hyp = match transcribe_whisper(&mut w, &pcm) {
+                        let hyp = match transcribe_whisper_chunked(&mut w, &pcm) {
                             Ok(t) => t,
                             Err(e) => {
                                 panic!("[whisper] {} transcribe error: {e}", row.utt_id);
@@ -212,7 +158,7 @@ fn file_drop_accuracy() {
                                 panic!("[granite] {} audio error: {e}", row.utt_id);
                             }
                         };
-                        let hyp = match transcribe_granite(&mut p, &pcm) {
+                        let hyp = match transcribe_granite_chunked(&mut p, &pcm) {
                             Ok(t) => t,
                             Err(e) => {
                                 panic!("[granite] {} transcribe error: {e}", row.utt_id);
@@ -241,18 +187,5 @@ fn file_drop_accuracy() {
     }
 
     // ── Summary ───────────────────────────────────────────────────────────────
-    eprintln!("\n=== file_drop_accuracy summary ===");
-    if results.is_empty() {
-        panic!("No engines produced results. Install at least one model or set TAURSCRIBE_ASR_SMOKE_SKIP=1 for an intentional skip.");
-    }
-    for (engine, wers) in &results {
-        assert_eq!(wers.len(), rows.len(), "{engine}: every fixture must be evaluated");
-        assert!(wers.iter().all(|wer| wer.is_finite()), "{engine}: invalid WER");
-        let mean = wers.iter().sum::<f64>() / wers.len() as f64;
-        let med = median(wers.clone());
-        eprintln!(
-            "[SUMMARY] {engine}: mean_wer={mean:.4} median_wer={med:.4} n={}",
-            wers.len()
-        );
-    }
+    print_wer_summary("file_drop_accuracy", &results, rows.len());
 }

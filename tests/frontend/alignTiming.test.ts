@@ -8,8 +8,6 @@ test("word highlighting stops at the word end and stays off through silence", ()
   expect(wordAt(measured, 1100)).toBe(0);
   for (const at of [999, 1500, 1800, 2600, 3000]) expect(wordAt(measured, at)).toBe(-1);
   expect(wordAt(measured, 2100)).toBe(1);
-  // Previous start-only selection incorrectly left Hello highlighted at 1800.
-  expect(measured.filter(w => w.start_ms <= 1800).length - 1).toBe(0);
 });
 test("saved word timing requires exact text, order and valid source ranges", () => {
   expect(wordsForTurn(turn, measured)).toBe(measured);
