@@ -115,6 +115,20 @@ fn error_response(status: StatusCode, detail: impl Into<String>) -> (StatusCode,
     )
 }
 
+fn command_response<T: Serialize, E: Into<String>>(
+    result: Result<crate::types::CommandResult<T>, E>,
+    detail: &'static str,
+) -> (StatusCode, Json<ActionResponse>) {
+    match result {
+        Ok(res) if res.ok => success_response(detail, res.data.map(|d| serde_json::json!(d))),
+        Ok(res) => error_response(
+            StatusCode::BAD_REQUEST,
+            res.error.map(|e| e.message).unwrap_or_default(),
+        ),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
+}
+
 // ── Read Handlers ────────────────────────────────────────────────────────────
 
 async fn health_handler() -> impl IntoResponse {
@@ -295,7 +309,7 @@ async fn capture_start_handler(
     let engine = body.as_ref().and_then(|b| b.engine.clone());
 
     let audio_state = state.app_handle.state::<AudioState>();
-    match crate::commands::recording::start_recording(
+    let result = crate::commands::recording::start_recording(
         state.app_handle.clone(),
         audio_state,
         denoise,
@@ -307,20 +321,8 @@ async fn capture_start_handler(
         None,
         None,
     )
-    .await
-    {
-        Ok(res) => {
-            if res.ok {
-                success_response("Capture started", res.data.map(|d| serde_json::json!(d)))
-            } else {
-                error_response(
-                    StatusCode::BAD_REQUEST,
-                    res.error.map(|e| e.message).unwrap_or_default(),
-                )
-            }
-        }
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
+    .await;
+    command_response(result, "Capture started")
 }
 
 async fn capture_stop_handler(headers: HeaderMap, State(state): State<ServerState>) -> impl IntoResponse {
@@ -329,31 +331,24 @@ async fn capture_stop_handler(headers: HeaderMap, State(state): State<ServerStat
     }
 
     let audio_state = state.app_handle.state::<AudioState>();
-    match crate::commands::recording::stop_recording(audio_state, state.app_handle.clone(), Some("asked by the control server".into())).await {
-        Ok(res) => {
-            if res.ok {
-                success_response("Capture stopped", res.data.map(|d| serde_json::json!(d)))
-            } else {
-                error_response(
-                    StatusCode::BAD_REQUEST,
-                    res.error.map(|e| e.message).unwrap_or_default(),
-                )
-            }
-        }
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
+    let result = crate::commands::recording::stop_recording(
+        audio_state,
+        state.app_handle.clone(),
+        Some("asked by the control server".into()),
+    )
+    .await;
+    command_response(result, "Capture stopped")
 }
 
 async fn capture_cancel_handler(State(state): State<ServerState>) -> impl IntoResponse {
     let audio_state = state.app_handle.state::<AudioState>();
-    match crate::commands::recording::cancel_recording(audio_state, state.app_handle.clone()).await {
-        Ok(res) if res.ok => success_response("Capture cancelled", None),
-        Ok(res) => error_response(
-            StatusCode::BAD_REQUEST,
-            res.error.map(|e| e.message).unwrap_or_default(),
-        ),
-        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
-    }
+    let result = crate::commands::recording::cancel_recording(audio_state, state.app_handle.clone())
+        .await
+        .map(|mut res| {
+            res.data = None;
+            res
+        });
+    command_response(result, "Capture cancelled")
 }
 
 // Test-mode routes exercise the actual native pause/resume contract, including
@@ -376,17 +371,7 @@ fn capture_pause_or_resume(headers: HeaderMap, state: ServerState, resume: bool)
     } else {
         crate::commands::recording::pause_recording(audio_state)
     };
-    match result {
-        Ok(res) if res.ok => success_response(
-            if resume { "Capture resumed" } else { "Capture paused" },
-            res.data.map(|data| serde_json::json!(data)),
-        ),
-        Ok(res) => error_response(
-            StatusCode::BAD_REQUEST,
-            res.error.map(|e| e.message).unwrap_or_default(),
-        ),
-        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
-    }
+    command_response(result, if resume { "Capture resumed" } else { "Capture paused" })
 }
 
 // Runs the real "Your voice" setup (records the selected input for ~22 s), so
@@ -396,14 +381,8 @@ async fn capture_my_voice_handler(headers: HeaderMap, State(state): State<Server
         return error_response(status, msg);
     }
     let audio_state = state.app_handle.state::<AudioState>();
-    match crate::commands::my_voice::record_my_voice(state.app_handle.clone(), audio_state).await {
-        Ok(res) if res.ok => success_response("Voice saved", res.data.map(|d| serde_json::json!(d))),
-        Ok(res) => error_response(
-            StatusCode::BAD_REQUEST,
-            res.error.map(|e| e.message).unwrap_or_default(),
-        ),
-        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
-    }
+    let result = crate::commands::my_voice::record_my_voice(state.app_handle.clone(), audio_state).await;
+    command_response(result, "Voice saved")
 }
 
 #[derive(Deserialize)]

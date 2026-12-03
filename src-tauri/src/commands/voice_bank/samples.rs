@@ -29,12 +29,22 @@ pub async fn generate_vault_voice_sample(person_id: String, excluded_paths: Opti
 pub(crate) fn generate_vault_sample_in(conn: &Connection, person_id: &str, dir: &Path) -> AppResult<String> {
     generate_vault_sample_excluding(conn, person_id, dir, &[])
 }
+const MAX_EXCLUDED_PREVIEWS: usize = 32;
+
+fn ensure_preview_limit(excluded: &[String]) -> AppResult<()> {
+    if excluded.len() > MAX_EXCLUDED_PREVIEWS {
+        return Err("Close some previews before generating more".into());
+    }
+    Ok(())
+}
+
 fn generate_vault_sample_excluding(
     conn: &Connection,
     person_id: &str,
     dir: &Path,
     excluded: &[String],
 ) -> AppResult<String> {
+    ensure_preview_limit(excluded)?;
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM speaker_vault WHERE id=?1)",
         params![person_id],
@@ -58,9 +68,6 @@ fn generate_sample_from_paths(
     dir: &Path,
     excluded: &[String],
 ) -> AppResult<String> {
-    if excluded.len() > 32 {
-        return Err("Close some previews before generating more".into());
-    }
     std::fs::create_dir_all(dir)?;
     for path in paths {
         let voice = crate::diarization::voice_sample_path(&path);
@@ -87,9 +94,6 @@ fn sample_from_pcm(
     excluded: &[String],
     minimum_samples: usize,
 ) -> AppResult<Option<String>> {
-    if excluded.len() > 32 {
-        return Err("Close some previews before generating more".into());
-    }
     std::fs::create_dir_all(dir)?;
     for chunk in pcm.chunks(16000 * 15) {
         if chunk.len() < minimum_samples {
@@ -134,9 +138,7 @@ pub(in super::super) fn generate_meeting_sample_in(
     dir: &Path,
     excluded: &[String],
 ) -> AppResult<String> {
-    if excluded.len() > 32 {
-        return Err("Close some previews before generating more".into());
-    }
+    ensure_preview_limit(excluded)?;
     let paths: Vec<String> = {
         let mut stmt = conn.prepare("SELECT DISTINCT snippet_path FROM meeting_turns WHERE meeting_id=?1 AND speaker_id=?2 AND snippet_path IS NOT NULL ORDER BY start_ms")?;
         let rows = stmt.query_map(params![meeting_id, speaker_id], |r| r.get(0))?;

@@ -13,7 +13,6 @@
 //!   cargo run --release --features dev-tools --bin librispeech_eval -- --manifest eval_manifest.jsonl --out results.csv
 //!   cargo run --release --features dev-tools --bin librispeech_eval -- --manifest m.jsonl --audio-root ../taurscribe-runtime/librispeech/LibriSpeech/test-clean --engines whisper,granite --limit 50 --force-cpu
 
-use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,15 +21,11 @@ use taurscribe_lib::audio_decode;
 use taurscribe_lib::audio_preprocess;
 use taurscribe_lib::gguf_asr::GgufAsrManager;
 use taurscribe_lib::librispeech_wer;
-use taurscribe_lib::utils::clean_transcript;
 use taurscribe_lib::whisper::WhisperManager;
 
-#[derive(Debug, Deserialize)]
-struct ManifestRow {
-    utt_id: String,
-    flac_path: String,
-    ref_text: String,
-}
+#[path = "../tests/support/eval_common.rs"]
+mod eval_common;
+use eval_common::{median, transcribe_granite_chunked, transcribe_whisper_chunked, try_load_manifest};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Engine {
@@ -146,44 +141,6 @@ fn pcm_for_eval(flac_path: &Path) -> Result<Vec<f32>, String> {
     Ok(mono)
 }
 
-const WHISPER_CHUNK_SAMPLES: usize = 16000 * 180;
-const STREAM_CHUNK_SAMPLES: usize = 16000 * 15;
-
-fn transcribe_whisper(w: &mut WhisperManager, pcm: &[f32]) -> Result<String, String> {
-    let mut parts: Vec<String> = Vec::new();
-    for chunk in pcm.chunks(WHISPER_CHUNK_SAMPLES) {
-        let t = w.transcribe_audio_data(chunk, None)?;
-        if !t.trim().is_empty() {
-            parts.push(t.trim().to_string());
-        }
-    }
-    Ok(parts.join(" "))
-}
-
-fn transcribe_granite(p: &mut GgufAsrManager, pcm: &[f32]) -> Result<String, String> {
-    let mut parts: Vec<String> = Vec::new();
-    for chunk in pcm.chunks(STREAM_CHUNK_SAMPLES) {
-        let t = p.transcribe_chunk(chunk, 16000, None)?;
-        if !t.trim().is_empty() {
-            parts.push(t.trim().to_string());
-        }
-    }
-    Ok(parts.join(" "))
-}
-
-fn median(mut xs: Vec<f64>) -> f64 {
-    if xs.is_empty() {
-        return f64::NAN;
-    }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mid = xs.len() / 2;
-    if xs.len() % 2 == 1 {
-        xs[mid]
-    } else {
-        (xs[mid - 1] + xs[mid]) / 2.0
-    }
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args();
     let audio_root = args.audio_root.clone().or_else(|| {
@@ -192,15 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(PathBuf::from)
     });
     let manifest_path = Path::new(&args.manifest);
-    let text = std::fs::read_to_string(manifest_path)?;
-    let mut rows: Vec<ManifestRow> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        rows.push(serde_json::from_str(line)?);
-    }
+    let mut rows = try_load_manifest(manifest_path)?;
     if let Some(n) = args.limit {
         rows.truncate(n);
     }
@@ -239,14 +188,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                     };
-                    let hyp_raw = match transcribe_whisper(&mut w, &pcm) {
+                    let hyp = match transcribe_whisper_chunked(&mut w, &pcm) {
                         Ok(t) => t,
                         Err(e) => {
                             eprintln!("[eval] {} whisper: {}", row.utt_id, e);
                             continue;
                         }
                     };
-                    let hyp = clean_transcript(&hyp_raw);
                     let ref_t = librispeech_wer::normalize_for_wer(&row.ref_text);
                     let hyp_t = librispeech_wer::normalize_for_wer(&hyp);
                     let wer = librispeech_wer::word_error_rate(&ref_t, &hyp_t);
@@ -270,7 +218,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let granite_id = std::env::var("TAURSCRIBE_GRANITE_MODEL_ID").ok();
                 let models = GgufAsrManager::granite().list_available_models()?;
                 if models.is_empty() {
-                    return Err("Granite: no ONNX bundle in models dir".into());
+                    return Err("Granite: no GGUF bundle in models dir".into());
                 }
                 let id = granite_id.as_deref().filter(|id| models.iter().any(|m| m.id == *id));
                 let mut p = GgufAsrManager::granite();
@@ -285,14 +233,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                     };
-                    let hyp_raw = match transcribe_granite(&mut p, &pcm) {
+                    let hyp = match transcribe_granite_chunked(&mut p, &pcm) {
                         Ok(t) => t,
                         Err(e) => {
                             eprintln!("[eval] {} granite: {}", row.utt_id, e);
                             continue;
                         }
                     };
-                    let hyp = clean_transcript(&hyp_raw);
                     let ref_t = librispeech_wer::normalize_for_wer(&row.ref_text);
                     let hyp_t = librispeech_wer::normalize_for_wer(&hyp);
                     let wer = librispeech_wer::word_error_rate(&ref_t, &hyp_t);

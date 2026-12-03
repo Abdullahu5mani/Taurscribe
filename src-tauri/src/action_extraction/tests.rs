@@ -214,7 +214,6 @@ fn clean_title_strips_quotes_markdown_and_trailing_punctuation_and_cuts_at_a_wor
 }
 
 #[test]
-#[ignore = "BUG: clean_title trims quotes before trailing punctuation, so a quoted title followed by punctuation keeps its closing quote (“Launch date moved”! -> Launch date moved”)"]
 fn a_quoted_title_followed_by_punctuation_loses_both() {
     assert_eq!(
         clean_title("“Launch date moved”!").as_deref(),

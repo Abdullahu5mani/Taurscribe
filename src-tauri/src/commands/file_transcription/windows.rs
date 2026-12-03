@@ -131,7 +131,6 @@ pub(crate) fn transcribe_file_window(
     emit_progress(app, path, 50, FileProgressStatus::Transcribing, None);
 
     let (custom_vocab, context_bias_enabled) = crate::context::load_custom_vocabulary_from_settings();
-    emit_progress(app, path, 51, FileProgressStatus::Transcribing, None);
     // File jobs run on a worker thread. On macOS, active-window context uses
     // the Accessibility API and must not be queried from this thread. Custom
     // vocabulary remains safe and still provides the intended decoder bias.
@@ -139,7 +138,6 @@ pub(crate) fn transcribe_file_window(
     if context_bias_enabled {
         log::info!("[FILE_TRANSCRIBE] Active-window context bias skipped for worker-thread file transcription");
     }
-    emit_progress(app, path, 52, FileProgressStatus::Transcribing, None);
 
     let text = match active_engine {
         // Whisper: chunked so the user can cancel between segments (long files).
@@ -197,7 +195,6 @@ pub(crate) fn transcribe_file_window(
                 ensure_not_cancelled(app, path, cancel)?;
 
                 let percent = 50 + ((i as f32 / total_chunks as f32) * 45.0) as u8;
-                emit_progress(app, path, percent, FileProgressStatus::Transcribing, None);
 
                 crate::memory::maybe_log_process_memory_with_sizes(
                     "file transcription chunk",

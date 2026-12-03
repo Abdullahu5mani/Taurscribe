@@ -22,10 +22,6 @@ pub fn split_into_sentences(text: &str) -> Vec<String> {
         sentences.push(trimmed.to_string());
     }
 
-    if sentences.is_empty() && !text.trim().is_empty() {
-        sentences.push(text.trim().to_string());
-    }
-
     sentences
 }
 
@@ -48,6 +44,20 @@ pub(crate) struct TurnAlignment<'a> {
     /// Microphone stretches found to be noise (typing): text the live
     /// transcriber heard there is not kept as an unassigned turn.
     pub mic_noise: &'a [(u64, u64)],
+}
+
+fn fallback_turn(two_channels: bool, raw_transcript: &str) -> DiarizedTurn {
+    DiarizedTurn {
+        speaker_id: if two_channels { "speaker_you" } else { "speaker_room_1" }.to_string(),
+        speaker_name: if two_channels { "You" } else { "Speaker 1" }.to_string(),
+        start_ms: 0,
+        end_ms: 1000,
+        channel: if two_channels { 0 } else { 1 },
+        text: raw_transcript.trim().to_string(),
+        snippet_path: None,
+        candidate_snippets: Vec::new(),
+        current_snippet_idx: 0,
+    }
 }
 
 /// Aligns a transcribed string or sentences to diarized turns.
@@ -151,17 +161,7 @@ pub(crate) fn align_turns(input: &TurnAlignment, transcriber: Option<TurnTranscr
     all_turns.sort_by_key(|t| t.start_ms);
 
     if all_turns.is_empty() {
-        return Ok(vec![DiarizedTurn {
-            speaker_id: if two_channels { "speaker_you" } else { "speaker_room_1" }.to_string(),
-            speaker_name: if two_channels { "You" } else { "Speaker 1" }.to_string(),
-            start_ms: 0,
-            end_ms: 1000,
-            channel: if two_channels { 0 } else { 1 },
-            text: raw_transcript.trim().to_string(),
-            snippet_path: None,
-            candidate_snippets: Vec::new(),
-            current_snippet_idx: 0,
-        }]);
+        return Ok(vec![fallback_turn(two_channels, raw_transcript)]);
     }
 
     let mut consolidated: Vec<DiarizedTurn> = Vec::new();
@@ -309,11 +309,7 @@ pub(crate) fn align_turns(input: &TurnAlignment, transcriber: Option<TurnTranscr
         let sent_mid = cum_chars + (sent.len() / 2);
         cum_chars += sent.len();
 
-        let progress = if total_chars > 0 {
-            sent_mid as f64 / total_chars as f64
-        } else {
-            0.0
-        };
+        let progress = sent_mid as f64 / total_chars as f64;
 
         // Find corresponding turn based on cumulative duration
         let target_turn_idx = {
@@ -353,17 +349,7 @@ pub(crate) fn align_turns(input: &TurnAlignment, transcriber: Option<TurnTranscr
     }
 
     if result_turns.is_empty() {
-        result_turns.push(DiarizedTurn {
-            speaker_id: if two_channels { "speaker_you" } else { "speaker_room_1" }.to_string(),
-            speaker_name: if two_channels { "You" } else { "Speaker 1" }.to_string(),
-            start_ms: 0,
-            end_ms: 1000,
-            channel: if two_channels { 0 } else { 1 },
-            text: raw_transcript.trim().to_string(),
-            snippet_path: None,
-            candidate_snippets: Vec::new(),
-            current_snippet_idx: 0,
-        });
+        result_turns.push(fallback_turn(two_channels, raw_transcript));
     }
 
     Ok(result_turns)

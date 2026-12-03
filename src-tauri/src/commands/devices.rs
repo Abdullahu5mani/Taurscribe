@@ -2,7 +2,6 @@
 use crate::lock::Recover as _;
 use cpal::traits::{DeviceTrait, HostTrait};
 
-/// Returns the names of all available audio input devices on this machine.
 /// Sorts audio devices to prioritize virtual ALSA/PipeWire PCMs ("default", "sysdefault", "pipewire", "pulse")
 /// over raw hardware handles ("hw:X,Y").
 pub fn sort_audio_devices_by_priority(devices: &mut [String]) {

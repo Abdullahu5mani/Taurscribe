@@ -52,7 +52,7 @@ fn open_uncached(path: &Path) -> std::io::Result<std::fs::File> {
 
 pub(crate) fn measure(dir: &Path) -> Result<SpeedResult, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Can't use {}: {e}", dir.display()))?;
-    let file = dir.join(".taurscribe-speed-test");
+    let file = dir.join(format!(".taurscribe-speed-test-{:016x}", rand::random::<u64>()));
     let result = (|| {
         let (mut buf, off) = aligned_buf(CHUNK);
         // Incompressible-ish data so drive/filesystem compression doesn't flatter the result.
@@ -65,7 +65,11 @@ pub(crate) fn measure(dir: &Path) -> Result<SpeedResult, String> {
         }
         let start = Instant::now();
         {
-            let mut f = std::fs::File::create(&file).map_err(|e| format!("Can't write to {}: {e}", dir.display()))?;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)
+                .map_err(|e| format!("Can't write to {}: {e}", dir.display()))?;
             for _ in 0..TEST_BYTES / CHUNK {
                 f.write_all(&buf[off..off + CHUNK]).map_err(|e| e.to_string())?;
             }

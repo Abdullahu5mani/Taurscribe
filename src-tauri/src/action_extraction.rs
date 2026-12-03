@@ -1,7 +1,7 @@
 //! Local NuExtract3 draft extraction. Never changes saved notes during inference.
 use crate::meeting_summary::{ActionEvidence, ActionItem};
 use llama_cpp_2::{
-    context::params::LlamaContextParams,
+    context::{params::LlamaContextParams, LlamaContext},
     llama_batch::LlamaBatch,
     model::params::LlamaModelParams,
     model::{AddBos, LlamaModel},
@@ -220,13 +220,18 @@ fn title_prompt(document: &str) -> String {
 }
 /// Tidy a model-written title; None when nothing usable is left.
 pub fn clean_title(raw: &str) -> Option<String> {
-    let mut t = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    t = t
-        .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | '*' | '#') || c.is_whitespace())
-        .to_string();
-    t = t
-        .trim_end_matches(|c: char| matches!(c, '.' | '!' | ':' | ';' | ',') || c.is_whitespace())
-        .to_string();
+    let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = joined.as_str();
+    loop {
+        let next = s
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | '*' | '#') || c.is_whitespace())
+            .trim_end_matches(|c: char| matches!(c, '.' | '!' | ':' | ';' | ',') || c.is_whitespace());
+        if next.len() == s.len() {
+            break;
+        }
+        s = next;
+    }
+    let mut t = s.to_string();
     if t.chars().count() > 80 {
         let cut: String = t.chars().take(80).collect();
         t = cut.rsplit_once(' ').map(|(a, _)| a.to_string()).unwrap_or(cut);
@@ -250,6 +255,111 @@ fn title_document(turns: &[SourceTurn], fits: impl Fn(&str) -> Result<bool, Stri
         stride += 1;
     }
 }
+struct Session<'a> {
+    model: &'a LlamaModel,
+    context: LlamaContext<'a>,
+}
+
+impl Session<'_> {
+    fn count_tokens(&self, text: &str) -> Result<usize, String> {
+        self.model
+            .str_to_token(text, AddBos::Never)
+            .map(|t| t.len())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Prefill `prompt` and decode up to `max_tokens` tokens constrained by `grammar`.
+    /// Returns the generated text and whether decoding ended on an end-of-generation token.
+    fn generate(
+        &mut self,
+        prompt: &str,
+        grammar: &str,
+        max_tokens: usize,
+        cancel: &AtomicBool,
+        cancelled: &str,
+        deadline: Option<(Instant, &str)>,
+    ) -> Result<(String, bool), String> {
+        self.context.clear_kv_cache();
+        let tokens = self
+            .model
+            .str_to_token(prompt, AddBos::Never)
+            .map_err(|e| e.to_string())?;
+        let mut batch = LlamaBatch::new(512, 1);
+        for (offset, group) in tokens.chunks(512).enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled.into());
+            }
+            batch.clear();
+            for (i, &token) in group.iter().enumerate() {
+                let position = offset * 512 + i;
+                batch
+                    .add(token, position as i32, &[0], position + 1 == tokens.len())
+                    .map_err(|e| e.to_string())?;
+            }
+            self.context.decode(&mut batch).map_err(|e| e.to_string())?;
+        }
+        log::warn!("[NuExtract] Prefill complete; preparing JSON sampler");
+        let mut sampler = LlamaSampler::chain_simple([
+            LlamaSampler::grammar(self.model, grammar, "root").map_err(|e| e.to_string())?,
+            LlamaSampler::greedy(),
+        ]);
+        log::warn!("[NuExtract] JSON sampler ready");
+        let mut decoder = encoding_rs::UTF_8.new_decoder();
+        let mut raw = String::new();
+        let mut stopped = false;
+        for i in 0..=max_tokens {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancelled.into());
+            }
+            if let Some((limit, timed_out)) = deadline {
+                if Instant::now() > limit {
+                    return Err(timed_out.into());
+                }
+            }
+            let token = sampler.sample(&self.context, batch.n_tokens() - 1);
+            if self.model.is_eog_token(token) {
+                stopped = true;
+                break;
+            }
+            if i == max_tokens {
+                break;
+            }
+            // sample() already accepts the token; accepting twice advances the grammar twice.
+            raw.push_str(
+                &self
+                    .model
+                    .token_to_piece(token, &mut decoder, true, None)
+                    .map_err(|e| e.to_string())?,
+            );
+            batch.clear();
+            batch
+                .add(token, (tokens.len() + i) as i32, &[0], true)
+                .map_err(|e| e.to_string())?;
+            self.context.decode(&mut batch).map_err(|e| e.to_string())?;
+        }
+        Ok((raw, stopped))
+    }
+}
+
+/// Load NuExtract3 and create a context for one or more constrained JSON generations.
+fn with_session<T>(use_gpu: bool, run: impl FnOnce(&mut Session<'_>) -> Result<T, String>) -> Result<T, String> {
+    let backend = crate::llm::shared_backend();
+    let model = load_model(&backend, use_gpu)?;
+    let context = model
+        .new_context(
+            &backend,
+            LlamaContextParams::default()
+                .with_n_ctx(NonZeroU32::new(8192))
+                .with_n_batch(512),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut session = Session {
+        model: &model,
+        context,
+    };
+    run(&mut session)
+}
+
 /// One NuExtract3 request: load, read `prompt`, write JSON that `grammar` allows.
 fn generate_json(
     use_gpu: bool,
@@ -259,64 +369,12 @@ fn generate_json(
     grammar: &str,
     prompt_for: impl Fn(&dyn Fn(&str) -> Result<usize, String>) -> Result<String, String>,
 ) -> Result<String, String> {
-    let backend = crate::llm::shared_backend();
-    let model = load_model(&backend, use_gpu)?;
-    let mut context = model
-        .new_context(
-            &backend,
-            LlamaContextParams::default()
-                .with_n_ctx(NonZeroU32::new(8192))
-                .with_n_batch(512),
-        )
-        .map_err(|e| e.to_string())?;
-    let count = |s: &str| {
-        model
-            .str_to_token(s, AddBos::Never)
-            .map(|t| t.len())
-            .map_err(|e| e.to_string())
-    };
-    let prompt = prompt_for(&count)?;
-    let tokens = model.str_to_token(&prompt, AddBos::Never).map_err(|e| e.to_string())?;
-    let mut batch = LlamaBatch::new(512, 1);
-    for (offset, group) in tokens.chunks(512).enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled.into());
-        }
-        batch.clear();
-        for (i, &token) in group.iter().enumerate() {
-            let position = offset * 512 + i;
-            batch
-                .add(token, position as i32, &[0], position + 1 == tokens.len())
-                .map_err(|e| e.to_string())?;
-        }
-        context.decode(&mut batch).map_err(|e| e.to_string())?;
-    }
-    let mut sampler = LlamaSampler::chain_simple([
-        LlamaSampler::grammar(&model, grammar, "root").map_err(|e| e.to_string())?,
-        LlamaSampler::greedy(),
-    ]);
-    let mut decoder = encoding_rs::UTF_8.new_decoder();
-    let mut raw = String::new();
-    for i in 0..max_tokens {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(cancelled.into());
-        }
-        let token = sampler.sample(&context, batch.n_tokens() - 1);
-        if model.is_eog_token(token) {
-            break;
-        }
-        raw.push_str(
-            &model
-                .token_to_piece(token, &mut decoder, true, None)
-                .map_err(|e| e.to_string())?,
-        );
-        batch.clear();
-        batch
-            .add(token, (tokens.len() + i) as i32, &[0], true)
-            .map_err(|e| e.to_string())?;
-        context.decode(&mut batch).map_err(|e| e.to_string())?;
-    }
-    Ok(raw)
+    with_session(use_gpu, |session| {
+        let count = |s: &str| session.count_tokens(s);
+        let prompt = prompt_for(&count)?;
+        let (raw, _) = session.generate(&prompt, grammar, max_tokens, cancel, cancelled, None)?;
+        Ok(raw)
+    })
 }
 
 /// Ask NuExtract3 for a short meeting name. Never renames anything itself.
@@ -391,143 +449,85 @@ pub fn extract(
     cancel: &AtomicBool,
     progress: impl Fn(usize, usize),
 ) -> Result<DraftResult, String> {
-    let backend = crate::llm::shared_backend();
-    let model = load_model(&backend, use_gpu)?;
-    let mut context = model
-        .new_context(
-            &backend,
-            LlamaContextParams::default()
-                .with_n_ctx(NonZeroU32::new(8192))
-                .with_n_batch(512),
-        )
-        .map_err(|e| e.to_string())?;
-    // Split very long turns without losing the original turn ID or its evidence anchor.
-    let mut lines = Vec::new();
-    for t in turns {
-        let chars: Vec<_> = t.text.chars().collect();
-        for part in chars.chunks(1200) {
-            lines.push(format!(
-                "[T{} {}ms] {}: {}",
-                t.id,
-                t.start_ms,
-                t.speaker,
-                part.iter().collect::<String>()
-            ));
+    with_session(use_gpu, |session| {
+        // Split very long turns without losing the original turn ID or its evidence anchor.
+        let mut lines = Vec::new();
+        for t in turns {
+            let chars: Vec<_> = t.text.chars().collect();
+            for part in chars.chunks(1200) {
+                lines.push(format!(
+                    "[T{} {}ms] {}: {}",
+                    t.id,
+                    t.start_ms,
+                    t.speaker,
+                    part.iter().collect::<String>()
+                ));
+            }
         }
-    }
-    let count_tokens = |s: &str| {
-        model
-            .str_to_token(s, AddBos::Never)
-            .map(|t| t.len())
-            .map_err(|e| e.to_string())
-    };
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    while start < lines.len() {
-        let mut end = start;
-        let mut text = String::new();
-        while end < lines.len() {
-            let next = format!("{text}{}\n", lines[end]);
-            if count_tokens(&prompt(date, &next))? > 5800 {
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        while start < lines.len() {
+            let mut end = start;
+            let mut text = String::new();
+            while end < lines.len() {
+                let next = format!("{text}{}\n", lines[end]);
+                if session.count_tokens(&prompt(date, &next))? > 5800 {
+                    break;
+                }
+                text = next;
+                end += 1;
+            }
+            if end == start {
+                return Err("A transcript passage is too large for NuExtract3.".into());
+            }
+            chunks.push(text);
+            if end == lines.len() {
                 break;
             }
-            text = next;
-            end += 1;
+            start = end - (end - start - 1).min(4);
         }
-        if end == start {
-            return Err("A transcript passage is too large for NuExtract3.".into());
+        let mut out = DraftResult {
+            items: vec![],
+            discarded: 0,
+            passages: chunks.len(),
+        };
+        let mut pending: std::collections::VecDeque<_> = chunks.into_iter().map(|text| (text, 0u8)).collect();
+        let mut completed = 0;
+        let deadline = Instant::now() + Duration::from_secs(900);
+        while let Some((document, depth)) = pending.pop_front() {
+            progress(completed + 1, out.passages);
+            let (raw, stopped) = session.generate(
+                &prompt(date, &document),
+                GRAMMAR,
+                1800,
+                cancel,
+                "Action-item generation cancelled. Saved items were kept.",
+                Some((deadline, "Action-item generation timed out. Saved items were kept.")),
+            )?;
+            if !stopped {
+                let lines: Vec<_> = document.lines().collect();
+                if depth < 3 && lines.len() > 1 {
+                    let middle = lines.len() / 2;
+                    let overlap = usize::from(lines.len() > 4);
+                    pending.push_front((lines[middle..].join("\n"), depth + 1));
+                    pending.push_front((lines[..middle + overlap].join("\n"), depth + 1));
+                    out.passages += 1;
+                    continue;
+                }
+                return Err(
+                    "NuExtract3 could not finish a passage within its output limit. Saved items were kept.".into(),
+                );
+            }
+            let passage_turns: Vec<_> = turns
+                .iter()
+                .filter(|t| document.lines().any(|line| line.starts_with(&format!("[T{} ", t.id))))
+                .cloned()
+                .collect();
+            validate(&raw, &passage_turns, meeting_id, &mut out)?;
+            completed += 1;
         }
-        chunks.push(text);
-        if end == lines.len() {
-            break;
-        }
-        start = end - (end - start - 1).min(4);
-    }
-    let mut out = DraftResult {
-        items: vec![],
-        discarded: 0,
-        passages: chunks.len(),
-    };
-    let mut pending: std::collections::VecDeque<_> = chunks.into_iter().map(|text| (text, 0u8)).collect();
-    let mut completed = 0;
-    let began = Instant::now();
-    while let Some((document, depth)) = pending.pop_front() {
-        progress(completed + 1, out.passages);
-        context.clear_kv_cache();
-        let tokens = model
-            .str_to_token(&prompt(date, &document), AddBos::Never)
-            .map_err(|e| e.to_string())?;
-        let mut batch = LlamaBatch::new(512, 1);
-        for (offset, group) in tokens.chunks(512).enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Action-item generation cancelled. Saved items were kept.".into());
-            }
-            batch.clear();
-            for (i, &token) in group.iter().enumerate() {
-                let position = offset * 512 + i;
-                batch
-                    .add(token, position as i32, &[0], position + 1 == tokens.len())
-                    .map_err(|e| e.to_string())?;
-            }
-            context.decode(&mut batch).map_err(|e| e.to_string())?;
-        }
-        log::warn!("[NuExtract] Prefill complete; preparing JSON sampler");
-        let mut sampler = LlamaSampler::chain_simple([
-            LlamaSampler::grammar(&model, GRAMMAR, "root").map_err(|e| e.to_string())?,
-            LlamaSampler::greedy(),
-        ]);
-        log::warn!("[NuExtract] JSON sampler ready");
-        let mut decoder = encoding_rs::UTF_8.new_decoder();
-        let mut raw = String::new();
-        let mut stopped = false;
-        for i in 0..=1800 {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Action-item generation cancelled. Saved items were kept.".into());
-            }
-            if began.elapsed() > Duration::from_secs(900) {
-                return Err("Action-item generation timed out. Saved items were kept.".into());
-            }
-            let token = sampler.sample(&context, batch.n_tokens() - 1);
-            if model.is_eog_token(token) {
-                stopped = true;
-                break;
-            }
-            if i == 1800 {
-                break;
-            }
-            // sample() already accepts the token; accepting twice advances the grammar twice.
-            raw.push_str(
-                &model
-                    .token_to_piece(token, &mut decoder, true, None)
-                    .map_err(|e| e.to_string())?,
-            );
-            batch.clear();
-            batch
-                .add(token, (tokens.len() + i) as i32, &[0], true)
-                .map_err(|e| e.to_string())?;
-            context.decode(&mut batch).map_err(|e| e.to_string())?;
-        }
-        if !stopped {
-            let lines: Vec<_> = document.lines().collect();
-            if depth < 3 && lines.len() > 1 {
-                let middle = lines.len() / 2;
-                let overlap = usize::from(lines.len() > 4);
-                pending.push_front((lines[middle..].join("\n"), depth + 1));
-                pending.push_front((lines[..middle + overlap].join("\n"), depth + 1));
-                out.passages += 1;
-                continue;
-            }
-            return Err("NuExtract3 could not finish a passage within its output limit. Saved items were kept.".into());
-        }
-        let passage_turns: Vec<_> = turns
-            .iter()
-            .filter(|t| document.lines().any(|line| line.starts_with(&format!("[T{} ", t.id))))
-            .cloned()
-            .collect();
-        validate(&raw, &passage_turns, meeting_id, &mut out)?;
-        completed += 1;
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 #[cfg(test)]

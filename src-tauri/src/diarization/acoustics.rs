@@ -64,7 +64,6 @@ pub fn extract_acoustic_features(samples: &[f32], sample_rate: u32) -> AcousticF
     }
 }
 
-/// Detects conversational speech segments on a single channel of 48kHz audio
 /// Speech/silence level for one channel. A fixed level drops quiet talkers:
 /// call audio arrives well below a local mic (a caller through Meet sat mostly
 /// under -36 dBFS, so two thirds of his words were never transcribed). Uses the
@@ -173,6 +172,26 @@ pub fn detect_channel_speech_segments(
     let mut speech_start_frame = 0;
     let mut silence_frames = 0;
 
+    let mut push_segment = |start_frame: usize, end_frame: usize| {
+        if end_frame <= start_frame + min_speech_frames {
+            return;
+        }
+        let s_idx = start_frame * frame_size;
+        let e_idx = (end_frame * frame_size).min(samples.len());
+        let features = extract_acoustic_features(&samples[s_idx..e_idx], sample_rate);
+        let start_ms = ((s_idx as f64 / sample_rate as f64) * 1000.0) as u64;
+        let end_ms = ((e_idx as f64 / sample_rate as f64) * 1000.0) as u64;
+        segments.push(AudioTurnSegment {
+            channel,
+            start_sample: s_idx,
+            end_sample: e_idx,
+            start_ms,
+            end_ms,
+            features,
+            cluster_id: 0,
+        });
+    };
+
     for (f, &rms) in frame_rms.iter().enumerate().take(num_frames) {
         if rms >= threshold {
             if !in_speech {
@@ -184,26 +203,7 @@ pub fn detect_channel_speech_segments(
             silence_frames += 1;
             if silence_frames >= max_silence_gap_frames {
                 // Speech ended
-                let speech_end_frame = f - silence_frames + 1;
-                if speech_end_frame > speech_start_frame + min_speech_frames {
-                    let s_idx = speech_start_frame * frame_size;
-                    let e_idx = (speech_end_frame * frame_size).min(samples.len());
-                    let turn_slice = &samples[s_idx..e_idx];
-                    let features = extract_acoustic_features(turn_slice, sample_rate);
-
-                    let start_ms = ((s_idx as f64 / sample_rate as f64) * 1000.0) as u64;
-                    let end_ms = ((e_idx as f64 / sample_rate as f64) * 1000.0) as u64;
-
-                    segments.push(AudioTurnSegment {
-                        channel,
-                        start_sample: s_idx,
-                        end_sample: e_idx,
-                        start_ms,
-                        end_ms,
-                        features,
-                        cluster_id: 0,
-                    });
-                }
+                push_segment(speech_start_frame, f - silence_frames + 1);
                 in_speech = false;
                 silence_frames = 0;
             }
@@ -212,26 +212,7 @@ pub fn detect_channel_speech_segments(
 
     // Flush trailing speech segment if audio ended during speech
     if in_speech {
-        let speech_end_frame = num_frames;
-        if speech_end_frame > speech_start_frame + min_speech_frames {
-            let s_idx = speech_start_frame * frame_size;
-            let e_idx = (speech_end_frame * frame_size).min(samples.len());
-            let turn_slice = &samples[s_idx..e_idx];
-            let features = extract_acoustic_features(turn_slice, sample_rate);
-
-            let start_ms = ((s_idx as f64 / sample_rate as f64) * 1000.0) as u64;
-            let end_ms = ((e_idx as f64 / sample_rate as f64) * 1000.0) as u64;
-
-            segments.push(AudioTurnSegment {
-                channel,
-                start_sample: s_idx,
-                end_sample: e_idx,
-                start_ms,
-                end_ms,
-                features,
-                cluster_id: 0,
-            });
-        }
+        push_segment(speech_start_frame, num_frames);
     }
 
     // Merge close consecutive segments on the same channel if gap < 1000ms

@@ -63,20 +63,20 @@ fn tag_date(tags: &[Tag]) -> Option<DateTime<Utc>> {
     })
 }
 
-/// Only reads bounded headers, seeking over media payloads (never loading a video).
-/// BWF dates describe capture; MP4 creation dates describe the container and
-/// are explicitly labelled as such in the import UI.
+static FILENAME_DATE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?:^|\D)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])[-_ T.]?([01]\d|2[0-3])[-_.:h]?([0-5]\d)[-_.:m]?([0-5]\d)(?:\D|$)",
+    )
+    .expect("valid filename date regex")
+});
+
 /// A start time written into the file name, as phone and NAS recorders do:
 /// "70-2026-09-14-11-02-30.mp3", "Recording 2026-09-14 11.02.30.m4a",
 /// "20260914_110230.wav". Read as local time; used only when the file has no
 /// embedded date.
 pub(crate) fn filename_date(path: &Path) -> Option<(DateTime<Utc>, String)> {
     let name = path.file_stem()?.to_string_lossy();
-    let pattern = regex::Regex::new(
-        r"(?:^|\D)((?:19|20)\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])[-_ T.]?([01]\d|2[0-3])[-_.:h]?([0-5]\d)[-_.:m]?([0-5]\d)(?:\D|$)",
-    )
-    .ok()?;
-    let c = pattern.captures(&name)?;
+    let c = FILENAME_DATE_RE.captures(&name)?;
     let text = format!("{}-{}-{} {}:{}:{}", &c[1], &c[2], &c[3], &c[4], &c[5], &c[6]);
     let naive = NaiveDateTime::parse_from_str(&text, "%Y-%m-%d %H:%M:%S").ok()?;
     let local = Local.from_local_datetime(&naive).earliest()?;
@@ -86,12 +86,26 @@ pub(crate) fn filename_date(path: &Path) -> Option<(DateTime<Utc>, String)> {
     ))
 }
 
+/// Only reads bounded headers, seeking over media payloads (never loading a video).
+/// BWF dates describe capture; MP4 creation dates describe the container and
+/// are explicitly labelled as such in the import UI.
 fn container_date(path: &Path) -> Option<(DateTime<Utc>, String)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "wav" | "mp4" | "m4a" | "mov") {
+        return None;
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    let mut header = [0u8; 12];
-    file.read_exact(&mut header).ok()?;
-    if &header[..4] == b"RIFF" && &header[8..] == b"WAVE" {
+    if ext == "wav" {
+        let mut header = [0u8; 12];
+        file.read_exact(&mut header).ok()?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+            return None;
+        }
         let mut offset = 12u64;
         while offset.checked_add(8)? <= len {
             file.seek(SeekFrom::Start(offset)).ok()?;
@@ -165,7 +179,10 @@ fn container_date(path: &Path) -> Option<(DateTime<Utc>, String)> {
     atoms(&mut file, 0, len, 0).map(|d| (d, "MP4/MOV container creation time (may be export time)".into()))
 }
 
-pub fn inspect(path: &Path) -> Result<RecordingSource, String> {
+/// Header-only inspection: validates the file and reads container/tag/filename
+/// metadata without decoding payloads. `duration_ms` is `0` when the container
+/// has no duration header.
+fn inspect_header(path: &Path) -> Result<RecordingSource, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -199,14 +216,14 @@ pub fn inspect(path: &Path) -> Result<RecordingSource, String> {
         .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
         .ok_or("No audio track in recording")?;
     let params = &track.codec_params;
-    let duration = params
+    let duration_ms = params
         .n_frames
         .zip(params.time_base)
         .map(|(frames, base)| {
             let time = base.calc_time(frames);
             time.seconds * 1000 + (time.frac * 1000.0) as u64
         })
-        .filter(|ms| *ms > 0);
+        .unwrap_or(0);
     let tag_start = probe
         .metadata
         .get()
@@ -221,19 +238,13 @@ pub fn inspect(path: &Path) -> Result<RecordingSource, String> {
         })
         .or_else(|| container_date(path))
         .or_else(|| filename_date(path));
-    // Some formats have no duration header. Decode in bounded packets to count it.
-    let duration_ms = if let Some(ms) = duration {
-        ms
-    } else {
-        let (frames, rate) = crate::audio_decode::decode_audio_mono_stream_strict(path, |_, _, _, _| Ok(()))?;
-        frames * 1000 / rate.max(1) as u64
-    };
-    if duration_ms == 0 {
-        return Err(format!("Empty audio recording: {}", path.display()));
-    }
-    let recorded_end = start
-        .as_ref()
-        .and_then(|(date, _)| date.checked_add_signed(chrono::Duration::milliseconds(i64::try_from(duration_ms).ok()?)))
+    let recorded_end = (duration_ms > 0)
+        .then(|| {
+            start.as_ref().and_then(|(date, _)| {
+                date.checked_add_signed(chrono::Duration::milliseconds(i64::try_from(duration_ms).ok()?))
+            })
+        })
+        .flatten()
         .map(|d| d.to_rfc3339());
     Ok(RecordingSource {
         path: path.to_string_lossy().into_owned(),
@@ -246,6 +257,29 @@ pub fn inspect(path: &Path) -> Result<RecordingSource, String> {
         file_modified_at: system_date(metadata.modified()),
         offset_ms: 0,
     })
+}
+
+pub fn inspect(path: &Path) -> Result<RecordingSource, String> {
+    let mut source = inspect_header(path)?;
+    // Some formats have no duration header. Decode in bounded packets to count it.
+    if source.duration_ms == 0 {
+        let (frames, rate) = crate::audio_decode::decode_audio_mono_stream_strict(path, |_, _, _, _| Ok(()))?;
+        source.duration_ms = frames * 1000 / rate.max(1) as u64;
+        if source.duration_ms == 0 {
+            return Err(format!("Empty audio recording: {}", path.display()));
+        }
+        source.recorded_end = source
+            .recorded_start
+            .as_deref()
+            .and_then(parse_date)
+            .and_then(|date| {
+                date.checked_add_signed(chrono::Duration::milliseconds(
+                    i64::try_from(source.duration_ms).ok()?,
+                ))
+            })
+            .map(|d| d.to_rfc3339());
+    }
+    Ok(source)
 }
 
 /// Keeps all audio, in the user-selected order, without inserting wall-clock gaps
@@ -263,10 +297,11 @@ pub fn join_cancellable(
     if paths.is_empty() {
         return Err("Choose at least one recording".into());
     }
-    let mut sources = paths
-        .iter()
-        .map(|p| inspect(Path::new(p)))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut sources = Vec::with_capacity(paths.len());
+    for p in paths {
+        check()?;
+        sources.push(inspect_header(Path::new(p))?);
+    }
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate: 48_000,
@@ -307,13 +342,17 @@ pub fn join_cancellable(
             }
             source.offset_ms = start * 1000 / 48_000;
             source.duration_ms = (total_frames - start) * 1000 / 48_000;
-            if let Some(date) = source.recorded_start.as_deref().and_then(parse_date) {
-                source.recorded_end = date
-                    .checked_add_signed(chrono::Duration::milliseconds(source.duration_ms as i64))
-                    .map(|d| d.to_rfc3339());
-            }
             if total_frames == start {
                 return Err(format!("No audio decoded from {}", source.name));
+            }
+            if source.duration_ms == 0 {
+                return Err(format!("Empty audio recording: {}", source.path));
+            }
+            if let Some(date) = source.recorded_start.as_deref().and_then(parse_date) {
+                source.recorded_end = i64::try_from(source.duration_ms)
+                    .ok()
+                    .and_then(|ms| date.checked_add_signed(chrono::Duration::milliseconds(ms)))
+                    .map(|d| d.to_rfc3339());
             }
         }
         writer.finalize().map_err(|e| e.to_string())?;
@@ -541,6 +580,62 @@ mod tests {
         assert!(join(&[path.to_string_lossy().into_owned()], &dest).is_err());
         assert!(!dest.exists());
         assert!(path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn non_mp4_extensions_do_not_parse_mp4_atoms() {
+        let dir = std::env::temp_dir().join(format!("ts-import-non-mp4-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let date = parse_date("2026-10-08T12:00:00Z").unwrap();
+        let mut bytes = 28u32.to_be_bytes().to_vec();
+        bytes.extend(b"moov");
+        bytes.extend(20u32.to_be_bytes());
+        bytes.extend(b"mvhd");
+        bytes.extend([0u8; 4]);
+        bytes.extend(((date.timestamp() + 2_082_844_800) as u32).to_be_bytes());
+        bytes.extend([0u8; 4]);
+        for name in ["fake.webm", "fake.mp3", "fake.wav"] {
+            let path = dir.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(container_date(&path).is_none(), "{name} should not parse as MP4");
+        }
+        let m4a = dir.join("real.m4a");
+        std::fs::write(&m4a, &bytes).unwrap();
+        assert_eq!(container_date(&m4a).unwrap().0, date);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn join_cancellable_stops_during_headerless_inspect_pass() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit-opus.webm");
+        let dir = std::env::temp_dir().join(format!("ts-import-cancel-hdr-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("first.webm");
+        let b = dir.join("second.webm");
+        std::fs::copy(&fixture, &a).unwrap();
+        std::fs::copy(&fixture, &b).unwrap();
+        let dest = dir.join("joined.wav");
+        let checks = std::cell::Cell::new(0);
+        let result = join_cancellable(
+            &[
+                a.to_string_lossy().into_owned(),
+                b.to_string_lossy().into_owned(),
+            ],
+            &dest,
+            || {
+                let n = checks.get() + 1;
+                checks.set(n);
+                if n >= 2 {
+                    Err(crate::meeting_job::STOPPED.into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.unwrap_err().contains(crate::meeting_job::STOPPED));
+        assert_eq!(checks.get(), 2);
+        assert!(!dest.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

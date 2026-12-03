@@ -1,18 +1,14 @@
 fn main() {
-    // Standard Tauri build process
     tauri_build::build();
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
-    // CUSTOM: Set minimum macOS deployment target for ONNX Runtime
     if target_os == "macos" {
         // MLX 0.32 (mlx-rs) requires macOS 14+; this also covers ONNX Runtime
         // (13.4+) and whisper.cpp's C++17 std::filesystem (10.15+).
         println!("cargo:rustc-env=MACOSX_DEPLOYMENT_TARGET=14.0");
         std::env::set_var("MACOSX_DEPLOYMENT_TARGET", "14.0");
-
-        // Also set CMAKE_OSX_DEPLOYMENT_TARGET for CMake-based dependencies (whisper-rs-sys)
         std::env::set_var("CMAKE_OSX_DEPLOYMENT_TARGET", "14.0");
 
         // Link AVFoundation so the ObjC runtime can resolve AVCaptureDevice
@@ -26,7 +22,6 @@ fn main() {
         println!("cargo:rerun-if-changed=native/microphone_permission.m");
     }
 
-    // CUSTOM: Force Clang for ARM64 Windows (whisper.cpp requirement)
     if target_os == "windows" && target_arch == "aarch64" {
         // whisper.cpp requires Clang for ARM64 on Windows (MSVC not supported)
         println!("cargo:warning=Building for Windows ARM64 - Clang/LLVM required");
@@ -41,7 +36,6 @@ fn main() {
     if target_os == "windows" && gpu_nvidia {
         let mut found = false;
 
-        // 1. Try CUDA_PATH environment variable
         if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
             let cuda_path = std::path::PathBuf::from(cuda_path);
             let lib_path = cuda_path.join("lib").join("x64");
@@ -53,7 +47,6 @@ fn main() {
             }
         }
 
-        // 2. Fallback: Check standard installation path (Hardcoded for v12.9 as seen on user system)
         if !found {
             let fallback_path =
                 std::path::PathBuf::from(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\lib\x64");
@@ -81,7 +74,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
 
-    // CUSTOM: transcribe.cpp's Vulkan backend links vulkan-1.lib (Windows x64 build),
+    // transcribe.cpp's Vulkan backend links vulkan-1.lib (Windows x64 build),
     // which only the Vulkan SDK provides.
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
     if target_os == "windows" && target_arch == "x86_64" && gpu_vulkan {
@@ -95,7 +88,7 @@ fn main() {
         }
     }
 
-    // CUSTOM: Add CUDA library search path for Linux (both standard and headless stubs, target_os = "linux", target_arch = "x86_64")
+    // Include lib64/stubs so linking libcuda.so works on headless Linux builds without an NVIDIA driver.
     if target_os == "linux" && target_arch == "x86_64" {
         let mut candidates = Vec::new();
         if let Ok(p) = std::env::var("CUDA_PATH") {

@@ -50,8 +50,6 @@ pub fn set_match_threshold(value: f32) -> f32 {
 /// person often (29/40 at 3-4 s, 5/40 at 4-5 s, 2/40 at 6-8 s).
 pub const MIN_VOICEPRINT_SECONDS: f32 = 5.0;
 
-/// Voiceprint for a WAV file (mono or stereo, float or int), or None when the
-/// file is unreadable or holds less than MIN_VOICEPRINT_SECONDS of audio.
 /// Frames to feed the CAM++ export. Its segment pooling works on 100-step blocks
 /// after a stride-2 layer, i.e. 200 input frames, and the exported graph corrupts a
 /// partial last block: the voiceprint of the same audio swings with its length
@@ -67,6 +65,8 @@ pub fn campplus_frame_count(n_frames: usize) -> usize {
     }
 }
 
+/// Voiceprint for a WAV file (mono or stereo, float or int), or None when the
+/// file is unreadable or holds less than MIN_VOICEPRINT_SECONDS of audio.
 pub fn embedding_from_wav(path: &str) -> Option<Vec<f32>> {
     let mut r = hound::WavReader::open(path).ok()?;
     let spec = r.spec();
@@ -137,7 +137,7 @@ fn hz_to_mel(hz: f32) -> f32 {
     2595.0 * (1.0 + hz / 700.0).log10()
 }
 
-/// Computes an 80-channel triangular mel filterbank matrix [80, 201] for 16kHz audio
+/// Computes an 80-channel triangular mel filterbank matrix [80, 257] for 16kHz audio
 /// Kaldi `MelBanks`: 80 triangles spaced evenly on the mel scale between 20 Hz
 /// and Nyquist, with weights computed in the mel domain (what CAM++ was trained on).
 fn create_80_mel_filterbank() -> Array2<f32> {
@@ -200,9 +200,6 @@ pub fn extract_80_fbank(audio: &[f32], sample_rate: u32) -> Array2<f32> {
     let fb = MEL_FILTERBANK_80.get_or_init(create_80_mel_filterbank);
 
     let n_frames = pcm_16k.len().saturating_sub(SPEAKER_WIN_LENGTH) / SPEAKER_HOP_LENGTH + 1;
-    if n_frames == 0 {
-        return Array2::<f32>::zeros((0, SPEAKER_N_MELS));
-    }
 
     let n_freq = SPEAKER_N_FFT / 2 + 1;
     let mut fbank = Array2::<f32>::zeros((n_frames, SPEAKER_N_MELS));
@@ -328,9 +325,6 @@ pub fn extract_acoustic_fallback_embedding(audio: &[f32], sample_rate: u32) -> V
 
     let fbank = extract_80_fbank(audio, sample_rate);
     let n_frames = fbank.shape()[0];
-    if n_frames == 0 {
-        return embedding;
-    }
 
     // 1. First 80 dimensions: Mean spectral subband energies
     for m in 0..SPEAKER_N_MELS.min(80) {
@@ -476,9 +470,6 @@ impl SpeakerEmbeddingEngine {
     fn run_onnx_inference(&mut self, audio: &[f32], sample_rate: u32, model_path: &Path) -> Result<Vec<f32>, String> {
         let fbank = extract_80_fbank(audio, sample_rate);
         let n_frames = campplus_frame_count(fbank.shape()[0]);
-        if n_frames == 0 {
-            return Err("Zero frames in fbank".to_string());
-        }
 
         // Flatten fbank for tensor creation: shape [1, n_frames, 80]
         let mut flat = Vec::with_capacity(n_frames * SPEAKER_N_MELS);

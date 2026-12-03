@@ -104,7 +104,7 @@ pub(super) fn retain_prompt_tail(text: &mut String) {
 }
 
 impl super::WhisperManager {
-    /// Helper: Find the folder where models are stored (AppData/Local/Taurscribe/models)
+    /// Resolve the folder where models are stored.
     pub(super) fn get_models_dir() -> Result<std::path::PathBuf, String> {
         crate::utils::get_models_dir()
     }
@@ -132,10 +132,9 @@ impl super::WhisperManager {
 
     /// List all the models found in the models folder
     pub fn list_available_models() -> Result<Vec<ModelInfo>, String> {
-        let models_dir = Self::get_models_dir()?; // Find the directory
-        let mut models = Vec::new(); // List to hold our findings
+        let models_dir = Self::get_models_dir()?;
+        let mut models = Vec::new();
 
-        // Read all files in that directory
         let entries = std::fs::read_dir(&models_dir).map_err(|e| format!("Failed to read models directory: {}", e))?;
 
         for entry in entries {
@@ -143,22 +142,16 @@ impl super::WhisperManager {
             let path = entry.path();
 
             if path.is_file() {
-                // Get the filename (e.g. "ggml-tiny.bin")
                 if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-                    // Filter: Must start with ggml-, end with .bin, and NOT be silero (VAD)
                     if file_name.starts_with("ggml-") && file_name.ends_with(".bin") && !file_name.contains("silero") {
-                        // Calculate file size in MB
                         let size_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
                         let size_mb = size_bytes as f32 / (1024.0 * 1024.0);
 
-                        // Extract the "ID" from the filename
-                        // e.g. "ggml-tiny.en.bin" -> "tiny.en"
                         let id = file_name
                             .trim_start_matches("ggml-")
                             .trim_end_matches(".bin")
                             .to_string();
 
-                        // Create a formatted nice name
                         let display_name = Self::format_model_name(&id);
 
                         // Check whether a matching CoreML encoder bundle is present.
@@ -170,7 +163,6 @@ impl super::WhisperManager {
                         let encoder_dir_name = format!("ggml-{}-encoder.mlmodelc", base_id);
                         let has_coreml = models_dir.join(&encoder_dir_name).is_dir();
 
-                        // Add to our list
                         models.push(ModelInfo {
                             id,
                             display_name,
@@ -183,13 +175,12 @@ impl super::WhisperManager {
             }
         }
 
-        // Sort the list by size (smallest models first)
         models.sort_by(|a, b| a.size_mb.total_cmp(&b.size_mb));
 
         Ok(models)
     }
 
-    /// Helper: Turn a kryptic ID like "tiny.en-q5_1" into "Tiny English (Q5_1)"
+    /// Format a Whisper model ID like "tiny.en-q5_1" into "Tiny English (Q5_1)".
     pub(super) fn format_model_name(id: &str) -> String {
         // 1. Determine size. Unknown files keep their raw ID: a language suffix
         // alone (" Multilingual") would not tell the user which file it is.

@@ -7,7 +7,9 @@
 //!
 //! Usage:
 //!   cargo run --release --features dev-tools --bin custom_vocab_eval
-//!   cargo run --release --features dev-tools --bin custom_vocab_eval -- --manifest <path> --audio-root <path>
+//!
+//! Reads its built-in LibriSpeech `test-clean` cases from
+//! `taurscribe-runtime/librispeech/LibriSpeech/test-clean` (or `../...`).
 
 use std::path::{Path, PathBuf};
 use taurscribe_lib::audio_decode;
@@ -231,6 +233,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if baseline_wers.is_empty() || total_target_terms == 0 {
+        whisper.unload();
+        return Err("No utterances were evaluated (all audio files missing or failed to decode)".into());
+    }
+
     println!("\n===============================================================================");
     println!("  EVALUATION SUMMARY & EMPIRICAL BENCHMARK");
     println!("===============================================================================");
@@ -239,6 +246,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let injected_term_acc = (injected_hits as f64 / total_target_terms as f64) * 100.0;
     let avg_wer_baseline = (baseline_wers.iter().sum::<f64>() / baseline_wers.len() as f64) * 100.0;
     let avg_wer_injected = (injected_wers.iter().sum::<f64>() / injected_wers.len() as f64) * 100.0;
+    let wer_rel_reduction = if avg_wer_baseline > 0.0 {
+        (avg_wer_baseline - avg_wer_injected) / avg_wer_baseline * 100.0
+    } else {
+        0.0
+    };
 
     println!("Target Terms Evaluated:        {}", total_target_terms);
     println!(
@@ -256,10 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("-------------------------------------------------------------------------------");
     println!("Mean Baseline WER:             {:.2}%", avg_wer_baseline);
     println!("Mean Custom Vocab WER:         {:.2}%", avg_wer_injected);
-    println!(
-        "WER Relative Reduction:        {:.1}%",
-        (avg_wer_baseline - avg_wer_injected) / avg_wer_baseline * 100.0
-    );
+    println!("WER Relative Reduction:        {:.1}%", wer_rel_reduction);
     println!("===============================================================================\n");
 
     whisper.unload();
