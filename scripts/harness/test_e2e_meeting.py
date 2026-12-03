@@ -148,7 +148,7 @@ def main():
             {"index": 5, "tag": "input", "role": "textbox", "type": "text", "text": "Your name", "value": "Dr. Sarah Chen", "disabled": False, "checked": False},
         ]
     }
-    act_mute = decider.decide(snap_mute, guest_name="Dr. Sarah Chen")
+    act_mute = decider.decide(snap_mute, goal="Join meeting as guest and mute microphone", guest_name="Dr. Sarah Chen")
     assert_true(act_mute.operation == "CLICK" and act_mute.target == 3, "Decider correctly selected CLICK [3] to mute microphone")
 
     # 2c. Test Name Entry Decision

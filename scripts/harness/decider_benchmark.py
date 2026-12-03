@@ -92,8 +92,6 @@ def check_case(decider, runner, row, torch):
         source_verified = ((invoked == 0 and action.mode == 'guard' and action.operation == 'WAIT')
                            or (invoked == 1 and action.mode == 'native'))
         result['ok'] = evaluate(row, action) and source_verified
-        if runner.last:
-            result['model_output'] = runner.last[0]
     except Exception as error:
         result['error'] = type(error).__name__ + ': ' + str(error)
     if runner.last:

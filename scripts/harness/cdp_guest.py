@@ -101,15 +101,33 @@ class CDPPage:
                 time.sleep(0.3)
         raise RuntimeError(f"Could not connect to Chrome on port {self.port}")
 
-    def call(self, method: str, params: dict | None = None) -> dict:
+    def call(self, method: str, params: dict | None = None, timeout: float = 10.0) -> dict:
         self.id_counter += 1
         msg_id = self.id_counter
         self.ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
-        while True:
-            raw = self.ws.recv()
-            data = json.loads(raw)
-            if data.get("id") == msg_id:
-                return data
+        deadline = time.monotonic() + timeout
+        has_timeout = hasattr(self.ws, "gettimeout") and hasattr(self.ws, "settimeout")
+        prev_timeout = self.ws.gettimeout() if has_timeout else None
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"CDP call '{method}' (id={msg_id}) timed out after {timeout}s")
+                if has_timeout:
+                    self.ws.settimeout(remaining)
+                try:
+                    raw = self.ws.recv()
+                except (TimeoutError, websocket.WebSocketTimeoutException) as exc:
+                    raise TimeoutError(f"CDP call '{method}' (id={msg_id}) timed out after {timeout}s") from exc
+                data = json.loads(raw)
+                if data.get("id") == msg_id:
+                    return data
+        finally:
+            if has_timeout:
+                try:
+                    self.ws.settimeout(prev_timeout)
+                except Exception:
+                    pass
 
     def evaluate(self, expression: str):
         res = self.call(

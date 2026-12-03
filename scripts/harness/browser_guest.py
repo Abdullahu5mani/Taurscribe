@@ -7,7 +7,6 @@ Injects WebAudio playback to stream synthesized speaker WAV files into the meeti
 
 from __future__ import annotations
 import argparse
-import json
 import os
 import subprocess
 import sys
@@ -45,18 +44,6 @@ def launch_guest_chrome(port: int = 9222, url: str = "about:blank") -> subproces
         except Exception:
             time.sleep(0.25)
     return proc
-
-
-def get_cdp_target(port: int = 9222) -> str | None:
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as resp:
-            targets = json.load(resp)
-            for t in targets:
-                if t.get("type") == "page":
-                    return t.get("webSocketDebuggerUrl")
-    except Exception:
-        pass
-    return None
 
 
 def main():

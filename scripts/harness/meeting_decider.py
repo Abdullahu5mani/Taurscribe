@@ -411,14 +411,12 @@ class MeetingDecider:
             #   any   — the People/participants button
             # Never "View": in Teams that is the call layout menu.
             # (A Teams lobby toast is NOT an opener: pressing it just dismisses it.)
-            for pattern, plain in ((r"^admit\b", False), (r"^\d+ guests? waiting$",False), (r"^people$", None)):
+            for pattern, popup_only in ((r"^admit\b", True), (r"^\d+ guests? waiting$", True), (r"^people$", False)):
                 for el in self._enabled(snapshot):
                     role = el.get("role", "").lower()
                     if "button" not in role:
                         continue
-                    if plain is True and not self._is_plain_button(el):
-                        continue
-                    if plain is False and self._is_plain_button(el):
+                    if popup_only and self._is_plain_button(el):
                         continue
                     if re.search(pattern, el.get("text", ""), re.I):
                         return DeciderAction("CLICK", target=el["index"], reason=f"Open pending join requests: '{el['text'][:60]}'")
