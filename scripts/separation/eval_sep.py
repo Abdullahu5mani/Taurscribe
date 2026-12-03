@@ -6,11 +6,7 @@ torch.set_num_threads(4)
 ROOT = pathlib.Path(os.environ.get('SEPARATION_ROOT', '/Volumes/ExternalSSD/TaurscribeData/separation'))
 sys.path[:0] = [str(ROOT / 'dl/tigermin'), str(ROOT / 'dl/seal')]
 
-def si_sdri_mean_centered(est, ref):
-    """Mean-centered SI-SDRi. Not the example's no-mean `si_sdr_no_mean`."""
-    est = est - est.mean(); ref = ref - ref.mean()
-    a = (est @ ref) / (ref @ ref + 1e-12); t = a * ref; n = est - t
-    return 10 * np.log10((t @ t + 1e-12) / (n @ n + 1e-12))
+from si_from_out import si_sdri_mean_centered
 
 def load(name):
     if name in ('tiger', 'tiger-small', 'tiger-tiny'):
@@ -85,7 +81,6 @@ def load(name):
         return run
     raise SystemExit(name)
 
-import os
 WIN = int(os.environ.get('WIN', '63840')); HOP = WIN - int(float(os.environ.get('OVERLAP_S', '1')) * 16000)  # ~4 s windows; 1 s overlap by default
 NORM = os.environ.get('NORM') == '1'
 def chunked(sep, x):
@@ -120,7 +115,6 @@ for name in sys.argv[1:]:
     with torch.inference_mode():
         sep(np.zeros(16000, np.float32))
         for setname in ('clean', 'rev'):
-            import os
             for d in [d for d in sorted((ROOT / 'mixes' / setname).iterdir()) if d.is_dir()][:int(os.environ.get('SUBSET', '1000'))]:
                 mix, _ = sf.read(d / 'mix.wav', dtype='float32'); s1, _ = sf.read(d / 's1.wav', dtype='float32'); s2, _ = sf.read(d / 's2.wav', dtype='float32')
                 t = time.perf_counter(); est = sep(mix); dt = time.perf_counter() - t

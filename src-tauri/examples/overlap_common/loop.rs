@@ -2,6 +2,8 @@
 //! JSONL keeps AMI's pad, owner, rel_db, and timing footer. Stdout keeps the
 //! probe's per-region print and the used/skipped line. `SEPARATOR_ONNX` is
 //! only read on the JSONL path.
+// Shared across overlap/separation examples; each binary uses a subset of helpers.
+#![allow(dead_code)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -56,6 +58,18 @@ fn mixture_span(region: &OverlapRegion, len: usize, padded: bool) -> (usize, usi
     }
 }
 
+pub fn load_separator() -> taurscribe_lib::voice_separation::Separator {
+    match std::env::var("SEPARATOR_ONNX") {
+        // Another export of the separator (SEPARATOR_DYNAMIC=1: any length), for comparisons.
+        Ok(path) => taurscribe_lib::voice_separation::Separator::from_file(
+            Path::new(&path),
+            std::env::var("SEPARATOR_DYNAMIC").as_deref() == Ok("1"),
+        )
+        .unwrap(),
+        Err(_) => taurscribe_lib::voice_separation::Separator::new().unwrap(),
+    }
+}
+
 fn run(audio: &Path, granite: &Path, campplus: &Path, mode: Mode) {
     let jsonl = matches!(mode, Mode::Jsonl { .. });
     let (pcm, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(audio).unwrap();
@@ -107,15 +121,7 @@ fn run(audio: &Path, granite: &Path, campplus: &Path, mode: Mode) {
     let mut engine = SpeakerEmbeddingEngine::new();
     engine.set_model_path(PathBuf::from(campplus));
     let mut separator = if jsonl {
-        match std::env::var("SEPARATOR_ONNX") {
-            // Another export of the separator (SEPARATOR_DYNAMIC=1: any length), for comparisons.
-            Ok(path) => taurscribe_lib::voice_separation::Separator::from_file(
-                Path::new(&path),
-                std::env::var("SEPARATOR_DYNAMIC").as_deref() == Ok("1"),
-            )
-            .unwrap(),
-            Err(_) => taurscribe_lib::voice_separation::Separator::new().unwrap(),
-        }
+        load_separator()
     } else {
         taurscribe_lib::voice_separation::Separator::new().unwrap()
     };

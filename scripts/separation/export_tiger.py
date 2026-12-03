@@ -42,7 +42,6 @@ class Core(torch.nn.Module):
         return torch.cat(outs, 3)
 
 core = Core(m).eval()
-EXPORT_PATCH = True
 x = torch.randn(1, (T - 1) * 160)
 with torch.no_grad():
     spec = torch.stft(x, 640, 160, window=torch.hann_window(640), return_complex=True)

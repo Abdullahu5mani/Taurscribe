@@ -1,7 +1,6 @@
 import sys, torch, numpy as np, collections
 from safetensors.torch import save_file
 p = sys.argv[1]
-allowed = []
 for _ in range(20):
     try:
         ck = torch.load(p, map_location='cpu', weights_only=True); break

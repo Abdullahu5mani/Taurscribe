@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use taurscribe_lib::overlap_separation::assign_streams;
 use taurscribe_lib::speaker_embedding::{cosine_similarity, SpeakerEmbeddingEngine};
 
+#[path = "overlap_common/loop.rs"]
+mod overlap_common;
+
 fn read(path: &Path) -> Vec<f32> {
     let (pcm, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(path).unwrap();
     taurscribe_lib::audio_preprocess::resample_mono_to_16k(&pcm, rate).unwrap()
@@ -78,15 +81,7 @@ fn main() {
         PathBuf::from(&a[3]),
         Path::new(&a[4]),
     );
-    let mut separator = match std::env::var("SEPARATOR_ONNX") {
-        // Another export of the separator (SEPARATOR_DYNAMIC=1: any length), for comparisons.
-        Ok(path) => taurscribe_lib::voice_separation::Separator::from_file(
-            Path::new(&path),
-            std::env::var("SEPARATOR_DYNAMIC").as_deref() == Ok("1"),
-        )
-        .unwrap(),
-        Err(_) => taurscribe_lib::voice_separation::Separator::new().unwrap(),
-    };
+    let mut separator = overlap_common::load_separator();
     let mut engine = SpeakerEmbeddingEngine::new();
     engine.set_model_path(campplus);
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(set)
