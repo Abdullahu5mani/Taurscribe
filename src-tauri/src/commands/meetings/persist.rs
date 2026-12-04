@@ -184,29 +184,27 @@ fn record_vault_appearances(
 /// snippet_path, candidate_snippets JSON).
 pub type StoredTurn = (String, String, i64, i64, i64, Option<String>, Option<String>);
 
-pub fn stored_turns(conn: &Connection, meeting_id: i64) -> Vec<StoredTurn> {
-    let Ok(mut stmt) = conn.prepare(&format!(
+pub fn stored_turns(conn: &Connection, meeting_id: i64) -> AppResult<Vec<StoredTurn>> {
+    let mut stmt = conn.prepare(&format!(
         "SELECT {TURN_COLUMNS} FROM meeting_turns WHERE meeting_id = ?1 ORDER BY start_ms"
-    )) else {
-        return Vec::new();
-    };
-    stmt.query_map(params![meeting_id], read_turn)
-        .map(|rows| {
-            rows.filter_map(Result::ok)
-                .map(|turn| {
-                    (
-                        turn.speaker_id,
-                        turn.speaker_name,
-                        turn.start_ms,
-                        turn.end_ms,
-                        turn.channel,
-                        turn.snippet_path,
-                        turn.candidate_snippets,
-                    )
-                })
-                .collect()
+    ))?;
+    let turns = stmt
+        .query_map(params![meeting_id], read_turn)?
+        .map(|row| {
+            row.map(|turn| {
+                (
+                    turn.speaker_id,
+                    turn.speaker_name,
+                    turn.start_ms,
+                    turn.end_ms,
+                    turn.channel,
+                    turn.snippet_path,
+                    turn.candidate_snippets,
+                )
+            })
         })
-        .unwrap_or_default()
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(turns)
 }
 
 /// Replaces a meeting's recording with a longer one that continues it (the user
@@ -223,7 +221,7 @@ pub fn replace_meeting_content(
     turns: &[DiarizedTurn],
 ) -> AppResult<()> {
     let vault_audio = retained_vault_audio(conn)?;
-    let old_turns = stored_turns(conn, meeting_id);
+    let old_turns = stored_turns(conn, meeting_id)?;
     let opened = read_meeting_header(conn, meeting_id)
         .map_err(|e| format!("Meeting {meeting_id} not found: {e}"))?;
     let old_audio = opened.audio_path;
@@ -343,6 +341,8 @@ pub struct NewMeeting<'a> {
     /// When the recording began, for a meeting without import sources.
     /// Unset means now.
     pub started_at: Option<chrono::DateTime<Utc>>,
+    /// Stored as the meeting's session id. Unset generates a new `call_…` id.
+    pub session_id: Option<&'a str>,
 }
 
 /// When a recording began: the file was last written as it ended, so its
@@ -368,17 +368,20 @@ pub fn insert_meeting(conn: &Connection, meeting: &NewMeeting) -> AppResult<i64>
         turns,
         sources,
         started_at,
+        session_id,
     } = *meeting;
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("Failed to begin meeting transaction: {}", e))?;
     // Random suffix: two meetings saved within the same millisecond must not collide.
-    let session_id = format!(
-        "call_{}_{}_{:06x}",
-        Utc::now().timestamp_millis(),
-        std::process::id(),
-        rand::random::<u32>() & 0xff_ffff
-    );
+    let session_id = session_id.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "call_{}_{}_{:06x}",
+            Utc::now().timestamp_millis(),
+            std::process::id(),
+            rand::random::<u32>() & 0xff_ffff
+        )
+    });
     let created_at = sources
         .iter()
         .filter_map(|s| s.recorded_start.as_deref())

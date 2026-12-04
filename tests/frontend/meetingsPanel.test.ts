@@ -95,7 +95,7 @@ function materialize(node: any): any {
   if (node == null || typeof node !== "object") return node;
   if (Array.isArray(node)) return node.map(materialize);
   const type = node.type?.type ?? node.type;
-  if (typeof type === "function" && (type.name === "MeetingLibrary" || type.name === "MeetingDetail" || type.name === "MeetingActionsMenu"))
+  if (typeof type === "function" && (type.name === "MeetingLibrary" || type.name === "MeetingDetail" || type.name === "MeetingActionsMenu" || type.name === "MeetingDetailSummaryTab" || type.name === "MeetingDetailTranscriptTab" || type.name === "MeetingDetailSpeakersTab" || type.name === "ExcerptToolbar" || type.name === "PassageMenuItems"))
     return materialize(type(node.props));
   const children = node.props?.children;
   if (children == null) return node;
@@ -112,6 +112,8 @@ const { MeetingMenu, Item: MenuItem } = await import("../../src/components/Meeti
 const INLINE = new Set<unknown>([MeetingAudioDock, MeetingToolsTab, TranscriptPassage, MeetingMenu, MenuItem]);
 // Calls a stateless component, or the one inside React.memo.
 const expand = (node: any) => (node.type.type ?? node.type)(node.props);
+const { MeetingLiveMeters } = await import("../../src/components/MeetingsPanelParts");
+const { levelToPercent } = await import("../../src/utils/audioLevel");
 const { announceMeetingModel } = await import("../../src/utils/meetingModel");
 const props = {
     activeMeeting: null, isRecording: false, isDualChannelRecording: false,
@@ -1210,11 +1212,18 @@ test("audio levels during a call never re-render the meetings panel; only its me
     const before = renders;
     // The panel itself never listens for levels: 20 Hz updates go to MeetingLiveMeters.
     expect(listeners.has("dual-audio-levels")).toBe(false);
-    for (let i = 0; i < 20; i++) listeners.get("dual-audio-levels")?.({ payload: { mic: i / 20, system: 0.5 } });
+    const metersNode = nodes(view.handle.current).find((node) => node.type === MeetingLiveMeters);
+    expect(metersNode).toBeDefined();
+    const meters = renderHook(() => MeetingLiveMeters());
+    await meters.settle();
+    expect(listeners.has("dual-audio-levels")).toBe(true);
+    listeners.get("dual-audio-levels")!({ payload: { mic: 0.5, system: 0 } });
+    await meters.settle();
     await view.settle();
     expect(renders).toBe(before);
-    const meters = nodes(view.handle.current).find((node) => typeof node.type === "function" && node.type.name === "MeetingLiveMeters");
-    expect(meters).toBeDefined();
+    expect(byTest(meters.handle.current, "meetings-panel-span-1-You").props["aria-valuenow"]).toBe(levelToPercent(0.5));
+    expect(byTest(meters.handle.current, "meetings-panel-span-1-Callers").props["aria-valuenow"]).toBe(0);
+    meters.unmount();
     view.unmount();
 });
 
@@ -1347,24 +1356,41 @@ test("speaker commands keep today's invoke names and payloads", async () => {
     await rerun("meetings-reseparate-btn");
     expect(lastCall("reseparate_meeting_speakers")?.args).toEqual({ meetingId: 1, expectedSpeakers: null, modelId: "tiny", useGpu: false });
 
-    // Only reseparate rewrites the hint. 0 is rejected there and forwarded as a number for a full rerun.
+    // Both reseparate and full rerun validate the hint with speakerCountHint (1–32 or blank).
     const reseparation = () => calls.filter(call => call.cmd === "reseparate_meeting_speakers").length;
-    const beforeReject = reseparation();
+    const reprocessing = () => calls.filter(call => call.cmd === "reprocess_meeting").length;
+    const beforeReseparateReject = reseparation();
     hint().props.onChange({ target: { value: "0" } });
     await view.settle();
     await rerun("meetings-reseparate-btn");
-    expect(reseparation()).toBe(beforeReject);
+    expect(reseparation()).toBe(beforeReseparateReject);
     expect(textOf(byTest(view.handle.current, "meetings-toolbar-error"))).toContain("Choose about 1–32 people, or leave the hint blank.");
-    await rerun("meetings-reprocess-btn");
-    expect(lastCall("reprocess_meeting")?.args).toEqual({ meetingId: 1, expectedSpeakers: 0, modelId: "tiny", useGpu: false });
-    hint().props.onChange({ target: { value: "1.5" } });
+
+    hint().props.onChange({ target: { value: "2" } });
     await view.settle();
     await rerun("meetings-reprocess-btn");
-    expect(lastCall("reprocess_meeting")?.args).toEqual({ meetingId: 1, expectedSpeakers: 1.5, modelId: "tiny", useGpu: false });
+    expect(lastCall("reprocess_meeting")?.args).toEqual({ meetingId: 1, expectedSpeakers: 2, modelId: "tiny", useGpu: false });
+    expect(byTest(view.handle.current, "meetings-toolbar-error")).toBeUndefined();
+
+    const beforeZeroReprocess = reprocessing();
+    hint().props.onChange({ target: { value: "0" } });
+    await view.settle();
+    await rerun("meetings-reprocess-btn");
+    expect(reprocessing()).toBe(beforeZeroReprocess);
+    expect(textOf(byTest(view.handle.current, "meetings-toolbar-error"))).toContain("Choose about 1–32 people, or leave the hint blank.");
+
     hint().props.onChange({ target: { value: "" } });
     await view.settle();
     await rerun("meetings-reprocess-btn");
     expect(lastCall("reprocess_meeting")?.args).toEqual({ meetingId: 1, expectedSpeakers: null, modelId: "tiny", useGpu: false });
+    expect(byTest(view.handle.current, "meetings-toolbar-error")).toBeUndefined();
+
+    const beforeFractionalReprocess = reprocessing();
+    hint().props.onChange({ target: { value: "1.5" } });
+    await view.settle();
+    await rerun("meetings-reprocess-btn");
+    expect(reprocessing()).toBe(beforeFractionalReprocess);
+    expect(textOf(byTest(view.handle.current, "meetings-toolbar-error"))).toContain("Choose about 1–32 people, or leave the hint blank.");
     view.unmount();
 });
 

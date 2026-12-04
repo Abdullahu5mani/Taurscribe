@@ -101,40 +101,6 @@ pub(super) fn record_vault_appearance(
     Ok(())
 }
 
-pub fn load_vault_embeddings_internal(
-    conn: &Connection,
-) -> AppResult<Vec<crate::speaker_embedding::VaultSpeakerEmbedding>> {
-    let mut stmt = conn.prepare(
-        r#"
-            SELECT id, name, embedding_json, snippet_path
-            FROM speaker_vault
-            WHERE embedding_json IS NOT NULL AND embedding_json != ''
-            "#,
-    )?;
-
-    let rows = stmt.query_map([], |row| {
-        let id: String = row.get(0)?;
-        let name: String = row.get(1)?;
-        let emb_str: String = row.get(2)?;
-        let snippet_path: Option<String> = row.get(3)?;
-        let embedding: Vec<f32> = serde_json::from_str(&emb_str).unwrap_or_default();
-        Ok(crate::speaker_embedding::VaultSpeakerEmbedding {
-            speaker_id: id,
-            display_name: name,
-            embedding,
-            snippet_path,
-        })
-    })?;
-
-    let mut list = Vec::new();
-    for entry in rows.flatten() {
-        if !entry.embedding.is_empty() {
-            list.push(entry);
-        }
-    }
-    Ok(list)
-}
-
 /// One "these two speakers are the same person" merge in a meeting.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpeakerMergeRecord {

@@ -43,11 +43,11 @@ test("the call audio source switches between microphone only and both channels",
     view(); await ready();
     fireEvent.click(screen.getByTestId("audio-source-dual-btn"));
     await waitFor(() => expect(backend.called("set_audio_source_mode").length).toBe(1));
-    const mode = backend.called("set_audio_source_mode")[0].args.mode;
-    expect(mode).not.toBe("mic");
-    await waitFor(() => expect(backend.settings.audio_source_mode).toBe(mode));
+    expect(backend.called("set_audio_source_mode")[0].args).toEqual({ mode: "dual_channel" });
+    await waitFor(() => expect(backend.settings.audio_source_mode).toBe("dual_channel"));
     fireEvent.click(screen.getByTestId("audio-source-mic-btn"));
     await waitFor(() => expect(backend.settings.audio_source_mode).toBe("mic"));
+    expect(backend.called("set_audio_source_mode").at(-1)?.args).toEqual({ mode: "mic" });
 });
 
 test("the continue window and auto-record delay save their chosen values", async () => {

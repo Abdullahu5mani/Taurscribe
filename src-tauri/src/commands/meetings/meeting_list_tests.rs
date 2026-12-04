@@ -67,9 +67,14 @@ fn action(id: &str, task: &str) -> ActionItem {
 /// The list command passes `Some(archived.unwrap_or(false))`. Detail and tags
 /// are fetched by id and stay on that meeting.
 #[tokio::test]
+// The guard only keeps other tests out of the shared database; this test
+// runs on one thread, so holding it across awaits can't deadlock.
+#[allow(clippy::await_holding_lock)]
 async fn ipc_lock_archived_list_and_detail_returns_turns_tags_and_actions() {
     let older = chrono::Utc::now() - chrono::Duration::hours(3);
     let newer = chrono::Utc::now() - chrono::Duration::hours(1);
+    // Other modules' tests clear the shared unit-test database.
+    let _guard = crate::test_profile::app_db_lock().lock().unwrap_or_else(|e| e.into_inner());
     let (visible_id, hidden_id) = {
         let conn = open_connection().unwrap();
         let visible = insert_meeting(
