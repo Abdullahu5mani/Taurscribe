@@ -21,8 +21,6 @@
 .meeting-import--compact:not(.meeting-import--busy) .meeting-import-launcher-copy { display:none; }
 .meeting-import--compact .meeting-import-launcher-copy { font-size:12px; color:var(--meeting-muted); }
 .meeting-import--compact .meeting-import-launcher-copy p { display:none; }
-.meetings-panel--workspace .meeting-import--compact > button { border-color:var(--meeting-border); background:transparent; color:var(--text-primary); font-weight:600; padding:9px 18px; }
-.meetings-panel--workspace .meeting-import--compact > button:hover:not(:disabled) { background:var(--bg-tertiary); }
 .meetings-panel--workspace .meeting-catalog-layout { grid-template-columns:282px minmax(0,1fr); gap:0; border:1px solid var(--meeting-border); border-radius:4px; background:var(--meeting-surface); overflow:hidden; }
 .meeting-library { display:flex; flex-direction:column; min-height:0; min-width:0; border-right:1px solid var(--meeting-border); background:var(--bg-primary); overflow:hidden; }
 .meetings-panel--workspace .meeting-filter-bar { padding:20px 14px 14px; gap:10px; }
@@ -34,13 +32,8 @@
 .meetings-panel--workspace .meeting-list-card { padding:14px 12px; border:0; border-bottom:1px solid var(--meeting-border); border-radius:0; background:transparent; box-shadow:none; transition:background .12s; transform:none; }
 .meetings-panel--workspace .meeting-list-card:hover { background:var(--bg-tertiary); transform:none; }
 .meetings-panel--workspace .meeting-list-card.selected { background:rgba(var(--ink-rgb), .06); border-color:var(--border-hover); box-shadow:inset 2px 0 var(--meeting-accent); }
-.meetings-panel--workspace .meeting-card-top-row { gap:6px; margin-bottom:7px; flex-wrap:wrap; }
 .meetings-panel--workspace .meeting-card-title { font-size:14px; line-height:1.45; font-weight:500; margin:0 0 8px; color:var(--meeting-ink); white-space:normal; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; }
-.meetings-panel--workspace .meeting-card-date { color:var(--meeting-muted); font-size:11px; }
 .meetings-panel--workspace .meeting-card-platform-badge { background:none!important; border:0!important; color:var(--meeting-muted)!important; font-size:11px; padding:0; text-transform:none; letter-spacing:0; }
-.meetings-panel--workspace .meeting-card-bottom-row { font-size:12px; color:var(--meeting-muted); gap:14px; }
-.meetings-panel--workspace .meeting-card-duration,
-.meetings-panel--workspace .meeting-card-speakers-count { font-size:12px; color:var(--meeting-muted); }
 .meetings-panel--workspace .meeting-history-controls { padding:12px 16px; border-top:1px solid var(--meeting-border); font-size:12px; gap:8px; }
 .meetings-panel--workspace .meeting-history-settings summary { padding:0; font-size:12px; color:var(--meeting-muted); }
 .meetings-panel--workspace .meeting-history-settings-body { max-height:220px; overflow-y:auto; background:var(--meeting-raised); font-size:12px; }
@@ -53,8 +46,6 @@
 .meetings-panel--workspace .detail-title-input { font-size:20px; font-weight:600; letter-spacing:-.5px; line-height:1.4; color:var(--meeting-ink); background:transparent; padding:0; border:0; border-radius:3px; width:100%; }
 .meetings-panel--workspace .detail-title-input:focus { outline:1px solid var(--meeting-accent); outline-offset:5px; }
 .meetings-panel--workspace .detail-meta-row { gap:12px; justify-content:flex-start; flex-wrap:wrap; font-size:12px; }
-.meetings-panel--workspace .detail-meta-stats { font-size:12px; color:var(--meeting-muted); gap:8px; }
-.meetings-panel--workspace .detail-meta-sep { color:var(--text-muted); }
 .meetings-panel--workspace .meeting-tags { padding:0; gap:6px; font-size:12px; }
 .meetings-panel--workspace .meeting-tag-chip { padding:3px 9px; border-radius:5px; background:var(--bg-tertiary); color:var(--text-secondary); }
 .meetings-panel--workspace .meeting-tags .turn-clip-btn { color:var(--meeting-muted); border:0; background:none; padding:2px 0; font-size:12px; }
@@ -78,7 +69,6 @@
 .meetings-panel--workspace .turn-bubble--spoken { background:rgba(var(--ink-rgb), .035); border-bottom-color:var(--border-hover); box-shadow:inset 3px 0 var(--meeting-accent); }
 .meetings-panel--workspace .turn-header { justify-content:flex-start; gap:8px; margin-bottom:8px; }
 .meetings-panel--workspace .turn-speaker-badge-wrap { gap:12px; }
-.meetings-panel--workspace .turn-header .turn-speaker-avatar { display:none; }
 .turn-speaker-link { color:var(--text-primary); font-size:14px; font-weight:500; cursor:pointer; padding:0; border:0; background:none; text-align:left; }
 .turn-speaker-link:hover { color:var(--meeting-accent); text-decoration:underline; }
 .meetings-panel--workspace button.turn-time-stamp { font-size:11px; padding:2px 5px; border:0; background:none; color:var(--meeting-muted); cursor:pointer; }
@@ -114,8 +104,6 @@
 .meetings-panel--workspace .meeting-detail-empty h4 { font-size:20px; color:var(--meeting-ink); }
 .meetings-panel--workspace .meeting-detail-empty p { font-size:14px!important; line-height:1.7; max-width:340px!important; }
 .meetings-panel--workspace .meeting-live-banner { background:rgba(62,207,165,.06); border-color:rgba(62,207,165,.25); box-shadow:none; flex-shrink:0; }
-.meetings-panel--workspace .meeting-meters-card { margin:0; padding:12px 18px; background:var(--meeting-raised); border-color:var(--meeting-border); }
-.meetings-panel--workspace .meeting-meters__header { display:none; }
 .meetings-panel--workspace .meeting-processing-card { font-size:13px; padding:14px; }
 @media (max-width:1000px) {
   .meetings-panel--workspace .meeting-catalog-layout { grid-template-columns:245px minmax(0,1fr); }
@@ -152,7 +140,6 @@
 .meeting-tools-panel { display:flex; flex-direction:column; }
 
 .meetings-panel--workspace .meeting-card-title { font-family:var(--font-sans); }
-.meetings-panel--workspace .meeting-card-bottom-row { border:0; padding-top:0; }
 .meetings-panel--workspace .meeting-vault-btn { min-height:34px; padding:7px 12px; border-radius:6px; font-weight:500; }
 .meetings-panel--workspace .detail-tool-btn, .meetings-panel--workspace .turn-clip-btn, .meetings-panel--workspace .turn-merge-select { border-radius:6px; }
 

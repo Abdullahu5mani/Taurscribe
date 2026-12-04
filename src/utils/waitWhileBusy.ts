@@ -21,6 +21,7 @@ const BUSY = [
     "Action-item generation is already running",
     "Wait for the speech model to finish loading",
     "A model is already loading",
+    "An audio or model operation is in progress",
 ];
 
 function busyCode(reason: unknown): string | null {

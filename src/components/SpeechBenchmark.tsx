@@ -23,13 +23,15 @@ const meetingId = (id: string) => getEngineForModelId(id) === 'whisper' ? whispe
 
 /** Saves the live and final meeting models, as Settings › Meetings does. */
 async function applyMeetingModels(recs: Recommendations) {
+  const finalId = recs.final
+    ? (recs.final.modelId === KEEP_LIVE_TRANSCRIPT ? KEEP_LIVE_TRANSCRIPT : meetingId(recs.final.modelId))
+    : null;
+  if (finalId !== null) await invoke('set_meeting_transcription_model', { modelId: finalId });
   if (recs.live) await setMeetingLiveModel(meetingId(recs.live.modelId));
-  if (recs.final) {
-    const id = recs.final.modelId === KEEP_LIVE_TRANSCRIPT ? KEEP_LIVE_TRANSCRIPT : meetingId(recs.final.modelId);
-    await invoke('set_meeting_transcription_model', { modelId: id }).catch(() => {});
-    announceMeetingModel(id);
+  if (finalId !== null) {
+    announceMeetingModel(finalId);
     const store = await settingsStore();
-    await store.set(MEETING_KEYS.transcriptionModel, id);
+    await store.set(MEETING_KEYS.transcriptionModel, finalId);
     await store.save();
   }
 }
@@ -118,9 +120,15 @@ export function SpeechBenchmark({ idPrefix, wizard = false, models, pending = []
   const recs = saved ? recommend(saved.results) : null;
   const apply = async () => {
     if (!recs) return;
-    if (recs.dictation) onUseDictation(recs.dictation.modelId);
-    await applyMeetingModels(recs).catch(e => setError(String(e)));
+    setError(null);
+    try {
+      await applyMeetingModels(recs);
+    } catch (e) {
+      if (alive.current) setError(String(e));
+      return;
+    }
     if (!alive.current) return;
+    if (recs.dictation) onUseDictation(recs.dictation.modelId);
     setPhase('applied');
     onDone?.();
   };

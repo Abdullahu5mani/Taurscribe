@@ -13,6 +13,9 @@ import { log } from "../utils/log";
 
 export type ASREngine = EngineId;
 
+const FILE_WAIT_TIMEOUT_MS = 60_000;
+const FILE_WAIT_POLL_MS = 150;
+
 // Download statuses during which a model's files are still being fetched,
 // checked or removed, so it can't be loaded yet. "finalizing" is left out: the
 // download is complete and its completion handler is the one loading it.
@@ -50,6 +53,8 @@ interface UseEngineSwitchParams {
     isRecordingRef: React.RefObject<boolean>;
     /** True while a file in Files is being transcribed. */
     isFileTranscribingRef?: React.RefObject<boolean>;
+    /** Maximum wait (ms) for an in-flight file transcription before failing a switch. */
+    fileWaitTimeoutMs?: number;
     downloadProgressRef: React.RefObject<Record<string, DownloadProgress>>;
     setSessionPhase?: (phase: "idle" | "loading_model" | "recording" | "paused" | "processing" | "success" | "warning" | "error") => void;
     setSessionNotice?: (notice: SessionNotice | null) => void;
@@ -81,6 +86,7 @@ export function useEngineSwitch({
     setComputeDevice,
     isRecordingRef,
     isFileTranscribingRef,
+    fileWaitTimeoutMs = FILE_WAIT_TIMEOUT_MS,
     downloadProgressRef,
     setSessionPhase,
     setSessionNotice,
@@ -150,6 +156,7 @@ export function useEngineSwitch({
         // during a switch; handlers update loadedEngine on success.
         setHeaderStatus(message, 60_000);
 
+        let loadStarted = false;
         try {
             // A file being transcribed holds its model until it finishes. The
             // switch waits for it, and the loading state (set at once, not in
@@ -158,23 +165,31 @@ export function useEngineSwitch({
             if (isFileTranscribingRef?.current) {
                 setIsLoading(true);
                 setLoadingMessage("Switching after the current file…");
-                setHeaderStatus("Switching models after the current file finishes…", 600_000, true);
+                setHeaderStatus("Switching models after the current file finishes…", fileWaitTimeoutMs, true);
+                const deadline = Date.now() + fileWaitTimeoutMs;
                 while (isFileTranscribingRef.current) {
-                    await new Promise((resolve) => setTimeout(resolve, 150));
+                    const remaining = deadline - Date.now();
+                    if (remaining <= 0) {
+                        throw new Error("Timed out waiting for file transcription to finish");
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, Math.min(FILE_WAIT_POLL_MS, remaining)));
                 }
                 setLoadingMessage(message);
                 setHeaderStatus(message, 60_000);
             }
             await setTrayState("loading_model");
+            loadStarted = true;
             await fn();
         } catch (error) {
-            try {
-                const state = await invoke<EngineSelectionState>("get_engine_selection_state");
-                if (state) setLoadedEngine(state.loaded_engine);
-            } catch {
-                // Load failures can release the previous model. Never advertise
-                // it as loaded when the authoritative snapshot is unavailable.
-                setLoadedEngine(null);
+            if (loadStarted) {
+                try {
+                    const state = await invoke<EngineSelectionState>("get_engine_selection_state");
+                    if (state) setLoadedEngine(state.loaded_engine);
+                } catch {
+                    // Load failures can release the previous model. Never advertise
+                    // it as loaded when the authoritative snapshot is unavailable.
+                    setLoadedEngine(null);
+                }
             }
             throw error;
         } finally {

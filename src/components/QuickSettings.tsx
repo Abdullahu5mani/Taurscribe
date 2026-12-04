@@ -6,11 +6,9 @@ import { SyncQuickRow } from "./SyncButton";
 import { deviceChoices, deviceLabel, loadDeviceReport, selectedDeviceId, type DeviceReport } from "../utils/computeDevices";
 
 const STYLES: { value: string; label: string }[] = [
-    { value: 'Casual', label: 'Casual' },
     { value: 'Verbatim', label: 'Verbatim' },
-    { value: 'Enthusiastic', label: 'Enthusiastic' },
-    { value: 'Software_Dev', label: 'Software Dev' },
-    { value: 'Professional', label: 'Professional' },
+    { value: 'Clean', label: 'Clean' },
+    { value: 'Formatted', label: 'Formatted' },
 ];
 
 interface QuickSettingsProps {
@@ -323,7 +321,7 @@ function QuickSettingsComponent({
                         aria-label={soundMuted ? "Unmute sounds" : "Mute sounds"}
                         title={soundMuted ? "Unmute sounds" : "Mute sounds"}
                     >
-                        {soundMuted ? <IconVolumeMuted size={14} /> : soundVolume > 50 ? <IconVolumeHigh size={14} /> : <IconVolumeLow size={14} />}
+                        {soundMuted ? <IconVolumeMuted size={14} /> : soundVolume > 0.5 ? <IconVolumeHigh size={14} /> : <IconVolumeLow size={14} />}
                     </button>
                     <input
                         type="range"

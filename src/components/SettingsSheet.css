@@ -196,12 +196,6 @@
   color: var(--s-text);
 }
 
-.settings-page-heading p {
-  margin: 4px 0 0;
-  font: 400 13px/1.4 var(--font-sans);
-  color: var(--s-text-2);
-}
-
 .settings-close {
   display: grid;
   place-items: center;
@@ -513,14 +507,14 @@
 
 /* ── Legacy labels: sentence case, Plex, no tracking ───────────────── */
 .settings-sheet :is(.about-app-name, .about-badge, .about-chip-badge, .about-hw-group-title,
-  .dict-field-label, .settings-section-subtitle, .snippet-label, .vocab-presets-label,
-  .vocab-preview-title, .whisper-picker-field > span) {
+  .dict-field-label, .snippet-label, .vocab-presets-label,
+  .vocab-preview-title) {
   text-transform: none;
   letter-spacing: normal;
   font-family: var(--font-sans);
 }
 .settings-sheet :is(.dict-field-label, .vocab-presets-label, .vocab-preview-title,
-  .snippet-label, .about-hw-group-title, .whisper-picker-field > span) {
+  .snippet-label, .about-hw-group-title) {
   font-size: 12px;
   font-weight: 500;
   color: var(--s-text-2);
@@ -530,7 +524,6 @@
 .settings-sheet .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .settings-sheet .setting-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .settings-sheet .setting-info .setting-label { font-size: 13px; font-weight: 500; color: var(--s-text); }
-.settings-sheet .setting-info .setting-desc { font-size: 12px; line-height: 1.45; color: var(--s-text-3); }
 
 /* ── Storage tab ─────────────────────────────────────────────────────── */
 .settings-sheet .storage-tab { display: flex; flex-direction: column; gap: 12px; }
@@ -746,7 +739,7 @@
 .settings-sheet .setting-row { flex-wrap: wrap; gap: 10px; }
 .settings-sheet .setting-info { flex: 1 1 170px; }
 .settings-sheet input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), .settings-sheet select, .settings-sheet textarea { min-width: 0; max-width: 100%; }
-.settings-sheet .setting-desc, .settings-sheet code { overflow-wrap: anywhere; }
+.settings-sheet code { overflow-wrap: anywhere; }
 .settings-sheet #model-memory-retention-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(72px, 100%), 1fr)); gap: 4px; max-width: 100%; }
 .settings-sheet #model-memory-retention-options > button { min-width: 0; padding: 7px 4px; white-space: normal; }
 .settings-sheet .recording-mode-seg { flex-wrap: wrap; max-width: 100%; }
@@ -762,11 +755,6 @@
   .settings-overlay { padding: 6px; }
   .settings-sheet .settings-page-header { padding-top: 10px; }
   .settings-sheet .settings-content { padding-top: 6px !important; padding-bottom: 16px !important; }
-}
-
-#align-word-timing-settings a {
-  color: var(--accent-primary);
-  text-underline-offset: 2px;
 }
 
 /* Settings › Storage › Sync across computers (SyncFolderCard). */
@@ -806,7 +794,6 @@
 .settings-sheet .sync-peers li + li { border-top: 1px solid var(--s-divider); }
 .settings-sheet .sync-peers .ghost-btn { margin-left: auto; }
 .settings-sheet .sync-peer-dot { width: 7px; height: 7px; border-radius: 50%; background: rgba(var(--ink-rgb), 0.25); flex: none; }
-.settings-sheet .sync-peer-dot--on { background: var(--success); }
 .settings-sheet .sync-request { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 5px; border: 1px solid rgba(var(--brand-rgb), 0.4); background: rgba(var(--brand-rgb), 0.06); font-size: 13px; color: var(--s-text); }
 .settings-sheet .sync-request > span { flex: 1; }
 /* One-click sync: each computer's state, Refresh and Reconnect (SyncSetupPanel). */

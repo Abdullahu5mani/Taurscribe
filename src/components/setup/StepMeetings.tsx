@@ -26,6 +26,7 @@ export function StepMeetings({ speakerModel, actionItems, actionModel, onActionI
   const [autoRecord, setAutoRecord] = useState(false);
   const [live, setLive] = useState(true);
   const [redoPick, setRedoPick] = useState<string | null>(null);
+  const [finalError, setFinalError] = useState<string | null>(null);
 
   useEffect(() => {
     invoke<{ is_watching: boolean }>('get_meeting_detection_status').then(s => s && setDetect(s.is_watching)).catch(() => {});
@@ -39,14 +40,24 @@ export function StepMeetings({ speakerModel, actionItems, actionModel, onActionI
     setLive(on);
     void setMeetingLiveDefault(on).catch(() => {});
   };
-  const chooseFinal = (id: string | null) => {
-    setFinalModel(id);
-    if (id) setRedoPick(id);
+  const chooseFinal = async (id: string | null) => {
+    setFinalError(null);
     // Unset would mean the default second pass, so keeping is stored as such.
     const stored = id ?? KEEP_LIVE_TRANSCRIPT;
-    invoke('set_meeting_transcription_model', { modelId: stored }).catch(() => {});
+    try {
+      await invoke('set_meeting_transcription_model', { modelId: stored });
+    } catch (e) {
+      setFinalError(String(e));
+      return;
+    }
+    setFinalModel(id);
+    if (id) setRedoPick(id);
     announceMeetingModel(stored);
-    void persist(MEETING_KEYS.transcriptionModel, stored).catch(() => {});
+    try {
+      await persist(MEETING_KEYS.transcriptionModel, stored);
+    } catch (e) {
+      setFinalError(String(e));
+    }
   };
   const redoModel = redoPick ?? finalModel ?? finalModels[0]?.id ?? null;
   const sizeOf = (m?: DownloadableModel) => m && !m.downloaded && m.size ? ` · ${m.size} download` : '';
@@ -134,6 +145,7 @@ export function StepMeetings({ speakerModel, actionItems, actionModel, onActionI
           )}
         </div>
       )}
+      {finalError && <p className="wz-row-error" role="alert" data-testid="wizard-final-error">{finalError}</p>}
 
       <div className="wz-voice">
         <VoiceEnrollment idPrefix="wizard" title="Your voice (optional)"

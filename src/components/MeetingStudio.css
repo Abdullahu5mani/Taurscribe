@@ -53,12 +53,7 @@
   background: rgba(var(--ink-rgb), 0.06); box-shadow: none; border: 0;
 }
 .meetings-panel--workspace .meeting-list-card.selected::before { background: var(--brand); }
-.meetings-panel--workspace .meeting-card-top-row { margin-bottom: 4px; justify-content: space-between; flex-wrap: nowrap; }
-.meetings-panel--workspace .meeting-card-date { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .meetings-panel--workspace .meeting-card-title { margin: 0 0 6px; font-size: 14px; font-weight: 500; line-height: 1.35; }
-.meetings-panel--workspace .meeting-card-bottom-row { gap: 12px; }
-.meetings-panel--workspace .meeting-card-duration,
-.meetings-panel--workspace .meeting-card-speakers-count { font-variant-numeric: tabular-nums; }
 
 /* ── Processing card ──────────────────────────────────── */
 .meetings-panel--workspace .meeting-processing-card {
@@ -87,7 +82,6 @@
 .import-batch-open:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 3px; }
 .import-batch-status { font-variant-numeric: tabular-nums; color: var(--text-muted); white-space: nowrap; }
 .import-batch-row--processing .import-batch-status { color: var(--text-primary); }
-.import-batch-row--failed .import-batch-status { color: var(--error-light); }
 .import-batch-bar { grid-column: 2 / -1; height: 3px; margin-top: 5px; border-radius: 3px; background: rgba(var(--ink-rgb), 0.08); overflow: hidden; }
 .import-batch-bar > span { display: block; height: 100%; background: var(--brand); transition: width 0.4s var(--ease-smooth, ease); }
 /* A step with no percentage (finding speakers, saving): a sweep shows it is working. */
@@ -110,9 +104,6 @@
 .meetings-panel--workspace .detail-tool-btn { border-radius: 4px; padding: 7px 11px; transition: background 0.12s, color 0.12s; }
 .meetings-panel--workspace .detail-tool-btn:hover { background: var(--bg-tertiary); color: var(--text-primary); }
 .meetings-panel--workspace .detail-meta-row { align-items: center; gap: 10px 14px; }
-.meetings-panel--workspace .detail-meta-badges { display: flex; align-items: center; gap: 8px; }
-.meetings-panel--workspace .detail-meta-stats { font-variant-numeric: tabular-nums; }
-.meetings-panel--workspace .detail-speaker-meta-pill { display: inline-flex; align-items: center; }
 .meetings-panel--workspace .meeting-transcription-model { margin: 0 0 12px; color: var(--text-muted); }
 
 /* Talk-time strip: who spoke how much, and a way into the Speakers tab. */
@@ -205,7 +196,6 @@
   color: var(--text-primary); background: var(--bg-tertiary); border-color: var(--border-color);
 }
 .meetings-panel--workspace .turn-text { font-size: 15px; line-height: 1.7; max-width: 70ch; }
-.meetings-panel--workspace .turn-text[role="button"] { cursor: pointer; }
 .meetings-panel--workspace .turn-text mark {
   background: rgba(var(--brand-rgb), 0.3); color: inherit; border-radius: 3px; padding: 0 1px;
 }
@@ -450,7 +440,6 @@
   .meeting-workspace-header { gap: 8px; }
   .meeting-workspace-actions { gap: 5px; }
   .meeting-workspace-actions .meeting-vault-btn { padding: 6px 8px; font-size: 11px; }
-  .meeting-workspace-actions .meeting-import--compact > button { margin-left: 0; padding: 7px 9px; font-size: 11px; }
   .meeting-workspace-actions .meeting-import--compact { gap: 0; }
   .meetings-panel--workspace .detail-actions-toolbar { gap: 4px; }
   .meetings-panel--workspace .detail-tool-btn { padding: 6px 8px; }
