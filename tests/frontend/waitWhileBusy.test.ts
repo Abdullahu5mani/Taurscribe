@@ -55,3 +55,15 @@ test("the six busy sentences still match, and an unrelated error does not", () =
     ]) expect(isBusyError(sentence)).toBe(true);
     expect(isBusyError(new Error("disk full"))).toBe(false);
 });
+
+test("the exclusive model operation busy sentence is recognised and retried", async () => {
+    expect(isBusyError("An audio or model operation is in progress")).toBe(true);
+    let tries = 0, waits = 0;
+    const value = await waitWhileBusy(async () => {
+        if (++tries === 1) throw "An audio or model operation is in progress";
+        return "done";
+    }, { onWait: () => waits++, sleep: noSleep });
+    expect(value).toBe("done");
+    expect(tries).toBe(2);
+    expect(waits).toBe(1);
+});

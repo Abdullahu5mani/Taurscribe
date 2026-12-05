@@ -9,11 +9,14 @@ let perms: { mic: string; acc: boolean; input: boolean };
 let systemAudio = "granted";
 const calls: { cmd: string; args?: any }[] = [];
 const saved = new Map<string, unknown>();
+let failCommand: ((cmd: string, args?: any) => Error | null) | null = null;
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({
     ...realCore,
     invoke: async (cmd: string, args?: any) => {
         calls.push({ cmd, args });
+        const err = failCommand?.(cmd, args);
+        if (err) throw err;
         switch (cmd) {
             case "get_system_info": return { cpu_name: "Ryzen 7 8845HS", cpu_cores: 16, ram_total_gb: 15.3, gpu_name: "NVIDIA GeForce RTX 4070 Laptop GPU", cuda_available: true, vram_gb: 8, backend_hint: "CUDA" };
             case "get_platform": return platform;
@@ -41,6 +44,7 @@ mock.module("@tauri-apps/plugin-store", () => ({
 mock.module("@tauri-apps/plugin-dialog", () => ({ ...realDialog, open: async () => null }));
 const { SetupWizard, primaryUseCase, downloadState, finalPassModels, FLOWSCRIBE_MODEL_ID, ACTION_ITEMS_MODEL_ID, LIVE_MODEL_ID, FINAL_MODEL_ID } = await import("../../src/components/SetupWizard");
 const { DIARIZATION_MODEL_ID, SPEAKER_MODEL_ID } = await import("../../src/components/settings/types");
+const { onMeetingModelChange } = await import("../../src/utils/meetingModel");
 
 const nodes = (root: any): any[] => {
     if (root == null || typeof root !== "object") return [];
@@ -90,6 +94,7 @@ beforeEach(() => {
     systemAudio = "granted";
     calls.length = 0;
     saved.clear();
+    failCommand = null;
     results = [];
     downloads = [];
     cancels = [];
@@ -377,6 +382,36 @@ test("meetings: the live transcript can be turned off, Granite offered for it, a
     byTest(step.handle.current, "wizard-final-keep").props.onClick();
     await view.settle();
     expect(saved.get("meeting_transcription_model")).toBe("live");
+});
+
+test("meetings: a failed final-model change shows an error and skips saving or announcing", async () => {
+    props.settingsModels = [
+        { id: LIVE_MODEL_ID, name: "Granite Speech 5", type: "Granite", size: "1 GB", downloaded: false },
+        { id: FINAL_MODEL_ID, name: "Cohere Transcribe 2 Nano", type: "Cohere", size: "528 MB", downloaded: false },
+    ];
+    failCommand = (cmd) => cmd === "set_meeting_transcription_model" ? new Error("model rejected") : null;
+    const announced: Array<string | null> = [];
+    const unsubscribe = onMeetingModelChange((id) => announced.push(id));
+    try {
+        const view = await openWizard();
+        currentStep(view.handle.current).props.setUses(["meetings"]);
+        await view.settle();
+        await walk(view, 3);
+        const step = await renderStep(currentStep(view.handle.current));
+        byTest(step.handle.current, "wizard-final-redo").props.onClick();
+        await step.settle();
+        await view.settle();
+        expect(saved.has("meeting_transcription_model")).toBe(false);
+        expect(announced).toEqual([]);
+        expect(downloads).toEqual([]);
+        expect(byTest(step.handle.current, "wizard-final-keep").props["aria-checked"]).toBe(true);
+        const errNode = byTest(step.handle.current, "wizard-final-error");
+        expect(errNode).toBeDefined();
+        expect(errNode.props.role).toBe("alert");
+        expect(textOf(errNode)).toContain("model rejected");
+    } finally {
+        unsubscribe();
+    }
 });
 
 test("the end-of-call models are the capable ones for this platform, the recommended one first", () => {

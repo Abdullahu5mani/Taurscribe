@@ -1,109 +1,43 @@
-import { beforeEach, expect, mock, test } from "bun:test";
-import { renderHook } from "./hookHarness";
+import { beforeEach, expect, test } from "bun:test";
+import { byLabel, cards, createFilePanelHarness, deferred, nodes, text } from "./hookHarness";
 
-function deferred<T>() {
-    let resolve!: (v: T) => void, reject!: (e: unknown) => void;
-    const promise = new Promise<T>((a, b) => { resolve = a; reject = b; });
-    return { promise, resolve, reject };
-}
-const calls: { cmd: string; args: any }[] = [];
-const jobs: { args: any; resolve: (v: any) => void; reject: (e: unknown) => void }[] = [];
-let historyFailure = false;
-let historyPending: Promise<unknown> | null = null;
-let pickerResult: string[] | string | null = null;
 let historyRows: any[] | null = null;
 let deleteFailure = false;
 let searchResponse: (() => Promise<any[]>) | null = null;
-let fullRecords = new Map<number, any>();
-let registrationPending = false;
-const registrations: (() => void)[] = [];
-const progressListeners = new Set<(e: any) => void>();
-const pausedListeners = new Set<(e: any) => void>();
+const fullRecords = new Map<number, any>();
 let filesPaused = false;
-const dropListeners = new Set<(e: any) => void>();
-const frames = new Map<number, (time: number) => void>();
-let nextFrame = 0;
 
-const realCore = { ...(await import("@tauri-apps/api/core")) };
-mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: string, args: any) => {
-    calls.push({ cmd, args });
-    if (cmd === "transcribe_file") {
-        const pending = deferred<any>(); jobs.push({ args, ...pending }); return pending.promise;
-    }
-    if (cmd === "save_transcript_history") {
-        if (historyFailure) throw new Error("disk full");
-        return historyPending;
-    }
-    if (["finish_file_transcription_batch", "cancel_file_transcription"].includes(cmd)) return null;
-    if (cmd === "rename_file_transcript") return null;
-    if (cmd === "delete_transcript_history") {
-        if (deleteFailure) throw new Error("delete failed");
-        historyRows = (historyRows ?? []).filter(row => row.id !== args.id);
-        fullRecords.delete(args.id);
-        return null;
-    }
-    if (cmd === "search_library") return searchResponse ? searchResponse() : [];
-    if (cmd === "get_transcript_history") return fullRecords.get(args.id);
-    if (cmd === "get_file_transcription_paused") return filesPaused;
-    if (cmd === "list_transcript_history" && historyRows) return historyRows;
-    if (cmd === "set_file_transcription_paused") {
-        filesPaused = args.paused;
-        for (const fn of pausedListeners) fn({ payload: filesPaused });
-        return null;
-    }
-    throw new Error(`Unexpected command ${cmd}`);
-} }));
-const register = async (set: Set<any>, fn: any) => {
-    set.add(fn);
-    if (registrationPending) await new Promise<void>(r => registrations.push(r));
-    return () => set.delete(fn);
-};
-const realEvent = { ...(await import("@tauri-apps/api/event")) };
-mock.module("@tauri-apps/api/event", () => ({ ...realEvent, listen: (name: string, fn: any) => {
-    if (name === "file-transcription-paused") {
-        pausedListeners.add(fn);
-        return Promise.resolve(() => pausedListeners.delete(fn));
-    }
-    if (name === "file-transcription-paused") return Promise.resolve(() => {});
-    expect(name).toBe("file-transcription-progress"); return register(progressListeners, fn);
-} }));
-const realWebview = { ...(await import("@tauri-apps/api/webview")) };
-mock.module("@tauri-apps/api/webview", () => ({ ...realWebview,
-    getCurrentWebview: () => ({ onDragDropEvent: (fn: any) => register(dropListeners, fn) }),
-}));
-const realDialog = { ...(await import("@tauri-apps/plugin-dialog")) };
-mock.module("@tauri-apps/plugin-dialog", () => ({ ...realDialog, open: async () => pickerResult }));
-(globalThis as any).requestAnimationFrame = (fn: any) => { frames.set(++nextFrame, fn); return nextFrame; };
-(globalThis as any).cancelAnimationFrame = (id: number) => frames.delete(id);
-
-const { FileTranscriptionPanel } = await import("../../src/components/FileTranscriptionPanel");
-const nodes = (root: any): any[] => root == null || typeof root !== "object" ? []
-    : Array.isArray(root) ? root.flatMap(nodes) : [root, ...nodes(root.props?.children)];
-const text = (root: any): string => root == null || typeof root === "boolean" ? ""
-    : typeof root !== "object" ? String(root) : Array.isArray(root) ? root.map(text).join(" ").replace(/\s+%/g, "%") : text(root.props?.children);
-const byLabel = (root: any, label: string) => nodes(root).find(n => n.props?.["aria-label"] === label);
-const cards = (root: any) => nodes(root).filter(n => n.props?.role === "article");
+const fp = await createFilePanelHarness({
+    commands: {
+        rename_file_transcript: () => null,
+        delete_transcript_history: (args) => {
+            if (deleteFailure) throw new Error("delete failed");
+            historyRows = (historyRows ?? []).filter(row => row.id !== args.id);
+            fullRecords.delete(args.id);
+            return null;
+        },
+        search_library: () => searchResponse ? searchResponse() : [],
+        get_transcript_history: (args) => fullRecords.get(args.id),
+        get_file_transcription_paused: () => filesPaused,
+        list_transcript_history: () => {
+            if (!historyRows) throw new Error("Unexpected command list_transcript_history");
+            return historyRows;
+        },
+        set_file_transcription_paused: (args) => {
+            filesPaused = args.paused;
+            for (const fn of fp.pausedListeners) fn({ payload: filesPaused });
+            return null;
+        },
+    },
+});
+const { calls, jobs, registrations, progressListeners, pausedListeners, dropListeners, frames, progress, flushFrames, drop, result, fixture } = fp;
 /** The selected file's pane (the first file until another is picked). */
 const detail = (root: any) => nodes(root).find(n => n.props?.["data-testid"] === "files-detail");
 const select = async (h: any, job: number) => { nodes(h.handle.current).find(n => n.props?.["data-testid"] === `file-select-${jobs[job].args.jobId}`).props.onClick(); await h.settle(); };
 const openMenu = async (h: any, name: string) => { byLabel(h.handle.current, `More actions for ${name}`).props.onClick(); await h.settle(); };
-const progress = (job: number, percent: number, status = "transcribing", id = jobs[job].args.jobId, timing: Record<string, any> = {}) => {
-    for (const fn of progressListeners) fn({ payload: { path: jobs[job].args.path, job_id: id, percent, status, ...timing } });
-};
-const flushFrames = () => { const pending = [...frames.values()]; frames.clear(); for (const fn of pending) fn(0); };
-const drop = (...paths: string[]) => { for (const fn of dropListeners) fn({ payload: { type: "drop", paths } }); };
-const result = (transcript = "Recognized file speech") => ({ transcript, audio_duration_ms: 12000, processing_time_ms: 300 });
-function fixture(strictEffects = false) {
-    let props: any = { activeEngine: "granite", currentGraniteModel: "granite-test", asrBackend: "cpu" };
-    const processing: boolean[] = [];
-    props.onFileProcessingChange = (v: boolean) => processing.push(v);
-    const view = renderHook(() => (FileTranscriptionPanel as any).type(props), { strictEffects });
-    return { ...view, processing, setProps: (next: any) => { props = { ...props, ...next }; view.rerender(); } };
-}
 beforeEach(() => {
-    calls.length = 0; jobs.length = 0; historyFailure = false; historyPending = null; pickerResult = null;
-    registrationPending = false; registrations.length = 0; progressListeners.clear(); dropListeners.clear(); frames.clear();
-    pausedListeners.clear(); filesPaused = false; historyRows = null;
+    fp.reset();
+    filesPaused = false; historyRows = null;
     deleteFailure = false; searchResponse = null; fullRecords.clear();
 });
 
@@ -118,11 +52,11 @@ test("hidden Files panel does not consume meeting recording drops", async () => 
 });
 
 test("picker preserves original path, chosen engine/model and timing in text-only history", async () => {
-    const h = fixture(); pickerResult = ["/Users/test/Interview.WAV"];
+    const h = fixture(); fp.pickerResult = ["/Users/test/Interview.WAV"];
     await byLabel(h.handle.current, "Browse audio files").props.onClick(); await h.settle();
-    expect(jobs[0].args).toMatchObject({ path: pickerResult[0], expectedEngine: "granite", expectedModelId: "granite-test", useGpu: false, deferAutoUnload: true });
+    expect(jobs[0].args).toMatchObject({ path: fp.pickerResult[0], expectedEngine: "granite", expectedModelId: "granite-test", useGpu: false, deferAutoUnload: true });
     jobs[0].resolve(result()); await h.settle();
-    expect(calls.find(c => c.cmd === "save_transcript_history")?.args).toMatchObject({ sourcePath: pickerResult[0], importMethod: "picker", audioSource: "Interview.WAV", engine: "granite", modelId: "granite-test", durationMs: 12000, processingTimeMs: 300 });
+    expect(calls.find(c => c.cmd === "save_transcript_history")?.args).toMatchObject({ sourcePath: fp.pickerResult[0], importMethod: "picker", audioSource: "Interview.WAV", engine: "granite", modelId: "granite-test", durationMs: 12000, processingTimeMs: 300 });
     expect(calls.filter(c => /copy|delete|remove.*audio/.test(c.cmd))).toHaveLength(0);
 });
 
@@ -226,10 +160,10 @@ test("file phases do not claim a speed during model loading or decoding", async 
 });
 
 test("history failure preserves visible transcript and retry saves it without new inference", async () => {
-    const h = fixture(); historyFailure = true; drop("/keep.wav"); await h.settle(); jobs[0].resolve(result()); await h.settle();
+    const h = fixture(); fp.historyFailure = true; drop("/keep.wav"); await h.settle(); jobs[0].resolve(result()); await h.settle();
     // The transcript is on screen even though history could not save it.
     expect(text(detail(h.handle.current))).toContain("Recognized file speech");
-    historyFailure = false;
+    fp.historyFailure = false;
     const retry = nodes(h.handle.current).find(n => n.props?.title === "Retry saving transcript to history");
     retry.props.onClick(); await h.settle(); expect(jobs).toHaveLength(1);
     expect(calls.filter(c => c.cmd === "save_transcript_history")).toHaveLength(2);
@@ -237,8 +171,8 @@ test("history failure preserves visible transcript and retry saves it without ne
 });
 
 test("two retry-save clicks from the same render cannot create duplicate history rows", async () => {
-    const h = fixture(); historyFailure = true; drop("/retry.wav"); await h.settle(); jobs[0].resolve(result()); await h.settle();
-    historyFailure = false; const pending = deferred<unknown>(); historyPending = pending.promise;
+    const h = fixture(); fp.historyFailure = true; drop("/retry.wav"); await h.settle(); jobs[0].resolve(result()); await h.settle();
+    fp.historyFailure = false; const pending = deferred<unknown>(); fp.historyPending = pending.promise;
     const retry = nodes(h.handle.current).find(n => n.props?.title === "Retry saving transcript to history");
     retry.props.onClick(); retry.props.onClick(); await h.settle();
     const count = calls.filter(c => c.cmd === "save_transcript_history").length;
@@ -246,7 +180,7 @@ test("two retry-save clicks from the same render cannot create duplicate history
 });
 
 test("saving history blocks Re-run and removal until persistence settles", async () => {
-    const h = fixture(); const pending = deferred<unknown>(); historyPending = pending.promise;
+    const h = fixture(); const pending = deferred<unknown>(); fp.historyPending = pending.promise;
     drop("/save.wav"); await h.settle(); jobs[0].resolve(result()); await h.settle();
     await openMenu(h, "save.wav");
     expect(byLabel(h.handle.current, "Remove save.wav").props.disabled).toBe(true);
@@ -281,7 +215,7 @@ test("changing models mid-batch: the current file keeps its model, queued files 
 });
 
 test("progress and drag subscriptions arriving after unmount are both removed", async () => {
-    registrationPending = true; const h = fixture(); h.unmount();
+    fp.registrationPending = true; const h = fixture(); h.unmount();
     for (const done of registrations) done(); await h.settle();
     expect(progressListeners.size).toBe(0); expect(dropListeners.size).toBe(0);
 });
@@ -325,7 +259,7 @@ test("streamed steps stay active until the whole file finishes and saving has it
     progress(0, 83, "paused"); flushFrames(); await h.settle();
     expect(text(h.handle.current)).toContain("Paused for recording");
     expect(step("recognize").props["data-state"]).toBe("paused");
-    const pending = deferred<unknown>(); historyPending = pending.promise;
+    const pending = deferred<unknown>(); fp.historyPending = pending.promise;
     jobs[0].resolve(result()); await h.settle();
     expect(step("convert").props["data-state"]).toBe("complete");
     expect(text(step("recognize"))).toContain("CUDA");
@@ -468,7 +402,7 @@ test("a dropped or picked path is queued, the next file waits, and the open row 
     drop("/lectures/one.wav", "/lectures/two.wav"); await h.settle();
     expect(jobs.map(job => job.args.path)).toEqual(["/lectures/one.wav"]);
     expect(text(cards(h.handle.current)[1])).toContain("Queued");
-    pickerResult = ["/lectures/three.wav"];
+    fp.pickerResult = ["/lectures/three.wav"];
     await byLabel(h.handle.current, "Browse audio files").props.onClick(); await h.settle();
     expect(jobs).toHaveLength(1);
     expect(cards(h.handle.current)).toHaveLength(3);

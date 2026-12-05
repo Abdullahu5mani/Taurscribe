@@ -1,5 +1,5 @@
-import { beforeEach, expect, mock, test } from "bun:test";
-import { renderHook } from "../frontend/hookHarness";
+import { beforeEach, expect, test } from "bun:test";
+import { byLabel, cards, createFilePanelHarness, deferred, nodes, text } from "./hookHarness";
 import { testTrace } from "./trace";
 const trace = testTrace("file-failure-paths");
 let lostSaveReply = 0;
@@ -10,89 +10,32 @@ let pickerReply: Promise<string | string[] | null> | null = null;
 const savedRows = new Map<string, any>();
 let unnamedSave = 0;
 
-function deferred<T>() {
-    let resolve!: (v: T) => void, reject!: (e: unknown) => void;
-    const promise = new Promise<T>((a, b) => { resolve = a; reject = b; });
-    return { promise, resolve, reject };
-}
-const calls: { cmd: string; args: any }[] = [];
-const jobs: { args: any; resolve: (v: any) => void; reject: (e: unknown) => void }[] = [];
-let historyFailure = false;
-let historyPending: Promise<unknown> | null = null;
-let pickerResult: string[] | string | null = null;
-let registrationPending = false;
-const registrations: (() => void)[] = [];
-const progressListeners = new Set<(e: any) => void>();
-const dropListeners = new Set<(e: any) => void>();
-const frames = new Map<number, (time: number) => void>();
-let nextFrame = 0;
-
-const realCore = { ...(await import("@tauri-apps/api/core")) };
-mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: string, args: any) => {
-    calls.push({ cmd, args }); trace("invoke", { cmd, args });
-    // The system clipboard, played by the test's navigator.clipboard.
-    if (cmd === "copy_text_to_clipboard") return navigator.clipboard.writeText(args.text);
-    if (cmd === "transcribe_file") {
-        const pending = deferred<any>(); jobs.push({ args, ...pending }); return pending.promise;
-    }
-    if (cmd === "save_transcript_history") {
-        if (historyFailure) throw new Error("disk full");
-        const key = args.jobId ?? `unidentified-${++unnamedSave}`;
-        if (!savedRows.has(key)) savedRows.set(key, args);
-        if (lostSaveReply-- > 0) throw new Error("reply lost after history commit");
-        return historyPending;
-    }
-    if (cmd === "cancel_file_transcription") {
-        if (cancelFailure) throw new Error("cancel command unavailable");
-        return cancellationReply;
-    }
-    if (["finish_file_transcription_batch", "cancel_file_transcription"].includes(cmd)) return null;
-    throw new Error(`Unexpected command ${cmd}`);
-} }));
-const register = async (set: Set<any>, fn: any) => {
-    set.add(fn);
-    if (registrationPending) await new Promise<void>(r => registrations.push(r));
-    return () => set.delete(fn);
-};
-const realEvent = { ...(await import("@tauri-apps/api/event")) };
-mock.module("@tauri-apps/api/event", () => ({ ...realEvent, listen: (name: string, fn: any) => {
-    if (name === "file-transcription-paused") return Promise.resolve(() => {});
-    expect(name).toBe("file-transcription-progress"); return register(progressListeners, fn);
-} }));
-const realWebview = { ...(await import("@tauri-apps/api/webview")) };
-mock.module("@tauri-apps/api/webview", () => ({ ...realWebview,
-    getCurrentWebview: () => ({ onDragDropEvent: (fn: any) => register(dropListeners, fn) }),
-}));
-const realDialog = { ...(await import("@tauri-apps/plugin-dialog")) };
-mock.module("@tauri-apps/plugin-dialog", () => ({ ...realDialog, open: async () => { if (pickerFailure) throw new Error("file picker unavailable"); return pickerReply ?? pickerResult; } }));
-(globalThis as any).requestAnimationFrame = (fn: any) => { frames.set(++nextFrame, fn); return nextFrame; };
-(globalThis as any).cancelAnimationFrame = (id: number) => frames.delete(id);
-
-const { FileTranscriptionPanel } = await import("../../src/components/FileTranscriptionPanel");
-const nodes = (root: any): any[] => root == null || typeof root !== "object" ? []
-    : Array.isArray(root) ? root.flatMap(nodes) : [root, ...nodes(root.props?.children)];
-const text = (root: any): string => root == null || typeof root === "boolean" ? ""
-    : typeof root !== "object" ? String(root) : Array.isArray(root) ? root.map(text).join(" ").replace(/\s+%/g, "%") : text(root.props?.children);
-const byLabel = (root: any, label: string) => nodes(root).find(n => n.props?.["aria-label"] === label);
-const cards = (root: any) => nodes(root).filter(n => n.props?.role === "article");
-const progress = (job: number, percent: number, status = "transcribing", id = jobs[job].args.jobId) => {
-    for (const fn of progressListeners) fn({ payload: { path: jobs[job].args.path, job_id: id, percent, status } });
-};
-const flushFrames = () => { const pending = [...frames.values()]; frames.clear(); for (const fn of pending) fn(0); };
-const drop = (...paths: string[]) => { for (const fn of dropListeners) fn({ payload: { type: "drop", paths } }); };
-const result = (transcript = "Recognized file speech") => ({ transcript, audio_duration_ms: 12000, processing_time_ms: 300 });
-function fixture(strictEffects = false) {
-    let props: any = { activeEngine: "granite", currentGraniteModel: "granite-test", asrBackend: "cpu" };
-    const processing: boolean[] = [];
-    props.onFileProcessingChange = (v: boolean) => processing.push(v);
-    const view = renderHook(() => (FileTranscriptionPanel as any).type(props), { strictEffects });
-    return { ...view, processing, setProps: (next: any) => { props = { ...props, ...next }; view.rerender(); } };
-}
+const fp = await createFilePanelHarness({
+    onCall: (cmd, args) => trace("invoke", { cmd, args }),
+    commands: {
+        // The system clipboard, played by the test's navigator.clipboard.
+        copy_text_to_clipboard: (args) => navigator.clipboard.writeText(args.text),
+        save_transcript_history: (args) => {
+            const key = args.jobId ?? `unidentified-${++unnamedSave}`;
+            if (!savedRows.has(key)) savedRows.set(key, args);
+            if (lostSaveReply-- > 0) throw new Error("reply lost after history commit");
+            return null;
+        },
+        cancel_file_transcription: () => {
+            if (cancelFailure) throw new Error("cancel command unavailable");
+            return cancellationReply;
+        },
+    },
+    open: () => {
+        if (pickerFailure) throw new Error("file picker unavailable");
+        return pickerReply ?? fp.pickerResult;
+    },
+});
+const { calls, jobs, drop, result, fixture } = fp;
 beforeEach(() => {
     lostSaveReply = 0; cancelFailure = pickerFailure = false; savedRows.clear(); unnamedSave = 0;
     cancellationReply = pickerReply = null;
-    calls.length = 0; jobs.length = 0; historyFailure = false; historyPending = null; pickerResult = null;
-    registrationPending = false; registrations.length = 0; progressListeners.clear(); dropListeners.clear(); frames.clear();
+    fp.reset();
 });
 
 
@@ -142,7 +85,7 @@ test("a rejected file picker is reported and a later selection still works", asy
     try { await byLabel(h.handle.current, "Browse audio files").props.onClick(); } catch (error) { unhandled = error; }
     await h.settle();
     const shown = nodes(h.handle.current).some(n => n.props?.role === "alert" && text(n).includes("file picker unavailable"));
-    pickerFailure = false; pickerResult = "/ready.wav";
+    pickerFailure = false; fp.pickerResult = "/ready.wav";
     await byLabel(h.handle.current, "Browse audio files").props.onClick(); await h.settle();
     jobs[0].resolve(result()); await h.settle();
     expect(unhandled).toBeNull(); expect(shown).toBe(true);
@@ -204,7 +147,7 @@ test("a late clipboard failure cannot erase a newer successful copy", async () =
 test("a late picker failure cannot replace a newer successful selection", async () => {
     const pending = deferred<string | null>(); pickerReply = pending.promise;
     const h = fixture(); const oldRequest = byLabel(h.handle.current, "Browse audio files").props.onClick();
-    pickerReply = null; pickerResult = "/selected.wav";
+    pickerReply = null; fp.pickerResult = "/selected.wav";
     await byLabel(h.handle.current, "Browse audio files").props.onClick(); await h.settle();
     pending.reject(new Error("obsolete picker error")); await oldRequest; await h.settle();
     expect(text(h.handle.current)).not.toContain("obsolete picker error");

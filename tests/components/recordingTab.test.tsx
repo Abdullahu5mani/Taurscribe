@@ -41,8 +41,14 @@ test("the hotkey is off only while you press a new one", async () => {
 });
 
 test("without a saved binding the backend's hotkey is shown", async () => {
-    render(<RecordingTab {...props()} />);
-    await waitFor(() => expect(backend.called("get_hotkey").length).toBe(1));
+    backend.handlers.set("get_hotkey", () => ({ keys: ["ShiftRight", "F12"], mode: "toggle" }));
+    const { container } = render(<RecordingTab {...props()} />);
+    await waitFor(() => {
+        const chips = Array.from(container.querySelectorAll(".hotkey-chips .key-chip"), (el) => el.textContent);
+        expect(chips).toEqual(["Shift R", "F12"]);
+    });
+    expect(screen.getByTestId("hotkey-mode-toggle-btn").getAttribute("aria-checked")).toBe("true");
+    expect(backend.called("get_hotkey").length).toBe(1);
 });
 
 test("choosing a microphone saves it, and System default removes the saved one", async () => {

@@ -10,6 +10,7 @@ const { render, fireEvent, screen, waitFor, cleanup } = await import("@testing-l
 const { StepBenchmark } = await import("../../src/components/setup/StepBenchmark");
 const { SpeechBenchmark } = await import("../../src/components/SpeechBenchmark");
 const { resetMeetingLiveModel } = await import("../../src/utils/meetingLive");
+const { onMeetingModelChange } = await import("../../src/utils/meetingModel");
 
 const models = [
     { id: "granite-speech-5", name: "Granite Speech 5" },
@@ -127,4 +128,27 @@ test("Settings shows the last saved test, and a Whisper pick is saved for meetin
     expect(dictation).toEqual(["whisper-large-v3-turbo"]);
     expect(backend.settings.meeting_live_model).toBe("large-v3-turbo");
     expect(screen.getByTestId("models-bench-rerun")).toBeTruthy();
+});
+
+test("Use these shows an alert and skips saving when set_meeting_transcription_model fails", async () => {
+    backend.handlers.set("set_meeting_transcription_model", () => {
+        throw new Error("backend rejected model");
+    });
+    const announced: Array<string | null> = [];
+    const unsubscribe = onMeetingModelChange((id) => announced.push(id));
+    try {
+        render(step());
+        fireEvent.click(screen.getByTestId("wizard-bench-run"));
+        await waitFor(() => expect(screen.getByTestId("wizard-bench-use")).toBeTruthy());
+        fireEvent.click(screen.getByTestId("wizard-bench-use"));
+        await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("backend rejected model"));
+        expect(backend.settings.meeting_transcription_model).toBeUndefined();
+        expect(backend.settings.meeting_live_model).toBeUndefined();
+        expect(announced).toEqual([]);
+        expect(dictation).toEqual([]);
+        expect(nexts).toBe(0);
+        expect(screen.queryByText("Saved.")).toBeNull();
+    } finally {
+        unsubscribe();
+    }
 });

@@ -3,7 +3,7 @@
 // useRef, useEffect, useCallback, useMemo. Effects run after each render in
 // declaration order, as in React; state set during effects or async work
 // triggers another render on the next `settle()`.
-import { jest, mock } from "bun:test";
+import { expect, jest, mock } from "bun:test";
 
 type EffectSlot = { kind: "effect"; deps?: unknown[]; cleanup?: () => void; setup: () => void | (() => void) };
 type Runtime = { slots: any[]; cursor: number; pending: (() => void)[]; dirty: boolean; mounted: boolean };
@@ -113,4 +113,128 @@ export function renderHook<T>(hook: () => T, options: { strictEffects?: boolean 
         throw new Error("hook never settled");
     };
     return { handle, settle, rerender: render, unmount };
+}
+
+export function deferred<T>() {
+    let resolve!: (v: T) => void, reject!: (e: unknown) => void;
+    const promise = new Promise<T>((a, b) => { resolve = a; reject = b; });
+    return { promise, resolve, reject };
+}
+
+export const nodes = (root: any): any[] => root == null || typeof root !== "object" ? []
+    : Array.isArray(root) ? root.flatMap(nodes) : [root, ...nodes(root.props?.children)];
+export const text = (root: any): string => root == null || typeof root === "boolean" ? ""
+    : typeof root !== "object" ? String(root) : Array.isArray(root) ? root.map(text).join(" ").replace(/\s+%/g, "%") : text(root.props?.children);
+export const byLabel = (root: any, label: string) => nodes(root).find(n => n.props?.["aria-label"] === label);
+export const cards = (root: any) => nodes(root).filter(n => n.props?.role === "article");
+
+type FilePanelHarnessOptions = {
+    onCall?: (cmd: string, args: any) => void;
+    commands?: Record<string, (args: any) => unknown>;
+    open?: () => unknown;
+};
+
+type FilePanelDelegate = {
+    invoke: (cmd: string, args: any) => Promise<unknown>;
+    listen: (name: string, fn: any) => Promise<() => void>;
+    onDragDropEvent: (fn: any) => Promise<() => void>;
+    open: () => Promise<unknown>;
+    raf: (fn: any) => number;
+    cancelRaf: (id: number) => void;
+};
+
+let filePanelMocks: {
+    core: Record<string, unknown>;
+    event: Record<string, unknown>;
+    webview: Record<string, unknown>;
+    dialog: Record<string, unknown>;
+} | null = null;
+let activeFilePanel: FilePanelDelegate | null = null;
+
+/** Shared Tauri/RAF harness and fixture for FileTranscriptionPanel tests. */
+export async function createFilePanelHarness(options: FilePanelHarnessOptions = {}) {
+    const calls: { cmd: string; args: any }[] = [];
+    const jobs: { args: any; resolve: (v: any) => void; reject: (e: unknown) => void }[] = [];
+    const registrations: (() => void)[] = [];
+    const progressListeners = new Set<(e: any) => void>();
+    const pausedListeners = new Set<(e: any) => void>();
+    const dropListeners = new Set<(e: any) => void>();
+    const frames = new Map<number, (time: number) => void>();
+    let nextFrame = 0;
+
+    const register = async (set: Set<any>, fn: any) => {
+        set.add(fn);
+        if (harness.registrationPending) await new Promise<void>(r => registrations.push(r));
+        return () => { set.delete(fn); };
+    };
+
+    const delegate: FilePanelDelegate = {
+        invoke: async (cmd, args) => {
+            calls.push({ cmd, args });
+            options.onCall?.(cmd, args);
+            if (options.commands && Object.hasOwn(options.commands, cmd)) return options.commands[cmd](args);
+            if (cmd === "transcribe_file") {
+                const pending = deferred<any>(); jobs.push({ args, ...pending }); return pending.promise;
+            }
+            if (cmd === "save_transcript_history") {
+                if (harness.historyFailure) throw new Error("disk full");
+                return harness.historyPending;
+            }
+            if (cmd === "finish_file_transcription_batch" || cmd === "cancel_file_transcription") return null;
+            throw new Error(`Unexpected command ${cmd}`);
+        },
+        listen: (name, fn) => {
+            if (name === "file-transcription-paused") return register(pausedListeners, fn);
+            expect(name).toBe("file-transcription-progress");
+            return register(progressListeners, fn);
+        },
+        onDragDropEvent: (fn) => register(dropListeners, fn),
+        open: async () => (options.open ? options.open() : harness.pickerResult),
+        raf: (fn) => { frames.set(++nextFrame, fn); return nextFrame; },
+        cancelRaf: (id) => { frames.delete(id); },
+    };
+
+    activeFilePanel = delegate;
+    filePanelMocks ??= {
+        core: { ...(await import("@tauri-apps/api/core")) },
+        event: { ...(await import("@tauri-apps/api/event")) },
+        webview: { ...(await import("@tauri-apps/api/webview")) },
+        dialog: { ...(await import("@tauri-apps/plugin-dialog")) },
+    };
+    mock.module("@tauri-apps/api/core", () => ({ ...filePanelMocks!.core, invoke: (cmd: string, args: any) => activeFilePanel!.invoke(cmd, args) }));
+    mock.module("@tauri-apps/api/event", () => ({ ...filePanelMocks!.event, listen: (name: string, fn: any) => activeFilePanel!.listen(name, fn) }));
+    mock.module("@tauri-apps/api/webview", () => ({ ...filePanelMocks!.webview, getCurrentWebview: () => ({ onDragDropEvent: (fn: any) => activeFilePanel!.onDragDropEvent(fn) }) }));
+    mock.module("@tauri-apps/plugin-dialog", () => ({ ...filePanelMocks!.dialog, open: () => activeFilePanel!.open() }));
+    (globalThis as any).requestAnimationFrame = (fn: any) => activeFilePanel!.raf(fn);
+    (globalThis as any).cancelAnimationFrame = (id: number) => activeFilePanel!.cancelRaf(id);
+
+    const { FileTranscriptionPanel } = await import("../../src/components/FileTranscriptionPanel");
+
+    const harness = {
+        calls, jobs, registrations, progressListeners, pausedListeners, dropListeners, frames,
+        historyFailure: false,
+        historyPending: null as Promise<unknown> | null,
+        pickerResult: null as string[] | string | null,
+        registrationPending: false,
+        progress: (job: number, percent: number, status = "transcribing", id = jobs[job].args.jobId, timing: Record<string, any> = {}) => {
+            for (const fn of progressListeners) fn({ payload: { path: jobs[job].args.path, job_id: id, percent, status, ...timing } });
+        },
+        flushFrames: () => { const pending = [...frames.values()]; frames.clear(); for (const fn of pending) fn(0); },
+        drop: (...paths: string[]) => { for (const fn of dropListeners) fn({ payload: { type: "drop", paths } }); },
+        result: (transcript = "Recognized file speech") => ({ transcript, audio_duration_ms: 12000, processing_time_ms: 300 }),
+        fixture: (strictEffects = false) => {
+            let props: any = { activeEngine: "granite", currentGraniteModel: "granite-test", asrBackend: "cpu" };
+            const processing: boolean[] = [];
+            props.onFileProcessingChange = (v: boolean) => processing.push(v);
+            const view = renderHook(() => (FileTranscriptionPanel as any).type(props), { strictEffects });
+            return { ...view, processing, setProps: (next: any) => { props = { ...props, ...next }; view.rerender(); } };
+        },
+        reset: () => {
+            activeFilePanel = delegate;
+            calls.length = 0; jobs.length = 0; harness.historyFailure = false; harness.historyPending = null; harness.pickerResult = null;
+            harness.registrationPending = false; registrations.length = 0;
+            progressListeners.clear(); pausedListeners.clear(); dropListeners.clear(); frames.clear();
+        },
+    };
+    return harness;
 }

@@ -74,24 +74,6 @@ async function robustClick(driver: WebdriverIO.Browser, element: any, descriptio
   await driver.pause(500);
 }
 
-async function dismissSystemDialogsIfPresent(driver: WebdriverIO.Browser) {
-  try {
-    await driver.execute('macos: appleScript', {
-      script: `
-        tell application "System Events"
-          tell process "Taurscribe"
-            if exists (button "Allow" of window 1) then
-              click button "Allow" of window 1
-            else if exists (button "Don't Allow" of window 1) then
-              click button "Don't Allow" of window 1
-            end if
-          end tell
-        end tell
-      `
-    });
-  } catch {}
-}
-
 async function selectFileInNativeDialog(driver: WebdriverIO.Browser, filePath: string, platformName: string) {
   const isMac = platformName.toLowerCase().includes('mac');
   if (isMac) {
@@ -388,64 +370,67 @@ async function runE2ETest() {
     await driver.pause(1000);
     await captureScreenshot(driver, '07_engine_picker_dialog_open.png');
 
-    // Verify engines list
-    const whisperRow = await findWithFallbacks(driver, [
-      '//XCUIElementTypeButton[contains(@label, "Engine Whisper") or contains(@title, "Engine Whisper")]',
-      '~ep-engine-row-whisper',
-      '//*[contains(@label, "Whisper")]',
-    ], 'Whisper engine row');
-    const parakeetRow = await findWithFallbacks(driver, [
-      '//XCUIElementTypeButton[contains(@label, "Engine Parakeet") or contains(@title, "Engine Parakeet")]',
-      '~ep-engine-row-parakeet',
-      '//*[contains(@label, "Parakeet")]',
-    ], 'Parakeet engine row');
-    const graniteRow = await findWithFallbacks(driver, [
-      '//XCUIElementTypeButton[contains(@label, "Engine Granite") or contains(@title, "Engine Granite")]',
-      '~ep-engine-row-granite',
-      '//*[contains(@label, "Granite")]',
-    ], 'Granite engine row');
-    const qwen3Row = await findWithFallbacks(driver, [
-      '//XCUIElementTypeButton[contains(@label, "Engine Qwen3") or contains(@title, "Engine Qwen3")]',
-      '~ep-engine-row-qwen3',
-      '//*[contains(@label, "Qwen3")]',
-    ], 'Qwen3 engine row');
+    // Verify engines list (matches src/components/EnginePicker.tsx ENGINES / ENGINE_META)
+    const engineSelectors = {
+      whisper: [
+        '//XCUIElementTypeButton[contains(@label, "Engine Whisper") or contains(@title, "Engine Whisper")]',
+        '~ep-engine-row-whisper',
+        '//*[contains(@label, "Whisper")]',
+      ],
+      granite: [
+        '//XCUIElementTypeButton[contains(@label, "Engine Granite") or contains(@title, "Engine Granite")]',
+        '~ep-engine-row-granite',
+        '//*[contains(@label, "Granite")]',
+      ],
+      cohere2: [
+        '//XCUIElementTypeButton[contains(@label, "Engine Cohere Transcribe") or contains(@title, "Engine Cohere Transcribe")]',
+        '~ep-engine-row-cohere2',
+        '//*[contains(@label, "Cohere Transcribe")]',
+      ],
+    };
+    const backButtonSelectors = [
+      '//XCUIElementTypeButton[@label="Back to engine list" or @title="Back to engine list"]',
+      '~ep-back-btn',
+      '//*[contains(@label, "Back")]',
+    ];
 
-    console.log('  ✔ All 4 ASR engines detected in engine picker: Whisper, Parakeet, Granite, Qwen3-ASR');
+    const whisperRow = await findWithFallbacks(driver, engineSelectors.whisper, 'Whisper engine row');
+    await findWithFallbacks(driver, engineSelectors.granite, 'Granite engine row');
+    await findWithFallbacks(driver, engineSelectors.cohere2, 'Cohere Transcribe engine row');
 
-    // Drill down into Whisper
-    console.log('  ✔ Drilling down into Whisper models...');
+    console.log('  ✔ All 3 ASR engines detected in engine picker: Whisper, Granite, Cohere Transcribe');
+
+    // Drill down into Whisper (when multiple Whisper models are installed) or select it
+    console.log('  ✔ Inspecting Whisper models...');
     await robustClick(driver, whisperRow, 'Whisper engine row');
     await driver.pause(800);
     await captureScreenshot(driver, '08_engine_picker_whisper_models.png');
 
-    // Back to engine list
-    const backBtn = await findWithFallbacks(driver, [
-      '//XCUIElementTypeButton[@label="Back to engine list" or @title="Back to engine list"]',
-      '~ep-back-btn',
-      '//*[contains(@label, "Back")]',
-    ], 'Engine picker back button');
-    await robustClick(driver, backBtn, 'Back button');
-    await driver.pause(600);
+    // Return to engine list (reopen picker if a single-model click closed it)
+    try {
+      const backBtn = await findWithFallbacks(driver, backButtonSelectors, 'Engine picker back button', 2000);
+      await robustClick(driver, backBtn, 'Back button');
+      await driver.pause(600);
+    } catch {
+      await robustClick(driver, engineChip, 'Reopen engine chip button');
+      await driver.pause(800);
+    }
 
-    // Drill down into Qwen3-ASR
-    console.log('  ✔ Drilling down into Qwen3-ASR models...');
-    const qwen3RowAgain = await findWithFallbacks(driver, [
-      '//XCUIElementTypeButton[contains(@label, "Engine Qwen3") or contains(@title, "Engine Qwen3")]',
-      '~ep-engine-row-qwen3',
-      '//*[contains(@label, "Qwen3")]',
-    ], 'Qwen3 engine row');
-    await robustClick(driver, qwen3RowAgain, 'Qwen3 engine row');
+    // Drill down into Cohere Transcribe (when multiple models are installed) or select it
+    console.log('  ✔ Inspecting Cohere Transcribe models...');
+    const cohere2RowAgain = await findWithFallbacks(driver, engineSelectors.cohere2, 'Cohere Transcribe engine row');
+    await robustClick(driver, cohere2RowAgain, 'Cohere Transcribe engine row');
     await driver.pause(800);
-    await captureScreenshot(driver, '09_engine_picker_qwen3_models.png');
+    await captureScreenshot(driver, '09_engine_picker_cohere2_models.png');
 
-    // Back to engine list
-    const backBtn2 = await findWithFallbacks(driver, [
-      '//XCUIElementTypeButton[@label="Back to engine list" or @title="Back to engine list"]',
-      '~ep-back-btn',
-      '//*[contains(@label, "Back")]',
-    ], 'Engine picker back button');
-    await robustClick(driver, backBtn2, 'Back button');
-    await driver.pause(600);
+    // Back to engine list if drilled down
+    try {
+      const backBtn2 = await findWithFallbacks(driver, backButtonSelectors, 'Engine picker back button', 2000);
+      await robustClick(driver, backBtn2, 'Back button');
+      await driver.pause(600);
+    } catch {
+      // Single-model selection already closed the picker
+    }
 
     // Dismiss engine picker by clicking engine chip or backdrop, or Escape key
     console.log('  ✔ Dismissing engine picker popover...');
@@ -601,32 +586,32 @@ async function runE2ETest() {
 
     const testModels = [
       {
-        name: 'Parakeet Nemotron 0.6B',
-        version: 'MLX FastConformer RNN-T (Native FP32)',
+        name: 'Granite Speech 5 (470M)',
+        version: 'TurboCTC F16 GGUF (transcribe.cpp)',
         backend: 'Apple Silicon Metal GPU',
-        loadTarget: 'nemotron:parakeet-nemotron-mlx',
-        engine: 'parakeet',
+        loadTarget: 'granite-speech-5',
+        engine: 'granite',
       },
       {
-        name: 'Whisper Tiny',
-        version: 'Quantized Q5_1 (CoreML Offloaded)',
+        name: 'Cohere Transcribe 2 Nano (450M)',
+        version: 'Quantized Q8_0 GGUF (transcribe.cpp)',
+        backend: 'Apple Silicon Metal GPU',
+        loadTarget: 'cohere-transcribe-2.0-nano',
+        engine: 'cohere2',
+      },
+      {
+        name: 'Cohere Transcribe 2 (2B)',
+        version: 'Quantized Q8_0 GGUF (transcribe.cpp)',
+        backend: 'Apple Silicon Metal GPU',
+        loadTarget: 'cohere-transcribe-2.0',
+        engine: 'cohere2',
+      },
+      {
+        name: 'Whisper Large V3 Turbo',
+        version: 'Full Precision + CoreML ANE (whisper.cpp)',
         backend: 'CoreML Apple Silicon GPU',
-        loadTarget: 'whisper-tiny-q5_1',
+        loadTarget: 'whisper-large-v3-turbo',
         engine: 'whisper',
-      },
-      {
-        name: 'Whisper Tiny',
-        version: 'Standard Multilingual (FP16/FP32)',
-        backend: 'CoreML Apple Silicon GPU',
-        loadTarget: 'whisper-tiny',
-        engine: 'whisper',
-      },
-      {
-        name: 'Qwen3-ASR 1.7B',
-        version: 'Official HF Safetensors (Zero Quantization)',
-        backend: 'Apple Silicon MLX Metal (Pure Rust)',
-        loadTarget: 'qwen3-asr-1.7b-mlx',
-        engine: 'qwen3',
       },
     ];
 
