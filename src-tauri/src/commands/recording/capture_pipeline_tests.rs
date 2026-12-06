@@ -9,7 +9,7 @@ fn capture_mode_separates_dictation_in_person_and_call() {
     let state = AudioState::new(
         crate::whisper::WhisperManager::new(),
         crate::gguf_asr::GgufAsrManager::granite(),
-        crate::vad::VADManager::new().unwrap(),
+        crate::vad::VADManager::new(),
         crate::gguf_asr::GgufAsrManager::cohere(),
     );
 

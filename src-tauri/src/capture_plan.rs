@@ -270,6 +270,10 @@ impl CapturePlan {
     }
 }
 
+fn is_gguf_engine(engine: ASREngine) -> bool {
+    matches!(engine, ASREngine::Granite | ASREngine::Cohere)
+}
+
 impl Finish {
     pub fn is_meeting(self) -> bool {
         self.plan.is_meeting()
@@ -298,11 +302,13 @@ impl Finish {
 
     /// Granite and Cohere read the saved file, for a dictation and a meeting.
     pub fn runs_whole_file_pass(self, engine: ASREngine) -> bool {
-        matches!(engine, ASREngine::Granite | ASREngine::Cohere)
+        is_gguf_engine(engine)
     }
 
+    /// Fallback when the GGUF whole-file pass cannot run: keep the live
+    /// transcript instead of falling through to Whisper's final pass.
     pub fn live_transcript_is_enough(self, engine: ASREngine) -> bool {
-        matches!(engine, ASREngine::Granite | ASREngine::Cohere)
+        is_gguf_engine(engine)
     }
 
     /// A dictation decodes one greedy path. Meetings keep beam search.
@@ -339,8 +345,7 @@ impl Finish {
             return false;
         }
         if let Some(path) = path {
-            let _ = std::fs::remove_file(path);
-            let _ = std::fs::remove_file(format!("{path}.open"));
+            crate::recording_recovery::discard_recording_files(Path::new(path));
         }
         true
     }
@@ -737,11 +742,9 @@ pub fn process_meeting_at(
     let joined_text;
     let final_text: &str = match &continued {
         Some(p) => {
-            crate::meeting_continuation::carry_names(
-                &mut turns,
-                &crate::commands::meetings::stored_turns(conn, p.meeting_id),
-                p.duration_ms,
-            );
+            let earlier_turns = crate::commands::meetings::stored_turns(conn, p.meeting_id)
+                .map_err(|e| format!("Could not read the earlier part of meeting {}: {e}", p.meeting_id))?;
+            crate::meeting_continuation::carry_names(&mut turns, &earlier_turns, p.duration_ms);
             let old_text: String = conn
                 .query_row(
                     "SELECT transcript_raw FROM meetings WHERE id = ?1",

@@ -11,6 +11,7 @@ private final class Session {
     static let errorCapacity = 1024
 
     let lock = NSLock()
+    var generation: UInt64 = 0
     let systemStateBox = CaptureStateBox()
     let microphoneStateBox = CaptureStateBox()
     var capture: TapCapture?
@@ -64,14 +65,9 @@ private func setLastError(_ message: String) {
     session.errorLock.unlock()
 }
 
-private func makeTapCapture(_ configuration: SystemCaptureConfiguration) throws -> TapCapture {
-    let capture = TapCapture(stateBox: Session.shared.systemStateBox,
-                             onConfigurationChange: scheduleCaptureRestart)
-    try capture.start(pids: configuration.pids,
-                      globalMixdown: configuration.globalMixdown,
-                      mono: configuration.mono,
-                      muteCapturedOutput: configuration.muteCapturedOutput)
-    return capture
+private enum TapPrepareAttempt {
+    case prepared(TapCapture)
+    case failed(String)
 }
 
 private func makeMicrophoneCapture() throws -> MicrophoneCapture {
@@ -85,39 +81,97 @@ private func scheduleCaptureRestart(_ identifier: UUID, _ reason: String) {
     let session = Session.shared
     session.restartQueue.async {
         session.lock.lock()
-        defer { session.lock.unlock() }
         guard let current = session.capture,
               current.identifier == identifier,
-              let configuration = session.captureConfiguration else { return }
-
+              let configuration = session.captureConfiguration else {
+            session.lock.unlock()
+            return
+        }
+        let generation = session.generation
         setCaptureHealth(2) // MREC_CAPTURE_RECOVERING
         setLastError("system audio interrupted: \(reason); restarting")
         current.stop()
         session.capture = nil
+        session.lock.unlock()
 
         var lastFailure = "unknown error"
+        var timedOut = false
         for attempt in 0..<3 {
             if attempt > 0 {
                 Thread.sleep(forTimeInterval: 0.1 * Double(attempt + 1))
             }
-            do {
-                session.capture = try makeTapCapture(configuration)
-                setLastError("no error")
-                setCaptureHealth(1) // MREC_CAPTURE_RUNNING
-                return
-            } catch let error as CaptureError {
-                lastFailure = error.message
-            } catch {
-                lastFailure = String(describing: error)
+
+            session.lock.lock()
+            let stillActive = session.generation == generation
+                && session.captureConfiguration != nil
+            session.lock.unlock()
+            if !stillActive { return }
+
+            let outcome: TapPrepareAttempt? = withTimeout(seconds: 6) {
+                let candidate = TapCapture(stateBox: session.systemStateBox,
+                                           onConfigurationChange: scheduleCaptureRestart)
+                do {
+                    try candidate.prepare(pids: configuration.pids,
+                                          globalMixdown: configuration.globalMixdown,
+                                          mono: configuration.mono,
+                                          muteCapturedOutput: configuration.muteCapturedOutput)
+                    return .prepared(candidate)
+                } catch let error as CaptureError {
+                    return .failed(error.message)
+                } catch {
+                    return .failed(String(describing: error))
+                }
+            }
+
+            guard let outcome else {
+                lastFailure = "timed out preparing capture (system audio recording permission may be undetermined)"
+                timedOut = true
+                break
+            }
+
+            switch outcome {
+            case .prepared(let candidate):
+                session.lock.lock()
+                guard session.generation == generation,
+                      session.captureConfiguration != nil else {
+                    session.lock.unlock()
+                    candidate.stop()
+                    return
+                }
+                do {
+                    try candidate.startPrepared()
+                    session.capture = candidate
+                    setLastError("no error")
+                    setCaptureHealth(1) // MREC_CAPTURE_RUNNING
+                    session.lock.unlock()
+                    return
+                } catch let error as CaptureError {
+                    session.lock.unlock()
+                    candidate.stop()
+                    lastFailure = error.message
+                } catch {
+                    session.lock.unlock()
+                    candidate.stop()
+                    lastFailure = String(describing: error)
+                }
+            case .failed(let message):
+                lastFailure = message
             }
         }
+
+        session.lock.lock()
+        defer { session.lock.unlock() }
+        guard session.generation == generation else { return }
 
         session.microphone?.stop()
         session.microphone = nil
         session.captureConfiguration = nil
         session.systemStateBox.clear()
         session.microphoneStateBox.clear()
-        setLastError("system audio recovery failed after 3 attempts: \(lastFailure)")
+        let failureSummary = timedOut
+            ? "system audio recovery failed: \(lastFailure)"
+            : "system audio recovery failed after 3 attempts: \(lastFailure)"
+        setLastError(failureSummary)
         setCaptureHealth(3) // MREC_CAPTURE_FAILED
     }
 }
@@ -126,32 +180,48 @@ private func scheduleMicrophoneRestart(_ identifier: UUID, _ reason: String) {
     let session = Session.shared
     session.restartQueue.async {
         session.lock.lock()
-        defer { session.lock.unlock() }
         guard let current = session.microphone,
               current.identifier == identifier,
-              session.capture != nil else { return }
-
+              session.capture != nil else {
+            session.lock.unlock()
+            return
+        }
+        let generation = session.generation
         setCaptureHealth(2) // MREC_CAPTURE_RECOVERING
         setLastError("microphone interrupted: \(reason); restarting")
         current.stop()
         session.microphone = nil
+        session.lock.unlock()
 
         var lastFailure = "unknown error"
         for attempt in 0..<3 {
             if attempt > 0 {
                 Thread.sleep(forTimeInterval: 0.1 * Double(attempt + 1))
             }
+
+            session.lock.lock()
+            guard session.generation == generation,
+                  session.capture != nil else {
+                session.lock.unlock()
+                return
+            }
             do {
                 session.microphone = try makeMicrophoneCapture()
                 setLastError("no error")
                 setCaptureHealth(1) // MREC_CAPTURE_RUNNING
+                session.lock.unlock()
                 return
             } catch let error as CaptureError {
                 lastFailure = error.message
             } catch {
                 lastFailure = String(describing: error)
             }
+            session.lock.unlock()
         }
+
+        session.lock.lock()
+        defer { session.lock.unlock() }
+        guard session.generation == generation else { return }
 
         session.capture?.stop()
         session.capture = nil
@@ -395,6 +465,7 @@ public func mrec_start_tracks_raw(_ pidsPtr: UnsafePointer<UInt32>?,
         }
     }
 
+    session.generation &+= 1
     session.capture = capture
     session.microphone = microphone
     session.captureConfiguration = configuration
@@ -409,20 +480,13 @@ public func mrec_stop() -> Int32 {
     session.lock.lock()
     defer { session.lock.unlock() }
 
-    guard let capture = session.capture else {
-        if captureHealth() == 3 {
-            session.microphone?.stop()
-            session.microphone = nil
-            session.captureConfiguration = nil
-            session.systemStateBox.clear()
-            session.microphoneStateBox.clear()
-            setCaptureHealth(0)
-            return 0
-        }
+    let health = captureHealth()
+    guard session.capture != nil || health == 2 || health == 3 else {
         return -4 /* NOT_RUNNING */
     }
+    session.generation &+= 1
     session.microphone?.stop()
-    capture.stop()
+    session.capture?.stop()
     session.microphone = nil
     session.capture = nil
     session.captureConfiguration = nil

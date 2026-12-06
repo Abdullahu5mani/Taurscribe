@@ -89,7 +89,7 @@ fn build_recording(corpus: &Path, secs: usize) -> Recording {
 /// 50 ms frames, it commits at the first pause after MIN_COMMIT, or at MAX_COMMIT.
 /// Returns (committed segments, uncommitted tail at stop).
 fn commit_segments(pcm: &[f32]) -> (Vec<&[f32]>, &[f32]) {
-    let mut vad = VADManager::new().unwrap();
+    let mut vad = VADManager::new();
     let mut segments = Vec::new();
     let mut start = 0;
     let mut quiet = 0;
@@ -122,7 +122,7 @@ fn whisper_old(w: &mut WhisperManager, pcm: &[f32]) -> String {
     let mut audio = pcm.to_vec();
     audio.extend(std::iter::repeat(0.0_f32).take(SR * 400 / 1000));
     audio_preprocess::preprocess_assembled_speech_16k(&mut audio);
-    let mut vad = VADManager::new().unwrap();
+    let mut vad = VADManager::new();
     let (pad, thr) = if audio.len() < SR * 4 { (800, 0.2) } else { (500, 0.35) };
     let ts = vad
         .get_speech_timestamps_hysteresis(&audio, pad, thr, thr * 0.5)
@@ -140,7 +140,7 @@ fn whisper_old(w: &mut WhisperManager, pcm: &[f32]) -> String {
 
 /// The live recorder's gate (recording.rs vad_gated_transcribe): skip silent chunks.
 fn has_speech(pcm16: &[f32]) -> bool {
-    VADManager::new().unwrap().max_speech_prob(pcm16, usize::MAX) > 0.25
+    VADManager::new().max_speech_prob(pcm16, usize::MAX) > 0.25
 }
 
 fn whisper_chunk(w: &mut WhisperManager, seg: &[f32]) -> String {

@@ -6,6 +6,7 @@
 //! while recording, and startup imports any meeting file that was still open.
 
 use crate::diarization::DiarizedTurn;
+use rusqlite::OptionalExtension as _;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -34,8 +35,17 @@ fn live() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> 
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn is_live(wav: &Path) -> bool {
+pub(crate) fn is_live(wav: &Path) -> bool {
     live().contains(wav)
+}
+
+/// Whether `wav` is still capturing, and whether it has an open marker, read
+/// together under `LIVE`. `clear_recording_open` changes both under the same
+/// lock, so a recording that finishes meanwhile is never seen as unregistered
+/// but still marked.
+fn live_and_marked(wav: &Path) -> (bool, bool) {
+    let live = live();
+    (live.contains(wav), open_marker(wav).exists())
 }
 
 /// `kind` is `call`, `in_person`, or the older `open` marker that does not say which.
@@ -54,8 +64,9 @@ pub fn mark_recording_kind(wav: &Path, kind: &str) -> Result<(), String> {
 }
 
 pub fn clear_recording_open(wav: &Path) {
+    let mut live = live();
     let _ = std::fs::remove_file(open_marker(wav));
-    live().remove(wav);
+    live.remove(wav);
 }
 
 pub fn discard_recording_files(wav: &Path) {
@@ -159,7 +170,7 @@ pub fn recover_interrupted_meetings(
         match recover_one(&path, meetings_dir, conn) {
             Ok(true) => recovered += 1,
             Ok(false) => {}
-            Err(e) => log::warn!("[WARN] Left interrupted recording {} in place: {e}", path.display()),
+            Err(e) => log::warn!("Left interrupted recording {} in place: {e}", path.display()),
         }
     }
     Ok(recovered)
@@ -189,10 +200,8 @@ fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) ->
         return Ok(false);
     }
 
-    let marked = open_marker(path).exists();
-    // Checked after reading the marker: a marker written by this process is
-    // registered first, so a live recording is always caught here.
-    if is_live(path) {
+    let (live, marked) = live_and_marked(path);
+    if live {
         return Ok(false);
     }
     let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
@@ -214,8 +223,8 @@ fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) ->
     };
     if duration_ms < MIN_RECOVERED_MS {
         discard_recording_files(path);
-        log::warn!(
-            "[INFO] Discarded a {duration_ms} ms interrupted meeting recording {}",
+        log::info!(
+            "Discarded a {duration_ms} ms interrupted meeting recording {}",
             path.display()
         );
         return Ok(false);
@@ -231,7 +240,8 @@ fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) ->
             rusqlite::params![session_id, dest.to_string_lossy()],
             |r| r.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(|e| format!("Could not check whether {} was already recovered: {e}", path.display()))?;
     if let Some(id) = already_saved {
         crate::commands::library::attach_recording_bookmarks(conn, &path.to_string_lossy(), id, duration_ms as i64)?;
         discard_recording_files(path);
@@ -269,6 +279,7 @@ fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) ->
             transcript_raw: RECOVERED_NOTE,
             turns: &turns,
             started_at: Some(started_at),
+            session_id: Some(&session_id),
             ..Default::default()
         },
     );
@@ -279,15 +290,9 @@ fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) ->
             return Err(e.into());
         }
     };
-    if let Err(e) = conn.execute(
-        "UPDATE meetings SET session_id = ?1 WHERE id = ?2",
-        rusqlite::params![session_id, id],
-    ) {
-        log::warn!("[WARN] Recovered meeting #{id} could not be marked so a later launch skips it: {e}");
-    }
     crate::commands::library::attach_recording_bookmarks(conn, &path.to_string_lossy(), id, duration_ms as i64)?;
     discard_recording_files(path);
-    log::info!("[INFO] Recovered interrupted meeting recording {name} as meeting #{id}");
+    log::info!("Recovered interrupted meeting recording {name} as meeting #{id}");
     Ok(true)
 }
 
@@ -619,6 +624,38 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_that_finishes_during_recovery_is_left_alone() {
+        // Startup recovery can scan while a meeting is finishing. Its marker
+        // and live entry go away together, so recovery never sees a finished
+        // file that is still marked and imports it as interrupted.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("taurscribe-recover-finishing-{nonce}"));
+        let temp = root.join("temp");
+        let meetings = root.join("meetings");
+        std::fs::create_dir_all(&temp).unwrap();
+        let conn = crate::test_support::meetings_db();
+        let wav = temp.join("meeting_finishing.wav");
+        write_meeting(&wav, 48_000);
+        for _ in 0..200 {
+            mark_recording_kind(&wav, "call").unwrap();
+            let finishing = wav.clone();
+            let finish = std::thread::spawn(move || clear_recording_open(&finishing));
+            assert_eq!(recover_interrupted_meetings(&temp, &meetings, &conn).unwrap(), 0);
+            finish.join().unwrap();
+            assert!(wav.exists(), "a finished recording was deleted by recovery");
+        }
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM meetings", [], |row| row.get(0))
+                .unwrap(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_meeting_saved_before_a_quit_is_not_imported_again() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -657,6 +694,57 @@ mod tests {
             1
         );
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_recovered_meeting_is_saved_with_its_recovery_id() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("taurscribe-recover-id-{nonce}"));
+        let temp = root.join("temp");
+        let meetings = root.join("meetings");
+        std::fs::create_dir_all(&temp).unwrap();
+        let conn = crate::test_support::meetings_db();
+        let path = temp.join("meeting_marked.wav");
+        write_meeting(&path, 48_000);
+        std::fs::write(open_marker(&path), b"call").unwrap();
+        assert_eq!(recover_interrupted_meetings(&temp, &meetings, &conn).unwrap(), 1);
+        let session: String = conn
+            .query_row("SELECT session_id FROM meetings", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(session, "recovered_meeting_marked");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failed_duplicate_check_keeps_the_recording_and_saves_nothing() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("taurscribe-recover-dbfail-{nonce}"));
+        let temp = root.join("temp");
+        let meetings = root.join("meetings");
+        std::fs::create_dir_all(&temp).unwrap();
+        let conn = crate::test_support::meetings_db();
+        // The lookup by recovery id cannot run against this table.
+        conn.execute_batch("ALTER TABLE meetings RENAME COLUMN session_id TO renamed_session_id")
+            .unwrap();
+        let path = temp.join("meeting_unchecked.wav");
+        write_meeting(&path, 48_000);
+        std::fs::write(open_marker(&path), b"call").unwrap();
+        let error = recover_one(&path, &meetings, &conn).unwrap_err();
+        assert!(error.contains("already recovered"), "{error}");
+        assert!(path.exists() && open_marker(&path).exists());
+        assert!(!meetings.join("audio").join("recovered_meeting_unchecked.wav").exists());
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM meetings", [], |row| row.get(0))
+                .unwrap(),
+            0
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

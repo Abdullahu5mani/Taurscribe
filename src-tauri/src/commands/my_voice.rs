@@ -18,8 +18,8 @@ const RECORD_SECONDS: u64 = 40;
 /// Least speech a usable voiceprint needs. More than a meeting voiceprint
 /// (`MIN_VOICEPRINT_SECONDS`) because this one labels every in-person meeting.
 const MIN_SPEECH_SECONDS: f32 = 8.0;
-/// Loudness (RMS) above which a block of audio counts as speech in the live
-/// count. The saved count uses `speech_only`, which drops pauses properly.
+/// Loudness (RMS) above which audio counts as speech in both the live count
+/// and `speech_only` (which also drops pauses properly).
 const SPEECH_LEVEL: f32 = 0.015;
 
 /// Set by `stop_my_voice` to end the recording early. Only one enrollment
@@ -165,7 +165,7 @@ fn save(conn: &Connection, embedding: &[f32], speech_seconds: f32) -> Result<(),
 
 /// Only the speech in `samples` (pauses dropped), and how many seconds that is.
 fn speech_only(samples: &[f32], sample_rate: u32) -> (Vec<f32>, f32) {
-    let segments = crate::diarization::detect_channel_speech_segments(samples, sample_rate, 0, 0.015);
+    let segments = crate::diarization::detect_channel_speech_segments(samples, sample_rate, 0, SPEECH_LEVEL);
     let speech: Vec<f32> = segments
         .iter()
         .flat_map(|s| {
@@ -374,9 +374,10 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1);
         // Never mixed into the speaker vault.
-        assert!(crate::commands::meetings::load_vault_embeddings_internal(&conn)
-            .unwrap()
-            .is_empty());
+        let vault_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM speaker_vault", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(vault_rows, 0);
     }
 
     #[test]

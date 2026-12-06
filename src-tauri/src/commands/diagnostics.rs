@@ -81,55 +81,63 @@ fn cpu_display_name(sys: &System) -> String {
     format!("{} CPU", std::env::consts::ARCH)
 }
 
-/// CPU and memory figures for the diagnostics. When the system can't be read
-/// (sysinfo 0.40+ reports that as an error), the CPU is named by architecture
-/// and the counts are zero, as on a platform sysinfo doesn't support.
+const BYTES_PER_GIB: f32 = 1_073_741_824.0;
+
+/// CPU, memory, and GPU figures shared by the system-info and diagnostics builders.
+/// When the system can't be read (sysinfo 0.40+ reports that as an error), the CPU
+/// is named by architecture and the counts are zero, as on a platform sysinfo
+/// doesn't support.
 struct SystemSnapshot {
     cpu_name: String,
     cpu_cores: usize,
-    total_memory: u64,
-    available_memory: u64,
+    ram_total_gb: f32,
+    ram_used_gb: f32,
+    gpu_name: String,
+    cuda_available: bool,
+    cuda_backend_available: bool,
+    vram_gb: Option<f32>,
 }
 
 impl SystemSnapshot {
     fn take() -> Self {
-        match System::new_all() {
+        let (cpu_name, cpu_cores, total_memory, available_memory) = match System::new_all() {
             Ok(mut sys) => {
                 sys.refresh_all();
-                Self {
-                    cpu_name: cpu_display_name(&sys),
-                    cpu_cores: sys.cpus().len(),
-                    total_memory: sys.total_memory(),
-                    available_memory: sys.available_memory(),
-                }
+                (
+                    cpu_display_name(&sys),
+                    sys.cpus().len(),
+                    sys.total_memory(),
+                    sys.available_memory(),
+                )
             }
             Err(e) => {
                 log::warn!("[diagnostics] System information unavailable: {e}");
-                Self {
-                    cpu_name: format!("{} CPU", std::env::consts::ARCH),
-                    cpu_cores: 0,
-                    total_memory: 0,
-                    available_memory: 0,
-                }
+                (format!("{} CPU", std::env::consts::ARCH), 0, 0, 0)
             }
+        };
+        let (gpu_name, cuda_available, vram_gb) = detect_gpu();
+        // CUDA is only usable in the NVIDIA flavor, whatever the hardware.
+        let cuda_backend_available = cuda_available && crate::gpu::build_flavor() == "nvidia";
+        Self {
+            cpu_name,
+            cpu_cores,
+            ram_total_gb: total_memory as f32 / BYTES_PER_GIB,
+            ram_used_gb: total_memory.saturating_sub(available_memory) as f32 / BYTES_PER_GIB,
+            gpu_name,
+            cuda_available,
+            cuda_backend_available,
+            vram_gb,
         }
     }
 }
 
 fn get_system_info_blocking() -> SystemInfo {
     let snap = SystemSnapshot::take();
-    let cpu_name = snap.cpu_name;
-    let cpu_cores = snap.cpu_cores;
-    let ram_total_gb = snap.total_memory as f32 / 1_073_741_824.0; // bytes → GB
-
-    let (gpu_name, cuda_available, vram_gb) = detect_gpu();
-    // CUDA is only usable in the NVIDIA flavor, whatever the hardware.
-    let cuda_backend_available = cuda_available && crate::gpu::build_flavor() == "nvidia";
 
     // What this build will actually run speech on, from its GPU flavor.
     let backend_hint = match crate::gpu::build_flavor() {
         "apple" => "Metal",
-        "nvidia" if cuda_backend_available => "CUDA",
+        "nvidia" if snap.cuda_backend_available => "CUDA",
         "amd" => "ROCm",
         "vulkan" => "Vulkan",
         _ => "CPU",
@@ -137,12 +145,12 @@ fn get_system_info_blocking() -> SystemInfo {
     .to_string();
 
     SystemInfo {
-        cpu_name,
-        cpu_cores,
-        ram_total_gb,
-        gpu_name,
-        cuda_available,
-        vram_gb,
+        cpu_name: snap.cpu_name,
+        cpu_cores: snap.cpu_cores,
+        ram_total_gb: snap.ram_total_gb,
+        gpu_name: snap.gpu_name,
+        cuda_available: snap.cuda_available,
+        vram_gb: snap.vram_gb,
         backend_hint,
     }
 }
@@ -188,14 +196,6 @@ pub async fn get_hardware_diagnostics(state: tauri::State<'_, AudioState>) -> Re
 
 fn get_hardware_diagnostics_blocking(state: &AudioState) -> HardwareDiagnostics {
     let snap = SystemSnapshot::take();
-    let cpu_name = snap.cpu_name;
-    let cpu_cores = snap.cpu_cores;
-    let ram_total_gb = snap.total_memory as f32 / 1_073_741_824.0;
-    let ram_used_gb = snap.total_memory.saturating_sub(snap.available_memory) as f32 / 1_073_741_824.0;
-
-    let (gpu_name, cuda_available, vram_gb) = detect_gpu();
-    // CUDA is only usable in the NVIDIA flavor, whatever the hardware.
-    let cuda_backend_available = cuda_available && crate::gpu::build_flavor() == "nvidia";
 
     let arch = std::env::consts::ARCH.to_string();
 
@@ -272,7 +272,7 @@ fn get_hardware_diagnostics_blocking(state: &AudioState) -> HardwareDiagnostics 
 
     let (neural_accelerator, ane_available) = if is_apple_silicon {
         ("Apple Neural Engine (16-Core ANE Matrix Hardware)".to_string(), true)
-    } else if cuda_backend_available {
+    } else if snap.cuda_backend_available {
         (
             "NVIDIA Tensor Cores (FP16 / INT8 Matrix Acceleration)".to_string(),
             false,
@@ -378,10 +378,8 @@ fn get_hardware_diagnostics_blocking(state: &AudioState) -> HardwareDiagnostics 
     let active = *state.active_engine.lock_or_recover();
     let (active_engine, active_model_id, active_backend) = match active {
         ASREngine::Whisper => {
-            let whisper = state.whisper.lock_or_recover();
-            let model = whisper.get_current_model().cloned();
-            let backend = format!("{}", whisper.get_backend());
-            ("whisper".to_string(), model, backend)
+            let status = state.whisper_snapshot();
+            ("whisper".to_string(), status.model, status.backend)
         }
         engine => {
             let status = state.gguf_snapshot(engine).unwrap_or(crate::gguf_asr::GgufStatus {
@@ -399,17 +397,17 @@ fn get_hardware_diagnostics_blocking(state: &AudioState) -> HardwareDiagnostics 
         os_detail,
         arch,
         is_apple_silicon,
-        cpu_name,
-        cpu_cores,
-        ram_total_gb,
-        ram_used_gb,
-        gpu_name,
+        cpu_name: snap.cpu_name,
+        cpu_cores: snap.cpu_cores,
+        ram_total_gb: snap.ram_total_gb,
+        ram_used_gb: snap.ram_used_gb,
+        gpu_name: snap.gpu_name,
         gpu_cores,
         metal_version,
-        vram_gb,
+        vram_gb: snap.vram_gb,
         neural_accelerator,
         ane_available,
-        cuda_available,
+        cuda_available: snap.cuda_available,
         directml_available,
         vulkan_available,
         sim_dsp,
@@ -446,39 +444,58 @@ mod hardware_diagnostics_tests {
         let state = AudioState::new(
             WhisperManager::new(),
             GgufAsrManager::granite(),
-            VADManager::new().expect("vad init"),
+            VADManager::new(),
             GgufAsrManager::cohere(),
         );
         let diag = get_hardware_diagnostics_blocking(&state);
-        println!("\n=== HARDWARE DIAGNOSTICS REPORT ===");
-        println!("Platform:            {} ({})", diag.platform_label, diag.platform);
-        println!("OS Detail:           {}", diag.os_detail);
-        println!("Arch:                {}", diag.arch);
-        println!("Is Apple Silicon:    {}", diag.is_apple_silicon);
-        println!("CPU:                 {} ({} cores)", diag.cpu_name, diag.cpu_cores);
-        println!(
-            "RAM:                 {:.1} GB total, {:.1} GB used",
-            diag.ram_total_gb, diag.ram_used_gb
-        );
-        println!("GPU:                 {}", diag.gpu_name);
-        println!("GPU Cores:           {:?}", diag.gpu_cores);
-        println!("Metal Support:       {:?}", diag.metal_version);
-        println!("Neural Accelerator:  {}", diag.neural_accelerator);
-        println!("ANE Available:       {}", diag.ane_available);
-        println!("CUDA Available:      {}", diag.cuda_available);
-        println!("DSP SIMD:            {}", diag.sim_dsp);
-        println!("Audio Driver:        {}", diag.audio_driver);
-        println!("Whisper Framework:   {}", diag.whisper_framework);
-        println!("Whisper CoreML:      {:?}", diag.whisper_coreml_models);
-        println!("Granite Framework:   {}", diag.granite_framework);
-        println!("Grammar Framework:   {}", diag.grammar_framework);
-        println!("Active Engine:       {}", diag.active_engine);
-        println!("Active Backend:      {}", diag.active_backend);
-        println!("====================================\n");
 
-        assert!(!diag.platform.is_empty());
+        assert_eq!(diag.platform, get_platform());
+        assert_eq!(diag.is_apple_silicon, is_apple_silicon());
+        assert_eq!(diag.arch, std::env::consts::ARCH);
         assert!(!diag.cpu_name.is_empty());
         assert!(diag.cpu_cores > 0);
         assert!(diag.ram_total_gb > 0.0);
+        assert!(!diag.active_engine.is_empty());
+    }
+
+    #[test]
+    fn hardware_diagnostics_does_not_block_on_busy_whisper_engine() {
+        let state = AudioState::new(
+            WhisperManager::new(),
+            GgufAsrManager::granite(),
+            VADManager::new(),
+            GgufAsrManager::cohere(),
+        );
+        *state.active_engine.lock().unwrap() = ASREngine::Whisper;
+        let expected = state.whisper_snapshot();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let _whisper = state.whisper.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        };
+        locked_rx.recv().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let state_for_diag = state.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(get_hardware_diagnostics_blocking(&state_for_diag));
+        });
+
+        let diag = done_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("get_hardware_diagnostics_blocking blocked on the Whisper mutex");
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        assert_eq!(diag.active_engine, "whisper");
+        assert_eq!(diag.active_model_id, expected.model);
+        assert_eq!(diag.active_backend, expected.backend);
     }
 }

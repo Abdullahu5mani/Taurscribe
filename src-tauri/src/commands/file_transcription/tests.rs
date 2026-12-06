@@ -1,10 +1,11 @@
 use super::*;
+use crate::audio_preprocess;
 
 fn idle_state() -> AudioState {
     AudioState::new(
         crate::whisper::WhisperManager::new(),
         crate::gguf_asr::GgufAsrManager::granite(),
-        crate::vad::VADManager::new().unwrap(),
+        crate::vad::VADManager::new(),
         crate::gguf_asr::GgufAsrManager::cohere(),
     )
 }

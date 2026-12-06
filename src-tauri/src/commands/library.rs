@@ -216,6 +216,27 @@ pub(crate) fn attach_recording_bookmarks(
       params![meeting,recording,offset,duration]).map_err(|e|e.to_string())?;
     Ok(())
 }
+fn add_recording_bookmark_in<T>(
+    handle: &std::sync::Mutex<Option<T>>,
+    path: &std::sync::Mutex<Option<String>>,
+    is_meeting: impl FnOnce(&T) -> bool,
+    open_connection: impl FnOnce() -> AppResult<Connection>,
+    at_ms: i64,
+    label: &str,
+) -> AppResult<MeetingBookmark> {
+    // Snapshot the active recording path under the lock, then release both
+    // guards before touching SQLite so Stop never waits on DB I/O behind
+    // `recording_handle`.
+    let recording_path = {
+        let recording = handle.lock()?;
+        if !recording.as_ref().is_some_and(is_meeting) {
+            return Err("No meeting is recording".into());
+        }
+        path.lock()?.clone().ok_or("Recording path unavailable")?
+    };
+    let conn = open_connection()?;
+    insert_bookmark(&conn, None, Some(&recording_path), at_ms, label)
+}
 #[tauri::command]
 pub async fn add_recording_bookmark(
     state: tauri::State<'_, crate::state::AudioState>,
@@ -225,14 +246,14 @@ pub async fn add_recording_bookmark(
     let handle = state.recording_handle.clone();
     let path = state.last_recording_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // Hold through persistence so Stop cannot save the meeting before this mark.
-        let recording = handle.lock()?;
-        if !recording.as_ref().is_some_and(|r| r.mode.is_meeting()) {
-            return Err("No meeting is recording".into());
-        }
-        let path = path.lock()?.clone().ok_or("Recording path unavailable")?;
-        let conn = super::meetings::open_connection()?;
-        insert_bookmark(&conn, None, Some(&path), at_ms, &label)
+        add_recording_bookmark_in(
+            handle.as_ref(),
+            path.as_ref(),
+            |r| r.mode.is_meeting(),
+            super::meetings::open_connection,
+            at_ms,
+            &label,
+        )
     })
     .await?
 }
@@ -831,5 +852,110 @@ mod tests {
         assert!(excerpt.ends_with('…'));
         assert!(excerpt.chars().count() <= 502);
         assert_eq!(matching_passage("Small transcript", "missing"), "Small transcript");
+    }
+
+    #[test]
+    fn live_bookmark_snapshots_path_and_releases_recording_handle_before_db_io() {
+        use crate::audio::CaptureMode;
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("taurscribe-bookmark-lock-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&dir).unwrap();
+        let db_path = dir.join("meetings.db");
+
+        // Hold a real SQLite write lock so the bookmark insert blocks in DB I/O.
+        let holder = crate::db::open_app_db(&db_path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let handle = Arc::new(Mutex::new(Some(CaptureMode::Call)));
+        let path = Arc::new(Mutex::new(Some("capture-live.wav".to_string())));
+        let (entered_tx, entered_rx) = mpsc::channel();
+
+        let worker_handle = handle.clone();
+        let worker_path = path.clone();
+        let worker_db = db_path.clone();
+        let worker = std::thread::spawn(move || {
+            add_recording_bookmark_in(
+                worker_handle.as_ref(),
+                worker_path.as_ref(),
+                |mode| mode.is_meeting(),
+                || {
+                    entered_tx.send(()).unwrap();
+                    crate::db::open_app_db(&worker_db).map_err(AppError::from)
+                },
+                450,
+                "Action item",
+            )
+        });
+
+        entered_rx.recv().unwrap();
+        // Stop must be able to take `recording_handle` immediately while DB I/O is blocked.
+        let taken = handle
+            .try_lock()
+            .expect("recording_handle must be released before DB I/O")
+            .take();
+        assert_eq!(taken, Some(CaptureMode::Call));
+        assert!(
+            path.try_lock().is_ok(),
+            "last_recording_path must be released before DB I/O"
+        );
+
+        holder.execute_batch("COMMIT").unwrap();
+        let bookmark = worker.join().unwrap().unwrap();
+        assert_eq!(bookmark.at_ms, 450);
+        assert_eq!(bookmark.label, "Action item");
+
+        // The in-flight bookmark still attaches cleanly when Stop persists the meeting.
+        let meeting_id = meeting(&holder, None);
+        attach_recording_bookmarks(&holder, "capture-live.wav", meeting_id, 1000).unwrap();
+        let attached = list_bookmarks(&holder, meeting_id).unwrap();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].id, bookmark.id);
+        assert_eq!(attached[0].at_ms, 450);
+
+        // Non-meeting, idle, and missing-path cases fail before touching SQLite.
+        let dictation = Mutex::new(Some(CaptureMode::Dictation));
+        assert_eq!(
+            add_recording_bookmark_in(
+                &dictation,
+                path.as_ref(),
+                |mode| mode.is_meeting(),
+                || panic!("open_connection must not be called for dictation"),
+                10,
+                "ignored",
+            )
+            .unwrap_err(),
+            "No meeting is recording"
+        );
+        let idle: Mutex<Option<CaptureMode>> = Mutex::new(None);
+        assert_eq!(
+            add_recording_bookmark_in(
+                &idle,
+                path.as_ref(),
+                |mode| mode.is_meeting(),
+                || panic!("open_connection must not be called when idle"),
+                10,
+                "ignored",
+            )
+            .unwrap_err(),
+            "No meeting is recording"
+        );
+        let active = Mutex::new(Some(CaptureMode::InPerson));
+        let no_path: Mutex<Option<String>> = Mutex::new(None);
+        assert_eq!(
+            add_recording_bookmark_in(
+                &active,
+                &no_path,
+                |mode| mode.is_meeting(),
+                || panic!("open_connection must not be called without a recording path"),
+                10,
+                "ignored",
+            )
+            .unwrap_err(),
+            "Recording path unavailable"
+        );
+
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

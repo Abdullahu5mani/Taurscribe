@@ -8,11 +8,12 @@ use std::sync::Arc;
 /// Frame size for energy VAD (50ms at 16kHz).
 const CHUNK_SIZE: usize = 800;
 
+#[derive(Default)]
 pub struct VADManager;
 
 impl VADManager {
-    pub fn new() -> Result<Self, String> {
-        Ok(Self)
+    pub fn new() -> Self {
+        Self
     }
 
     /// No-op — kept for call-site compatibility with the live recording path.
@@ -297,7 +298,7 @@ mod tests {
 
     #[test]
     fn energy_vad_ramps_between_thresholds() {
-        let mut vad = VADManager::new().unwrap();
+        let mut vad = VADManager::new();
         assert_eq!(vad.is_speech(&[]).unwrap(), 0.0);
         assert_eq!(vad.is_speech(&[0.004; 800]).unwrap(), 0.0);
         assert_eq!(vad.is_speech(&[0.03; 800]).unwrap(), 1.0);
@@ -307,7 +308,7 @@ mod tests {
 
     #[test]
     fn max_speech_prob_stops_at_the_frame_limit() {
-        let mut vad = VADManager::new().unwrap();
+        let mut vad = VADManager::new();
         let mut audio = silence(1.0);
         audio.extend(tone(0.5, 0.5));
         assert_eq!(vad.max_speech_prob(&audio, 10), 0.0);
@@ -318,7 +319,7 @@ mod tests {
 
     #[test]
     fn hysteresis_finds_separate_speech_segments() {
-        let mut vad = VADManager::new().unwrap();
+        let mut vad = VADManager::new();
         let mut audio = silence(1.0);
         audio.extend(tone(1.0, 0.3));
         audio.extend(silence(2.0));
@@ -336,7 +337,7 @@ mod tests {
 
     #[test]
     fn hysteresis_ignores_single_frame_blips_and_merges_short_gaps() {
-        let mut vad = VADManager::new().unwrap();
+        let mut vad = VADManager::new();
         let mut blip = silence(1.0);
         blip.extend(tone(0.05, 0.5));
         blip.extend(silence(1.0));

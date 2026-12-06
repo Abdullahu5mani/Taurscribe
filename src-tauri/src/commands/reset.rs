@@ -359,35 +359,9 @@ pub fn take_factory_reset_completed() -> bool {
     RESET_THIS_LAUNCH.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
-/// Deletes all persisted app data (models, settings, history, temp) and relaunches.
-/// This is a full "factory reset".
-#[tauri::command]
-pub async fn factory_reset_app_data(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AudioState>,
-) -> Result<bool, String> {
-    if crate::test_profile::identifier()?.is_some() {
-        return Err(
-            "Factory reset is disabled in disposable harness profiles; remove the profile after the app exits".into(),
-        );
-    }
-    if state.recording_handle.lock_or_recover().is_some() {
-        return Err("Stop the current recording before running a factory reset.".to_string());
-    }
-
-    if super::file_transcription::file_job_active() {
-        return Err("Wait for file transcription to finish before resetting.".into());
-    }
-    let _transition = state.begin_recording_transition()?;
-    let _operation = state.begin_exclusive_model_operation()?;
-    let manifest = custom_reset_manifest()?;
-
-    // Signal any in-progress downloads to cancel so they clean up partial files
-    // before the process is killed by app.restart().
-    crate::commands::downloader::cancel_all_downloads();
-    // Async wait: blocking here would hold one of the runtime's worker threads.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-
+/// Unloads loaded models, resets in-memory runtime state, updates the tray/overlay,
+/// and removes CoreML encoder bundles off the async worker thread.
+fn unload_and_reset_runtime(state: &AudioState, app: &tauri::AppHandle) {
     if let Ok(mut whisper) = state.whisper.lock() {
         whisper.unload();
     }
@@ -427,35 +401,80 @@ pub async fn factory_reset_app_data(
 
     let _ = crate::system_audio::unmute();
     state.model_loaded.store(false, std::sync::atomic::Ordering::Relaxed);
-    let _ = crate::tray::update_tray_icon(&app, AppState::Ready);
-    crate::tray::update_tray_model_item(&app, false);
-    crate::overlay::hide(&app);
+    let _ = crate::tray::update_tray_icon(app, AppState::Ready);
+    crate::tray::update_tray_model_item(app, false);
+    crate::overlay::hide(app);
 
     // Delete CoreML encoder bundles now, while the engines are unloaded: they
     // can have locked sub-files on macOS that survive the full wipe.
     if let Ok(models_dir) = crate::storage::default_dir(crate::storage::Area::Models) {
         remove_app_coreml_bundles(&models_dir);
     }
+}
 
-    if cfg!(debug_assertions) {
-        let app_data = data_local_dir().ok_or_else(|| "Could not find app data directory".to_string())?;
-        for path in &manifest.managed_files {
-            remove_path_with_retries(path)?;
-        }
-        for name in ["Taurscribe", "taurscribe"] {
-            clear_app_data_root_runtime_safe(&app_data.join(name), program_dir().as_deref())?;
-        }
-        return Ok(false);
+/// Deletes all persisted app data (models, settings, history, temp) and relaunches.
+/// This is a full "factory reset".
+#[tauri::command]
+pub async fn factory_reset_app_data(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AudioState>,
+) -> Result<bool, String> {
+    if crate::test_profile::identifier()?.is_some() {
+        return Err(
+            "Factory reset is disabled in disposable harness profiles; remove the profile after the app exits".into(),
+        );
+    }
+    if state.recording_handle.lock_or_recover().is_some() {
+        return Err("Stop the current recording before running a factory reset.".to_string());
     }
 
-    let marker_path = factory_reset_marker_path()?;
-    fs::write(&marker_path, serde_json::to_vec(&manifest).map_err(|e| e.to_string())?).map_err(|e| {
-        format!(
-            "Failed to create factory reset marker at {}: {}",
-            marker_path.display(),
-            e
-        )
-    })?;
+    if super::file_transcription::file_job_active() {
+        return Err("Wait for file transcription to finish before resetting.".into());
+    }
+    let _transition = state.begin_recording_transition()?;
+    let _operation = state.begin_exclusive_model_operation()?;
+    let manifest = tauri::async_runtime::spawn_blocking(custom_reset_manifest)
+        .await
+        .map_err(|e| format!("Factory reset manifest task failed: {e}"))??;
+
+    // Signal any in-progress downloads to cancel so they clean up partial files
+    // before the process is killed by app.restart().
+    crate::commands::downloader::cancel_all_downloads();
+    // Async wait: blocking here would hold one of the runtime's worker threads.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let state_for_reset = state.inner().clone();
+    let app_for_reset = app.clone();
+    let restart_needed = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        unload_and_reset_runtime(&state_for_reset, &app_for_reset);
+
+        if cfg!(debug_assertions) {
+            let app_data = data_local_dir().ok_or_else(|| "Could not find app data directory".to_string())?;
+            for path in &manifest.managed_files {
+                remove_path_with_retries(path)?;
+            }
+            for name in ["Taurscribe", "taurscribe"] {
+                clear_app_data_root_runtime_safe(&app_data.join(name), program_dir().as_deref())?;
+            }
+            return Ok(false);
+        }
+
+        let marker_path = factory_reset_marker_path()?;
+        fs::write(&marker_path, serde_json::to_vec(&manifest).map_err(|e| e.to_string())?).map_err(|e| {
+            format!(
+                "Failed to create factory reset marker at {}: {}",
+                marker_path.display(),
+                e
+            )
+        })?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Factory reset cleanup task failed: {e}"))??;
+
+    if !restart_needed {
+        return Ok(false);
+    }
 
     // On Windows, app.restart() spawns the new process before exiting, so the new
     // instance starts while tauri-plugin-single-instance's mutex is still held by
@@ -776,6 +795,27 @@ mod exit_cleanup_tests {
         assert!(
             windows[..exit].contains("crate::release_outside_resources()"),
             "the Windows reset exits without releasing the sync helper and CLI endpoint"
+        );
+    }
+
+    #[test]
+    fn factory_reset_runs_manifest_and_model_teardown_via_spawn_blocking() {
+        let source = include_str!("reset.rs");
+        let body = &source[source.find("pub async fn factory_reset_app_data").unwrap()..];
+        let body = &body[..body.find("#[cfg(test)]").unwrap()];
+        assert!(
+            body.contains("spawn_blocking(custom_reset_manifest)"),
+            "custom_reset_manifest must run off the async worker"
+        );
+        let spawn = body
+            .find("spawn_blocking(move ||")
+            .expect("factory reset must run teardown inside spawn_blocking");
+        let unload = body
+            .find("unload_and_reset_runtime(")
+            .expect("factory reset must call unload_and_reset_runtime");
+        assert!(
+            spawn < unload,
+            "model unload and state reset must run inside spawn_blocking"
         );
     }
 }

@@ -37,7 +37,7 @@ fn dictation_finish_latency() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav"));
     let path = clip.to_str().unwrap().to_string();
-    let vad = Arc::new(std::sync::Mutex::new(crate::vad::VADManager::new().unwrap()));
+    let vad = Arc::new(std::sync::Mutex::new(crate::vad::VADManager::new()));
     for model in models.split(',').map(str::trim) {
         // Whisper models are named by file stem: whisper:base.en-q5_1 is ggml-base.en-q5_1.bin.
         let engine = if model.starts_with("whisper:") {

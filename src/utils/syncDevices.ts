@@ -35,6 +35,8 @@ export function noteArrival(r: { changed_ids?: number[]; changed_dictations?: bo
 }
 const listeners = createSubscribers<undefined>();
 let started = false;
+let generation = 0;
+let unlisteners: (() => void)[] = [];
 
 function set(status: { folder: string | null; device_id?: string; devices?: SyncDevice[] } | null) {
     if (!status) return;
@@ -45,13 +47,32 @@ function set(status: { folder: string | null; device_id?: string; devices?: Sync
 function start() {
     if (started) return;
     started = true;
-    invoke<Parameters<typeof set>[0]>("get_meeting_sync").then(set).catch(() => {});
-    listen<Parameters<typeof set>[0]>(EVENTS.meetingSyncStatus, e => set(e.payload)).catch(() => {});
-    listen<Parameters<typeof noteArrival>[0]>(EVENTS.meetingsSynced, e => noteArrival(e.payload)).catch(() => {});
+    const gen = generation;
+    const track = (registration: Promise<() => void>) => {
+        registration.then(unlisten => {
+            if (gen === generation) unlisteners.push(unlisten);
+            else unlisten();
+        }).catch(() => {});
+    };
+    invoke<Parameters<typeof set>[0]>("get_meeting_sync").then(status => {
+        if (gen === generation) set(status);
+    }).catch(() => {});
+    track(listen<Parameters<typeof set>[0]>(EVENTS.meetingSyncStatus, e => { if (gen === generation) set(e.payload); }));
+    track(listen<Parameters<typeof noteArrival>[0]>(EVENTS.meetingsSynced, e => { if (gen === generation) noteArrival(e.payload); }));
 }
 
 /** For tests: start over. */
-export function resetSyncDevices() { state = { enabled: false, myId: "", devices: [] }; started = false; listeners.clear(); arrival = null; arrivalListeners.clear(); }
+export function resetSyncDevices() {
+    generation++;
+    const prev = unlisteners;
+    unlisteners = [];
+    for (const unlisten of prev) unlisten();
+    state = { enabled: false, myId: "", devices: [] };
+    started = false;
+    listeners.clear();
+    arrival = null;
+    arrivalListeners.clear();
+}
 
 /** The latest pass's changes while they're fresh, else null. */
 export function useSyncArrival(): SyncArrival | null {

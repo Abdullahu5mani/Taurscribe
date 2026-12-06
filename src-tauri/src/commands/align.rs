@@ -383,14 +383,14 @@ pub async fn refine_meeting_word_timing(
         return Err("Word timing refinement supports English for now".into());
     }
     let job = Job::begin(&request_id)?;
-    // Storage moves and a recording must not replace this operation's audio.
+    // Storage moves and a recording must not replace the audio while it is snapshotted.
     let transition = state.begin_recording_transition()?;
     let operation = state.begin_model_operation()?;
     if state.recording_handle.lock()?.is_some() || super::file_transcription::file_job_active() {
         return Err("Wait for recording or transcription to finish before refining word timing".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let (_job,_transition,_operation)=(job,transition,operation);
+        let _job=job;
         check_enabled()?;
         let conn=super::meetings::open_connection()?;
         let audio:String=conn.query_row("SELECT audio_path FROM meetings WHERE id=?1",[meeting_id],|r|r.get(0)).map_err(|_|"This meeting has no recording")?;
@@ -400,6 +400,8 @@ pub async fn refine_meeting_word_timing(
         drop(stmt);
         if turns.is_empty() {return Err("This meeting has no timed transcript turns".into());}
         if turns.iter().any(|t|t.end<=t.start) {return Err("This meeting has invalid turn times".into());}
+        // Hold the gates only for the snapshot; the checks before commit catch later changes.
+        drop((transition,operation));
         let progress=|stage:String| {let _=app.emit(crate::events::ALIGN_WORD_TIMING_PROGRESS,serde_json::json!({"meeting_id":meeting_id,"request_id":request_id,"stage":stage}));};
         progress("Preparing audio".into());
         let scratch=Scratch::new()?;

@@ -228,6 +228,7 @@ pub fn open_system_audio_settings() {
 
 /// Backstop for CLI, tray, and other starts that bypass the UI preflight. Run
 /// before creating the WAV or opening either track; never substitute mic-only.
+/// Blocks for up to 1.5 s on a system audio probe: call it off the async runtime.
 pub(crate) fn require_meeting_permissions() -> Result<(), String> {
     let system_audio = system_audio_permission();
     match system_audio.as_str() {

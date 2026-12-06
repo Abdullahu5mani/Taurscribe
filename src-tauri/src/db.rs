@@ -51,9 +51,21 @@ pub(crate) fn configure(conn: &Connection) -> Result<(), String> {
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(|e| format!("Could not set the database busy timeout: {e}"))?;
     // In-memory databases report "memory" and stay that way; that is fine.
-    let _mode: String = conn
-        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
-        .map_err(|e| format!("Could not enable the database journal: {e}"))?;
+    // Switching a new file to WAL while another connection opens it can fail
+    // with "locked" at once instead of waiting out the busy timeout, so retry.
+    let started = std::time::Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)) {
+            Ok(_) => break,
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                    && started.elapsed() < BUSY_TIMEOUT =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("Could not enable the database journal: {e}")),
+        }
+    }
     conn.pragma_update(None, "synchronous", "NORMAL")
         .map_err(|e| format!("Could not set database durability: {e}"))
 }
@@ -75,10 +87,20 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), String> {
     if version == SCHEMA_STAMP {
         return Ok(());
     }
-    crate::commands::history::init_history_schema(conn)?;
-    crate::commands::meetings::ensure_meetings_schema(conn)?;
-    conn.pragma_update(None, "user_version", SCHEMA_STAMP)
-        .map_err(|e| format!("Could not record the database version: {e}"))
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Could not begin database schema setup: {e}"))?;
+    let version: i32 = tx
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| format!("Could not read the database version: {e}"))?;
+    if version == SCHEMA_STAMP {
+        return Ok(());
+    }
+    crate::commands::history::init_history_schema_in_tx(&tx)?;
+    crate::commands::meetings::ensure_meetings_schema(&tx)?;
+    tx.pragma_update(None, "user_version", SCHEMA_STAMP)
+        .map_err(|e| format!("Could not record the database version: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("Could not commit database schema setup: {e}"))
 }
 
 #[cfg(test)]
@@ -216,7 +238,7 @@ mod tests {
             (meetings[0].title.as_str(), meetings[0].platform.as_str()),
             ("Budget sync", "zoom")
         );
-        let turns = crate::commands::meetings::stored_turns(&conn, 1);
+        let turns = crate::commands::meetings::stored_turns(&conn, 1).unwrap();
         assert_eq!(turns.len(), 2);
         let sam: (String, i64) = conn
             .query_row(
@@ -277,5 +299,71 @@ mod tests {
         conn.execute_batch("DROP TABLE transcriptions").unwrap();
         ensure_schema(&conn).unwrap();
         assert!(!tables(&conn).iter().any(|t| t == "transcriptions"));
+    }
+
+    fn open_app_db_concurrently(path: &Path, threads: usize) {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                let path = path.to_path_buf();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let conn = open_app_db(&path).unwrap();
+                    let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+                    assert_eq!(version, SCHEMA_STAMP);
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_opens_serialize_fresh_and_upgrade_schema_setup() {
+        // 1. Fresh database opened concurrently by 6 threads.
+        let (fresh_dir, fresh_path) = temp_db("concurrent-fresh");
+        open_app_db_concurrently(&fresh_path, 6);
+        let fresh = open_app_db(&fresh_path).unwrap();
+        let fresh_tables = tables(&fresh);
+        assert!(fresh_tables.iter().any(|t| t == "transcriptions"));
+        assert!(fresh_tables.iter().any(|t| t == "meetings"));
+        drop(fresh);
+        let _ = std::fs::remove_dir_all(&fresh_dir);
+
+        // 2. Upgrading the October 23 fixture with a NULL-clip_path vault embedding
+        //    and a pre-reviewed meetings table must run atomically without duplicating
+        //    voiceprints or skipping the reviewed backfill.
+        let (upg_dir, upg_path) = temp_db("concurrent-upgrade");
+        {
+            let old = Connection::open(&upg_path).unwrap();
+            old.execute_batch(include_str!("../tests/fixtures/db/history-2026-10-23.sql"))
+                .unwrap();
+            old.execute_batch(
+                "ALTER TABLE meetings DROP COLUMN reviewed;
+                 DELETE FROM speaker_voiceprints;
+                 UPDATE speaker_vault SET embedding_json = '[0.25, 0.75]', snippet_path = NULL WHERE id = 'sam';",
+            )
+            .unwrap();
+        }
+        open_app_db_concurrently(&upg_path, 6);
+        let conn = open_app_db(&upg_path).unwrap();
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_STAMP);
+        let reviewed: i64 = conn
+            .query_row("SELECT reviewed FROM meetings WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reviewed, 1, "pre-upgrade meetings must be marked reviewed");
+        let voiceprints: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM speaker_voiceprints WHERE person_id = 'sam'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(voiceprints, 1, "NULL clip_path voiceprint must not be duplicated");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&upg_dir);
     }
 }

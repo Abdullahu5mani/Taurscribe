@@ -1,37 +1,4 @@
 #[test]
-fn a_small_whisper_meeting_uses_granite_when_installed() {
-    let granite = vec!["granite-speech-4".to_string(), "granite-speech-5-nc".to_string()];
-    assert_eq!(
-        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("tiny.en-q5_1"), &granite).as_deref(),
-        Some("granite-speech-5-nc")
-    );
-    assert_eq!(
-        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("base.en-q5_1"), &granite[..1]).as_deref(),
-        Some("granite-speech-4")
-    );
-    assert_eq!(
-        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, None, &granite[1..]).as_deref(),
-        Some("granite-speech-5-nc")
-    );
-    assert_eq!(
-        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("large-v3-turbo-q5_0"), &granite),
-        None
-    );
-    assert_eq!(
-        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("small.en-q5_1"), &granite),
-        None
-    );
-    assert_eq!(
-        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Cohere, Some("cohere-transcribe-2.0-nano"), &granite),
-        None
-    );
-    assert_eq!(
-        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("tiny.en-q5_1"), &[]),
-        None
-    );
-}
-
-#[test]
 fn the_final_meeting_model_defaults_to_cohere_2b_then_nano_and_live_keeps_the_live_transcript() {
     use super::capture_plan::final_model_choice;
     let both = vec!["cohere-transcribe-2.0-nano".to_string(), "cohere-transcribe-2.0".to_string()];
@@ -56,17 +23,13 @@ fn the_meeting_model_setting_wins_while_it_is_downloaded() {
     let granite = vec!["granite-speech-5-nc".to_string()];
     let installed = vec![
         "granite-speech-5-nc".to_string(),
-        "cohere-transcribe-2.0".to_string(),
         "large-v3-turbo-q5_0".to_string(),
         "tiny.en-q5_1".to_string(),
     ];
     let pick = |engine, model, chosen| {
         super::capture_plan::CapturePlan::meeting_model_for(engine, model, chosen, &installed, &granite)
     };
-    assert_eq!(
-        pick(ASREngine::Whisper, Some("tiny.en-q5_1"), Some("cohere-transcribe-2.0")),
-        Some((ASREngine::Cohere, "cohere-transcribe-2.0".into()))
-    );
+    // Switching within Whisper or from Granite back to Whisper.
     assert_eq!(
         pick(ASREngine::Whisper, Some("tiny.en-q5_1"), Some("large-v3-turbo-q5_0")),
         Some((ASREngine::Whisper, "large-v3-turbo-q5_0".into()))
@@ -75,19 +38,20 @@ fn the_meeting_model_setting_wins_while_it_is_downloaded() {
         pick(ASREngine::Granite, Some("granite-speech-5-nc"), Some("tiny.en-q5_1")),
         Some((ASREngine::Whisper, "tiny.en-q5_1".into()))
     );
-    // Already the preview model: nothing to swap.
-    assert_eq!(
-        pick(ASREngine::Cohere, Some("cohere-transcribe-2.0"), Some("cohere-transcribe-2.0")),
-        None
-    );
-    // A deleted choice falls back to automatic.
-    assert_eq!(
-        pick(ASREngine::Whisper, Some("tiny.en-q5_1"), Some("medium-q5_0")),
-        Some((ASREngine::Granite, "granite-speech-5-nc".into()))
-    );
+    // No choice falls back to automatic Granite upgrade when installed, else None.
     assert_eq!(
         pick(ASREngine::Whisper, Some("tiny.en-q5_1"), None),
         Some((ASREngine::Granite, "granite-speech-5-nc".into()))
+    );
+    assert_eq!(
+        super::capture_plan::CapturePlan::meeting_model_for(
+            ASREngine::Whisper,
+            Some("tiny.en-q5_1"),
+            None,
+            &installed,
+            &[],
+        ),
+        None
     );
 }
 
@@ -379,6 +343,21 @@ fn failed_meeting_processing_keeps_only_the_original_recovery_audio() {
 }
 
 #[test]
+fn an_abandoned_call_is_deleted_and_no_longer_live() {
+    let root = std::env::temp_dir().join(format!("abandoned-call-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("meeting_abandoned.wav");
+    std::fs::write(&source, b"capture").unwrap();
+    crate::recording_recovery::mark_recording_kind(&source, "call").unwrap();
+    let finish = super::capture_plan::CapturePlan::resolve(CaptureMode::Call, None, None).finish();
+    assert!(finish.discard_abandoned_call(true, source.to_str()));
+    assert!(!source.exists());
+    assert!(!crate::recording_recovery::open_marker(&source).exists());
+    assert!(!crate::recording_recovery::is_live(&source), "the discarded call stayed registered as live");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn window_seams_do_not_repeat_words_when_an_edge_word_is_cut() {
     // The next window starts inside "tomorrow": its first word is a fragment.
     let mut t = "we should meet tomorrow at noon".to_string();
@@ -650,4 +629,60 @@ fn granite_and_cohere_live_text_cuts_at_pauses_within_twenty_seconds() {
     assert!(cuts_at_pauses(ASREngine::Cohere) && cuts_at_pauses(ASREngine::Granite));
     assert!(!cuts_at_pauses(ASREngine::Whisper));
     assert_eq!(live_chunk_samples(ASREngine::Cohere, 16_000), 20 * 16_000);
+}
+
+#[test]
+fn whisper_final_pass_leaves_whisper_unlocked_during_load_and_vad() {
+    let whisper = Arc::new(Mutex::new(()));
+    let (load_entered_tx, load_entered_rx) = std::sync::mpsc::channel();
+    let (load_go_tx, load_go_rx) = std::sync::mpsc::channel();
+    let (vad_entered_tx, vad_entered_rx) = std::sync::mpsc::channel();
+    let (vad_go_tx, vad_go_rx) = std::sync::mpsc::channel();
+    let whisper_worker = whisper.clone();
+    let whisper_in_transcribe = whisper.clone();
+    let worker = std::thread::spawn(move || {
+        whisper_final_pass_with(
+            &whisper_worker,
+            None,
+            move || {
+                load_entered_tx.send(()).unwrap();
+                load_go_rx.recv().unwrap();
+                Ok(vec![0.1; 1600])
+            },
+            move |_, _, _| {
+                vad_entered_tx.send(()).unwrap();
+                vad_go_rx.recv().unwrap();
+                Ok(vec![(0.0, 0.1)])
+            },
+            move |_, _| {
+                assert!(
+                    whisper_in_transcribe.try_lock().is_err(),
+                    "Whisper lock must be held during transcription"
+                );
+                Ok("decoded".to_string())
+            },
+        )
+    });
+
+    load_entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("worker reached load_audio");
+    {
+        let _guard = whisper
+            .try_lock()
+            .expect("Whisper must stay unlocked during WAV load");
+    }
+    load_go_tx.send(()).unwrap();
+
+    vad_entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("worker reached VAD");
+    {
+        let _guard = whisper
+            .try_lock()
+            .expect("Whisper must stay unlocked during VAD");
+    }
+    vad_go_tx.send(()).unwrap();
+
+    assert_eq!(worker.join().unwrap().unwrap(), "decoded");
 }

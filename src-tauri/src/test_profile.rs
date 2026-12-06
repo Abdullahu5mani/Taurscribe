@@ -47,6 +47,13 @@ pub fn data_dir() -> Result<PathBuf, String> {
         .join(identifier()?.as_deref().unwrap_or("Taurscribe")))
 }
 
+/// Serializes unit tests that touch the process-wide `data_dir()` database.
+#[cfg(test)]
+pub fn app_db_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &LOCK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
