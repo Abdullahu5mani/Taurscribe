@@ -27,12 +27,39 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import ax_driver
+from recording_verify import (
+    OSASCRIPT_TIMEOUT,
+    app_data_dir,
+    control_base,
+    control_token,
+    history_db,
+    run_osascript,
+)
 
 HARNESS_DIR = Path(__file__).resolve().parent
-BASE = "http://127.0.0.1:" + os.environ.get("TAURSCRIBE_CONTROL_PORT", "8766")
-APP_SUPPORT = Path(os.environ.get("TAURSCRIBE_HARNESS_DATA_DIR", Path.home() / "Library" / "Application Support" / "Taurscribe"))
-SETTINGS_JSON = APP_SUPPORT / "settings.json"
 SETTINGS_TABS = ["Models", "Recording", "Grammar", "Text", "App", "About"]
+
+
+def settings_json() -> Path:
+    return app_data_dir() / "settings.json"
+
+
+def models_dir() -> Path:
+    return app_data_dir() / "models"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "BASE":
+        return control_base()
+    if name == "APP_SUPPORT":
+        return app_data_dir()
+    if name == "SETTINGS_JSON":
+        return settings_json()
+    if name == "HISTORY_DB":
+        return history_db()
+    if name == "MODELS_DIR":
+        return models_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ── Report ───────────────────────────────────────────────────────────────────
@@ -83,7 +110,7 @@ def keypost(pid: int, *keys: str) -> None:
 
 
 def api(path: str) -> Any:
-    req = urllib.request.Request(BASE + path, headers={"Authorization": "Bearer " + os.environ["TAURSCRIBE_CONTROL_TOKEN"]})
+    req = urllib.request.Request(control_base() + path, headers={"Authorization": "Bearer " + control_token()})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read().decode())
 
@@ -120,15 +147,13 @@ class App:
     def snap(self) -> Dict[str, Any]:
         # The window briefly drops out of the accessibility tree while the app
         # swaps windows (e.g. the recording overlay); retry before giving up.
-        for attempt in range(8):
+        for _ in range(7):
             try:
                 return ax_driver.snapshot(self.pid)
             except ax_driver.AXError:
-                if attempt == 7:
-                    raise
                 time.sleep(0.5)
                 self.pid = self._find_pid()
-        raise RuntimeError("unreachable")
+        return ax_driver.snapshot(self.pid)
 
     def elements(self) -> List[Dict[str, Any]]:
         return self.snap()["elements"]
@@ -424,12 +449,9 @@ def section_text(app: App, report: UIReport) -> None:
     app.close_settings()
 
 
-HISTORY_DB = APP_SUPPORT / "transcript_history.db"
-
-
 def history_rows() -> List[tuple]:
     import sqlite3
-    con = sqlite3.connect(HISTORY_DB)
+    con = sqlite3.connect(history_db())
     try:
         return con.execute("SELECT id, transcript, engine, model_id FROM transcriptions ORDER BY id").fetchall()
     finally:
@@ -474,10 +496,11 @@ def frontmost_name() -> str:
     return m.group(1) if m else ""
 
 
-def bring_to_front(pid: int) -> None:
-    subprocess.run(["osascript", "-e",
-                    f'tell application "System Events" to set frontmost of (first process whose unix id is {pid}) to true'],
-                   capture_output=True)
+def bring_to_front(pid: int, timeout: float = OSASCRIPT_TIMEOUT) -> None:
+    run_osascript(
+        f'tell application "System Events" to set frontmost of (first process whose unix id is {pid}) to true',
+        timeout=timeout,
+    )
     time.sleep(0.6)
 
 
@@ -492,7 +515,7 @@ def safe_paste_target(app: App) -> None:
 
 def dictate(app: App, clip: Path) -> Optional[tuple]:
     """REC → the reader speaks into the virtual mic → REC; returns the new history row."""
-    from voiceprint_check import speak_locally_path
+    from recording_check import speak_locally_path
     before = {r[0] for r in history_rows()}
     app.press("Start recording (REC)", "AXCheckBox", settle=1.5)
     proc = speak_locally_path(clip)
@@ -558,9 +581,6 @@ def section_dictation(app: App, report: UIReport) -> None:
         restore_default_input()
         if app.has("Engine picker"):
             app.press("Switch engine or model")
-
-
-MODELS_DIR = APP_SUPPORT / "models"
 
 
 def card_elements(app: App, card: str) -> List[Dict[str, Any]]:
@@ -663,7 +683,8 @@ def section_downloads(app: App, report: UIReport) -> None:
 
     # Cancel part-way: partial files must be removed and the card must reset.
     card = "Cohere Transcribe 2"
-    folder = MODELS_DIR / "cohere-transcribe-2.0"
+    current_models_dir = models_dir()
+    folder = current_models_dir / "cohere-transcribe-2.0"
     if card_state(app, card) != "verified":
         press_in_card(app, card, "Download ")
         grew = app.wait(lambda: (card_percent(app, card) or 0) >= 3, 180, every=2)
@@ -671,8 +692,8 @@ def section_downloads(app: App, report: UIReport) -> None:
         report.check(press_in_card(app, card, "Cancel download of"), f"{card}: cancel button works")
         reset = app.wait(lambda: card_state(app, card) == "not-downloaded", 30, every=1)
         report.check(bool(reset), f"{card}: card returns to 'Download' after cancel", card_state(app, card))
-        leftovers = [str(p.relative_to(MODELS_DIR)) for p in folder.rglob("*") if p.is_file()] if folder.exists() else []
-        partials = [p for p in MODELS_DIR.rglob("*.part")] + [p for p in MODELS_DIR.rglob("*.partial")] + [p for p in MODELS_DIR.rglob("*.download")]
+        leftovers = [str(p.relative_to(current_models_dir)) for p in folder.rglob("*") if p.is_file()] if folder.exists() else []
+        partials = [p for p in current_models_dir.rglob("*.part")] + [p for p in current_models_dir.rglob("*.partial")] + [p for p in current_models_dir.rglob("*.download")]
         report.check(not leftovers and not partials, f"{card}: partial files removed after cancel",
                      f"left: {leftovers[:5] + [str(p) for p in partials[:5]]}")
 
@@ -700,7 +721,8 @@ def delete_model(app: App, report: UIReport, card: str, folder: Optional[Path] =
 
 def section_download_cancel(app: App, report: UIReport) -> None:
     """Delete a model, start it again, cancel at once, then download it for real."""
-    card, folder = "Cohere Transcribe 2 Nano", MODELS_DIR / "cohere-transcribe-2.0-nano"
+    current_models_dir = models_dir()
+    card, folder = "Cohere Transcribe 2 Nano", current_models_dir / "cohere-transcribe-2.0-nano"
     if card_state_open(app, card) == "verified":
         delete_model(app, report, card, folder)
     press_in_card(app, card, "Download ")
@@ -712,8 +734,8 @@ def section_download_cancel(app: App, report: UIReport) -> None:
     reset = app.wait(lambda: card_state(app, card) == "not-downloaded", 30, every=0.5)
     report.check(bool(reset), f"{card}: card returns to 'Download' after cancel", card_state(app, card))
     time.sleep(2)
-    left = [str(p.relative_to(MODELS_DIR)) for p in folder.rglob("*") if p.is_file()] if folder.exists() else []
-    staging = [p.name for p in MODELS_DIR.iterdir()
+    left = [str(p.relative_to(current_models_dir)) for p in folder.rglob("*") if p.is_file()] if folder.exists() else []
+    staging = [p.name for p in current_models_dir.iterdir()
                if p.name.startswith("cohere-transcribe-2.0-nano") and p.name != "cohere-transcribe-2.0-nano"]
     report.check(not left and not staging, f"{card}: no partial files left after cancel", f"{left[:5]} {staging}")
     download_model(app, report, card)
@@ -1008,7 +1030,7 @@ def section_meetings(app: App, report: UIReport) -> None:
             f.unlink()
 
     # Delete both test meetings through the UI.
-    db = APP_SUPPORT / "transcript_history.db"
+    db = history_db()
     for title in ("UI test: Roadmap sync", "UI test: Design review"):
         app.press(title, "AXHeading", exact=True, settle=1.0)
         con = sqlite3.connect(db)
@@ -1058,7 +1080,7 @@ def section_grammar(app: App, report: UIReport) -> None:
             if not row:
                 report.check(False, f"{tone}: dictation with grammar produces text")
                 continue
-            con = sqlite3.connect(HISTORY_DB)
+            con = sqlite3.connect(history_db())
             used = con.execute("SELECT grammar_llm_used FROM transcriptions WHERE id = ?", (row[0],)).fetchone()[0]
             con.close()
             report.check(used == 1, f"{tone}: transcript went through the grammar model", f"grammar_llm_used={used}")
@@ -1075,9 +1097,8 @@ def section_grammar(app: App, report: UIReport) -> None:
             app.press("Grammar LLM post-processing", "AXCheckBox", settle=1)
 
 
-def textedit_text() -> str:
-    r = subprocess.run(["osascript", "-e", 'tell application "TextEdit" to get text of document 1'],
-                       capture_output=True, text=True)
+def textedit_text(timeout: float = OSASCRIPT_TIMEOUT) -> str:
+    r = run_osascript('tell application "TextEdit" to get text of document 1', timeout=timeout)
     return r.stdout.strip()
 
 
@@ -1085,9 +1106,9 @@ def section_hotkey(app: App, report: UIReport) -> None:
     """Global hold-to-record hotkey (Left Ctrl + Left Option), and the result pasted
     into the app in front (a blank TextEdit document)."""
     import sqlite3
-    from recording_check import coverage, restore_default_input, use_local_mic
-    from voiceprint_check import build_clip, speak_locally_path
-    binding = json.loads(SETTINGS_JSON.read_text()).get("hotkey_binding", {})
+    from recording_check import coverage, restore_default_input, speak_locally_path, use_local_mic
+    from voiceprint_check import build_clip
+    binding = json.loads(settings_json().read_text()).get("hotkey_binding", {})
     report.check(binding.get("keys") == ["ControlLeft", "AltLeft"] and binding.get("mode") == "hold",
                  "Hotkey is hold Left Ctrl + Left Option", str(binding))
     clip, words = build_clip("1089", "134686", 8)
@@ -1098,8 +1119,10 @@ def section_hotkey(app: App, report: UIReport) -> None:
     if app.has("Engine picker"):
         app.press("Switch engine or model")
     was_running = bool(subprocess.run(["pgrep", "-x", "TextEdit"], capture_output=True).stdout)
-    subprocess.run(["osascript", "-e", 'tell application "TextEdit" to activate',
-                    "-e", 'tell application "TextEdit" to make new document'], capture_output=True)
+    run_osascript(
+        'tell application "TextEdit" to activate',
+        'tell application "TextEdit" to make new document',
+    )
     time.sleep(1.5)
 
     class _R:
@@ -1114,7 +1137,7 @@ def section_hotkey(app: App, report: UIReport) -> None:
         report.check(bool(recording), "Holding the hotkey starts recording (app in the background)")
         speak_locally_path(clip).wait(timeout=60)
         if frontmost_name() != "TextEdit":
-            subprocess.run(["osascript", "-e", 'tell application "TextEdit" to activate'], capture_output=True)
+            run_osascript('tell application "TextEdit" to activate')
             time.sleep(0.5)
         hold.wait(timeout=30)
         row = app.wait(lambda: next((r for r in history_rows() if r[0] not in before), None), 60, every=1)
@@ -1123,12 +1146,12 @@ def section_hotkey(app: App, report: UIReport) -> None:
         report.check(bool(pasted) and coverage(words, pasted) >= 0.6,
                      "The transcript is pasted into the app in front (TextEdit)", (pasted or "nothing pasted")[:90])
         if row:
-            con = sqlite3.connect(HISTORY_DB); con.execute("DELETE FROM transcriptions WHERE id = ?", (row[0],)); con.commit(); con.close()
+            con = sqlite3.connect(history_db()); con.execute("DELETE FROM transcriptions WHERE id = ?", (row[0],)); con.commit(); con.close()
     finally:
         restore_default_input()
-        subprocess.run(["osascript", "-e", 'tell application "TextEdit" to close every document saving no'], capture_output=True)
+        run_osascript('tell application "TextEdit" to close every document saving no')
         if not was_running:
-            subprocess.run(["osascript", "-e", 'tell application "TextEdit" to quit'], capture_output=True)
+            run_osascript('tell application "TextEdit" to quit')
 
 
 def clip_len(path: Path) -> float:
@@ -1173,7 +1196,7 @@ def section_tray(app: App, report: UIReport) -> None:
         report.check(bool(ok), "Tray 'Load Model' loads the model", engine_status(app))
 
     # Hide with the window's close button (close behaviour: tray), show from the tray.
-    report.check(json.loads(SETTINGS_JSON.read_text()).get("close_behavior") == "tray", "Close button is set to minimise to tray")
+    report.check(json.loads(settings_json().read_text()).get("close_behavior") == "tray", "Close button is set to minimise to tray")
     app.press("Close", "AXButton", exact=True, settle=1.5)
     hidden = not [w for w in app_windows(app.pid) if w["layer"] == 0 and w["w"] > 300]
     alive = bool(subprocess.run(["pgrep", "-f", "target/debug/taurscribe$"], capture_output=True).stdout)

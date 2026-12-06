@@ -23,7 +23,6 @@ LibriSpeech test-clean (openslr.org/12, CC BY 4.0) is expected under
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import sqlite3
@@ -35,8 +34,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import ax_driver
 from meeting_decider import MeetingDecider
-from recording_check import (HISTORY_DB, LOCAL_MIC_DEVICE, PLAYER_BIN, PLAYER_SRC, PROCESSING_TIMEOUT, api,
-                             coverage, restore_default_input, suspend_navigation_models, use_local_mic)
+from recording_check import (LOCAL_MIC_DEVICE, PLAYER_BIN, PLAYER_SRC, PROCESSING_TIMEOUT, api,
+                             control_base, control_token, coverage, history_db,
+                             restore_default_input, suspend_navigation_models, use_local_mic)
 
 LIBRI = Path.home() / ".taurscribe-harness" / "librispeech" / "LibriSpeech" / "test-clean"
 CACHE = Path.home() / ".taurscribe-harness" / "librispeech" / "clips"
@@ -123,8 +123,8 @@ def vault() -> List[Dict[str, Any]]:
 
 def post(path: str, body: dict) -> dict:
     import urllib.request
-    req = urllib.request.Request("http://127.0.0.1:" + os.environ.get("TAURSCRIBE_CONTROL_PORT", "8766") + path, data=json.dumps(body).encode(), method="POST",
-                                 headers={"Authorization": "Bearer " + os.environ["TAURSCRIBE_CONTROL_TOKEN"], "Content-Type": "application/json"})
+    req = urllib.request.Request(control_base() + path, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Authorization": "Bearer " + control_token(), "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=120) as r:
         return json.loads(r.read().decode())
 
@@ -246,7 +246,7 @@ def verify_voiceprints(app, remote, adapter, decider: MeetingDecider, report) ->
 
 
 def _cleanup(report, created: List[int], before_people: set) -> None:
-    con = sqlite3.connect(HISTORY_DB)
+    con = sqlite3.connect(history_db())
     try:
         q = ",".join("?" * len(created))
         snips = [r[0] for r in con.execute(f"SELECT snippet_path FROM meeting_turns WHERE meeting_id IN ({q})", created)

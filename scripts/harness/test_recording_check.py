@@ -1,16 +1,27 @@
 """Recording preflight regressions; no browser, model or AX permission needed."""
-import struct
-import tempfile
-import unittest
 import copy
+import importlib
+import os
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 from asr_quality import word_error_rate
 from audio_quality import measure
 
 import recording_check
+import recording_verify
+import test_ui_full
+import test_vault
+import voiceprint_check
 
 
 class AccessibleMeterTests(unittest.TestCase):
@@ -310,6 +321,229 @@ class SavedMeetingSignalTests(unittest.TestCase):
         self.assertGreater(word_error_rate(reference, ''), recording_check.MAX_CHANNEL_WER)
         self.assertEqual(word_error_rate(reference, 'one two wrong wrong'), 0.5)
         self.assertGreater(word_error_rate(reference, 'one two wrong wrong'), recording_check.MAX_CHANNEL_WER)
+
+
+class DynamicControlEnvTests(unittest.TestCase):
+    """15-S-1: control port, token, and data dir resolve dynamically after import."""
+
+    def _json_response(self, payload: bytes):
+        response = Mock(status=200)
+        response.read.return_value = payload
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        return response
+
+    def test_select_app_microphone_and_history_queries_follow_post_import_env(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db_path = Path(temp) / "transcript_history.db"
+            con = sqlite3.connect(db_path)
+            try:
+                con.execute("CREATE TABLE transcriptions (id INTEGER PRIMARY KEY, transcript TEXT, engine TEXT, model_id TEXT)")
+                con.execute("INSERT INTO transcriptions VALUES (1, 'hello', 'whisper', 'tiny')")
+                con.execute("INSERT INTO transcriptions VALUES (2, 'world', 'cohere2', 'cohere-transcribe-2.0-nano')")
+                con.execute("CREATE TABLE meetings (id INTEGER PRIMARY KEY, parts INTEGER)")
+                con.execute("INSERT INTO meetings VALUES (7, 3)")
+                con.commit()
+            finally:
+                con.close()
+
+            env = {
+                "TAURSCRIBE_CONTROL_PORT": "19876",
+                "TAURSCRIBE_CONTROL_TOKEN": "dynamic-token",
+                "TAURSCRIBE_HARNESS_DATA_DIR": temp,
+            }
+            seen_urls = []
+            seen_auth = []
+
+            def fake_urlopen(request, **kwargs):
+                seen_urls.append(request.full_url)
+                seen_auth.append(request.get_header("Authorization"))
+                if request.full_url.endswith("/api/capture/input"):
+                    return self._json_response(b'{"success": true}')
+                return self._json_response(b'{"recording": {"selected_input_device": "BlackHole 2ch"}}')
+
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(recording_check.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                 patch.object(recording_verify.urllib.request, "urlopen", side_effect=fake_urlopen):
+                recording_check.select_app_microphone(SimpleNamespace(), "BlackHole 2ch", SimpleNamespace(log=Mock()))
+                self.assertEqual(recording_check.dictation_history_count(), 2)
+                self.assertEqual(recording_check.meeting_parts(7), 3)
+                self.assertEqual(len(test_ui_full.history_rows()), 2)
+                self.assertEqual(test_ui_full.settings_json(), Path(temp) / "settings.json")
+                self.assertEqual(test_ui_full.models_dir(), Path(temp) / "models")
+
+            self.assertEqual(
+                seen_urls,
+                [
+                    "http://127.0.0.1:19876/api/capture/input",
+                    "http://127.0.0.1:19876/api/status",
+                ],
+            )
+            self.assertEqual(seen_auth, ["Bearer dynamic-token", "Bearer dynamic-token"])
+
+    def test_voiceprint_cleanup_and_test_ui_full_api_follow_post_import_env(self):
+        with tempfile.TemporaryDirectory() as temp:
+            expected_db = Path(temp) / "transcript_history.db"
+            connected = []
+            fake_con = Mock()
+            fake_con.execute.return_value = []
+
+            def fake_connect(path, *args, **kwargs):
+                connected.append(Path(path))
+                return fake_con
+
+            seen_urls = []
+
+            def fake_urlopen(request, **kwargs):
+                seen_urls.append(request.full_url)
+                return self._json_response(b'{"ok": true}')
+
+            env = {
+                "TAURSCRIBE_CONTROL_PORT": "19878",
+                "TAURSCRIBE_CONTROL_TOKEN": "vp-token",
+                "TAURSCRIBE_HARNESS_DATA_DIR": temp,
+            }
+            report = SimpleNamespace(dir=Path(temp), log=Mock())
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(voiceprint_check.sqlite3, "connect", side_effect=fake_connect), \
+                 patch.object(voiceprint_check, "vault", return_value=[]), \
+                 patch.object(test_ui_full.urllib.request, "urlopen", side_effect=fake_urlopen):
+                voiceprint_check._cleanup(report, [], set())
+                test_ui_full.api("/api/status")
+
+            self.assertEqual(connected, [expected_db])
+            self.assertEqual(seen_urls, ["http://127.0.0.1:19878/api/status"])
+
+    def test_kit_mode_requires_explicit_harness_data_dir(self):
+        clean_env = {k: v for k, v in os.environ.items() if k != "TAURSCRIBE_HARNESS_DATA_DIR"}
+        clean_env["TAURSCRIBE_TEST_PROFILE"] = "run-deadbeef"
+        with patch.dict(os.environ, clean_env, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "TAURSCRIBE_HARNESS_DATA_DIR"):
+                recording_check.history_db()
+
+        clean_env["TAURSCRIBE_HARNESS_DATA_DIR"] = str(recording_verify.USER_APP_SUPPORT)
+        with patch.dict(os.environ, clean_env, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "user profile"):
+                recording_check.history_db()
+
+
+class AppleScriptTimeoutTests(unittest.TestCase):
+    """15-S-4: AppleScript invocations enforce a timeout, kill, and raise."""
+
+    @unittest.skipUnless(shutil.which("osascript"), "osascript is macOS-only")
+    def test_hanging_osascript_delay_raises_within_timeout(self):
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            recording_verify.run_osascript("delay 120", timeout=0.3)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 5.0)
+
+    def test_test_ui_full_applescript_helpers_pass_explicit_timeout(self):
+        with patch.object(recording_verify.subprocess, "run",
+                          side_effect=subprocess.TimeoutExpired(["osascript"], 0.5)) as run_mock:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                test_ui_full.textedit_text(timeout=0.5)
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 0.5)
+
+            with self.assertRaises(subprocess.TimeoutExpired):
+                test_ui_full.bring_to_front(1234, timeout=0.5)
+            self.assertEqual(run_mock.call_args.kwargs["timeout"], 0.5)
+
+    def test_meeting_opener_enforces_timeout_on_start_admit_and_stop(self):
+        injected = "websocket" not in sys.modules
+        had_cdp_guest = "cdp_guest" in sys.modules
+        if injected:
+            sys.modules["websocket"] = ModuleType("websocket")
+        try:
+            meeting_opener = importlib.import_module("meeting_opener")
+            opener = meeting_opener.MeetingOpener(mode="google-meet", osascript_timeout=0.5)
+            opener.meeting_url = "https://meet.google.com/abc-defg-hij"
+            opener.page = Mock()
+            opener.proc = Mock()
+            opener.httpd = Mock()
+
+            with patch.object(meeting_opener, "run_osascript",
+                              side_effect=subprocess.TimeoutExpired(["osascript"], 0.5)) as run_mock:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    opener.start()
+                self.assertEqual(run_mock.call_args.kwargs["timeout"], 0.5)
+
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    opener.admit_pending_guests()
+                self.assertEqual(run_mock.call_args.kwargs["timeout"], 0.5)
+
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    opener.stop()
+                self.assertEqual(run_mock.call_args.kwargs["timeout"], 0.5)
+
+            # Even when close osascript times out, stop() still cleans up owned handles.
+            self.assertIsNone(opener.page)
+            self.assertIsNone(opener.proc)
+            self.assertIsNone(opener.httpd)
+        finally:
+            if injected:
+                sys.modules.pop("meeting_opener", None)
+                if not had_cdp_guest:
+                    sys.modules.pop("cdp_guest", None)
+                sys.modules.pop("websocket", None)
+
+
+class VaultIsolationTests(unittest.TestCase):
+    """15-S-5: test_vault always targets the kit/harness DB, never the user profile."""
+
+    def test_vault_refuses_missing_or_user_profile_data_dir(self):
+        clean_env = {k: v for k, v in os.environ.items() if k != "TAURSCRIBE_HARNESS_DATA_DIR"}
+        clean_env["TAURSCRIBE_CONTROL_TOKEN"] = "vault-token"
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch.object(test_vault.sqlite3, "connect") as connect_mock, \
+             patch.object(test_vault.urllib.request, "urlopen") as urlopen_mock:
+            with self.assertRaisesRegex(RuntimeError, "TAURSCRIBE_HARNESS_DATA_DIR"):
+                test_vault.main()
+            connect_mock.assert_not_called()
+            urlopen_mock.assert_not_called()
+
+        clean_env["TAURSCRIBE_HARNESS_DATA_DIR"] = str(recording_verify.USER_APP_SUPPORT)
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch.object(test_vault.sqlite3, "connect") as connect_mock, \
+             patch.object(test_vault.urllib.request, "urlopen") as urlopen_mock:
+            with self.assertRaisesRegex(RuntimeError, "user profile"):
+                test_vault.main()
+            connect_mock.assert_not_called()
+            urlopen_mock.assert_not_called()
+
+    def test_vault_cleanup_and_http_target_harness_profile_and_port(self):
+        with tempfile.TemporaryDirectory() as temp:
+            expected_db = Path(temp) / "transcript_history.db"
+            connected = []
+            fake_con = Mock()
+            fake_con.execute.return_value = []
+
+            def fake_connect(path, *args, **kwargs):
+                connected.append(Path(path))
+                return fake_con
+
+            seen_urls = []
+            response = Mock()
+            response.read.return_value = b'[]'
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+
+            def fake_urlopen(request, **kwargs):
+                seen_urls.append((request.full_url, request.get_header("Authorization")))
+                return response
+
+            env = {
+                "TAURSCRIBE_HARNESS_DATA_DIR": temp,
+                "TAURSCRIBE_CONTROL_PORT": "19877",
+                "TAURSCRIBE_CONTROL_TOKEN": "vault-tok",
+            }
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(test_vault.sqlite3, "connect", side_effect=fake_connect), \
+                 patch.object(test_vault.urllib.request, "urlopen", side_effect=fake_urlopen):
+                test_vault._cleanup([42], set())
+
+            self.assertEqual(connected, [expected_db])
+            self.assertEqual(seen_urls, [("http://127.0.0.1:19877/api/vault", "Bearer vault-tok")])
 
 
 if __name__ == "__main__":

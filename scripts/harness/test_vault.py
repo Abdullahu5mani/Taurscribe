@@ -21,7 +21,6 @@ the end. Requires Taurscribe running in test mode.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
 import struct
@@ -31,13 +30,17 @@ import urllib.request
 import wave
 from pathlib import Path
 
+from recording_verify import control_base, control_token, history_db
+
 HARNESS_DIR = Path(__file__).resolve().parent
 AUDIO_DIR = HARNESS_DIR / "audio"
-BASE = "http://127.0.0.1:8766"
-TOKEN = os.environ["TAURSCRIBE_CONTROL_TOKEN"]
-DB = Path.home() / "Library" / "Application Support" / "Taurscribe" / "transcript_history.db"
 WORK = HARNESS_DIR / "reports" / "vault_fixtures"
 PERSON = "Daniel Guest"
+
+
+def vault_db() -> Path:
+    """Resolve the kit/harness SQLite DB path; never falls back to the user profile."""
+    return history_db(require_harness_dir=True)
 
 TEXT_1 = ("The quarterly numbers came in higher than we expected, mostly because the new onboarding flow "
           "cut drop off in half. We still need to look at retention for the enterprise tier, and I want a "
@@ -65,14 +68,14 @@ def check(ok: bool, name: str, detail: str = "") -> None:
 
 
 def post(path: str, body: dict) -> dict:
-    req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), method="POST",
-                                 headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+    req = urllib.request.Request(control_base() + path, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Authorization": f"Bearer {control_token()}", "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=120) as r:
         return json.loads(r.read().decode())
 
 
 def get(path: str):
-    req = urllib.request.Request(BASE + path, headers={"Authorization": f"Bearer {TOKEN}"})
+    req = urllib.request.Request(control_base() + path, headers={"Authorization": f"Bearer {control_token()}"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read().decode())
 
@@ -108,7 +111,36 @@ def vault() -> list[dict]:
     return get("/api/vault")
 
 
+def _cleanup(created: list[int], before_people: set[int]) -> None:
+    """Remove only rows and clips created by this run in the kit/harness DB."""
+    db_path = vault_db()
+    con = sqlite3.connect(db_path)
+    try:
+        snips = [r[0] for r in con.execute(
+            f"SELECT snippet_path FROM meeting_turns WHERE meeting_id IN ({','.join('?' * len(created))})", created)
+                 if r[0]] if created else []
+        audio = [r[0] for r in con.execute(
+            f"SELECT audio_path FROM meetings WHERE id IN ({','.join('?' * len(created))})", created)
+                 if r[0]] if created else []
+        if created:
+            con.execute(f"DELETE FROM meeting_turns WHERE meeting_id IN ({','.join('?' * len(created))})", created)
+            con.execute(f"DELETE FROM meetings WHERE id IN ({','.join('?' * len(created))})", created)
+        new_people = [v["id"] for v in vault() if v["id"] not in before_people]
+        for pid in new_people:
+            con.execute("DELETE FROM speaker_vault WHERE id = ?", (pid,))
+        con.commit()
+    finally:
+        con.close()
+    voice = [str(Path(f).with_name(re.sub(r"(_cand_\d+)?\.wav$", "_voice.wav", Path(f).name))) for f in snips]
+    for f in snips + voice + audio:
+        Path(f).unlink(missing_ok=True)
+    print(f"\n[CLEANUP] removed {len(created)} test meetings and their clips, and the test vault person")
+
+
 def main() -> int:
+    # Validate kit/harness DB and control token before touching anything.
+    vault_db()
+    control_token()
     WORK.mkdir(parents=True, exist_ok=True)
     before_people = {v["id"] for v in vault()}
     created: list[int] = []
@@ -168,28 +200,7 @@ def main() -> int:
                 ppl = people()
                 check(len(ppl) == 1 and ppl[0]["meeting_count"] == 2, "Vault unchanged by the short caller", summary())
     finally:
-        # Remove exactly what this test created.
-        con = sqlite3.connect(DB)
-        try:
-            snips = [r[0] for r in con.execute(
-                f"SELECT snippet_path FROM meeting_turns WHERE meeting_id IN ({','.join('?' * len(created))})", created)
-                     if r[0]] if created else []
-            audio = [r[0] for r in con.execute(
-                f"SELECT audio_path FROM meetings WHERE id IN ({','.join('?' * len(created))})", created)
-                     if r[0]] if created else []
-            if created:
-                con.execute(f"DELETE FROM meeting_turns WHERE meeting_id IN ({','.join('?' * len(created))})", created)
-                con.execute(f"DELETE FROM meetings WHERE id IN ({','.join('?' * len(created))})", created)
-            new_people = [v["id"] for v in vault() if v["id"] not in before_people]
-            for pid in new_people:
-                con.execute("DELETE FROM speaker_vault WHERE id = ?", (pid,))
-            con.commit()
-        finally:
-            con.close()
-        voice = [str(Path(f).with_name(re.sub(r"(_cand_\d+)?\.wav$", "_voice.wav", Path(f).name))) for f in snips]
-        for f in snips + voice + audio:
-            Path(f).unlink(missing_ok=True)
-        print(f"\n[CLEANUP] removed {len(created)} test meetings and their clips, and the test vault person")
+        _cleanup(created, before_people)
 
     failed = [c for c in checks if not c[0]]
     print("=" * 70 + (f"\n ALL {len(checks)} VAULT CHECKS PASSED" if not failed else f"\n {len(failed)} VAULT CHECK(S) FAILED") + "\n" + "=" * 70)

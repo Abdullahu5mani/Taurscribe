@@ -29,6 +29,7 @@ except ImportError:
 
 from cdp_guest import CDPPage, CHROME_BIN
 from meeting_decider import MeetingDecider
+from recording_verify import OSASCRIPT_TIMEOUT, run_osascript
 
 SNAPSHOT_JS_PATH = Path(__file__).resolve().parent / "snapshot.js"
 SNAPSHOT_JS = SNAPSHOT_JS_PATH.read_text() if SNAPSHOT_JS_PATH.exists() else ""
@@ -130,10 +131,12 @@ class LocalMeetingHandler(http.server.SimpleHTTPRequestHandler):
 class MeetingOpener:
     """Controls the Host meeting session and admits incoming participants."""
 
-    def __init__(self, mode: str = "local", port: int = 9111, local_http_port: int = 8999):
+    def __init__(self, mode: str = "local", port: int = 9111, local_http_port: int = 8999,
+                 osascript_timeout: float = OSASCRIPT_TIMEOUT):
         self.mode = mode  # 'local', 'google-meet', or 'teams'
         self.port = port
         self.local_http_port = local_http_port
+        self.osascript_timeout = osascript_timeout
         self.profile = f"/tmp/taurscribe-opener-{port}"
         self.proc: Optional[subprocess.Popen] = None
         self.page: Optional[CDPPage] = None
@@ -169,7 +172,7 @@ class MeetingOpener:
                 return curUrl
             end tell
             """
-            res = subprocess.run(["osascript", "-e", apple_script], capture_output=True, text=True)
+            res = run_osascript(apple_script, timeout=self.osascript_timeout)
             url = res.stdout.strip()
             if not url or "meet.google.com" not in url:
                 raise RuntimeError(f"Failed to create Google Meet call: {res.stderr}")
@@ -227,10 +230,12 @@ class MeetingOpener:
             end tell
             """
             try:
-                res = subprocess.run(["osascript", "-e", admit_script], capture_output=True, text=True)
+                res = run_osascript(admit_script, timeout=self.osascript_timeout)
                 if "admitted" in res.stdout:
                     print("[OPENER] Clicked 'Admit' for waiting guest!")
                     return True
+            except subprocess.TimeoutExpired:
+                raise
             except Exception:
                 pass
             return False
@@ -268,6 +273,7 @@ class MeetingOpener:
         return bool(snapshot.get("is_in_call"))
 
     def stop(self):
+        timeout_error: Optional[subprocess.TimeoutExpired] = None
         if self.mode == "google-meet" and self.meeting_url:
             meet_slug = self.meeting_url.replace("https://", "")
             close_script = f"""
@@ -283,7 +289,9 @@ class MeetingOpener:
             end tell
             """
             try:
-                subprocess.run(["osascript", "-e", close_script], capture_output=True)
+                run_osascript(close_script, timeout=self.osascript_timeout)
+            except subprocess.TimeoutExpired as exc:
+                timeout_error = exc
             except Exception:
                 pass
 
@@ -301,6 +309,8 @@ class MeetingOpener:
             self.httpd.shutdown()
             self.httpd = None
         print("[OPENER] Meeting Opener stopped")
+        if timeout_error is not None:
+            raise timeout_error
 
 
 if __name__ == "__main__":

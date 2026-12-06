@@ -17,128 +17,93 @@ from __future__ import annotations
 import json
 import os
 import re
-import struct
 import shutil
-import subprocess
 import time
-import urllib.request
 import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
 
 import ax_driver
-from meeting_decider import MeetingDecider, PlanStep
-from asr_quality import word_error_rate
+from meeting_decider import MeetingDecider, PlanStep  # noqa: F401
+from asr_quality import word_error_rate  # noqa: F401
 
-HARNESS_DIR = Path(__file__).resolve().parent
-CONTROL_BASE = "http://127.0.0.1:" + os.environ.get("TAURSCRIBE_CONTROL_PORT", "8766")
-AUDIO_DIR = HARNESS_DIR / "audio"
-
-# Clips from generate_test_audio.py, with the exact synthesized text.
-HOST_INTRO = ("01_host_intro.wav", "Welcome to the Taurscribe architecture review. Today we are verifying dual channel recording and vocal isolation.")
-HOST_CROSSTALK = ("03a_crosstalk_host.wav", "Let me interrupt for a moment to discuss the architecture.")
-GUEST_CROSSTALK = ("03b_crosstalk_rem.wav", "I am continuing to speak while the host speaks at the exact same time.")
-CLIPS = [  # the guest's clean lines
-    ("02_remote1_clean1.wav", "Thank you. I am speaker one, and I am speaking clearly from the remote conference room."),
-    ("04_remote1_clean2.wav", "Here is another clean statement from speaker one, perfect for candidate snippet cycling."),
-]
-CONTINUATION_CLIP = ("07_remote1_call2.wav", "Hello again. This is speaker one following up in our second scheduled meeting.")
-
-# "You" speak through a virtual mic: audio played into BlackHole's output comes
-# out of its input, which the test makes the macOS default input (Taurscribe's
-# mic channel always records the default input).
-LOCAL_MIC_DEVICE = "BlackHole 2ch"
-PLAYER_SRC = HARNESS_DIR / "play_to_device.swift"
-PLAYER_BIN = HARNESS_DIR / "bin" / "play_to_device"
-MAX_CROSS_LEAK = 0.25  # share of one side's distinctive words allowed on the other channel
-_original_input: Optional[str] = None
-
-MIN_TRANSCRIPT_COVERAGE = 0.6   # share of script words found in the transcript
-MIN_CALL_CHANNEL_COVERAGE = 0.4  # share of script words found in channel-1 turns
-MAX_CHANNEL_WER = 0.45  # ordered words, including insertions and repetitions
-RMS_FLOOR = 0.002
-CORRELATION_CEILING = 0.5
-PROCESSING_TIMEOUT = 240.0  # debug builds transcribe slowly
-# "Unmute", "Unmute mic", "unmute my microphone", "Unmute (⌘+Shift+M)", "Turn on microphone"
-UNMUTE = PlanStep("Unmute to speak", r"\bunmute\b|^turn on microphone\b", plain_only=False)
-
-
-def app_snapshot(pid: int) -> Dict[str, Any]:
-    """Retry transient WebKit accessibility misses under heavy ASR inference."""
-    for attempt in range(3):
-        try:
-            snap = ax_driver.snapshot(pid)
-            if snap.get("elements"):
-                return snap
-        except Exception:
-            if attempt == 2:
-                raise
-        subprocess.run(
-            ["osascript", "-e", f'tell application "System Events" to set frontmost of (first process whose unix id is {pid}) to true'],
-            capture_output=True,
-            timeout=5,
-        )
-        time.sleep(0.8)
-    raise RuntimeError("Taurscribe accessibility tree remained empty")
-
-
-def words(text: str) -> List[str]:
-    return re.findall(r"[a-z0-9']+", text.lower())
-
-
-def guest_snapshot_js() -> str:
-    """Loaded when a guest page is snapped, so importing this module does not start Chrome."""
-    from cdp_guest import SNAPSHOT_JS
-    return SNAPSHOT_JS
-
-
-def assert_saved_meeting(detail, processing, metrics, references):
-    """Shared saved-meeting gate used by the Mac conversation script and the local lab.
-
-    Raises AssertionError listing every miss. WER limit is 0.45, RMS floor is
-    0.002, correlation ceiling is 0.5, raw capture is two channels. Playback
-    clipping, duration, and RMS use the already-decoded `metrics`.
-    `channel_correlation` on a WAV and `audio_quality.measure` still disagree
-    when a channel has no variance (0.0 versus None); this gate reads the
-    processing value the app stored, and does not make those two formulas equal.
-    """
-    failures = []
-    turns = detail.get("turns") or []
-    for channel, reference in references:
-        actual = " ".join(turn.get("text", "") for turn in turns if turn.get("channel") == channel)
-        wer = word_error_rate(reference, actual)
-        if wer > MAX_CHANNEL_WER:
-            failures.append(f"channel {channel} WER {wer:.3f} is over {MAX_CHANNEL_WER:.2f}")
-    rms = (processing or {}).get("channel_rms") or []
-    correlation = (processing or {}).get("channel_correlation")
-    if (processing or {}).get("raw_channels") != 2 or len(rms) != 2 or min(rms) <= RMS_FLOOR:
-        failures.append(f"raw channels {(processing or {}).get('raw_channels')} rms {rms} (need 2 channels, each RMS above {RMS_FLOOR})")
-    if correlation is None or not correlation < CORRELATION_CEILING:
-        failures.append(f"channel correlation {correlation} (need a number under {CORRELATION_CEILING})")
-    channel_metrics = (metrics or {}).get("channel_metrics") or []
-    if not channel_metrics or any(item.get("clipped_fraction", 0) >= 0.01 for item in channel_metrics):
-        failures.append("playback clipping is not under 1% on each channel")
-    stored_ms = detail.get("duration_ms")
-    decoded = None if not metrics else metrics.get("seconds")
-    if stored_ms is None or decoded is None or abs(decoded - stored_ms / 1000) >= 0.5:
-        failures.append(f"playback duration {decoded}s vs stored {stored_ms} ms")
-    if not channel_metrics or min(item["rms"] for item in channel_metrics) <= RMS_FLOOR:
-        failures.append(f"playback RMS {( [item['rms'] for item in channel_metrics] )} is not above {RMS_FLOOR}")
-    if failures:
-        raise AssertionError("; ".join(failures))
+from recording_audio import (  # noqa: F401
+    AUDIO_DIR,
+    CHAOS,
+    HARNESS_DIR,
+    LOCAL_MIC_DEVICE,
+    PLAYER_BIN,
+    PLAYER_SRC,
+    _switch_audio,
+    _switch_output,
+    channel_correlation,
+    channel_rms,
+    chaos_flip_output,
+    chaos_restore_output,
+    read_wav,
+    restore_default_input,
+    speak_locally,
+    speak_locally_path,
+    use_local_mic,
+)
+from recording_guest import (  # noqa: F401
+    UNMUTE,
+    GuestSpeaker,
+    HostSpeaker,
+    guest_click,
+    guest_mute_shortcut,
+    guest_snapshot_js,
+    guest_unmute,
+)
+from recording_verify import (  # noqa: F401
+    AUTO_STOP_LIMIT,
+    CLIPS,
+    CONTINUATION_CLIP,
+    CORRELATION_CEILING,
+    GUEST_CROSSTALK,
+    HOST_CROSSTALK,
+    HOST_INTRO,
+    MAX_CHANNEL_WER,
+    MAX_CROSS_LEAK,
+    MAX_PLAYBACK_BYTES_PER_SECOND,
+    MIN_CALL_CHANNEL_COVERAGE,
+    MIN_TRANSCRIPT_COVERAGE,
+    OSASCRIPT_TIMEOUT,
+    PROCESSING_TIMEOUT,
+    RMS_FLOOR,
+    USER_APP_SUPPORT,
+    _clock_seconds,
+    accessible_meter,
+    api,
+    app_data_dir,
+    app_snapshot,
+    assert_saved_meeting,
+    call_meter,
+    check_playback_file,
+    continuation_checks,
+    control_base,
+    control_token,
+    coverage,
+    dictation_history_count,
+    history_db,
+    meeting_parts,
+    mic_meter,
+    run_osascript,
+    saved_meeting_is_selected,
+    suspend_navigation_models,
+    visible_meeting_transcript,
+    words,
+)
 
 
-def coverage(expected: str, actual: str) -> float:
-    want = words(expected)
-    have = set(words(actual))
-    return sum(1 for w in want if w in have) / max(len(want), 1)
-
-
-def api(path: str) -> Any:
-    req = urllib.request.Request(f"http://127.0.0.1:{os.environ.get('TAURSCRIBE_CONTROL_PORT', '8766')}{path}", headers={"Authorization": "Bearer " + os.environ["TAURSCRIBE_CONTROL_TOKEN"]})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.loads(r.read().decode())
+def __getattr__(name: str) -> Any:
+    if name == "CONTROL_BASE":
+        return control_base()
+    if name == "HISTORY_DB":
+        return history_db()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def verify_pause_rejected(report, recording: bool):
@@ -148,8 +113,8 @@ def verify_pause_rejected(report, recording: bool):
     expected = ("Call recordings can't be paused", "Meeting recordings can't be paused") if recording else ('Not recording',)
     for operation in ('pause', 'resume'):
         request = urllib.request.Request(
-            f'{CONTROL_BASE}/api/capture/{operation}', data=b'', method='POST',
-            headers={'Authorization': 'Bearer ' + os.environ['TAURSCRIBE_CONTROL_TOKEN']})
+            f'{control_base()}/api/capture/{operation}', data=b'', method='POST',
+            headers={'Authorization': 'Bearer ' + control_token()})
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
                 code, body = response.status, json.loads(response.read())
@@ -161,8 +126,8 @@ def verify_pause_rejected(report, recording: bool):
         report.check(after == before, f'Rejected {operation} leaves recording state unchanged')
     if recording:
         request = urllib.request.Request(
-            CONTROL_BASE + '/api/capture/input', method='POST', data=b'{"name":null}',
-            headers={'Authorization': 'Bearer ' + os.environ['TAURSCRIBE_CONTROL_TOKEN'],
+            control_base() + '/api/capture/input', method='POST', data=b'{"name":null}',
+            headers={'Authorization': 'Bearer ' + control_token(),
                      'Content-Type': 'application/json'})
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
@@ -173,122 +138,12 @@ def verify_pause_rejected(report, recording: bool):
                      'Fixture input changes are rejected during active capture without mutation')
 
 
-def read_wav(path: str):
-    """Minimal RIFF reader: PCM16/24/32 and IEEE float32, including
-    WAVE_FORMAT_EXTENSIBLE (65534), which Python's wave module rejects."""
-    data = Path(path).read_bytes()
-    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
-        raise ValueError(f"not a WAV file: {path}")
-    pos, fmt, pcm = 12, None, None
-    while pos + 8 <= len(data):
-        cid, size = data[pos:pos + 4], struct.unpack("<I", data[pos + 4:pos + 8])[0]
-        body = data[pos + 8:pos + 8 + size]
-        if cid == b"fmt ":
-            tag, ch, rate, _, _, bits = struct.unpack("<HHIIHH", body[:16])
-            if tag == 0xFFFE and len(body) >= 26:
-                tag = struct.unpack("<H", body[24:26])[0]  # sub-format GUID starts with the real tag
-            fmt = (tag, ch, rate, bits)
-        elif cid == b"data":
-            pcm = body
-        pos += 8 + size + (size & 1)
-    if not fmt or pcm is None:
-        raise ValueError(f"WAV missing fmt/data chunk: {path}")
-    tag, ch, rate, bits = fmt
-    if tag == 3 and bits == 32:
-        samples = struct.unpack(f"<{len(pcm) // 4}f", pcm[:len(pcm) // 4 * 4])
-    elif tag == 1 and bits == 16:
-        samples = [x / 32768.0 for x in struct.unpack(f"<{len(pcm) // 2}h", pcm[:len(pcm) // 2 * 2])]
-    elif tag == 1 and bits == 32:
-        samples = [x / 2147483648.0 for x in struct.unpack(f"<{len(pcm) // 4}i", pcm[:len(pcm) // 4 * 4])]
-    else:
-        raise ValueError(f"unsupported WAV encoding tag={tag} bits={bits}")
-    return ch, rate, bits, samples
-
-
-def channel_rms(path: str) -> Dict[str, Any]:
-    """Per-channel RMS (0..1 full scale) plus basic format facts."""
-    ch, rate, bits, samples = read_wav(path)
-    rms = []
-    for c in range(ch):
-        chan = samples[c::ch]
-        rms.append((sum(x * x for x in chan) / max(len(chan), 1)) ** 0.5)
-    frames = len(samples) // max(ch, 1)
-    return {"channels": ch, "rate": rate, "bits": bits, "seconds": round(frames / max(rate, 1), 1),
-            "rms": [round(r, 5) for r in rms]}
-
-
-def _switch_audio(*args: str) -> str:
-    res = subprocess.run(["SwitchAudioSource", *args], capture_output=True, text=True, timeout=10)
-    if res.returncode != 0:
-        raise RuntimeError(f"SwitchAudioSource {' '.join(args)} failed: {res.stderr.strip()}")
-    return res.stdout.strip()
-
-
-# ── Optional disruption: audio route changes mid-recording ─────────────────
-# TAURSCRIBE_CHAOS=output switches the Mac's default output device during the
-# call and back, like AirPods moving into call mode. The library restarts its
-# tap on "default output device changed"; the recording must survive it.
-CHAOS = {c.strip() for c in os.environ.get("TAURSCRIBE_CHAOS", "").split(",") if c.strip()}
-
-
-def _switch_output(name: str) -> bool:
-    return subprocess.run(["SwitchAudioSource", "-t", "output", "-s", name],
-                          capture_output=True, timeout=10).returncode == 0
-
-
-def chaos_flip_output(report, phase: str) -> Optional[str]:
-    """Moves the default output to another device; returns the original to restore."""
-    if "output" not in CHAOS or not shutil.which("SwitchAudioSource"):
-        return None
-    current = subprocess.check_output(["SwitchAudioSource", "-t", "output", "-c"], text=True).strip()
-    devices = subprocess.check_output(["SwitchAudioSource", "-t", "output", "-a"], text=True).splitlines()
-    # Never the test's virtual mic: playing the call into it would put the
-    # guest on your mic channel. Prefer real speakers, like a headset dropping out.
-    choices = [d.strip() for d in devices if d.strip() and d.strip() not in (current, LOCAL_MIC_DEVICE)]
-    other = next((d for d in choices if "speaker" in d.lower()), choices[0] if choices else None)
-    if not other:
-        report.log("CHAOS", "no second output device to switch to")
-        return None
-    ok = _switch_output(other)
-    report.log("CHAOS", f"{phase}: default output {current!r} -> {other!r} ({'ok' if ok else 'FAILED'})")
-    return current
-
-
-def chaos_restore_output(report, original: Optional[str]) -> None:
-    if original:
-        ok = _switch_output(original)
-        report.log("CHAOS", f"default output restored to {original!r} ({'ok' if ok else 'FAILED'})")
-
-
-def use_local_mic(report) -> None:
-    """Makes BlackHole the default input for the recording (remembering the old one)."""
-    global _original_input
-    inputs = _switch_audio("-a", "-t", "input").splitlines()
-    if LOCAL_MIC_DEVICE not in inputs:
-        raise AssertionError(f"'{LOCAL_MIC_DEVICE}' is not an input device. Install BlackHole 2ch "
-                             "(brew install blackhole-2ch) and run: sudo killall coreaudiod")
-    if _original_input is None:
-        _original_input = _switch_audio("-c", "-t", "input")
-    _switch_audio("-t", "input", "-s", LOCAL_MIC_DEVICE)
-    report.log("REPORT", f"default input: '{_original_input}' → '{LOCAL_MIC_DEVICE}' for the recording")
-
-
-def restore_default_input() -> None:
-    """Puts the user's input device back. Safe to call any number of times."""
-    global _original_input
-    if _original_input:
-        try:
-            _switch_audio("-t", "input", "-s", _original_input)
-        finally:
-            _original_input = None
-
-
 def select_app_microphone(app, name, report):
     """Authenticated fixture setup; never changes the persisted user preference."""
     request = urllib.request.Request(
-        CONTROL_BASE + '/api/capture/input', method='POST',
+        control_base() + '/api/capture/input', method='POST',
         data=json.dumps({'name': name}).encode(), headers={
-            'Authorization': 'Bearer ' + os.environ['TAURSCRIBE_CONTROL_TOKEN'],
+            'Authorization': 'Bearer ' + control_token(),
             'Content-Type': 'application/json'})
     with urllib.request.urlopen(request, timeout=20) as response:
         result = json.loads(response.read())
@@ -306,220 +161,13 @@ def app_microphone_for_test(app, report):
     finally:
         if api('/api/status')['recording'].get('is_recording'):
             request = urllib.request.Request(
-                CONTROL_BASE + '/api/capture/stop', method='POST',
-                headers={'Authorization': 'Bearer ' + os.environ['TAURSCRIBE_CONTROL_TOKEN']})
+                control_base() + '/api/capture/stop', method='POST',
+                headers={'Authorization': 'Bearer ' + control_token()})
             with urllib.request.urlopen(request, timeout=PROCESSING_TIMEOUT) as response:
                 if not json.loads(response.read()).get('success'):
                     raise AssertionError('Could not stop the test capture before restoring input')
         select_app_microphone(app, original, report)
         report.log('REPORT', 'Restored original native input; persisted microphone preference was not changed')
-
-
-def speak_locally(clip: str) -> subprocess.Popen:
-    """Plays a clip into the virtual mic (non-blocking)."""
-    if not PLAYER_BIN.exists() or PLAYER_BIN.stat().st_mtime < PLAYER_SRC.stat().st_mtime:
-        PLAYER_BIN.parent.mkdir(exist_ok=True)
-        subprocess.run(["swiftc", "-O", str(PLAYER_SRC), "-o", str(PLAYER_BIN)], check=True, capture_output=True)
-    return subprocess.Popen([str(PLAYER_BIN), LOCAL_MIC_DEVICE, str(AUDIO_DIR / clip)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-
-
-HISTORY_DB = Path(os.environ.get("TAURSCRIBE_HARNESS_DATA_DIR", Path.home() / "Library" / "Application Support" / "Taurscribe")) / "transcript_history.db"
-
-
-def dictation_history_count() -> int:
-    """Rows in the dictation (Mic) history. Meeting recordings must not add any."""
-    import sqlite3
-    con = sqlite3.connect(f"file:{HISTORY_DB}?mode=ro", uri=True)
-    try:
-        return con.execute("SELECT COUNT(*) FROM transcriptions").fetchone()[0]
-    finally:
-        con.close()
-
-
-def meeting_parts(meeting_id: int) -> int:
-    import sqlite3
-    with sqlite3.connect(f'file:{HISTORY_DB}?mode=ro', uri=True) as connection:
-        row = connection.execute('SELECT parts FROM meetings WHERE id = ?', (meeting_id,)).fetchone()
-        if row is None:
-            raise AssertionError(f'Meeting {meeting_id} disappeared')
-        return row[0]
-
-
-def channel_correlation(path: str) -> float:
-    """Pearson correlation between the two channels (1.0 = the same signal)."""
-    ch, _, _, samples = read_wav(path)
-    if ch != 2:
-        return 0.0
-    a, b = samples[0::2], samples[1::2]
-    n = min(len(a), len(b))
-    if n == 0:
-        return 0.0
-    ma, mb = sum(a[:n]) / n, sum(b[:n]) / n
-    cov = sum((x - ma) * (y - mb) for x, y in zip(a[:n], b[:n]))
-    va = sum((x - ma) ** 2 for x in a[:n])
-    vb = sum((y - mb) ** 2 for y in b[:n])
-    return cov / ((va * vb) ** 0.5) if va > 0 and vb > 0 else 0.0
-
-
-def guest_click(session, index: int):
-    """Real pointer click on a snapshot.js-indexed element in the guest page."""
-    box = session.page.evaluate(f"""
-    (() => {{
-        const el = document.querySelector('[data-jev-index="{index}"]');
-        if (!el) return null;
-        el.scrollIntoView({{block: 'center'}});
-        const r = el.getBoundingClientRect();
-        return [r.left + r.width / 2, r.top + r.height / 2];
-    }})()""")
-    if not box:
-        return
-    for kind, buttons in (("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)):
-        session.page.call("Input.dispatchMouseEvent", {"type": kind, "x": box[0], "y": box[1],
-                                                      "button": "left", "buttons": buttons, "clickCount": 1})
-
-
-def guest_mute_shortcut(session):
-    """⌘⇧M / Ctrl+Shift+M, the mute toggle in Teams and Zoom web (isolated guest only)."""
-    session.page.evaluate("document.body && document.body.focus()")
-    for mods, key_mod in ((12, "Meta"), (10, "Control")):  # 4=meta|8=shift, 2=ctrl|8=shift
-        for kind in ("keyDown", "keyUp"):
-            session.page.call("Input.dispatchKeyEvent", {
-                "type": kind, "modifiers": mods, "key": "M", "code": "KeyM",
-                "windowsVirtualKeyCode": 77, "nativeVirtualKeyCode": 46})
-        time.sleep(1.2)
-        after = session.page.evaluate(guest_snapshot_js()) or {}
-        if not any(re.search(r"\bunmute\b|^turn on microphone", e["text"], re.I) for e in after.get("elements", [])):
-            return key_mod
-    return None
-
-
-def guest_unmute(session, decider: MeetingDecider, report) -> bool:
-    """Decider unmutes the guest (it muted itself while joining)."""
-    size = session.page.evaluate("[innerWidth, innerHeight]") or [1200, 800]
-    for attempt in range(6):
-        if attempt == 2:
-            # Two clicks did not take (split buttons can swallow them); use the shortcut.
-            used = guest_mute_shortcut(session)
-            if used:
-                report.log("GUEST", f"unmuted with the {used}+Shift+M shortcut")
-                return True
-        session.page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": size[0] // 2, "y": size[1] // 2})
-        snap = session.page.evaluate(guest_snapshot_js()) or {}
-        action = decider.decide_plan(snap, [UNMUTE])
-        if action.operation != "CLICK":
-            muted_hint = any(re.search(r"\bunmute\b|^turn on microphone", e["text"], re.I) for e in snap.get("elements", []))
-            if muted_hint:
-                (report.dir / "guest_unmute_snapshot.txt").write_text(snap.get("table", ""))
-            return not muted_hint
-        target = session.page.evaluate(f"""(() => {{ const el = document.querySelector('[data-jev-index="{action.target}"]');
-            return el ? el.outerHTML.slice(0, 160) : null; }})()""")
-        report.log("GUEST", f"Decider → {action}", element=target)
-        guest_click(session, action.target)
-        # A toggle: wait for its label to change before clicking again, or a
-        # slow UI (Teams) gets flipped back off by the next click.
-        deadline = time.time() + 6
-        while time.time() < deadline:
-            time.sleep(0.75)
-            after = session.page.evaluate(guest_snapshot_js()) or {}
-            if decider.decide_plan(after, [UNMUTE]).operation != "CLICK":
-                break
-        try:
-            session.screenshot(report.dir / f"guest_unmute_{int(time.time())}.png")
-        except Exception:
-            pass
-    return False
-
-
-class GuestSpeaker:
-    """The remote participant is the guest (Meet, Teams): a CDP guest session."""
-
-    def __init__(self, guest):
-        self.guest = guest
-
-    def unmute(self, decider: MeetingDecider, report) -> bool:
-        return guest_unmute(self.guest.session, decider, report)
-
-    def play(self, path: Path) -> float:
-        return self.guest.session.play_audio(path)
-
-
-class HostSpeaker:
-    """The remote participant is the host (Zoom in the VM): a ChromeHostCDP whose
-    meeting UI lives in an iframe, so the mic shim is driven inside that frame."""
-
-    def __init__(self, host):
-        self.host = host
-
-    MUTE_VISIBLE = re.compile(r"^(mute my microphone|mute mic|mute)\b", re.I)
-
-    def _look(self) -> Dict[str, Any]:
-        # Zoom's toolbar is hover-only: reveal it before reading the mic state.
-        self.host.hover()
-        time.sleep(0.6)
-        return self.host.snapshot()
-
-    def unmute(self, decider: MeetingDecider, report) -> bool:
-        """Only positive evidence counts: a visible "mute my microphone" control.
-        A missing "unmute" control can just mean the toolbar is hidden."""
-        for _ in range(8):
-            snap = self._look()
-            if any(self.MUTE_VISIBLE.search(e["text"]) for e in snap.get("elements", [])):
-                return True
-            action = decider.decide_plan(snap, [UNMUTE])
-            if action.operation == "CLICK":
-                report.log("HOST", f"Decider → {action}")
-                self.host.act(action)
-                time.sleep(2.0)
-            else:
-                time.sleep(1.0)
-        return False
-
-    def play(self, path: Path) -> float:
-        # The meeting frame is evaluated through an isolated world, which cannot
-        # call the shim's page function; the shim also listens for this DOM event.
-        import base64
-        b64 = base64.b64encode(Path(path).read_bytes()).decode()
-        self.host._eval(f"window.dispatchEvent(new CustomEvent('taurscribe-play', {{detail: '{b64}'}})); true")
-        ch, rate, _, samples = read_wav(str(path))
-        return len(samples) / max(ch, 1) / rate
-
-
-def _clock_seconds(text: str) -> Optional[int]:
-    m = re.match(r"^(\d+):(\d\d)$", text)
-    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
-
-
-MAX_PLAYBACK_BYTES_PER_SECOND = 3_500  # 16 kbps Opus is 2,000 B/s plus container
-
-
-def check_playback_file(report, audio_path: str, raw_seconds: float, measured: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """The saved meeting audio is the small playback copy, not the raw capture.
-
-    `measured` is the `audio_quality.recording` result for this file. Duration
-    is that decode (`abs(decoded_seconds - raw_seconds) < 0.5`). Mean volume is
-    the same 10*log10(mean square) figure, taken from those samples, and must
-    stay above -45 dB. No second ffprobe or volumedetect.
-    """
-    path = Path(audio_path) if audio_path else Path()
-    report.check(bool(audio_path) and path.exists(), "Meeting playback file exists", audio_path)
-    report.check(path.suffix == ".webm", "Playback copy is compressed (WebM/Opus), not the raw WAV", path.name)
-    report.check(not path.with_suffix(".wav").exists(), "Raw WAV removed after processing",
-                 str(path.with_suffix(".wav")))
-    size = path.stat().st_size if audio_path and path.exists() else 0
-    bps = size / raw_seconds if raw_seconds else 0
-    raw_bytes = raw_seconds * 48_000 * 2 * 4
-    report.check(0 < bps <= MAX_PLAYBACK_BYTES_PER_SECOND, "Playback copy is small",
-                 f"{size / 1024:.0f} KB for {raw_seconds:.0f}s = {bps:.0f} B/s "
-                 f"(~{raw_bytes / max(size, 1):.0f}x smaller than the raw capture)")
-    info: Dict[str, Any] = {"bytes": size}
-    if measured:
-        info.update(duration=measured["seconds"], mean_db=measured.get("mean_db"))
-        report.check(abs(info["duration"] - raw_seconds) < 0.5, "Playback copy has the full length",
-                     f"{info['duration']:.1f}s vs {raw_seconds:.1f}s recorded")
-        report.check(info["mean_db"] is not None and info["mean_db"] > -45, "Playback copy decodes to audible audio",
-                     f"mean volume {info['mean_db']} dB")
-    return info
 
 
 def verify_playback(app, report, expected_seconds: float) -> None:
@@ -570,25 +218,25 @@ def ensure_model_loaded(app, decider: MeetingDecider, report) -> None:
             time.sleep(1.5)
             snap = app_snapshot(app.pid)
     load = decider.find_load_model_control(snap)
-    if not load and any('status LOAD REQUIRED' in e.get('text','') for e in snap['elements']):
-        picker=next((e for e in snap['elements'] if e.get('text','').startswith('Switch engine or model')),None)
+    if not load and any('status LOAD REQUIRED' in e.get('text', '') for e in snap['elements']):
+        picker = next((e for e in snap['elements'] if e.get('text', '').startswith('Switch engine or model')), None)
         if picker:
-            ax_driver.press(app.pid,picker['index'],expect=picker['text'])
+            ax_driver.press(app.pid, picker['index'], expect=picker['text'])
             time.sleep(.3)
-            snap=app_snapshot(app.pid)
-            active=next((e for e in snap['elements'] if e.get('text','').startswith('Engine ') and e.get('text','').endswith(', active')),None)
-            report.check(active is not None,'Current engine is identifiable in the model picker')
-            ax_driver.press(app.pid,active['index'],expect=active['text'])
+            snap = app_snapshot(app.pid)
+            active = next((e for e in snap['elements'] if e.get('text', '').startswith('Engine ') and e.get('text', '').endswith(', active')), None)
+            report.check(active is not None, 'Current engine is identifiable in the model picker')
+            ax_driver.press(app.pid, active['index'], expect=active['text'])
             # A just-launched app may still be listing its models; give it a moment.
-            selected=[]
+            selected = []
             for _ in range(25):
                 time.sleep(.2)
-                snap=app_snapshot(app.pid)
-                selected=[e for e in snap['elements'] if e.get('role')=='AXRadioButton' and e.get('text','').startswith('Select model ') and e.get('checked')]
+                snap = app_snapshot(app.pid)
+                selected = [e for e in snap['elements'] if e.get('role') == 'AXRadioButton' and e.get('text', '').startswith('Select model ') and e.get('checked')]
                 if selected:
                     break
-            report.check(len(selected)==1,'Exactly one installed model is selected in the current engine')
-            load=selected[0]
+            report.check(len(selected) == 1, 'Exactly one installed model is selected in the current engine')
+            load = selected[0]
     if load:
         report.log("DECIDER", f"app says LOAD REQUIRED; selecting '{load['text']}'")
         ax_driver.press(app.pid, load["index"])
@@ -608,66 +256,6 @@ def ensure_model_loaded(app, decider: MeetingDecider, report) -> None:
     report.check("status ready" in status.lower(), "Transcription model is loaded in the app", status or "no engine status visible")
 
 
-def accessible_meter(snapshot, label):
-    for element in snapshot.get('elements',[]):
-        if element.get('text')!=label or element.get('role') not in ('AXLevelIndicator','AXProgressIndicator'):
-            continue
-        description=element.get('value_description','')
-        match=re.fullmatch(r'(\d+(?:\.\d+)?)%',description)
-        try:
-            value=float(match.group(1)) if match else float(element.get('value',''))
-            if not match and element.get('value_min') and element.get('value_max'):
-                low,high=float(element['value_min']),float(element['value_max'])
-                value=(value-low)/(high-low)*100
-            if 0<=value<=100: return round(value)
-        except (ValueError, ZeroDivisionError):
-            pass  # An unreadable value means this element is not the meter, so the caller tries the next source.
-    return None
-
-
-def call_meter(snapshot: Dict[str, Any]) -> Optional[int]:
-    """Call-channel level: the telemetry panel's 'Right: Meeting Callers' reading,
-    else the footer's compact 'DUAL-CH M n % · S n %' meter."""
-    els = snapshot.get("elements", [])
-    current=accessible_meter(snapshot,'Call audio level')
-    if current is not None: return current
-    for i, e in enumerate(els):
-        if re.search(r"meeting callers", e["text"], re.I):
-            for nxt in els[i + 1:i + 4]:
-                m = re.match(r"^(\d+)%$", nxt["text"])
-                if m:
-                    return int(m.group(1))
-    for i, e in enumerate(els):
-        if e["text"] == "DUAL-CH":
-            tail = [x["text"] for x in els[i:i + 9]]
-            if "S" in tail:
-                j = tail.index("S")
-                if j + 1 < len(tail) and tail[j + 1].isdigit():
-                    return int(tail[j + 1])
-    return None
-
-
-def mic_meter(snapshot: Dict[str, Any]) -> Optional[int]:
-    """Mic-channel level: 'Left: Your Microphone' in the panel, else footer 'M n %'."""
-    els = snapshot.get("elements", [])
-    current=accessible_meter(snapshot,'Microphone audio level')
-    if current is not None: return current
-    for i, e in enumerate(els):
-        if re.search(r"your microphone", e["text"], re.I):
-            for nxt in els[i + 1:i + 4]:
-                m = re.match(r"^(\d+)%$", nxt["text"])
-                if m:
-                    return int(m.group(1))
-    for i, e in enumerate(els):
-        if e["text"] == "DUAL-CH":
-            tail = [x["text"] for x in els[i:i + 9]]
-            if "M" in tail:
-                j = tail.index("M")
-                if j + 1 < len(tail) and tail[j + 1].isdigit():
-                    return int(tail[j + 1])
-    return None
-
-
 def open_meetings_view(app, report) -> None:
     """Decider switches the app to its meetings area (telemetry, processing
     indicator, meetings list) the way a user would, if it isn't showing."""
@@ -679,29 +267,6 @@ def open_meetings_view(app, report) -> None:
         report.log("DECIDER", "opening the app's meetings view")
         ax_driver.press(app.pid, tab["index"])
         time.sleep(1.5)
-
-
-def suspend_navigation_models(decider, remote, report):
-    decider.suspend_model()
-    session = getattr(getattr(remote, "guest", None), "session", None)
-    guest_decider = getattr(session, "decider", None)
-    if guest_decider is not None and guest_decider is not decider:
-        guest_decider.suspend_model()
-    report.log("REPORT", "optional Decider released; recording and processing use deterministic controls")
-
-
-def saved_meeting_is_selected(snapshot, detail):
-    titles = [e.get('value') for e in snapshot.get('elements', [])
-              if e.get('role') == 'AXTextField' and e.get('text') == 'Meeting title']
-    modal = any(e.get('text') == 'Save & View Notes' for e in snapshot.get('elements', []))
-    return titles == [detail['title']] and not modal
-
-
-def visible_meeting_transcript(snapshot):
-    elements=snapshot.get('elements',[])
-    start=next((i for i,e in enumerate(elements) if e.get('text','').startswith('MEETING TRANSCRIPT')
-        or (e.get('text')=='Transcript' and e.get('role') in ('AXTab','AXRadioButton','AXButton'))),None)
-    return '' if start is None else ' '.join(e.get('text','') for e in elements[start:])
 
 
 def view_saved_meeting(app, report, detail):
@@ -716,10 +281,10 @@ def view_saved_meeting(app, report, detail):
             break
         time.sleep(.5)
     report.check(saved_meeting_is_selected(snap, detail), 'Just-recorded meeting is selected before transcript/playback assertions')
-    transcript=next((e for e in snap['elements'] if e.get('text')=='Transcript'
-        and e.get('role') in ('AXTab','AXRadioButton','AXButton')),None)
-    report.check(transcript is not None,'Selected meeting exposes its Transcript tab')
-    ax_driver.press(app.pid,transcript['index'],expect=transcript['text'])
+    transcript = next((e for e in snap['elements'] if e.get('text') == 'Transcript'
+                       and e.get('role') in ('AXTab', 'AXRadioButton', 'AXButton')), None)
+    report.check(transcript is not None, 'Selected meeting exposes its Transcript tab')
+    ax_driver.press(app.pid, transcript['index'], expect=transcript['text'])
     time.sleep(.3)
 
 
@@ -860,7 +425,7 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
         still_processing = any(e["text"].startswith("Processing meeting") for e in snap["elements"])
         failed = next((e["text"] for e in snap["elements"] if e["text"] == "Meeting processing failed"), None)
         report.check(not failed, "App reports no processing failure", failed or "")
-        native_recording=api('/api/status')['recording']
+        native_recording = api('/api/status')['recording']
         if new and not still_processing and not native_recording['transition_active'] and not native_recording['is_recording']:
             new_id = max(m["id"] for m in new)
             break
@@ -873,7 +438,7 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
     detail = api(f"/api/meetings/{new_id}")
     (report.dir / "recorded_meeting.json").write_text(json.dumps(detail, indent=2))
     if detail.get('audio_path') and Path(detail['audio_path']).is_file():
-        shutil.copy2(detail['audio_path'],report.dir/('recorded_audio'+Path(detail['audio_path']).suffix))
+        shutil.copy2(detail['audio_path'], report.dir / ('recorded_audio' + Path(detail['audio_path']).suffix))
     transcript = detail.get("transcript_raw", "")
     report.log("REPORT", f"saved transcript: \"{transcript[:300]}\"")
 
@@ -917,8 +482,8 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
     from audio_quality import recording as measure_recording
     audio_path = detail.get("audio_path") or ""
     metrics = measure_recording(audio_path)
-    (report.dir/'recorded_audio_metrics.json').write_text(json.dumps(metrics,indent=2))
-    proc=api('/api/status').get('processing') or {}
+    (report.dir / 'recorded_audio_metrics.json').write_text(json.dumps(metrics, indent=2))
+    proc = api('/api/status').get('processing') or {}
     try:
         assert_saved_meeting(detail, proc, metrics, [(0, you_script), (1, guest_script)])
     except AssertionError as error:
@@ -927,7 +492,7 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
         report.check(True, "Saved meeting meets WER, stereo, and separation limits",
                      f"WER limit {MAX_CHANNEL_WER:.2f}, RMS above {RMS_FLOOR}, correlation under {CORRELATION_CEILING}")
 
-    raw_seconds = detail['duration_ms']/1000
+    raw_seconds = detail['duration_ms'] / 1000
     check_playback_file(report, audio_path, raw_seconds, metrics)
 
     # The transcript belongs to the meetings area only: nothing in dictation history.
@@ -943,7 +508,7 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
     deadline = time.time() + 20
     while time.time() < deadline:
         snap = app_snapshot(app.pid)
-        seen["listed"] = saved_meeting_is_selected(snap,detail)
+        seen["listed"] = saved_meeting_is_selected(snap, detail)
         area = visible_meeting_transcript(snap)
         seen["coverage"] = coverage(script, area)
         if seen["listed"] and seen["coverage"] >= MIN_CALL_CHANNEL_COVERAGE:
@@ -955,22 +520,6 @@ def _record_conversation(app, remote, adapter, decider: MeetingDecider, report, 
     report.check(seen.get("coverage", 0) >= MIN_CALL_CHANNEL_COVERAGE, "Decider reads the conversation in the app's transcript area",
                  f"{seen.get('coverage', 0):.0%} of script words visible under MEETING TRANSCRIPT")
     return detail
-
-
-def continuation_checks(before, after, ids_before, ids_after, parts_before, parts_after):
-    """Independent postconditions; a second history card is not continuation."""
-    old_words = before.get('transcript_raw', '')
-    return {
-        'Continuation keeps the original meeting ID and adds no history card':
-            before['id'] == after['id'] and ids_before == ids_after,
-        'Continuation increments parts exactly once': parts_after == parts_before + 1,
-        'Continuation extends recording duration': after['duration_ms'] > before['duration_ms'] + 1000,
-        'Continuation preserves earlier speech': bool(words(old_words)) and coverage(old_words, after.get('transcript_raw', '')) >= .9,
-        'Continuation includes the new remote speech': coverage(CONTINUATION_CLIP[1], after.get('transcript_raw', '')) >= MIN_TRANSCRIPT_COVERAGE,
-        'New remote speech remains on the call channel': coverage(
-            CONTINUATION_CLIP[1], ' '.join(t['text'] for t in after.get('turns', [])
-                if t.get('channel') == 1 and t.get('start_ms', 0) >= before['duration_ms'])) >= MIN_CALL_CHANNEL_COVERAGE,
-    }
 
 
 def verify_continuation(app, remote, decider, report, before):
@@ -1003,12 +552,12 @@ def verify_continuation(app, remote, decider, report, before):
         report.check(not any(e['text'] == 'Meeting processing failed' for e in snap['elements']),
                      'Continuation reports no processing failure')
         after = api(f'/api/meetings/{before["id"]}')
-        native_recording=api('/api/status')['recording']
-        native_busy=native_recording.get('transition_active',False)
+        native_recording = api('/api/status')['recording']
+        native_busy = native_recording.get('transition_active', False)
         if not processing and not native_busy and not native_recording['is_recording']:
             break
         time.sleep(1)
-    report.log('REPORT','Continuation processing observation',visible_pulse_seen=indicator_seen)
+    report.log('REPORT', 'Continuation processing observation', visible_pulse_seen=indicator_seen)
     report.check(not processing and not native_busy, 'Continuation finishes processing before result assertions')
     (report.dir / 'continued_meeting.json').write_text(json.dumps(after, indent=2))
     ids_after = {m['id'] for m in api('/api/meetings')}
@@ -1038,9 +587,6 @@ def verify_continuation(app, remote, decider, report, before):
                  'Selected meeting UI refreshes with the continuation transcript')
     verify_playback(app, report, after['duration_ms'] / 1000)
     app.screenshot('phase2b_continued_meeting')
-
-
-AUTO_STOP_LIMIT = 75.0  # detector clearing the call (≤45 s) + the app's 20 s grace + margin
 
 
 def start_recording_before_call_ends(app, decider, report) -> bool:
