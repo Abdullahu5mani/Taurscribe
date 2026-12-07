@@ -98,6 +98,9 @@ mod recovery {
         /// Something is broken; `mic_only` when the call audio is still arriving.
         pub fn problem(&mut self, now: Instant, mic_only: bool) -> Step {
             if mic_only && self.mic_given_up {
+                // The call is recording as it should without the mic, so the
+                // restart count can start over as on a healthy check.
+                self.healthy(now);
                 return Step::Wait;
             }
             let at = *self.next_at.get_or_insert(now + self.delay);
@@ -108,6 +111,10 @@ mod recovery {
             if self.restarts >= MAX_RESTARTS {
                 if mic_only {
                     self.mic_given_up = true;
+                    // The mic used up the restarts; the call audio gets its own.
+                    self.restarts = 0;
+                    self.delay = Duration::ZERO;
+                    self.last_restart = None;
                     return Step::KeepWithoutMic;
                 }
                 return Step::GiveUp;
@@ -334,8 +341,7 @@ struct CaptureRig {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl CaptureRig {
-    /// Drain while joining: stopping the native tracks does not unblock a
-    /// reader already sending to one of our full bounded queues.
+    /// Drain while joining so buffered audio is kept before the reader threads exit.
     fn shutdown(
         &mut self,
     ) -> (
@@ -468,11 +474,12 @@ fn start_rig(
         capture_target
     );
 
-    let session_mic = session.clone();
-    let stop_mic = stop_signal.clone();
     let mic_thread = if let Some(handle) = custom_mic {
         handle
     } else {
+        let session_mic = session.clone();
+        let stop_mic = stop_signal.clone();
+        let loss_mic = loss.clone();
         std::thread::spawn(move || {
             crate::platform_tuning::apply_thread_performance_affinity();
             let mut mic_frames = 0usize;
@@ -489,7 +496,7 @@ fn start_rig(
                         Some(chunk) => {
                             let mono_48k = to_48k.push(&chunk.frames, chunk.channels, chunk.sample_rate);
                             mic_frames += mono_48k.len();
-                            if mic_tx.send(mono_48k).is_err() {
+                            if !send_track_frames(&mic_tx, mono_48k, std::slice::from_ref(&stop_mic), &loss_mic) {
                                 break;
                             }
                         }
@@ -499,7 +506,7 @@ fn start_rig(
                 let tail = to_48k.finish();
                 mic_frames += tail.len();
                 if !tail.is_empty() {
-                    let _ = mic_tx.send(tail);
+                    send_track_frames(&mic_tx, tail, std::slice::from_ref(&stop_mic), &loss_mic);
                 }
             }
             log::info!(
@@ -512,6 +519,7 @@ fn start_rig(
 
     let session_sys = session.clone();
     let stop_sys = stop_signal.clone();
+    let loss_sys = loss;
     let sys_thread = std::thread::spawn(move || {
         crate::platform_tuning::apply_thread_performance_affinity();
         let mut sys_frames = 0usize;
@@ -528,7 +536,7 @@ fn start_rig(
                 Some(chunk) => {
                     let mono_48k = to_48k.push(&chunk.frames, chunk.channels, chunk.sample_rate);
                     sys_frames += mono_48k.len();
-                    if sys_tx.send(mono_48k).is_err() {
+                    if !send_track_frames(&sys_tx, mono_48k, std::slice::from_ref(&stop_sys), &loss_sys) {
                         break;
                     }
                 }
@@ -538,7 +546,7 @@ fn start_rig(
         let tail = to_48k.finish();
         sys_frames += tail.len();
         if !tail.is_empty() {
-            let _ = sys_tx.send(tail);
+            send_track_frames(&sys_tx, tail, std::slice::from_ref(&stop_sys), &loss_sys);
         }
         log::info!(
             "[CAPTURE] callers delivered {:.2}s of 48k samples over {:.2}s wall",
@@ -1166,7 +1174,7 @@ fn spawn_named_mic_capture(
                             .unwrap_or_else(|e| e.into_inner())
                             .push(data, channels, rate as f64);
                     if !out.is_empty() {
-                        send_named_mic_frames(&callback_tx, out, &callback_stops, &callback_loss);
+                        send_track_frames(&callback_tx, out, &callback_stops, &callback_loss);
                     }
                 },
                 move |e| {
@@ -1196,7 +1204,7 @@ fn spawn_named_mic_capture(
                 drop(stream);
                 let tail = to_48k.lock().unwrap_or_else(|e| e.into_inner()).finish();
                 if !tail.is_empty() {
-                    send_named_mic_frames(&tx, tail, &stops, &loss);
+                    send_track_frames(&tx, tail, &stops, &loss);
                 }
             }
             Err(e) => {
@@ -1214,24 +1222,30 @@ fn spawn_named_mic_capture(
     }
 }
 
-fn send_named_mic_frames(
+/// Sends a track chunk without blocking the capture thread. Returns `false`
+/// when the receiver is gone so a reader loop can exit.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn send_track_frames(
     tx: &Sender<Vec<f32>>,
     frames: Vec<f32>,
-    stops: &[Arc<AtomicBool>; 2],
+    stops: &[Arc<AtomicBool>],
     loss: &crate::audio::CaptureLoss,
-) {
-    // Full queues always lose requested audio. A callback after intentional
+) -> bool {
+    // Full queues always lose requested audio. A send after intentional
     // Stop can meet a closed receiver; that is outside the capture window.
-    let lost = match tx.try_send(frames) {
-        Err(crossbeam_channel::TrySendError::Full(frames)) => frames.len(),
-        Err(crossbeam_channel::TrySendError::Disconnected(frames))
-            if !stops.iter().any(|s| s.load(Ordering::Relaxed)) =>
-        {
-            frames.len()
+    match tx.try_send(frames) {
+        Ok(()) => true,
+        Err(crossbeam_channel::TrySendError::Full(frames)) => {
+            loss.input_frames.fetch_add(frames.len() as u64, Ordering::Relaxed);
+            true
         }
-        _ => 0,
-    };
-    loss.input_frames.fetch_add(lost as u64, Ordering::Relaxed);
+        Err(crossbeam_channel::TrySendError::Disconnected(frames)) => {
+            if !stops.iter().any(|s| s.load(Ordering::Relaxed)) {
+                loss.input_frames.fetch_add(frames.len() as u64, Ordering::Relaxed);
+            }
+            false
+        }
+    }
 }
 
 /// One track's audio as mono 48 kHz, through a single resampler for the whole
@@ -1381,6 +1395,31 @@ mod track_tests {
         }
 
         #[test]
+        fn after_the_mic_is_given_up_a_call_audio_stall_still_gets_restarts() {
+            let mut r = Recovery::default();
+            let mut now = Instant::now();
+            for _ in 0..MAX_RESTARTS {
+                next(&mut r, &mut now, true);
+            }
+            assert_eq!(next(&mut r, &mut now, true).0, Step::KeepWithoutMic);
+            for _ in 0..5 {
+                now += Duration::from_secs(1);
+                assert_eq!(r.problem(now, true), Step::Wait);
+            }
+            assert_eq!(
+                next(&mut r, &mut now, false),
+                (Step::Restart { to_system: false }, Duration::ZERO)
+            );
+            // Recording without the mic for a while counts as running cleanly.
+            for _ in 1..MAX_RESTARTS {
+                next(&mut r, &mut now, false);
+            }
+            now += HEALTHY_AFTER;
+            assert_eq!(r.problem(now, true), Step::Wait);
+            assert!(matches!(next(&mut r, &mut now, false).0, Step::Restart { .. }));
+        }
+
+        #[test]
         fn running_cleanly_for_a_while_starts_the_count_over() {
             let mut r = Recovery::default();
             let mut now = Instant::now();
@@ -1458,15 +1497,15 @@ mod tests {
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ];
         let loss = crate::audio::CaptureLoss::default();
-        super::send_named_mic_frames(&tx, vec![0.1; 1024], &stops, &loss);
-        super::send_named_mic_frames(&tx, vec![0.2; 1024], &stops, &loss);
+        assert!(super::send_track_frames(&tx, vec![0.1; 1024], &stops, &loss));
+        assert!(super::send_track_frames(&tx, vec![0.2; 1024], &stops, &loss));
         assert_eq!(rx.recv().unwrap(), vec![0.1; 1024]);
         assert_eq!(loss.input_frames.load(std::sync::atomic::Ordering::Relaxed), 1024);
         drop(rx);
-        super::send_named_mic_frames(&tx, vec![0.3; 1024], &stops, &loss);
+        assert!(!super::send_track_frames(&tx, vec![0.3; 1024], &stops, &loss));
         assert_eq!(loss.input_frames.load(std::sync::atomic::Ordering::Relaxed), 2048);
         stops[0].store(true, std::sync::atomic::Ordering::Relaxed);
-        super::send_named_mic_frames(&tx, vec![0.4; 1024], &stops, &loss);
+        assert!(!super::send_track_frames(&tx, vec![0.4; 1024], &stops, &loss));
         assert_eq!(loss.input_frames.load(std::sync::atomic::Ordering::Relaxed), 2048);
     }
 
@@ -1515,6 +1554,33 @@ mod tests {
             .expect("full queues must not deadlock shutdown");
         assert_eq!(mic, vec![0.0, 1.0, 2.0]);
         assert_eq!(sys, vec![10.0, 11.0, 12.0]);
+    }
+
+    #[test]
+    fn full_track_queues_drop_and_count_loss_instead_of_blocking_readers() {
+        let (mic_tx, _mic_rx) = crossbeam_channel::bounded(2);
+        let (sys_tx, _sys_rx) = crossbeam_channel::bounded(2);
+        for n in 0..2 {
+            mic_tx.send(vec![n as f32; 480]).unwrap();
+            sys_tx.send(vec![10.0 + n as f32; 480]).unwrap();
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loss = std::sync::Arc::new(crate::audio::CaptureLoss::default());
+        let (done, result) = std::sync::mpsc::channel();
+        let mic_stop = stop.clone();
+        let mic_loss = loss.clone();
+        let sys_stop = stop.clone();
+        let sys_loss = loss.clone();
+        std::thread::spawn(move || {
+            let mic_ok = super::send_track_frames(&mic_tx, vec![2.0; 480], std::slice::from_ref(&mic_stop), &mic_loss);
+            let sys_ok = super::send_track_frames(&sys_tx, vec![12.0; 960], std::slice::from_ref(&sys_stop), &sys_loss);
+            done.send((mic_ok, sys_ok)).unwrap();
+        });
+        let (mic_ok, sys_ok) = result
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("full track queues must not block capture readers");
+        assert!(mic_ok && sys_ok);
+        assert_eq!(loss.input_frames.load(std::sync::atomic::Ordering::Relaxed), 480 + 960);
     }
 
     #[test]
@@ -1571,21 +1637,6 @@ mod tests {
             Arc::new(crate::audio::CaptureLoss::default())
         )
         .is_err());
-    }
-
-    #[test]
-    fn test_stereo_interleaving() {
-        let mic = [0.1f32, 0.2, 0.3];
-        let sys = [0.7f32, 0.8, 0.9];
-        let mut interleaved = Vec::with_capacity(mic.len() * 2);
-        let mut mono_mix = Vec::with_capacity(mic.len());
-        for i in 0..mic.len() {
-            interleaved.push(mic[i]);
-            interleaved.push(sys[i]);
-            mono_mix.push((mic[i] * 0.5) + (sys[i] * 0.5));
-        }
-        assert_eq!(interleaved, vec![0.1, 0.7, 0.2, 0.8, 0.3, 0.9]);
-        assert_eq!(mono_mix, vec![0.4, 0.5, 0.6]);
     }
 
     #[test]

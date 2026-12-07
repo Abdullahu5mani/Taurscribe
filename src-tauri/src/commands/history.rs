@@ -59,12 +59,20 @@ pub(crate) fn ensure_history_db() -> AppResult<Connection> {
     crate::db::open_app_db(&get_history_db_path()?).map_err(AppError::from)
 }
 
+#[cfg(test)]
 pub(crate) fn init_history_schema(conn: &Connection) -> AppResult<()> {
     // The dictation feed and Files panel can initialize separate connections
     // together. Serialize schema inspection/migration and publish it atomically.
     let transaction = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("Failed to begin history migration: {e}"))?;
-    let conn = &transaction;
+    init_history_schema_in_tx(&transaction)?;
+    transaction
+        .commit()
+        .map_err(|e| format!("Failed to commit history migration: {e}"))
+        .map_err(AppError::from)
+}
+
+pub(crate) fn init_history_schema_in_tx(conn: &Connection) -> AppResult<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS transcriptions (
@@ -80,7 +88,15 @@ pub(crate) fn init_history_schema(conn: &Connection) -> AppResult<()> {
             kind                TEXT,
             source_path         TEXT,
             import_method       TEXT,
-            job_id              TEXT
+            job_id              TEXT,
+            archived            INTEGER NOT NULL DEFAULT 0,
+            original_transcript TEXT,
+            cleaned_transcript  TEXT,
+            review_audio_path   TEXT,
+            profile_name        TEXT,
+            display_name        TEXT,
+            sync_id             TEXT,
+            origin_device       TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_transcriptions_created_at
             ON transcriptions(created_at DESC);
@@ -96,40 +112,46 @@ pub(crate) fn init_history_schema(conn: &Connection) -> AppResult<()> {
         format!("Failed to initialize history DB: {}", e)
     })?;
 
-    // Migrate existing DBs that predate newer columns.
-    let _ = conn.execute("ALTER TABLE transcriptions ADD COLUMN processing_time_ms INTEGER", []);
-    let _ = conn.execute("ALTER TABLE transcriptions ADD COLUMN model_id TEXT", []);
-    let _ = conn.execute("ALTER TABLE transcriptions ADD COLUMN audio_source TEXT", []);
-    // `kind` = "dictation" (microphone) or "file" (dropped audio file). Rows from
-    // before the column existed are backfilled from audio_source.
-    let _ = conn.execute("ALTER TABLE transcriptions ADD COLUMN kind TEXT", []);
-    // Archived entries leave the feed but keep their text and audio.
-    let _ = conn.execute("ALTER TABLE transcriptions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0", []);
-    // Check first so repeat initialization is harmless, while real migration
-    // failures are reported instead of silently disabling file history.
-    for column in [
-        "source_path",
-        "import_method",
-        "job_id",
-        "original_transcript",
-        "cleaned_transcript",
-        "review_audio_path",
-        "profile_name",
-        "display_name",
-        // Sync folder: a stable id across computers, and the computer that made it.
-        "sync_id",
-        "origin_device",
-    ] {
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('transcriptions') WHERE name = ?1)",
-                [column],
-                |row| row.get(0),
-            )
+    // Migrate existing DBs that predate newer columns. Check pragma_table_info
+    // once so repeat initialization is harmless while real migration failures
+    // are propagated instead of stamping user_version over a broken schema.
+    let existing_columns: std::collections::HashSet<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('transcriptions')")
             .map_err(|e| format!("Failed to inspect history schema: {e}"))?;
-        if !exists {
-            conn.execute(&format!("ALTER TABLE transcriptions ADD COLUMN {column} TEXT"), [])
-                .map_err(|e| format!("Failed to migrate history {column}: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("Failed to inspect history schema: {e}"))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(|e| format!("Failed to inspect history schema: {e}"))?
+    };
+    // `kind` = "dictation" (microphone) or "file" (dropped audio file); rows
+    // from before the column existed are backfilled from audio_source below.
+    // `archived` hides entries from the feed while keeping text and audio.
+    // `sync_id` / `origin_device` identify entries across synced computers.
+    for (column, definition) in [
+        ("processing_time_ms", "INTEGER"),
+        ("model_id", "TEXT"),
+        ("audio_source", "TEXT"),
+        ("kind", "TEXT"),
+        ("archived", "INTEGER NOT NULL DEFAULT 0"),
+        ("source_path", "TEXT"),
+        ("import_method", "TEXT"),
+        ("job_id", "TEXT"),
+        ("original_transcript", "TEXT"),
+        ("cleaned_transcript", "TEXT"),
+        ("review_audio_path", "TEXT"),
+        ("profile_name", "TEXT"),
+        ("display_name", "TEXT"),
+        ("sync_id", "TEXT"),
+        ("origin_device", "TEXT"),
+    ] {
+        if !existing_columns.contains(column) {
+            conn.execute(
+                &format!("ALTER TABLE transcriptions ADD COLUMN {column} {definition}"),
+                [],
+            )
+            .map_err(|e| format!("Failed to migrate history {column}: {e}"))?;
         }
     }
     conn.execute_batch(
@@ -137,15 +159,12 @@ pub(crate) fn init_history_schema(conn: &Connection) -> AppResult<()> {
          CREATE UNIQUE INDEX IF NOT EXISTS idx_transcriptions_sync_id ON transcriptions(sync_id);",
     )
     .map_err(|e| format!("Failed to index history job identity: {e}"))?;
-    let _ = conn.execute(
+    conn.execute(
         &format!("UPDATE transcriptions SET kind = {KIND_FROM_SOURCE_SQL} WHERE kind IS NULL"),
         [],
-    );
-
-    transaction
-        .commit()
-        .map_err(|e| format!("Failed to commit history migration: {e}"))
-        .map_err(AppError::from)
+    )
+    .map_err(|e| format!("Failed to backfill history kind: {e}"))?;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -315,13 +334,25 @@ pub(crate) fn record_dictation_with_audio(
     let Some(recording) = recording else {
         return record_dictation(transcript, engine, duration_ms, processing_time_ms, model_id);
     };
-    let dir = super::meetings::get_meetings_dir()?.join("audio");
-    std::fs::create_dir_all(&dir)?;
-    let copy = dir.join(format!("dictation_{:032x}.wav", rand::random::<u128>()));
-    if let Err(error) = std::fs::copy(recording, &copy) {
-        let _ = std::fs::remove_file(&copy);
-        return Err(format!("Could not keep dictation audio: {error}").into());
-    }
+    let copied = (|| -> AppResult<PathBuf> {
+        let dir = super::meetings::get_meetings_dir()?.join("audio");
+        std::fs::create_dir_all(&dir)?;
+        let copy = dir.join(format!("dictation_{:032x}.wav", rand::random::<u128>()));
+        if let Err(error) = std::fs::copy(recording, &copy) {
+            let _ = std::fs::remove_file(&copy);
+            return Err(format!("Could not keep dictation audio: {error}").into());
+        }
+        Ok(copy)
+    })();
+    // The text matters more than the review copy: with the recordings drive
+    // missing or full, the dictation is still saved, just without its audio.
+    let copy = match copied {
+        Ok(copy) => copy,
+        Err(error) => {
+            log::warn!("[HISTORY] Saving the dictation without its review audio: {error}");
+            return record_dictation(transcript, engine, duration_ms, processing_time_ms, model_id);
+        }
+    };
     let result = (|| {
         let mut conn = ensure_history_db()?;
         let tx = conn.transaction()?;
@@ -653,16 +684,7 @@ fn list_transcript_history_blocking(
     let limit = limit.unwrap_or(50) as i64;
     let offset = offset.unwrap_or(0) as i64;
     let filter = HistoryFilter { kind: kind.as_deref(), id: None, archived: Some(archived.unwrap_or(false)) };
-    let out = query_history_filtered(&conn, limit, offset, filter)?;
-
-    log::info!(
-        "[HISTORY] list_transcript_history: limit={}, offset={}, rows={}",
-        limit,
-        offset,
-        out.len()
-    );
-
-    Ok(out)
+    query_history_filtered(&conn, limit, offset, filter)
 }
 
 /// `kind` ("dictation" / "file") filters before the limit, so a page of one
@@ -771,41 +793,62 @@ pub async fn delete_transcript_history(id: i64) -> AppResult<()> {
         .map_err(|e| format!("delete_transcript_history task failed: {}", e))?
 }
 
-fn delete_transcript_history_blocking(id: i64) -> AppResult<()> {
-    let conn = ensure_history_db()?;
+pub(crate) fn delete_history_entry(
+    conn: &Connection,
+    id: i64,
+    audio_root: impl FnOnce() -> AppResult<PathBuf>,
+) -> AppResult<()> {
     use rusqlite::OptionalExtension;
-    let audio: Option<String> = conn
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let audio: Option<String> = tx
         .query_row("SELECT review_audio_path FROM transcriptions WHERE id=?1", [id], |r| {
             r.get(0)
         })
         .optional()?
         .flatten();
-    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
     tx.execute("DELETE FROM transcriptions WHERE id=?1", [id])?;
+    tx.commit().map_err(AppError::from)?;
+
     if let Some(audio) = audio {
         let path = PathBuf::from(audio);
-        let root = super::meetings::get_meetings_dir()?.join("audio");
         let owned = path
             .file_stem()
             .and_then(|s| s.to_str())
             .and_then(|s| s.strip_prefix("dictation_"))
             .is_some_and(|s| s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit()));
-        if owned
-            && root
-                .canonicalize()
-                .ok()
-                .is_some_and(|root| path.parent().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&root))
-        {
-            if let Err(e) = std::fs::remove_file(&path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(
-                        format!("Could not delete this entry because its audio could not be removed: {e}").into(),
+        if owned {
+            match audio_root() {
+                Ok(root)
+                    if root
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|r| path.parent().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&r)) =>
+                {
+                    if let Err(e) = std::fs::remove_file(&path) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            log::warn!(
+                                "[HISTORY] Deleted transcript #{id}, but could not remove its review audio {}: {e}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!(
+                        "[HISTORY] Deleted transcript #{id}, but could not resolve audio folder to remove {}: {e}",
+                        path.display()
                     );
                 }
             }
         }
     }
-    tx.commit().map_err(AppError::from)?;
+    Ok(())
+}
+
+fn delete_transcript_history_blocking(id: i64) -> AppResult<()> {
+    let conn = ensure_history_db()?;
+    delete_history_entry(&conn, id, || Ok(super::meetings::get_meetings_dir()?.join("audio")))?;
     // Other computers remove it on their next pass.
     crate::meeting_sync::request_sync();
     Ok(())

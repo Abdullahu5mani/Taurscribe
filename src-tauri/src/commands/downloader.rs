@@ -28,7 +28,7 @@ use super::model_registry::{get_model_config, ModelConfig};
 use transfer::download_model_inner;
 use verify::{
     active_files, active_fingerprint, failed_recently, fingerprint_is_empty, installed_files,
-    load_verified_store, remember_failed, save_verified_store, verify_installed_model_files, VerifiedEntry,
+    load_verified_store, remember_failed, update_verified_store, verify_installed_model_files, VerifiedEntry,
 };
 
 #[cfg(test)]
@@ -73,9 +73,15 @@ pub struct ModelStatus {
 
 #[tauri::command]
 pub async fn get_download_status(_app: AppHandle, model_ids: Vec<String>) -> Result<Vec<ModelStatus>, String> {
+    tauri::async_runtime::spawn_blocking(move || get_download_status_blocking(model_ids))
+        .await
+        .map_err(|e| format!("get_download_status task failed: {e}"))?
+}
+
+fn get_download_status_blocking(model_ids: Vec<String>) -> Result<Vec<ModelStatus>, String> {
     let models_dir = crate::utils::get_models_dir().map_err(|e| format!("Failed to get models dir: {}", e))?;
-    let mut store = load_verified_store();
-    let mut store_changed = false;
+    let store = load_verified_store();
+    let mut migrated = Vec::new();
 
     let mut statuses = Vec::new();
 
@@ -142,15 +148,14 @@ pub async fn get_download_status(_app: AppHandle, model_ids: Vec<String>) -> Res
                     match verify_installed_model_files(&active, &base_dir) {
                         Ok(computed_fp) if computed_fp == expected_fp => {
                             log::info!("[VERIFY] Migrated existing verified model: {id}");
-                            store.insert(
+                            migrated.push((
                                 id.clone(),
                                 VerifiedEntry {
                                     fingerprint: computed_fp,
                                     verified_at: chrono::Utc::now().to_rfc3339(),
                                     archive_hashes_checked: false,
                                 },
-                            );
-                            store_changed = true;
+                            ));
                             true
                         }
                         Ok(_) => {
@@ -175,8 +180,10 @@ pub async fn get_download_status(_app: AppHandle, model_ids: Vec<String>) -> Res
         }
     }
 
-    if store_changed {
-        save_verified_store(&store);
+    if !migrated.is_empty() {
+        // Merged into the file as it is now: a download or delete may have
+        // changed it while this poll was hashing.
+        update_verified_store(|current| current.extend(migrated));
     }
 
     Ok(statuses)
@@ -188,6 +195,7 @@ pub async fn download_model(app: AppHandle, model_id: String, request_id: Option
     let cancel_flag = register_cancel_flag(&model_id, request_id.as_deref())?;
     write_download_lock(&model_id);
     let result = download_model_inner(&app, &model_id, &cancel_flag, request_id.as_deref()).await;
+    crate::state::invalidate_downloaded_models();
     let cancelled = begin_finish_cancel_flag(&model_id, &cancel_flag);
     remove_download_lock(&model_id);
     let status = if cancelled {
@@ -258,6 +266,16 @@ fn meeting_needs_model(model_id: &str) -> bool {
     model_id == DIARIZATION_MODEL_ID || model_id == SPEAKER_MODEL_ID
 }
 
+/// Files a speech engine reads while loading: Whisper weights and CoreML
+/// encoders, Granite and Cohere GGUFs.
+fn is_speech_model(model_id: &str) -> bool {
+    model_id.starts_with("whisper-")
+        || crate::gguf_asr::GRANITE_MODELS
+            .iter()
+            .chain(crate::gguf_asr::COHERE_MODELS)
+            .any(|m| m.id == model_id)
+}
+
 /// True when `model_id` (a catalog id) is the speech model an engine holds in
 /// memory, read from the status snapshots so it never waits on a busy engine.
 fn speech_model_loaded(state: &crate::state::AudioState, model_id: &str) -> bool {
@@ -315,26 +333,28 @@ pub async fn delete_model(app: AppHandle, model_id: String) -> Result<CommandRes
     // A loaded speech model is unloaded before its files go: otherwise its
     // weights stay in memory, and on Windows a mapped GGUF file can't be
     // removed, which leaves the model half deleted. The exclusive gate refuses
-    // while a recording or transcription is using a model, and is held until
-    // the files are gone so nothing loads them again meanwhile.
-    let _asr_gate = {
+    // while a recording, transcription or load is using a model (a load in
+    // progress isn't in the status snapshot yet, so the gate is taken for
+    // every speech model), and is held until the files are gone so nothing
+    // loads them again meanwhile.
+    let _asr_gate = if is_speech_model(&model_id) {
         let state = app.state::<crate::state::AudioState>();
+        let Ok(gate) = state.begin_exclusive_model_operation() else {
+            return Ok(CommandResult::err(
+                "model_in_use",
+                "A speech model is in use or loading. Delete this once the recording, transcription or load has finished.",
+            ));
+        };
         if speech_model_loaded(&state, &model_id) {
-            let Ok(gate) = state.begin_exclusive_model_operation() else {
-                return Ok(CommandResult::err(
-                    "model_in_use",
-                    "This speech model is in use. Delete it once the recording or transcription has finished.",
-                ));
-            };
             state.unload_all_loaded_asr_exclusive(&gate)?;
             state.last_activity_timestamp.store(0, Ordering::Relaxed);
             crate::memory::trim_process_memory();
             crate::tray::reconcile_model_loaded_tray(&app, &state);
             let _ = app.emit(crate::events::MODEL_UNLOADED, ());
-            Some(gate)
-        } else {
-            None
         }
+        Some(gate)
+    } else {
+        None
     };
     let models_dir = crate::utils::get_models_dir().map_err(|e| format!("Failed to get models dir: {}", e))?;
 
@@ -370,6 +390,14 @@ pub async fn delete_model(app: AppHandle, model_id: String) -> Result<CommandRes
 
     let files_count = config.files.len() as u32;
     let mut deleted_bytes: u64 = 0;
+    // Also when a delete stops halfway: some files may already be gone.
+    struct InvalidateDownloaded;
+    impl Drop for InvalidateDownloaded {
+        fn drop(&mut self) {
+            crate::state::invalidate_downloaded_models();
+        }
+    }
+    let _invalidate = InvalidateDownloaded;
 
     for (i, file_spec) in config.files.iter().enumerate() {
         // Emit progress before each file deletion.
@@ -412,9 +440,9 @@ pub async fn delete_model(app: AppHandle, model_id: String) -> Result<CommandRes
     }
 
     // Verification of other models is independent, including shared encoders.
-    let mut store = load_verified_store();
-    store.remove(&model_id);
-    save_verified_store(&store);
+    update_verified_store(|store| {
+        store.remove(&model_id);
+    });
 
     // Emit final progress so frontend can clean up.
     let _ = app.emit(

@@ -12,15 +12,14 @@ use tauri::{AppHandle, Emitter, Manager};
 /// Calling it again (after the models folder moves) replaces the old watcher.
 pub fn start_models_watcher(app_handle: AppHandle) -> Result<(), String> {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    // Get the models directory path
+    // A new (or moved) models folder: the tray's cached answer is stale.
+    crate::state::invalidate_downloaded_models();
     let models_dir = crate::utils::get_models_dir()?;
 
     log::info!("[WATCHER] Starting file watcher for: {:?}", models_dir);
 
-    // Create a channel to receive events
     let (tx, rx) = mpsc::channel();
 
-    // Create a watcher
     let mut watcher = RecommendedWatcher::new(
         move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
@@ -36,7 +35,6 @@ pub fn start_models_watcher(app_handle: AppHandle) -> Result<(), String> {
     )
     .map_err(|e| format!("Failed to create watcher: {}", e))?;
 
-    // Start watching the models directory (recursive to catch per-model subfolders)
     // Watch the real folder: a symlinked models dir (e.g. moved to another
     // disk) otherwise reports no events at all.
     let watch_dir = std::fs::canonicalize(&models_dir).unwrap_or_else(|_| models_dir.clone());
@@ -44,7 +42,6 @@ pub fn start_models_watcher(app_handle: AppHandle) -> Result<(), String> {
         .watch(Path::new(&watch_dir), RecursiveMode::Recursive)
         .map_err(|e| format!("Failed to watch directory: {}", e))?;
 
-    // Spawn a thread to handle events and emit to frontend
     std::thread::spawn(move || {
         // Keep the watcher alive
         let _watcher = watcher;
@@ -62,6 +59,7 @@ pub fn start_models_watcher(app_handle: AppHandle) -> Result<(), String> {
             match rx.recv_timeout(std::time::Duration::from_millis(100)) {
                 Ok(event) => {
                     log::info!("[WATCHER] Model files changed: {:?}", event.paths);
+                    crate::state::invalidate_downloaded_models();
                     pending = true;
                     last_change = std::time::Instant::now();
                 }
@@ -77,6 +75,8 @@ pub fn start_models_watcher(app_handle: AppHandle) -> Result<(), String> {
                     log::warn!("[WATCHER] Failed to emit event: {}", e);
                 }
                 if let Some(st) = app_handle.try_state::<crate::state::AudioState>() {
+                    // Rescan here, off the main thread, so the tray reads the cache.
+                    st.active_engine_has_downloaded_model();
                     let loaded = st.model_loaded.load(Ordering::Relaxed);
                     crate::tray::update_tray_model_item(&app_handle, loaded);
                 }

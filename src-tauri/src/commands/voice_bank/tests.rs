@@ -493,3 +493,27 @@ fn ipc_lock_accept_updates_that_person_reject_does_not() {
         .unwrap();
     assert_eq!(other, "speaker_remote_2");
 }
+
+#[test]
+fn without_the_speaker_model_no_voiceprint_is_made_or_cached() {
+    let conn = db();
+    let dir = std::env::temp_dir().join(format!("taurscribe-voice-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("speaker.wav");
+    std::fs::write(&file, b"audio").unwrap();
+    let cached = |conn: &Connection| -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM voice_file_prints", [], |r| r.get(0)).unwrap()
+    };
+    let mut computed = false;
+    let print = voice_file_print_with(&conn, &file, || false, |_| {
+        computed = true;
+        Some(vec![1.0, 0.0])
+    });
+    assert!(print.is_none() && !computed, "a fallback print was made");
+    assert_eq!(cached(&conn), 0);
+    // Installed later: the real print is made and kept.
+    let print = voice_file_print_with(&conn, &file, || true, |_| Some(vec![0.6, 0.8]));
+    assert_eq!(print, Some(vec![0.6, 0.8]));
+    assert_eq!(cached(&conn), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}

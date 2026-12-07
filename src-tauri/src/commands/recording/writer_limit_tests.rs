@@ -1,13 +1,17 @@
 use super::write_until_stopped;
 use std::sync::atomic::AtomicBool;
 
-fn writer(path: &std::path::Path) -> hound::WavWriter<std::io::BufWriter<std::fs::File>> {
-    hound::WavWriter::create(path, super::recording_spec(1, 8_000)).unwrap()
+fn writer(path: &std::path::Path, channels: u16) -> hound::WavWriter<std::io::BufWriter<std::fs::File>> {
+    hound::WavWriter::create(path, super::recording_spec(channels, 8_000)).unwrap()
 }
 
 fn run(capacity: u64, batches: Vec<Vec<f32>>) -> (bool, u64, Vec<f32>) {
+    run_channels(1, capacity, batches)
+}
+
+fn run_channels(channels: u16, capacity: u64, batches: Vec<Vec<f32>>) -> (bool, u64, Vec<f32>) {
     let path = std::env::temp_dir().join(format!("taurscribe-writer-{:032x}.wav", rand::random::<u128>()));
-    let mut wav = writer(&path);
+    let mut wav = writer(&path, channels);
     let (tx, rx) = crossbeam_channel::unbounded();
     for batch in batches {
         tx.send(batch).unwrap();
@@ -62,4 +66,14 @@ fn below_the_limit_everything_queued_before_stop_is_written() {
 fn samples_past_full_scale_are_clipped_not_wrapped() {
     let (_, _, samples) = run(10, vec![vec![1.5, -1.5, 1.0, -1.0, 0.0]]);
     assert_eq!(samples, vec![1.0, -1.0, 1.0, -1.0, 0.0]);
+}
+
+#[test]
+fn a_stereo_recording_at_the_limit_ends_on_a_whole_frame() {
+    // An odd limit would otherwise leave half a frame and an unreadable file.
+    let batch: Vec<f32> = (0..6).map(|i| i as f32 / 10.0).collect();
+    let (full, written, samples) = run_channels(2, 9, vec![batch.clone(), batch]);
+    assert!(full);
+    assert_eq!(written, 8);
+    assert_eq!(samples.len(), 8, "the file reads back whole");
 }

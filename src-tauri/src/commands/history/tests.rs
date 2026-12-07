@@ -1,4 +1,5 @@
 use super::*;
+use crate::lock::Recover as _;
 
 #[test]
 fn a_retranscription_replaces_the_text_and_its_versions() {
@@ -205,7 +206,6 @@ fn retry_after_a_lost_save_reply_keeps_one_history_row_and_original_metadata() {
     .unwrap();
     assert_eq!(retry, first);
     let rows = query_history(&conn, 10, 0, Some("file")).unwrap();
-    println!("[HISTORY_TEST] lost reply retry: {} row(s), id={first}", rows.len());
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].transcript, "synthetic transcript");
     assert_eq!(rows[0].engine, "granite");
@@ -288,7 +288,6 @@ fn job_identity_survives_reopening_and_concurrent_retries() {
         assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 2);
         assert_ne!(save_file_job(&conn, Some("new-run")).unwrap(), first);
         assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 3);
-        println!("[HISTORY_TEST] reopen plus concurrent retries and first inserts retained one row per run");
     }
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -371,10 +370,6 @@ fn completion_order_is_preserved_when_an_older_file_is_saved_later_in_the_same_s
     )
     .unwrap();
     let rows = query_history(&conn, 2, 0, Some("file")).unwrap();
-    println!(
-        "[HISTORY_TEST] subsecond order: {:?}",
-        rows.iter().map(|r| (&r.created_at, &r.transcript)).collect::<Vec<_>>()
-    );
     assert_eq!(rows[0].transcript, "newer completion");
 }
 
@@ -409,7 +404,6 @@ fn subsecond_history_pages_follow_completion_time_across_offsets_and_timezones()
     for offset in (0..40).step_by(7) {
         actual.extend(query_history(&conn, 7, offset, None).unwrap().iter().map(|row| row.id));
     }
-    println!("[HISTORY_TEST] paged time order: {actual:?}");
     assert_eq!(actual, expected.iter().map(|(_, id)| *id).collect::<Vec<_>>());
 }
 
@@ -706,73 +700,198 @@ fn kind_backfill_matches_insert_rule() {
     assert_eq!(kind_for_source(Some("talk.mp3")), "file");
 }
 
+#[test]
+fn init_history_schema_errors_on_readonly_db_missing_archived_and_on_backfill_failure() {
+    let dir = std::env::temp_dir().join(format!("taurscribe-history-ro-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("legacy.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE transcriptions (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, transcript TEXT NOT NULL, engine TEXT NOT NULL, duration_ms INTEGER, grammar_llm_used INTEGER NOT NULL);
+             INSERT INTO transcriptions VALUES (1, '2026-01-01T00:00:00Z', 'old', 'whisper', 100, 0);",
+        )
+        .unwrap();
+    }
+    let ro = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert!(init_history_schema(&ro).is_err());
+    assert!(init_history_schema_in_tx(&ro).is_err());
+    drop(ro);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE transcriptions (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, transcript TEXT NOT NULL, engine TEXT NOT NULL, duration_ms INTEGER, grammar_llm_used INTEGER NOT NULL, kind TEXT);
+         INSERT INTO transcriptions VALUES (1, '2026-01-01T00:00:00Z', 'old', 'whisper', 100, 0, NULL);
+         CREATE TRIGGER block_kind_backfill BEFORE UPDATE OF kind ON transcriptions
+         BEGIN SELECT RAISE(ABORT, 'backfill blocked'); END;",
+    )
+    .unwrap();
+    let err = init_history_schema(&conn).unwrap_err();
+    assert!(err.message().contains("backfill blocked"), "unexpected error: {err}");
+}
+
+#[test]
+fn delete_history_entry_removes_owned_review_audio_only_after_commit() {
+    let dir = std::env::temp_dir().join(format!("taurscribe-history-del-{:016x}", rand::random::<u64>()));
+    let audio_root = dir.join("audio");
+    std::fs::create_dir_all(&audio_root).unwrap();
+    let owned = audio_root.join("dictation_0123456789abcdef0123456789abcdef.wav");
+    let foreign = dir.join("dictation_0123456789abcdef0123456789abcdef.wav");
+    std::fs::write(&owned, b"review audio").unwrap();
+    std::fs::write(&foreign, b"outside file").unwrap();
+
+    let conn = mem_db();
+    let owned_id = insert_history(
+        &conn,
+        &NewHistoryRow {
+            created_at: "2026-10-01T00:00:00Z",
+            transcript: "with audio",
+            engine: "whisper",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE transcriptions SET review_audio_path=?2 WHERE id=?1",
+        params![owned_id, owned.to_string_lossy()],
+    )
+    .unwrap();
+    let foreign_id = insert_history(
+        &conn,
+        &NewHistoryRow {
+            created_at: "2026-10-01T00:01:00Z",
+            transcript: "foreign audio",
+            engine: "whisper",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE transcriptions SET review_audio_path=?2 WHERE id=?1",
+        params![foreign_id, foreign.to_string_lossy()],
+    )
+    .unwrap();
+
+    // If the DB delete aborts, the review audio must remain intact.
+    conn.execute_batch(
+        "CREATE TRIGGER block_delete BEFORE DELETE ON transcriptions
+         BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;",
+    )
+    .unwrap();
+    assert!(delete_history_entry(&conn, owned_id, || Ok(audio_root.clone())).is_err());
+    assert!(owned.exists(), "review audio must not be deleted when DB delete fails");
+    assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 2);
+
+    conn.execute_batch("DROP TRIGGER block_delete;").unwrap();
+    delete_history_entry(&conn, owned_id, || Ok(audio_root.clone())).unwrap();
+    assert!(!owned.exists(), "owned review audio should be removed after commit");
+    assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 1);
+
+    // A file outside the managed audio root must never be deleted.
+    delete_history_entry(&conn, foreign_id, || Ok(audio_root.clone())).unwrap();
+    assert!(foreign.exists(), "file outside meetings/audio must be left alone");
+    assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 0);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `save_transcript_history` inserts through `insert_history`. The same
 /// `job_id` hits `ON CONFLICT(job_id) DO NOTHING` and returns the existing
 /// row. A save with no job id is a new row. A later save that includes
 /// `original_transcript` still updates that one row.
-#[tokio::test]
-async fn ipc_lock_history_job_id_does_not_duplicate() {
-    let job = format!("ipc-lock-history-{}", std::process::id());
-    let save = |transcript: String, job_id: Option<String>, original: Option<String>, completed: &str| {
-        let transcript = transcript;
-        let completed = completed.to_string();
-        async move {
-            save_transcript_history(
-                transcript,
-                "whisper".into(),
-                Some(1200),
-                false,
-                Some(30),
-                Some("whisper-tiny".into()),
-                Some("microphone".into()),
-                None,
-                None,
-                Some(completed),
-                job_id,
-                original,
-            )
-            .await
-            .unwrap();
+#[test]
+fn ipc_lock_history_job_id_does_not_duplicate() {
+    struct Cleanup {
+        job: String,
+        marker_a: String,
+        marker_b: String,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(conn) = ensure_history_db() {
+                let _ = conn.execute(
+                    "DELETE FROM transcriptions WHERE job_id = ?1 OR transcript IN (?2, ?3)",
+                    params![self.job.as_str(), self.marker_a.as_str(), self.marker_b.as_str()],
+                );
+            }
         }
-    };
-    save(
-        "first wording".into(),
-        Some(job.clone()),
-        None,
-        "2026-12-04T20:00:00+00:00",
-    )
-    .await;
-    save(
-        "second wording".into(),
-        Some(job.clone()),
-        Some("raw second".into()),
-        "2026-12-04T21:00:00+00:00",
-    )
-    .await;
+    }
 
-    let conn = ensure_history_db().unwrap();
-    let mine: Vec<_> = query_history(&conn, 100, 0, None)
-        .unwrap()
-        .into_iter()
-        .filter(|row| row.job_id.as_deref() == Some(job.as_str()))
-        .collect();
-    assert_eq!(mine.len(), 1);
-    assert_eq!(mine[0].transcript, "first wording");
-    assert!(mine[0].created_at.starts_with("2026-12-04T20:00:00"));
-    assert_eq!(mine[0].original_transcript.as_deref(), Some("raw second"));
-    assert!(mine[0].cleaned_transcript.is_none());
-
+    let _guard = crate::test_profile::app_db_lock().lock_or_recover();
+    let job = format!("ipc-lock-history-{}", std::process::id());
     let marker_a = format!("ipc-lock-plain-a-{}", std::process::id());
     let marker_b = format!("ipc-lock-plain-b-{}", std::process::id());
-    save(marker_a.clone(), None, None, "2026-12-04T22:00:00+00:00").await;
-    save(marker_b.clone(), None, None, "2026-12-04T22:00:01+00:00").await;
-    let plains: Vec<_> = query_history(&ensure_history_db().unwrap(), 100, 0, None)
+    let _cleanup = Cleanup {
+        job: job.clone(),
+        marker_a: marker_a.clone(),
+        marker_b: marker_b.clone(),
+    };
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .unwrap()
-        .into_iter()
-        .filter(|row| row.transcript == marker_a || row.transcript == marker_b)
-        .map(|row| row.transcript)
-        .collect();
-    assert_eq!(plains.len(), 2);
+        .block_on(async {
+            let save = |transcript: String, job_id: Option<String>, original: Option<String>, completed: &str| {
+                let transcript = transcript;
+                let completed = completed.to_string();
+                async move {
+                    save_transcript_history(
+                        transcript,
+                        "whisper".into(),
+                        Some(1200),
+                        false,
+                        Some(30),
+                        Some("whisper-tiny".into()),
+                        Some("microphone".into()),
+                        None,
+                        None,
+                        Some(completed),
+                        job_id,
+                        original,
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+            save(
+                "first wording".into(),
+                Some(job.clone()),
+                None,
+                "2026-12-04T20:00:00+00:00",
+            )
+            .await;
+            save(
+                "second wording".into(),
+                Some(job.clone()),
+                Some("raw second".into()),
+                "2026-12-04T21:00:00+00:00",
+            )
+            .await;
+
+            let conn = ensure_history_db().unwrap();
+            let mine: Vec<_> = query_history(&conn, 100, 0, None)
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.job_id.as_deref() == Some(job.as_str()))
+                .collect();
+            assert_eq!(mine.len(), 1);
+            assert_eq!(mine[0].transcript, "first wording");
+            assert!(mine[0].created_at.starts_with("2026-12-04T20:00:00"));
+            assert_eq!(mine[0].original_transcript.as_deref(), Some("raw second"));
+            assert!(mine[0].cleaned_transcript.is_none());
+
+            save(marker_a.clone(), None, None, "2026-12-04T22:00:00+00:00").await;
+            save(marker_b.clone(), None, None, "2026-12-04T22:00:01+00:00").await;
+            let plains: Vec<_> = query_history(&ensure_history_db().unwrap(), 100, 0, None)
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.transcript == marker_a || row.transcript == marker_b)
+                .map(|row| row.transcript)
+                .collect();
+            assert_eq!(plains.len(), 2);
+        });
 }
 
 #[cfg(test)]
@@ -819,4 +938,23 @@ fn kind_for_source_agrees_with_kind_from_source_sql() {
         assert_eq!(kind, kind_for_source(source.as_deref()));
     }
 }
+}
+
+#[test]
+fn a_dictation_whose_review_copy_cannot_be_kept_still_saves_its_text() {
+    let _guard = crate::test_profile::app_db_lock().lock_or_recover();
+    let text = format!("review copy unavailable {}", rand::random::<u64>());
+    let missing = std::env::temp_dir().join(format!("taurscribe-missing-{:016x}.wav", rand::random::<u64>()));
+    let id = record_dictation_with_audio(&text, "whisper", Some(1000), Some(10), None, missing.to_str()).unwrap();
+    let conn = ensure_history_db().unwrap();
+    let (saved, audio): (String, Option<String>) = conn
+        .query_row(
+            "SELECT transcript, review_audio_path FROM transcriptions WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(saved, text);
+    assert_eq!(audio, None);
+    conn.execute("DELETE FROM transcriptions WHERE id=?1", [id]).unwrap();
 }

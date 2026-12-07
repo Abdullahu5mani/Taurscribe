@@ -4,9 +4,11 @@
 //! The icon comes from the app bundle's `.icns` (decoded in process, cached per
 //! app), so no third-party logos ship with Taurscribe.
 
+use crate::lock::Recover as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tauri::image::Image;
 
@@ -16,18 +18,32 @@ const PX: u32 = 44; // @2x menu-bar size
 
 static CACHE: Mutex<Option<HashMap<(PathBuf, Dot), Image<'static>>>> = Mutex::new(None);
 
+/// The tray is drawn on the main thread: the process lookup, PlistBuddy and
+/// the icon decode run once per call app (failures too), not on every redraw.
+/// `warm` does the first lookup off the main thread when a call is detected.
+type BundleKey = (Option<u32>, Option<String>);
+static BUNDLES: Mutex<Option<HashMap<BundleKey, (Instant, Option<PathBuf>)>>> = Mutex::new(None);
+static PNGS: Mutex<Option<HashMap<PathBuf, Option<Vec<u8>>>>> = Mutex::new(None);
+/// A process id can be reused by another app; looked up again after this.
+const BUNDLE_TTL: Duration = Duration::from_secs(60);
+
 /// The meeting app's icon with a status dot, or None when the app or its icon
 /// can't be found (the caller then uses a generic call icon).
 pub fn meeting_app_icon(app_name: Option<&str>, pid: Option<u32>, dot: Dot) -> Option<Image<'static>> {
     let bundle = bundle_for(pid, app_name)?;
-    let mut guard = CACHE.lock().ok()?;
-    let cache = guard.get_or_insert_with(HashMap::new);
-    if let Some(img) = cache.get(&(bundle.clone(), dot)) {
-        return Some(img.clone());
+    let key = (bundle, dot);
+    if let Some(img) = {
+        CACHE
+            .lock_or_recover()
+            .as_ref()
+            .and_then(|cache| cache.get(&key).cloned())
+    } {
+        return Some(img);
     }
-    let img = compose(&icon_png(&bundle)?, dot)?;
-    cache.insert((bundle, dot), img.clone());
-    Some(img)
+    let img = compose(&cached_icon_png(&key.0)?, dot)?;
+    let mut guard = CACHE.lock_or_recover();
+    let cache = guard.get_or_insert_with(HashMap::new);
+    Some(cache.entry(key).or_insert(img).clone())
 }
 
 /// Display name of the app bundle behind a meeting (e.g. "Google Chrome").
@@ -38,6 +54,22 @@ pub fn app_display_name(app_name: Option<&str>, pid: Option<u32>) -> Option<Stri
 }
 
 fn bundle_for(pid: Option<u32>, app_name: Option<&str>) -> Option<PathBuf> {
+    let key = (pid, app_name.map(str::to_string));
+    let hit = BUNDLES.lock_or_recover().as_ref().and_then(|m| m.get(&key).cloned());
+    if let Some((at, bundle)) = hit {
+        if at.elapsed() < BUNDLE_TTL {
+            return bundle;
+        }
+    }
+    let bundle = find_bundle(pid, app_name);
+    BUNDLES
+        .lock_or_recover()
+        .get_or_insert_with(HashMap::new)
+        .insert(key, (Instant::now(), bundle.clone()));
+    bundle
+}
+
+fn find_bundle(pid: Option<u32>, app_name: Option<&str>) -> Option<PathBuf> {
     if let (Some(pid), Ok(mut sys)) = (pid, sysinfo::System::new()) {
         let spid = sysinfo::Pid::from_u32(pid);
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[spid]), true);
@@ -61,6 +93,18 @@ fn bundle_for(pid: Option<u32>, app_name: Option<&str>) -> Option<PathBuf> {
     .into_iter()
     .map(|dir| dir.join(format!("{name}.app")))
     .find(|p| p.exists())
+}
+
+fn cached_icon_png(bundle: &Path) -> Option<Vec<u8>> {
+    let hit = PNGS.lock_or_recover().as_ref().and_then(|m| m.get(bundle).cloned());
+    if let Some(png) = hit {
+        return png;
+    }
+    let png = icon_png(bundle);
+    PNGS.lock_or_recover()
+        .get_or_insert_with(HashMap::new)
+        .insert(bundle.to_path_buf(), png.clone());
+    png
 }
 
 /// PNG bytes of the bundle's icon at PX×PX.

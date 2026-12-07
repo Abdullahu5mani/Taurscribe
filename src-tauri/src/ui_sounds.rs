@@ -89,30 +89,85 @@ fn play(cue: Cue) -> Result<(), String> {
         volume,
         ..
     } = cue;
-    let stream = device
-        .build_output_stream(
-            &config.config(),
-            move |out: &mut [f32], _| {
-                for chunk in out.chunks_mut(out_channels) {
-                    for (ch, slot) in chunk.iter_mut().enumerate() {
-                        *slot = sample_at(samples, channels, rate, out_rate, frame, ch).unwrap_or(0.0) * volume;
-                    }
-                    frame += 1;
-                    if frame == frames {
-                        let _ = finished.try_send(());
-                    }
-                }
-            },
-            |e| log::warn!("[SOUND] Output error: {e}"),
-            None,
-        )
-        .map_err(|e| e.to_string())?;
+    let stream = build_output_stream_from_f32(&device, &config.config(), config.sample_format(), move |out| {
+        for chunk in out.chunks_mut(out_channels) {
+            for (ch, slot) in chunk.iter_mut().enumerate() {
+                *slot = sample_at(samples, channels, rate, out_rate, frame, ch).unwrap_or(0.0) * volume;
+            }
+            frame += 1;
+            if frame == frames {
+                let _ = finished.try_send(());
+            }
+        }
+    })?;
     stream.play().map_err(|e| e.to_string())?;
     let length = Duration::from_millis(frames as u64 * 1000 / out_rate.max(1) as u64);
     let _ = wait.recv_timeout(length + Duration::from_millis(300));
     // Let the device drain its last buffer.
     std::thread::sleep(Duration::from_millis(60));
     Ok(())
+}
+
+/// Opens an output stream in the device's own sample format, filled as f32.
+/// Asking for f32 from an output whose configuration is integer-only fails.
+fn build_output_stream_from_f32<F>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    format: cpal::SampleFormat,
+    mut fill: F,
+) -> Result<cpal::Stream, String>
+where
+    F: FnMut(&mut [f32]) + Send + 'static,
+{
+    use cpal::SampleFormat as S;
+    let stream = match format {
+        S::F32 => device.build_output_stream(
+            config,
+            move |out: &mut [f32], _: &cpal::OutputCallbackInfo| fill(out),
+            |e| log::warn!("[SOUND] Output error: {e}"),
+            None,
+        ),
+        S::F64 => build_converted_output::<f64, _>(device, config, fill),
+        S::I8 => build_converted_output::<i8, _>(device, config, fill),
+        S::I16 => build_converted_output::<i16, _>(device, config, fill),
+        S::I32 => build_converted_output::<i32, _>(device, config, fill),
+        S::I64 => build_converted_output::<i64, _>(device, config, fill),
+        S::U8 => build_converted_output::<u8, _>(device, config, fill),
+        S::U16 => build_converted_output::<u16, _>(device, config, fill),
+        S::U32 => build_converted_output::<u32, _>(device, config, fill),
+        S::U64 => build_converted_output::<u64, _>(device, config, fill),
+        other => return Err(format!("Unsupported output sample format {other:?}")),
+    };
+    stream.map_err(|e| e.to_string())
+}
+
+fn build_converted_output<T, F>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    mut fill: F,
+) -> Result<cpal::Stream, cpal::BuildStreamError>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+    F: FnMut(&mut [f32]) + Send + 'static,
+{
+    let mut buf: Vec<f32> = Vec::new();
+    device.build_output_stream(
+        config,
+        move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+            buf.clear();
+            buf.resize(out.len(), 0.0);
+            fill(&mut buf);
+            convert_from_f32(&buf, out);
+        },
+        |e| log::warn!("[SOUND] Output error: {e}"),
+        None,
+    )
+}
+
+fn convert_from_f32<T: cpal::FromSample<f32>>(src: &[f32], out: &mut [T]) {
+    for (slot, &sample) in out.iter_mut().zip(src) {
+        *slot = T::from_sample_(sample);
+    }
 }
 
 fn queue() -> &'static Mutex<SyncSender<Cue>> {
@@ -189,5 +244,16 @@ mod tests {
         assert_eq!(sample_at(&samples, 2, 48_000, 48_000, 3, 5), Some(0.2));
         // Past the end: silence.
         assert_eq!(sample_at(&samples, 2, 48_000, 48_000, 48, 0), None);
+    }
+
+    #[test]
+    fn integer_only_outputs_get_converted_samples() {
+        let mut i16s = [0i16; 3];
+        convert_from_f32(&[1.0, 0.0, -1.0], &mut i16s);
+        assert_eq!(i16s, [i16::MAX, 0, i16::MIN]);
+        let mut u16s = [0u16; 2];
+        convert_from_f32(&[0.0, 1.0], &mut u16s);
+        assert_eq!(u16s[0], 32768, "silence is the midpoint");
+        assert!(u16s[1] > 65_000);
     }
 }

@@ -196,6 +196,24 @@ pub fn best_person(
 
 /// The voiceprint of a meeting speaker's voice file, computed once and cached.
 fn voice_file_print(conn: &Connection, voice_file: &Path) -> Option<Vec<f32>> {
+    let neural = || {
+        crate::speaker_embedding::get_speaker_engine()
+            .lock()
+            .is_ok_and(|e| e.uses_neural_model())
+    };
+    voice_file_print_with(conn, voice_file, neural, crate::speaker_embedding::embedding_from_wav)
+}
+
+/// `voice_file_print`, given whether the speaker model is installed and how to
+/// compute a print. Without the model there is no print: the acoustic fallback
+/// can't tell people apart, and cached it would stand in for the real print
+/// even after the model is installed.
+fn voice_file_print_with(
+    conn: &Connection,
+    voice_file: &Path,
+    neural: impl Fn() -> bool,
+    compute: impl FnOnce(&str) -> Option<Vec<f32>>,
+) -> Option<Vec<f32>> {
     let key = voice_file.to_string_lossy().to_string();
     if let Some(json) = conn
         .query_row(
@@ -209,10 +227,14 @@ fn voice_file_print(conn: &Connection, voice_file: &Path) -> Option<Vec<f32>> {
     {
         return parse(&json);
     }
-    if !voice_file.exists() {
+    if !voice_file.exists() || !neural() {
         return None;
     }
-    let emb = crate::speaker_embedding::embedding_from_wav(&key)?;
+    let emb = compute(&key)?;
+    // The model can be deleted while the print is computed.
+    if !neural() {
+        return None;
+    }
     if let Ok(json) = serde_json::to_string(&emb) {
         let _ = conn.execute(
             "INSERT OR REPLACE INTO voice_file_prints (path, embedding_json) VALUES (?1, ?2)",

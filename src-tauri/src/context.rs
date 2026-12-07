@@ -60,11 +60,8 @@ fn windows_context() -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn macos_context() -> Option<String> {
-    use accessibility_sys::{kAXErrorSuccess, AXUIElementCopyAttributeValue, AXUIElementCreateSystemWide};
-    use core_foundation::{
-        base::{CFRelease, CFTypeRef, TCFType},
-        string::{CFString, CFStringRef},
-    };
+    use accessibility_sys::AXUIElementCreateSystemWide;
+    use core_foundation::base::{CFType, TCFType};
 
     unsafe {
         // Get the system-wide accessibility element
@@ -72,39 +69,47 @@ fn macos_context() -> Option<String> {
         if system.is_null() {
             return None;
         }
-
-        // Get the frontmost application element
-        let cf_app_attr = CFString::new("AXFocusedApplication");
-        let mut focused_app: CFTypeRef = std::ptr::null();
-        let err = AXUIElementCopyAttributeValue(system, cf_app_attr.as_CFTypeRef() as *const _, &mut focused_app);
-        CFRelease(system as CFTypeRef);
-
-        if err != kAXErrorSuccess || focused_app.is_null() {
-            return None;
-        }
-
-        // Read its kAXTitleAttribute (the app/window name)
-        let cf_title_attr = CFString::new("AXTitle");
-        let mut title_ref: CFTypeRef = std::ptr::null();
-        let err = AXUIElementCopyAttributeValue(
-            focused_app as accessibility_sys::AXUIElementRef,
-            cf_title_attr.as_CFTypeRef() as *const _,
-            &mut title_ref,
-        );
-        CFRelease(focused_app);
-
-        if err != kAXErrorSuccess || title_ref.is_null() {
-            return None;
-        }
-
-        let cf_str = CFString::wrap_under_create_rule(title_ref as CFStringRef);
-        let title = cf_str.to_string();
+        let system = CFType::wrap_under_create_rule(system as _);
+        // Get the frontmost application element, then its title (the app name)
+        let app = ax_copy(&system, "AXFocusedApplication")?;
+        let title = owned_cf_string(ax_copy(&app, "AXTitle")?)?;
         if title.trim().is_empty() {
             None
         } else {
             Some(title)
         }
     }
+}
+
+/// How long one Accessibility query waits for the target app (the default is
+/// about 6 s). These run on the main thread: a busy app must not freeze ours.
+#[cfg(target_os = "macos")]
+const AX_TIMEOUT_SECS: f32 = 0.2;
+
+/// Copies `attr` of `element` with the short timeout set on `element` first.
+#[cfg(target_os = "macos")]
+unsafe fn ax_copy(element: &core_foundation::base::CFType, attr: &str) -> Option<core_foundation::base::CFType> {
+    use accessibility_sys::{kAXErrorSuccess, AXUIElementCopyAttributeValue, AXUIElementSetMessagingTimeout};
+    use core_foundation::{
+        base::{CFType, TCFType},
+        string::CFString,
+    };
+    AXUIElementSetMessagingTimeout(element.as_CFTypeRef() as _, AX_TIMEOUT_SECS);
+    let key = CFString::new(attr);
+    let mut out = std::ptr::null();
+    (AXUIElementCopyAttributeValue(element.as_CFTypeRef() as _, key.as_concrete_TypeRef(), &mut out)
+        == kAXErrorSuccess
+        && !out.is_null())
+    .then(|| CFType::wrap_under_create_rule(out))
+}
+
+/// The text of `value` when it really is a CFString. An app can answer AXTitle
+/// with any type; reading another type as a string would crash.
+#[cfg(target_os = "macos")]
+fn owned_cf_string(value: core_foundation::base::CFType) -> Option<String> {
+    value
+        .downcast_into::<core_foundation::string::CFString>()
+        .map(|s| s.to_string())
 }
 
 // ── Linux ─────────────────────────────────────────────────────────────────────
@@ -471,32 +476,18 @@ fn run_via<T: Send + 'static>(
 
 #[cfg(target_os = "macos")]
 fn macos_focused_window_title() -> Option<String> {
-    use accessibility_sys::{kAXErrorSuccess, AXUIElementCopyAttributeValue, AXUIElementCreateSystemWide};
-    use core_foundation::{
-        base::{CFRelease, CFTypeRef, TCFType},
-        string::{CFString, CFStringRef},
-    };
+    use accessibility_sys::AXUIElementCreateSystemWide;
+    use core_foundation::base::{CFType, TCFType};
 
     unsafe {
         let system = AXUIElementCreateSystemWide();
         if system.is_null() {
             return None;
         }
-        let copy = |el: accessibility_sys::AXUIElementRef, attr: &str| -> Option<CFTypeRef> {
-            let key = CFString::new(attr);
-            let mut out: CFTypeRef = std::ptr::null();
-            let err = AXUIElementCopyAttributeValue(el, key.as_CFTypeRef() as *const _, &mut out);
-            (err == kAXErrorSuccess && !out.is_null()).then_some(out)
-        };
-        let app = copy(system, "AXFocusedApplication");
-        CFRelease(system as CFTypeRef);
-        let app = app?;
-        let window = copy(app as accessibility_sys::AXUIElementRef, "AXFocusedWindow");
-        CFRelease(app);
-        let window = window?;
-        let title = copy(window as accessibility_sys::AXUIElementRef, "AXTitle");
-        CFRelease(window);
-        let title = CFString::wrap_under_create_rule(title? as CFStringRef).to_string();
+        let system = CFType::wrap_under_create_rule(system as _);
+        let app = ax_copy(&system, "AXFocusedApplication")?;
+        let window = ax_copy(&app, "AXFocusedWindow")?;
+        let title = owned_cf_string(ax_copy(&window, "AXTitle")?)?;
         (!title.trim().is_empty()).then_some(title)
     }
 }
@@ -824,5 +815,13 @@ mod context_tests {
         let prompt = build_dynamic_prompt(&long_vocab, None).unwrap();
         assert!(prompt.len() <= 250);
         assert!(prompt.ends_with("..."));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ax_title_that_is_not_a_string_is_ignored() {
+        use core_foundation::{base::TCFType, number::CFNumber, string::CFString};
+        assert_eq!(owned_cf_string(CFString::new("Notes").as_CFType()).as_deref(), Some("Notes"));
+        assert_eq!(owned_cf_string(CFNumber::from(42i32).as_CFType()), None);
     }
 }

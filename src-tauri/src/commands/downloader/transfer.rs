@@ -5,8 +5,8 @@ use super::staging::{
     download_staging_dir, progress_due, publish_staged_files, verify_archive_hash, StagedDownload,
 };
 use super::verify::{
-    active_files, active_fingerprint, fingerprint_is_empty, load_verified_store, save_verified_store,
-    verify_installed_model_files, VerifiedEntry,
+    active_files, active_fingerprint, fingerprint_is_empty, update_verified_store,
+    VerifiedEntry,
 };
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -126,6 +126,30 @@ async fn fetch_hf_lfs_sha256(client: &Client, repo: &str, branch: &str, remote_p
     None
 }
 
+async fn resolve_expected_hash(
+    pinned_sha: &str,
+    is_hf_repo: bool,
+    filename: &str,
+    fetch_hf_sha: impl std::future::Future<Output = Option<String>>,
+    fail: impl FnOnce(&str) -> String,
+) -> Result<String, String> {
+    if !pinned_sha.is_empty() {
+        return Ok(pinned_sha.to_string());
+    }
+    if is_hf_repo {
+        return fetch_hf_sha
+            .await
+            .filter(|hash| !hash.is_empty())
+            .ok_or_else(|| {
+                fail(&format!(
+                    "Download failed — could not fetch verification hash for {}",
+                    filename
+                ))
+            });
+    }
+    Ok(String::new())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_download_progress(
     app: &AppHandle,
@@ -182,6 +206,8 @@ pub(super) async fn download_model_inner(
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
+    let fail = |message: &str| download_error_and_cleanup(&config, &base_dir, message);
+
     // ── Download phase ────────────────────────────────────────────────────────
     for (i, file_spec) in active.iter().enumerate() {
         let is_zip = file_spec.remote_path.ends_with(".zip");
@@ -190,8 +216,6 @@ pub(super) async fn download_model_inner(
         } else {
             base_dir.join(file_spec.filename)
         };
-
-        let fail = |message: &str| download_error_and_cleanup(&config, &base_dir, message);
 
         if let ModelSource::Local(local_dir) = &source {
             let source_path = local_dir.join(file_spec.remote_path);
@@ -354,15 +378,14 @@ pub(super) async fn download_model_inner(
                 );
             };
             emit_hash(0);
-            let expected = if !file_spec.sha1.is_empty() {
-                file_spec.sha1.to_string()
-            } else if is_hf_repo {
-                fetch_hf_lfs_sha256(&client, config.repo, config.branch, file_spec.remote_path)
-                    .await
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            let expected = resolve_expected_hash(
+                file_spec.sha1,
+                is_hf_repo,
+                file_spec.filename,
+                fetch_hf_lfs_sha256(&client, config.repo, config.branch, file_spec.remote_path),
+                |msg| fail(msg),
+            )
+            .await?;
             let mut last_hash = 0;
             let mut last_hash_at = std::time::Instant::now();
             verify_archive_hash(&download_path, &expected, cancel_flag, |bytes| {
@@ -507,15 +530,14 @@ pub(super) async fn download_model_inner(
     for (i, file_spec) in active.iter().enumerate() {
         // Pinned registry hashes are authoritative. Only unpinned HuggingFace
         // files fall back to live LFS metadata.
-        let expected_hash: String = if !file_spec.sha1.is_empty() {
-            file_spec.sha1.to_string()
-        } else if is_hf_repo {
-            fetch_hf_lfs_sha256(&client, config.repo, config.branch, file_spec.remote_path)
-                .await
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let expected_hash = resolve_expected_hash(
+            file_spec.sha1,
+            is_hf_repo,
+            file_spec.filename,
+            fetch_hf_lfs_sha256(&client, config.repo, config.branch, file_spec.remote_path),
+            |msg| fail(msg),
+        )
+        .await?;
 
         if expected_hash.is_empty() {
             computed_fp_parts.push(String::new());
@@ -639,18 +661,68 @@ pub(super) async fn download_model_inner(
     let computed_fp = computed_fp_parts.join("+");
     let now = chrono::Utc::now().to_rfc3339();
 
-    let mut store = load_verified_store();
-    store.insert(
-        model_id.to_string(),
-        VerifiedEntry {
-            fingerprint: computed_fp,
-            verified_at: now,
-            archive_hashes_checked: true,
-        },
-    );
-    save_verified_store(&store);
+    update_verified_store(|store| {
+        store.insert(
+            model_id.to_string(),
+            VerifiedEntry {
+                fingerprint: computed_fp,
+                verified_at: now,
+                archive_hashes_checked: true,
+            },
+        );
+    });
 
     log::info!("[VERIFY] {} — all files verified ✅", model_id);
 
     Ok(format!("Downloaded and verified {:?}", destination))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_expected_hash;
+
+    #[tokio::test]
+    async fn unpinned_hf_file_fails_when_lfs_hash_lookup_returns_none() {
+        let mut failed_message = None;
+        let err = resolve_expected_hash("", true, "model.bin", async { None }, |msg| {
+            failed_message = Some(msg.to_string());
+            format!("cleaned: {msg}")
+        })
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("cleaned:"));
+        assert!(failed_message.unwrap().contains("model.bin"));
+    }
+
+    #[tokio::test]
+    async fn unpinned_hf_file_uses_lfs_hash_and_non_hf_keeps_empty_skip() {
+        async fn unused_fetch() -> Option<String> {
+            unreachable!("should not fetch")
+        }
+
+        let hash = "a".repeat(64);
+        let expected = resolve_expected_hash(
+            "",
+            true,
+            "model.bin",
+            {
+                let hash = hash.clone();
+                async move { Some(hash) }
+            },
+            |_| unreachable!(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(expected, hash);
+
+        let non_hf = resolve_expected_hash("", false, "model.bin", unused_fetch(), |_| unreachable!())
+            .await
+            .unwrap();
+        assert!(non_hf.is_empty());
+
+        let pinned = resolve_expected_hash("deadbeef", true, "model.bin", unused_fetch(), |_| unreachable!())
+            .await
+            .unwrap();
+        assert_eq!(pinned, "deadbeef");
+    }
 }

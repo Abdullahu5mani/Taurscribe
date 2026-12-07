@@ -64,23 +64,19 @@ fn log_whisper_system_report(context: &str, info: &str) {
     }
 }
 
-fn warn_whisper_backend_mismatch(info: &str, backend: &GpuBackend) {
-    if matches!(backend, GpuBackend::Cpu) {
-        return;
+fn system_info_has_gpu_backend(info: &str) -> bool {
+    infer_whisper_backend_from_system_info(info).is_some_and(|b| b != GpuBackend::Cpu)
+}
+
+fn warn_whisper_backend_mismatch(info: &str, backend: &GpuBackend) -> bool {
+    if matches!(backend, GpuBackend::Cpu) || system_info_has_gpu_backend(info) {
+        return false;
     }
-    let has_gpu_flag = info.contains("CUDA = 1")
-        || info.contains("CUDA=1")
-        || info.contains("CUDA : ARCHS")
-        || info.contains("CUDA: ARCHS")
-        || info.contains("VULKAN = 1")
-        || info.contains("METAL = 1")
-        || info.contains("COREML = 1");
-    if !has_gpu_flag {
-        log::info!(
-            "[WHISPER] ⚠ Declared backend is {} but system info shows no CUDA/VULKAN/METAL/COREML = 1 — confirm GPU use with nvidia-smi / Task Manager during transcription.",
-            backend
-        );
-    }
+    log::info!(
+        "[WHISPER] ⚠ Declared backend is {} but system info shows no compiled GPU backend flag — confirm GPU use with nvidia-smi / Task Manager during transcription.",
+        backend
+    );
+    true
 }
 
 // Note: We don't embed the model in the binary because it's too big (hundreds of MBs)
@@ -344,11 +340,13 @@ impl WhisperManager {
             // Try to load with GPU acceleration first (unless force_cpu). If that fails, fallback to CPU.
             // A build without a whisper GPU backend (the CPU flavor) must not attempt
             // a GPU context: it succeeds on the CPU and is then mislabeled.
+            let requested = crate::gpu::Target::resolve(force_cpu);
             let target = if crate::gpu::whisper_gpu_compiled() {
-                crate::gpu::Target::resolve(force_cpu)
+                requested.clone()
             } else {
                 crate::gpu::Target::Cpu
             };
+            let mut loaded_on = target.clone();
             crate::low_memory::ensure_room_for_model(
                 &format!("Whisper {target_model}"),
                 &absolute_path,
@@ -360,7 +358,10 @@ impl WhisperManager {
             } else {
                 let (ctx, backend) = self
                     .try_gpu(&absolute_path, target.whisper_gpu_index())
-                    .or_else(|_| self.try_cpu(&absolute_path))?;
+                    .or_else(|_| {
+                        loaded_on = crate::gpu::Target::Cpu;
+                        self.try_cpu(&absolute_path)
+                    })?;
                 // A build with two GPU backends reports both in its system info;
                 // the chosen device says which one runs.
                 let backend = match (&target, &backend) {
@@ -371,7 +372,7 @@ impl WhisperManager {
                 };
                 (ctx, backend)
             };
-            self.device_key = target.key();
+            self.device_key = stored_device_key(crate::gpu::whisper_gpu_compiled(), &requested, &loaded_on);
 
             // Save the loaded state
             self.ready_state = None;
@@ -458,7 +459,7 @@ impl WhisperManager {
         }
     }
 
-    /// Fallback when `print_system_info()` lacks CUDA/METAL/VULKAN/COREML = 1 tokens.
+    /// Fallback when `print_system_info()` lacks compiled GPU backend tokens.
     fn detect_gpu_backend(&self) -> GpuBackend {
         // The flavor fixes which GPU backend whisper.cpp was compiled with.
         if cfg!(target_os = "macos") {
@@ -469,27 +470,9 @@ impl WhisperManager {
             GpuBackend::Rocm
         } else if cfg!(feature = "gpu-vulkan") {
             GpuBackend::Vulkan
-        } else if self.is_cuda_available() {
-            GpuBackend::Cuda
         } else {
             GpuBackend::Cpu
         }
-    }
-
-    /// Check for NVIDIA drivers
-    fn is_cuda_available(&self) -> bool {
-        let mut cmd = std::process::Command::new("nvidia-smi");
-
-        // Windows: Hide console window to prevent flashing
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW flag
-        }
-
-        cmd.output()
-            .map(|output| output.status.success()) // True if command ran successfully
-            .unwrap_or(false) // False if command failed/not found
     }
 
     /// Helper: Fallback to slow CPU mode
@@ -948,6 +931,19 @@ impl SpeechEngine for WhisperManager {
     }
 }
 
+/// The device key kept with a loaded model. Callers reload when it differs
+/// from `Target::resolve(force_cpu).key()`. A build without a Whisper GPU runs
+/// every request on the CPU, so it keeps the request's key (else each
+/// same-model request reloaded); a GPU load that fell back to the CPU keeps
+/// the CPU's key, so the next GPU request tries the GPU again.
+fn stored_device_key(gpu_compiled: bool, requested: &crate::gpu::Target, loaded_on: &crate::gpu::Target) -> String {
+    if gpu_compiled {
+        loaded_on.key()
+    } else {
+        requested.key()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::WhisperManager;
@@ -984,4 +980,44 @@ mod tests {
         assert_eq!(lang(""), None);
     }
 
+    #[test]
+    fn system_info_gpu_backend_detection_and_mismatch_warning_agree() {
+        use super::{
+            infer_whisper_backend_from_system_info, system_info_has_gpu_backend,
+            warn_whisper_backend_mismatch, GpuBackend,
+        };
+        for (info, expected) in [
+            ("ROCm : gfx1100", GpuBackend::Rocm),
+            ("ROCM = 1", GpuBackend::Rocm),
+            ("HIP = 1", GpuBackend::Rocm),
+            ("MTL : Apple M3", GpuBackend::Metal),
+            ("Vulkan : Radeon", GpuBackend::Vulkan),
+            ("CUDA = 1", GpuBackend::Cuda),
+            ("CUDA : ARCHS = 890", GpuBackend::Cuda),
+            ("COREML = 1", GpuBackend::CoreML),
+        ] {
+            assert_eq!(infer_whisper_backend_from_system_info(info), Some(expected.clone()));
+            assert!(system_info_has_gpu_backend(info));
+            assert!(!warn_whisper_backend_mismatch(info, &expected));
+        }
+
+        assert_eq!(infer_whisper_backend_from_system_info("AVX2 = 1 | NEON = 0"), None);
+        assert!(!system_info_has_gpu_backend("AVX2 = 1 | NEON = 0"));
+        assert!(warn_whisper_backend_mismatch("AVX2 = 1 | NEON = 0", &GpuBackend::Vulkan));
+        assert!(!warn_whisper_backend_mismatch("AVX2 = 1 | NEON = 0", &GpuBackend::Cpu));
+    }
+
+
+    #[test]
+    fn stored_device_key_matches_what_the_next_request_compares() {
+        use super::stored_device_key;
+        use crate::gpu::Target;
+        // CPU-only build: the same request must not reload.
+        assert_eq!(stored_device_key(false, &Target::Auto, &Target::Cpu), Target::Auto.key());
+        // GPU build that fell back to the CPU: labelled CPU, so a GPU request retries.
+        assert_eq!(stored_device_key(true, &Target::Auto, &Target::Cpu), Target::Cpu.key());
+        assert_ne!(stored_device_key(true, &Target::Auto, &Target::Cpu), Target::Auto.key());
+        // GPU build on the GPU.
+        assert_eq!(stored_device_key(true, &Target::Auto, &Target::Auto), Target::Auto.key());
+    }
 }

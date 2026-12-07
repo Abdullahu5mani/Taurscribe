@@ -1,4 +1,5 @@
 use super::*;
+use crate::lock::Recover as _;
 use std::io::Write;
 
 #[test]
@@ -6,7 +7,9 @@ fn paths_in_the_meetings_folder_move_to_this_computers() {
     let new = Path::new("/Users/b/Library/Application Support/Taurscribe/meetings");
     let old = "/Users/a/Library/Application Support/Taurscribe/meetings";
     assert_eq!(
-        rehome_value(&format!("{old}/audio/m.webm"), old, new).as_deref(),
+        rehome_value(&format!("{old}/audio/m.webm"), old, new)
+            .unwrap()
+            .as_deref(),
         Some("/Users/b/Library/Application Support/Taurscribe/meetings/audio/m.webm")
     );
     // A Windows backup restored on a Mac.
@@ -16,12 +19,13 @@ fn paths_in_the_meetings_folder_move_to_this_computers() {
             r"C:\Users\a\AppData\Local\Taurscribe\meetings",
             new
         )
+        .unwrap()
         .as_deref(),
         Some("/Users/b/Library/Application Support/Taurscribe/meetings/snippets/s.wav")
     );
     // Lists of clips.
     let list = serde_json::to_string(&[format!("{old}/snippets/1.wav"), "/elsewhere/2.wav".to_string()]).unwrap();
-    let moved: Vec<String> = serde_json::from_str(&rehome_value(&list, old, new).unwrap()).unwrap();
+    let moved: Vec<String> = serde_json::from_str(&rehome_value(&list, old, new).unwrap().unwrap()).unwrap();
     assert_eq!(
         moved,
         [
@@ -30,8 +34,8 @@ fn paths_in_the_meetings_folder_move_to_this_computers() {
         ]
     );
     // Files elsewhere, and a folder that only starts with the same name, stay put.
-    assert_eq!(rehome_value("/Volumes/Drive/talk.wav", old, new), None);
-    assert_eq!(rehome_value(&format!("{old}-old/a.wav"), old, new), None);
+    assert_eq!(rehome_value("/Volumes/Drive/talk.wav", old, new).unwrap(), None);
+    assert_eq!(rehome_value(&format!("{old}-old/a.wav"), old, new).unwrap(), None);
 }
 
 #[test]
@@ -188,6 +192,7 @@ fn speakers_already_here_keep_their_own_voiceprints() {
 #[test]
 #[ignore]
 fn a_backup_round_trips_through_add_and_replace() {
+    let _guard = crate::test_profile::app_db_lock().lock_or_recover();
     assert!(
         crate::test_profile::identifier().unwrap().is_some(),
         "needs a test profile"
@@ -259,11 +264,6 @@ fn a_backup_round_trips_through_add_and_replace() {
     let _ = std::fs::remove_dir_all(settings.parent().unwrap());
 }
 
-fn app_db_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn reset_live(conn: &Connection) {
     for sql in [
         "DELETE FROM meeting_word_timings",
@@ -285,7 +285,7 @@ fn reset_live(conn: &Connection) {
 /// A finished snapshot keeps the meetings and drops this computer's sync cursors.
 #[test]
 fn a_finished_snapshot_omits_this_computers_sync_cursors() {
-    let _guard = app_db_lock();
+    let _guard = crate::test_profile::app_db_lock().lock_or_recover();
     let conn = crate::commands::meetings::open_connection().unwrap();
     reset_live(&conn);
     add_meeting(&conn, "s-kept", "Kept", "/tmp/none.webm");
@@ -343,7 +343,7 @@ fn a_finished_snapshot_omits_this_computers_sync_cursors() {
 /// only when that file is not already in the meetings folder.
 #[test]
 fn an_add_restore_skips_sessions_and_recordings_already_here() {
-    let _guard = app_db_lock();
+    let _guard = crate::test_profile::app_db_lock().lock_or_recover();
     let tag = format!("{:016x}", rand::random::<u64>());
     let already_name = format!("already-{tag}.webm");
     let fresh_name = format!("fresh-{tag}.webm");
@@ -425,4 +425,319 @@ fn an_add_restore_skips_sessions_and_recordings_already_here() {
     let _ = std::fs::remove_file(&already);
     let _ = std::fs::remove_file(&fresh);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn interrupted_replace_staging_without_ready_marker_leaves_live_db_untouched() {
+    let dir = std::env::temp_dir().join(format!("taurscribe-replace-ready-{:016x}", rand::random::<u64>()));
+    let pending = dir.join("restore-pending");
+    let aside = dir.join("backups").join("Replaced");
+    let live_db = dir.join("transcript_history.db");
+    let journal_path = dir.join("restore-journal.json");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(&live_db, b"original live db").unwrap();
+    std::fs::write(pending.join("transcript_history.db"), b"new staged db").unwrap();
+
+    // Without READY_MARKER, staging is incomplete and live_db must remain untouched.
+    let applied = apply_pending_restore_with(&journal_path, &pending, || {
+        panic!("incomplete pending directory must not start a restore");
+    })
+    .unwrap();
+    assert!(!applied);
+    assert_eq!(std::fs::read(&live_db).unwrap(), b"original live db");
+    assert!(!journal_path.exists());
+
+    // Once READY_MARKER is written, applying swaps staged_db into live_db and archives the original.
+    crate::storage::write_atomic(&pending.join(READY_MARKER), b"ready").unwrap();
+    let applied = apply_pending_restore_with(&journal_path, &pending, || {
+        Ok(RestoreJournal {
+            aside: aside.clone(),
+            live_db: live_db.clone(),
+            staged_db: pending.join("transcript_history.db"),
+            live_settings: None,
+            staged_settings: None,
+            staged_recordings: None,
+            recordings: PathBuf::new(),
+            pending: pending.clone(),
+        })
+    })
+    .unwrap();
+    assert!(applied);
+    assert_eq!(std::fs::read(&live_db).unwrap(), b"new staged db");
+    assert_eq!(std::fs::read(aside.join("transcript_history.db")).unwrap(), b"original live db");
+    assert!(!pending.exists());
+    assert!(!journal_path.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn replace_swap_failure_rolls_back_and_retry_never_overwrites_aside() {
+    let dir = std::env::temp_dir().join(format!("taurscribe-replace-rb-{:016x}", rand::random::<u64>()));
+    let pending = dir.join("restore-pending");
+    let aside = dir.join("backups").join("Replaced");
+    let live_db = dir.join("transcript_history.db");
+    let live_wal = dir.join("transcript_history.db-wal");
+    let staged_db = pending.join("transcript_history.db");
+    let journal_path = dir.join("restore-journal.json");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(&live_db, b"original db").unwrap();
+    std::fs::write(&live_wal, b"original wal").unwrap();
+    std::fs::write(&staged_db, b"restored db").unwrap();
+
+    let journal = RestoreJournal {
+        aside: aside.clone(),
+        live_db: live_db.clone(),
+        staged_db: staged_db.clone(),
+        live_settings: None,
+        staged_settings: None,
+        staged_recordings: None,
+        recordings: PathBuf::new(),
+        pending: pending.clone(),
+    };
+    crate::storage::write_atomic(&journal_path, &serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    // 1. If staged_db -> live_db fails after live_db moved aside, aside is rolled back immediately.
+    let err = finish_restore_with(
+        &journal,
+        &journal_path,
+        |_, _| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "simulated swap failure")),
+        |from, to| move_file_with(from, to, |a, b| std::fs::rename(a, b)),
+    );
+    assert!(err.is_err());
+    assert_eq!(std::fs::read(&live_db).unwrap(), b"original db");
+    assert_eq!(std::fs::read(&live_wal).unwrap(), b"original wal");
+    assert!(staged_db.is_file());
+
+    // 2. If a crash left the original DB in aside/ and a brand-new empty stub at live_db,
+    // retrying finish_restore removes the stub without overwriting aside/transcript_history.db.
+    std::fs::create_dir_all(&aside).unwrap();
+    std::fs::rename(&live_db, aside.join("transcript_history.db")).unwrap();
+    std::fs::rename(&live_wal, aside.join("transcript_history.db-wal")).unwrap();
+    std::fs::write(&live_db, b"empty post-failure stub").unwrap();
+
+    finish_restore(&journal, &journal_path).unwrap();
+    assert_eq!(std::fs::read(&live_db).unwrap(), b"restored db");
+    assert_eq!(
+        std::fs::read(aside.join("transcript_history.db")).unwrap(),
+        b"original db",
+        "original DB in aside/ must never be overwritten by a retry stub"
+    );
+    assert!(!pending.exists());
+    assert!(!journal_path.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn replace_settings_swap_succeeds_via_cross_volume_copy_fallback() {
+    let dir = std::env::temp_dir().join(format!("taurscribe-replace-xdev-{:016x}", rand::random::<u64>()));
+    let pending = dir.join("restore-pending");
+    let aside = dir.join("backups").join("Replaced");
+    let live_db = dir.join("transcript_history.db");
+    let staged_db = pending.join("transcript_history.db");
+    let live_settings = dir.join("roaming").join("settings.json");
+    let staged_settings = pending.join("settings.json");
+    let journal_path = dir.join("restore-journal.json");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::create_dir_all(live_settings.parent().unwrap()).unwrap();
+    std::fs::write(&live_db, b"old db").unwrap();
+    std::fs::write(&staged_db, b"new db").unwrap();
+    std::fs::write(&live_settings, br#"{"theme":"light"}"#).unwrap();
+    std::fs::write(&staged_settings, br#"{"theme":"dark"}"#).unwrap();
+
+    let journal = RestoreJournal {
+        aside: aside.clone(),
+        live_db: live_db.clone(),
+        staged_db,
+        live_settings: Some(live_settings.clone()),
+        staged_settings: Some(staged_settings),
+        staged_recordings: None,
+        recordings: PathBuf::new(),
+        pending: pending.clone(),
+    };
+    crate::storage::write_atomic(&journal_path, &serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    finish_restore_with(
+        &journal,
+        &journal_path,
+        |from, to| std::fs::rename(from, to),
+        |from, to| move_file_with(from, to, |_, _| Err(std::io::Error::other("EXDEV"))),
+    )
+    .unwrap();
+
+    assert_eq!(std::fs::read(&live_db).unwrap(), b"new db");
+    assert_eq!(std::fs::read(&live_settings).unwrap(), br#"{"theme":"dark"}"#);
+    assert_eq!(
+        std::fs::read(aside.join("settings.json")).unwrap(),
+        br#"{"theme":"light"}"#
+    );
+    assert!(!pending.exists());
+    assert!(!journal_path.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn create_archive_omits_vanished_recording_without_zero_byte_entry_and_propagates_read_errors() {
+    let dir = std::env::temp_dir().join(format!("taurscribe-archive-err-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let snap = dir.join("snap.db");
+    std::fs::write(&snap, b"sqlite-bytes").unwrap();
+    let real_audio = dir.join("real.webm");
+    std::fs::write(&real_audio, b"real audio").unwrap();
+    let missing_audio = dir.join("vanished.webm");
+
+    // 1. A vanished recording (NotFound) is skipped before start_file so no 0-byte zip entry is written.
+    let ok_archive = dir.join("ok.taurscribe");
+    let manifest = create_from_parts(
+        &ok_archive,
+        &snap,
+        Manifest {
+            format: FORMAT,
+            includes_audio: true,
+            ..Default::default()
+        },
+        None,
+        &[
+            ("audio/vanished.webm".into(), missing_audio, 999),
+            ("audio/real.webm".into(), real_audio, 10),
+        ],
+        &|_, _| {},
+    )
+    .unwrap();
+    assert_eq!(manifest.audio_files, 1);
+    assert_eq!(manifest.audio_bytes, 10);
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&ok_archive).unwrap()).unwrap();
+    assert!(zip.by_name("recordings/audio/vanished.webm").is_err());
+    assert_eq!(zip.by_name("recordings/audio/real.webm").unwrap().size(), 10);
+    drop(zip);
+
+    // 2. A non-NotFound error (passing a directory as a recording) fails cleanly with no partial left behind.
+    let bad_dir = dir.join("not-a-file");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    let bad_archive = dir.join("bad.taurscribe");
+    let err = create_from_parts(
+        &bad_archive,
+        &snap,
+        Manifest {
+            format: FORMAT,
+            includes_audio: true,
+            ..Default::default()
+        },
+        None,
+        &[("audio/bad.webm".into(), bad_dir, 10)],
+        &|_, _| {},
+    );
+    assert!(err.is_err());
+    assert!(!bad_archive.exists());
+    assert!(!bad_archive.with_extension(format!("{EXTENSION}.partial")).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn merge_remaps_speaker_rejections_with_single_quotes_and_multiple_meetings() {
+    let dir = std::env::temp_dir().join(format!("taurscribe-merge-rej-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, dst) = (db(&dir, "src.db"), db(&dir, "dst.db"));
+
+    // Create an offset in dst so imported meeting IDs differ from src IDs.
+    add_meeting(&dst, "s-dst-1", "Existing 1", "/new/meetings/d1.webm");
+    add_meeting(&dst, "s-dst-2", "Existing 2", "/new/meetings/d2.webm");
+    add_meeting(&dst, "s-shared", "Shared", "/new/meetings/shared.webm");
+
+    let m_shared = add_meeting(&src, "s-shared", "Shared in backup", "/old/meetings/shared.webm");
+    let m1 = add_meeting(&src, "s-new-1", "New 1", "/old/meetings/n1.webm");
+    let m2 = add_meeting(&src, "s-new-2", "New 2", "/old/meetings/n2.webm");
+    let t1: i64 = src
+        .query_row("SELECT id FROM meeting_turns WHERE meeting_id=?1", [m1], |r| r.get(0))
+        .unwrap();
+    src.execute(
+        "INSERT INTO meeting_word_timings(turn_id,text,start_ms,end_ms,audio_key,language,words) VALUES(?1,'hello',0,1000,'k','en','[]')",
+        [t1],
+    )
+    .unwrap();
+
+    let person_id = "o'brien's-id";
+    src.execute(
+        "INSERT INTO speaker_vault(id,name,created_at,sample_count,last_seen,features_json) VALUES(?1,?2,'2026-11-01',1,'2026-11-01','[]')",
+        [person_id, "O'Brien"],
+    )
+    .unwrap();
+    for (mid, clip) in [(m1, "/old/meetings/vp1.wav"), (m_shared, "/old/meetings/vp2.wav")] {
+        src.execute(
+            "INSERT INTO speaker_voiceprints(person_id,embedding_json,clip_path,meeting_id,created_at) VALUES(?1,'[1]',?2,?3,'2026-11-01')",
+            rusqlite::params![person_id, clip, mid],
+        )
+        .unwrap();
+    }
+    for mid in [m1, m2, m_shared] {
+        src.execute(
+            "INSERT INTO speaker_rejections(person_id,meeting_id,speaker_id,embedding_json,created_at) VALUES(?1,?2,'spk_1','[1]','2026-11-01')",
+            rusqlite::params![person_id, mid],
+        )
+        .unwrap();
+    }
+
+    let report = merge(&src, &dst, "/old/meetings", Path::new("/new/meetings")).unwrap();
+    assert_eq!((report.meetings_added, report.meetings_skipped, report.speakers_added), (2, 1, 1));
+
+    let new_m1: i64 = dst
+        .query_row("SELECT id FROM meetings WHERE session_id='s-new-1'", [], |r| r.get(0))
+        .unwrap();
+    let new_m2: i64 = dst
+        .query_row("SELECT id FROM meetings WHERE session_id='s-new-2'", [], |r| r.get(0))
+        .unwrap();
+    assert_ne!(new_m1, m1);
+    assert_ne!(new_m2, m2);
+
+    let mut rej_meetings: Vec<i64> = dst
+        .prepare("SELECT meeting_id FROM speaker_rejections WHERE person_id=?1 ORDER BY meeting_id")
+        .unwrap()
+        .query_map([person_id], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    rej_meetings.sort();
+    assert_eq!(rej_meetings, [new_m1, new_m2]);
+
+    let vp_meetings: Vec<Option<i64>> = dst
+        .prepare("SELECT meeting_id FROM speaker_voiceprints WHERE person_id=?1 ORDER BY id")
+        .unwrap()
+        .query_map([person_id], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(vp_meetings, [Some(new_m1), None]);
+
+    let word_timings: i64 = dst
+        .query_row(
+            "SELECT count(*) FROM meeting_word_timings w JOIN meeting_turns t ON w.turn_id = t.id WHERE t.meeting_id=?1",
+            [new_m1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(word_timings, 1);
+
+    drop((src, dst));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn speaker_merge_undo_records_point_at_this_computers_clips() {
+    let new = Path::new("/Users/b/meetings");
+    let old = "/Users/a/meetings";
+    let candidates = serde_json::to_string(&[format!("{old}/snippets/c1.wav"), "/elsewhere/c2.wav".to_string()]).unwrap();
+    let turns = serde_json::json!([
+        {"id": 7, "speaker_id": "guest", "snippet_path": format!("{old}/snippets/s.wav"), "candidate_snippets": candidates},
+        {"id": 8, "speaker_id": "guest", "snippet_path": null, "candidate_snippets": null}
+    ])
+    .to_string();
+    let moved: serde_json::Value =
+        serde_json::from_str(&rehome_value(&turns, old, new).unwrap().expect("paths were rewritten")).unwrap();
+    assert_eq!(moved[0]["snippet_path"], "/Users/b/meetings/snippets/s.wav");
+    let list: Vec<String> = serde_json::from_str(moved[0]["candidate_snippets"].as_str().unwrap()).unwrap();
+    assert_eq!(list, ["/Users/b/meetings/snippets/c1.wav", "/elsewhere/c2.wav"]);
+    assert_eq!(moved[0]["id"], 7);
+    assert!(moved[1]["snippet_path"].is_null());
+    // Nothing under the old folder: left as it was.
+    let elsewhere = serde_json::json!([{"snippet_path": "/elsewhere/s.wav"}]).to_string();
+    assert_eq!(rehome_value(&elsewhere, old, new).unwrap(), None);
 }

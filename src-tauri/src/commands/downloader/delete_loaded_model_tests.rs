@@ -1,4 +1,4 @@
-use super::speech_model_loaded;
+use super::{is_speech_model, speech_model_loaded};
 use crate::gguf_asr::{GgufAsrManager, GgufStatus};
 use crate::state::AudioState;
 
@@ -6,7 +6,7 @@ fn state() -> AudioState {
     AudioState::new(
         crate::whisper::WhisperManager::new(),
         GgufAsrManager::granite(),
-        crate::vad::VADManager::new().unwrap(),
+        crate::vad::VADManager::new(),
         GgufAsrManager::cohere(),
     )
 }
@@ -31,4 +31,23 @@ fn a_loaded_speech_model_is_recognised_by_its_catalog_id() {
     // A selected but unloaded model holds no weights.
     state.cohere_status.lock().unwrap().loaded = false;
     assert!(!speech_model_loaded(&state, "cohere-transcribe-2.0-nano"));
+}
+
+/// Deleting any speech model takes the exclusive model gate, loaded or not:
+/// a load in progress doesn't show in the snapshots yet.
+#[test]
+fn every_speech_model_is_gated_but_other_models_are_not() {
+    assert!(is_speech_model("whisper-tiny-en"));
+    assert!(is_speech_model("whisper-tiny-en-coreml"));
+    assert!(is_speech_model("cohere-transcribe-2.0-nano"));
+    assert!(is_speech_model(crate::gguf_asr::GRANITE_MODELS[0].id));
+    assert!(!is_speech_model(crate::commands::model_registry::SPEAKER_MODEL_ID));
+    assert!(!is_speech_model(crate::commands::model_registry::DIARIZATION_MODEL_ID));
+
+    let src = include_str!("../downloader.rs");
+    let from = src.find("pub async fn delete_model(").unwrap();
+    let body = &src[from..];
+    let gate = body.find("let _asr_gate = if is_speech_model(&model_id)").expect("gate for every speech model");
+    let loaded = body.find("if speech_model_loaded(&state, &model_id)").unwrap();
+    assert!(gate < loaded, "the gate is taken before the loaded check");
 }

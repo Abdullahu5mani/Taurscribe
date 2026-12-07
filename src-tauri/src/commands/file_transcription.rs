@@ -1,12 +1,5 @@
 //! File drag-and-drop transcription (Whisper / Granite 5 / Cohere).
-//!
-//! **Speaker diarization (planned):** VAD segments are concatenated into one mono buffer
-//! before ASR, so speakers cannot be labeled yet. A future pipeline should keep
-//! time-aligned regions, run diarization (embeddings + clustering or a dedicated model),
-//! transcribe per speaker segment, and return labels (e.g. `Speaker 1:` / timestamps) in
-//! [`FileTranscriptionResult`].
 
-use crate::audio_preprocess;
 use crate::lock::Recover as _;
 use crate::state::AudioState;
 use crate::types::ASREngine;
@@ -539,9 +532,10 @@ pub async fn export_file_transcript(path: String, text: String) -> Result<(), St
         .map_err(|e| format!("Could not write {path}: {e}"))
 }
 
-/// Shows a transcribed file's source audio in Finder / Explorer.
+/// Shows a transcribed file's source audio in Finder / Explorer. Async so a
+/// slow or sleeping drive doesn't stall the main thread.
 #[tauri::command]
-pub fn reveal_file_source(app: AppHandle, path: String) -> Result<(), String> {
+pub async fn reveal_file_source(app: AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     let file = std::path::Path::new(&path);
     let ext = file
@@ -557,7 +551,11 @@ pub fn reveal_file_source(app: AppHandle, path: String) -> Result<(), String> {
     {
         return Err("Only audio files can be shown".into());
     }
-    if !file.is_file() {
+    let owned = file.to_path_buf();
+    if !tauri::async_runtime::spawn_blocking(move || owned.is_file())
+        .await
+        .map_err(|e| e.to_string())?
+    {
         return Err("The original file was moved or deleted".into());
     }
     app.opener()
@@ -567,22 +565,50 @@ pub fn reveal_file_source(app: AppHandle, path: String) -> Result<(), String> {
 
 static FILE_JOB_TURN: Mutex<()> = Mutex::new(());
 
+/// Waits until no other file job is transcribing, checking for cancellation and
+/// failing closed after `timeout` so a stuck holder cannot stall queued jobs forever.
+fn wait_for_file_turn_with_timeout<C>(
+    timeout: std::time::Duration,
+    mut check_cancelled: C,
+) -> Result<std::sync::MutexGuard<'static, ()>, String>
+where
+    C: FnMut() -> Result<(), String>,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        check_cancelled()?;
+        match FILE_JOB_TURN.try_lock() {
+            Ok(turn) => {
+                check_cancelled()?;
+                return Ok(turn);
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let turn = e.into_inner();
+                check_cancelled()?;
+                return Ok(turn);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(
+                        "Timed out waiting for another file transcription to finish; try again when it completes"
+                            .into(),
+                    );
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
+            }
+        }
+    }
+}
+
 /// Waits until no other file job is transcribing, checking for cancellation.
 fn wait_for_file_turn(
     app: &AppHandle,
     path: &str,
     cancel: &Arc<AtomicBool>,
 ) -> Result<std::sync::MutexGuard<'static, ()>, String> {
-    loop {
-        match FILE_JOB_TURN.try_lock() {
-            Ok(turn) => return Ok(turn),
-            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                ensure_not_cancelled(app, path, cancel)?;
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-    }
+    wait_for_file_turn_with_timeout(FILE_SLOT_WAIT, || ensure_not_cancelled(app, path, cancel))
 }
 
 fn ensure_not_cancelled(app: &AppHandle, path: &str, cancel: &Arc<AtomicBool>) -> Result<(), String> {
@@ -631,7 +657,6 @@ fn transcribe_file_blocking(
 ) -> Result<FileTranscriptionResult, String> {
     let whisper = &engines.whisper;
     let transcribe_start = std::time::Instant::now();
-    // Validate extension
     let ext = std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
@@ -687,8 +712,7 @@ fn transcribe_file_blocking(
 
     emit_progress(app, path, 5, FileProgressStatus::Decoding, None);
 
-    // Decode and transcribe bounded source windows. Keeping a whole imported
-    // file (and then a second resampled/speech copy) can exhaust memory.
+    // Process bounded windows so decoding a long file does not exhaust memory.
     let mut parts = Vec::<String>::new();
     let mut conversion_reported = false;
     let (decoded_frames, sample_rate) = stream_file_windows(
@@ -767,3 +791,48 @@ impl Drop for FileJobRegistration {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod turn_wait_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn file_turn_wait_times_out_when_held_and_honors_cancellation() {
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _turn = FILE_JOB_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let timeout_err = wait_for_file_turn_with_timeout(Duration::from_millis(50), || Ok(())).unwrap_err();
+        assert!(
+            timeout_err.contains("Timed out"),
+            "expected timeout error, got: {timeout_err}"
+        );
+
+        let checks = std::cell::Cell::new(0usize);
+        let started = std::time::Instant::now();
+        let cancel_err = wait_for_file_turn_with_timeout(Duration::from_secs(30), || {
+            let n = checks.get();
+            checks.set(n + 1);
+            if n >= 1 {
+                Err("Transcription cancelled".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(cancel_err, "Transcription cancelled");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        let turn = wait_for_file_turn_with_timeout(Duration::from_secs(1), || Ok(())).unwrap();
+        drop(turn);
+    }
+}

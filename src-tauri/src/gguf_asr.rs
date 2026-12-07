@@ -171,9 +171,18 @@ impl GgufAsrManager {
         SpeechEngine::initialize(self, model_id, force_cpu)
     }
 
-    fn load_family(&mut self, model_id: Option<&str>, force_cpu: bool) -> Result<String, String> {
-        self.unload();
-        let models_dir = crate::utils::get_models_dir()?;
+    /// The model `initialize` would load and its weights file, or why it
+    /// can't (unknown id, nothing downloaded). Touches only the disk, so a
+    /// switch can check it before unloading the engine that works.
+    pub fn resolve_model(&self, model_id: Option<&str>) -> Result<(&'static GgufModelSpec, PathBuf), String> {
+        self.resolve_model_in(&crate::utils::get_models_dir()?, model_id)
+    }
+
+    fn resolve_model_in(
+        &self,
+        models_dir: &Path,
+        model_id: Option<&str>,
+    ) -> Result<(&'static GgufModelSpec, PathBuf), String> {
         let spec = match model_id {
             Some(id) => self
                 .models
@@ -192,6 +201,12 @@ impl GgufAsrManager {
                 spec.display_name
             )
         })?;
+        Ok((spec, path))
+    }
+
+    fn load_family(&mut self, model_id: Option<&str>, force_cpu: bool) -> Result<String, String> {
+        self.unload();
+        let (spec, path) = self.resolve_model(model_id)?;
 
         let started = std::time::Instant::now();
         let trace = crate::load_trace::LoadTrace::begin(
@@ -498,6 +513,24 @@ mod tests {
             assert!(m.transcribe_chunk(&[0.0; 10], 16_000, None).is_err());
             m.unload();
         }
+    }
+
+    #[test]
+    fn a_model_is_resolved_on_disk_without_loading_anything() {
+        let dir = std::env::temp_dir().join(format!("taurscribe-gguf-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = GgufAsrManager::cohere();
+        let id = COHERE_MODELS[0].id;
+        assert!(manager.resolve_model_in(&dir, Some(id)).err().unwrap().contains("not downloaded"));
+        assert!(manager.resolve_model_in(&dir, None).err().unwrap().contains("No Cohere model"));
+        assert!(manager.resolve_model_in(&dir, Some("nope")).err().unwrap().contains("Unknown"));
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        std::fs::write(dir.join(id).join("model.gguf"), b"").unwrap();
+        let (spec, path) = manager.resolve_model_in(&dir, None).unwrap();
+        assert_eq!((spec.id, path), (id, dir.join(id).join("model.gguf")));
+        assert!(!manager.get_status().loaded);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -28,22 +28,35 @@ fn verified_store_path() -> Result<std::path::PathBuf, String> {
 }
 
 pub(super) fn load_verified_store() -> VerifiedStore {
-    let path = match verified_store_path() {
-        Ok(p) => p,
-        Err(_) => return HashMap::new(),
-    };
-    let Ok(data) = std::fs::read_to_string(&path) else {
+    match verified_store_path() {
+        Ok(path) => read_store(&path),
+        Err(_) => HashMap::new(),
+    }
+}
+
+fn read_store(path: &std::path::Path) -> VerifiedStore {
+    let Ok(data) = std::fs::read_to_string(path) else {
         return HashMap::new();
     };
     serde_json::from_str(&data).unwrap_or_default()
 }
 
-pub(super) fn save_verified_store(store: &VerifiedStore) {
-    let Ok(path) = verified_store_path() else {
-        return;
-    };
-    if let Ok(json) = serde_json::to_string_pretty(store) {
-        let _ = std::fs::write(&path, json);
+/// Rereads verified.json, applies `change` and saves it, one writer at a time.
+/// A status poll that read the file before a download or delete finished must
+/// not write its old copy back over that change.
+pub(super) fn update_verified_store(change: impl FnOnce(&mut VerifiedStore)) {
+    if let Ok(path) = verified_store_path() {
+        update_store_at(&path, change);
+    }
+}
+
+fn update_store_at(path: &std::path::Path, change: impl FnOnce(&mut VerifiedStore)) {
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = WRITER.lock_or_recover();
+    let mut store = read_store(path);
+    change(&mut store);
+    if let Ok(json) = serde_json::to_string_pretty(&store) {
+        let _ = std::fs::write(path, json);
     }
 }
 
@@ -176,4 +189,44 @@ pub(super) fn verify_installed_model_files(active: &[&ModelFile], base_dir: &std
     }
 
     Ok(fingerprint_parts.join("+"))
+}
+
+#[cfg(test)]
+mod verified_store_tests {
+    use super::*;
+
+    fn entry(fingerprint: &str) -> VerifiedEntry {
+        VerifiedEntry {
+            fingerprint: fingerprint.into(),
+            verified_at: String::new(),
+            archive_hashes_checked: false,
+        }
+    }
+
+    /// A status poll that loaded the store before a delete merges its new
+    /// receipts into the current file instead of restoring the deleted one.
+    #[test]
+    fn an_update_merges_into_the_current_file() {
+        let dir = std::env::temp_dir().join(format!("taurscribe-verified-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("verified.json");
+        update_store_at(&path, |store| {
+            store.insert("a".into(), entry("1"));
+            store.insert("b".into(), entry("2"));
+        });
+        let stale_snapshot = read_store(&path);
+        update_store_at(&path, |store| {
+            store.remove("a");
+        });
+        let migrated = entry("3");
+        assert!(stale_snapshot.contains_key("a"));
+        update_store_at(&path, |store| {
+            store.insert("c".into(), migrated);
+        });
+        let store = read_store(&path);
+        let mut ids: Vec<_> = store.keys().cloned().collect();
+        ids.sort();
+        assert_eq!(ids, ["b", "c"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

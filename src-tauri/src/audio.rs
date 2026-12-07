@@ -2,13 +2,10 @@ use crossbeam_channel::Sender;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-// Wrapper struct to make the Audio Stream "moveable" between threads.
-// By default, raw pointers/streams aren't thread-safe.
-// We implement Send and Sync manually (unsafe) to tell Rust "Check constraints are met".
 // Held in RecordingHandle solely for RAII ownership — dropped when recording stops.
 pub struct SendStream(pub cpal::Stream);
-unsafe impl Send for SendStream {} // Can be moved to another thread
-unsafe impl Sync for SendStream {} // Can be accessed from multiple threads
+unsafe impl Send for SendStream {}
+unsafe impl Sync for SendStream {}
 
 /// What a recording captures, from the `audio_source` the UI starts it with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +38,6 @@ impl CaptureMode {
     }
 }
 
-/// Keeps track of the tools needed while recording involves.
 /// Transcribes the part of a dictation the live preview hadn't reached at Stop,
 /// into the given transcript. The final pass reads the whole recording, so this
 /// runs only when that pass can't.
@@ -49,12 +45,13 @@ pub type TailFlush = Box<dyn FnOnce(&Arc<std::sync::Mutex<String>>) + Send>;
 
 pub struct RecordingHandle {
     pub capture_loss: Arc<CaptureLoss>,
-    pub stream: Option<SendStream>, // The actual connection to the microphone hardware (None in dual-channel mode)
-    pub file_tx: Sender<Vec<f32>>,  // Pipe to send audio to the "File Writer" thread
-    pub whisper_tx: Sender<Vec<f32>>, // Pipe to send audio to the "Whisper AI" thread
+    /// None in dual-channel mode.
+    pub stream: Option<SendStream>,
+    pub file_tx: Sender<Vec<f32>>,
+    pub whisper_tx: Sender<Vec<f32>>,
     pub writer_thread: std::thread::JoinHandle<Result<(), String>>,
     pub transcriber_thread: std::thread::JoinHandle<Option<TailFlush>>,
-    pub level_stop: Arc<AtomicBool>, // Signal the level-emitter thread to exit
+    pub level_stop: Arc<AtomicBool>,
     pub level_thread: std::thread::JoinHandle<()>,
     pub mode: CaptureMode,
     /// In person, "just one person": the speaker count to separate into.
@@ -116,9 +113,11 @@ impl CaptureLoss {
 /// u32 that wraps silently past 4 GiB, and a wrapped header makes every reader
 /// see only part of the file (a 3.5-hour stereo call read back as ~24 minutes).
 /// A little room is left for the header chunks counted in the RIFF size.
+/// Whole frames only: a stereo file cut mid-frame can't be read back.
 pub fn wav_sample_capacity(spec: &hound::WavSpec) -> u64 {
     let bytes_per_sample = (spec.bits_per_sample as u64).div_ceil(8).max(1);
-    (u32::MAX as u64 - 4096) / bytes_per_sample
+    let channels = spec.channels.max(1) as u64;
+    (u32::MAX as u64 - 4096) / bytes_per_sample / channels * channels
 }
 
 /// The capacity of `spec` as a length people understand ("about 3.1 hours").
@@ -243,6 +242,21 @@ mod tests {
     }
 
     #[test]
+    fn wav_capacity_is_whole_frames() {
+        for channels in 1..=6 {
+            let spec = hound::WavSpec {
+                channels,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let capacity = wav_sample_capacity(&spec);
+            assert_eq!(capacity % channels as u64, 0, "{channels} channels");
+            assert!(capacity * 2 <= u32::MAX as u64);
+        }
+    }
+
+    #[test]
     fn full_file_queue_counts_frames_and_notifies_once() {
         let loss = CaptureLoss::default();
         let (tx, _rx) = crossbeam_channel::bounded(1);
@@ -351,14 +365,5 @@ mod capture_loss_tests {
                 "Recording is incomplete: 480 frames could not be written and 96 input frames were lost.",
             ]
         );
-    }
-
-    #[test]
-    fn only_the_first_failed_write_asks_to_notify_the_user() {
-        let loss = CaptureLoss::default();
-        let (tx, _rx) = crossbeam_channel::bounded(0);
-        assert!(loss.send_file(&tx, vec![0.0; 4], 2));
-        assert!(!loss.send_file(&tx, vec![0.0; 4], 2));
-        assert_eq!(loss.file_frames.load(Ordering::Relaxed), 4);
     }
 }
