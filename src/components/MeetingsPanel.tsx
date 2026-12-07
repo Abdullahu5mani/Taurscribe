@@ -1,6 +1,6 @@
 import { claimAudioPlayback, releaseAudioPlayback } from "../utils/audioPlayback";
 import { serialTasks } from "../utils/serialTasks";
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { SpeakerSuggestions } from "./SpeakerSuggestions";
 import { invoke } from "@tauri-apps/api/core";
@@ -38,6 +38,7 @@ import { SpeakerPreviewModal } from "./SpeakerPreviewModal";
 import { SpeakerVaultModal } from "./SpeakerVaultModal";
 import { MeetingReviewModal } from "./MeetingReviewModal";
 import { levelToPercent } from "../utils/audioLevel";
+import { useDismissOnOutside } from "../hooks/useDismissOnOutside";
 import { MeetingRecordingImport, recordingDate } from "./MeetingRecordingImport";
 import { conversationBlocks, spokenAt, speakerCountHint, interpolateWords } from "../utils/meetingTimeline";
 import "./MeetingsPanel.css";
@@ -100,10 +101,24 @@ function getPlatformMeta(plat: string) {
   );
 }
 
+/** The formats a meeting can be exported in, as named by `save_meeting_notes`. */
+export type ExportFormat = "markdown" | "text" | "json" | "srt" | "vtt";
+
+/** Label, file extension and menu hint for each export format, in menu order. */
+export const EXPORT_FORMATS: { format: ExportFormat; label: string; extension: string; hint: string }[] = [
+  { format: "markdown", label: "Markdown", extension: "md", hint: "Summary, action items and transcript" },
+  { format: "text", label: "Text", extension: "txt", hint: "The same notes as plain text" },
+  { format: "json", label: "JSON", extension: "json", hint: "Everything, for scripts and other tools" },
+  { format: "srt", label: "SRT subtitles", extension: "srt", hint: "Timed captions for video players and editors" },
+  { format: "vtt", label: "WebVTT subtitles", extension: "vtt", hint: "Timed captions for the web, with speaker voices" },
+];
+
+const exportFormatInfo = (format: ExportFormat) => EXPORT_FORMATS.find((f) => f.format === format)!;
+
 /** A safe download name for a meeting's notes ("Budget: Q3/Q4" → "Budget_Q3_Q4_transcript.md"). */
-export function exportFileName(title: string, format: "markdown" | "text" | "json"): string {
+export function exportFileName(title: string, format: ExportFormat): string {
   const base = title.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").trim().replace(/\s+/g, "_") || "meeting";
-  return `${base}_transcript.${format === "markdown" ? "md" : format === "json" ? "json" : "txt"}`;
+  return `${base}_transcript.${exportFormatInfo(format).extension}`;
 }
 
 /** Speaker colours cycle through six tones; "You" is always tone 0. */
@@ -335,6 +350,11 @@ export function MeetingsPanel({
   const [speakerNewName, setSpeakerNewName] = useState("");
   const [copiedTranscript, setCopiedTranscript] = useState(false);
   const [exportedNotes, setExportedNotes] = useState(false);
+  /** The export format menu next to the Export button is open. */
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+  const closeExportMenu = useCallback(() => setExportMenuOpen(false), []);
+  useDismissOnOutside(exportMenuRef, closeExportMenu, { enabled: exportMenuOpen });
   /** Delete was clicked once for this meeting and awaits confirmation. */
   const [confirmDeleteMeetingId, setConfirmDeleteMeetingId] = useState<number | null>(null);
   /** A failed copy / export / delete, shown under the toolbar. */
@@ -820,16 +840,17 @@ export function MeetingsPanel({
     }
   };
 
-  /** Saves the notes to a file the user picks (Markdown, text or JSON). */
-  const handleExport = async (format: "markdown" | "text" | "json") => {
+  /** Saves the notes to a file the user picks (Markdown, text, JSON or subtitles). */
+  const handleExport = async (format: ExportFormat) => {
+    setExportMenuOpen(false);
     if (!selectedMeeting) return;
     const meetingId = selectedMeeting.id;
     const fileName = exportFileName(selectedMeeting.title, format);
-    const extension = fileName.slice(fileName.lastIndexOf(".") + 1);
+    const { label, extension } = exportFormatInfo(format);
     try {
       const path = await saveDialog({
         defaultPath: fileName,
-        filters: [{ name: format === "markdown" ? "Markdown" : format === "json" ? "JSON" : "Text", extensions: [extension] }],
+        filters: [{ name: label, extensions: [extension] }],
       });
       if (!path) return; // cancelled
       await invoke("save_meeting_notes", { meetingId, format, path });
@@ -1351,17 +1372,55 @@ export function MeetingsPanel({
                       <span>{copiedTranscript ? "Copied" : "Copy Transcript"}</span>
                     </button>
 
-                    <button
-                      id="meetings-export-markdown-btn"
-                      data-testid="meetings-export-markdown-btn"
-                      type="button"
-                      className="detail-tool-btn"
-                      onClick={() => handleExport("markdown")}
-                      title="Export transcript as Markdown"
-                    >
-                      {exportedNotes ? <IconCheck size={12} /> : <IconDownloadFile size={13} />}
-                      <span>{exportedNotes ? "Exported" : "Export"}</span>
-                    </button>
+                    <div className="detail-export-group" ref={exportMenuRef}>
+                      <button
+                        id="meetings-export-markdown-btn"
+                        data-testid="meetings-export-markdown-btn"
+                        type="button"
+                        className="detail-tool-btn detail-export-main"
+                        onClick={() => handleExport("markdown")}
+                        title="Export transcript as Markdown"
+                      >
+                        {exportedNotes ? <IconCheck size={12} /> : <IconDownloadFile size={13} />}
+                        <span>{exportedNotes ? "Exported" : "Export"}</span>
+                      </button>
+                      <button
+                        id="meetings-export-format-btn"
+                        data-testid="meetings-export-format-btn"
+                        type="button"
+                        className="detail-tool-btn detail-export-toggle"
+                        onClick={() => setExportMenuOpen((open) => !open)}
+                        title="Choose an export format"
+                        aria-label="Choose an export format"
+                        aria-haspopup="menu"
+                        aria-expanded={exportMenuOpen}
+                      >
+                        <IconChevronDown size={12} />
+                      </button>
+                      {exportMenuOpen && (
+                        <div
+                          className="detail-export-menu"
+                          role="menu"
+                          data-testid="meetings-export-menu"
+                          onKeyDown={(e) => { if (e.key === "Escape") setExportMenuOpen(false); }}
+                        >
+                          {EXPORT_FORMATS.map(({ format, label, extension, hint }) => (
+                            <button
+                              key={format}
+                              type="button"
+                              role="menuitem"
+                              className="detail-export-option"
+                              data-testid={`meetings-export-${format}-option`}
+                              onClick={() => handleExport(format)}
+                              title={hint}
+                            >
+                              <span className="detail-export-option-label">{label}</span>
+                              <span className="detail-export-option-ext">.{extension}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
 
 
                   </div>

@@ -653,6 +653,69 @@
   color: #fff;
 }
 
+/* Export: the main button saves Markdown, the chevron picks another format. */
+.detail-export-group {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+}
+
+.detail-export-group .detail-export-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.detail-export-group .detail-export-toggle {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left-width: 0;
+  padding-left: 5px;
+  padding-right: 5px;
+}
+
+.detail-export-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 30;
+  min-width: 190px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  background: color-mix(in srgb, var(--bg-card, #151515) 92%, #000);
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.detail-export-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 6px 8px;
+  font-size: 12px;
+  text-align: left;
+  color: var(--text-primary, #e5e7eb);
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.detail-export-option:hover,
+.detail-export-option:focus-visible {
+  background: rgba(255, 255, 255, 0.08);
+  outline: none;
+}
+
+.detail-export-option-ext {
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--text-secondary, #9ca3af);
+}
+
 .detail-tool-btn.danger:hover {
   background: rgba(239, 68, 68, 0.15);
   border-color: rgba(239, 68, 68, 0.4);

@@ -66,7 +66,8 @@ mock.module("@tauri-apps/plugin-dialog", () => ({
     ...realDialog,
     save: async (options: any) => { saveRequests.push(options); return savePath; },
 }));
-(globalThis as any).window = { innerWidth: 1000 };
+(globalThis as any).window = { innerWidth: 1000, addEventListener() {}, removeEventListener() {} };
+(globalThis as any).document ??= { addEventListener() {}, removeEventListener() {} };
 
 const audios: FakeAudio[] = [];
 class FakeAudio {
@@ -505,7 +506,48 @@ test("Export saves the Markdown notes where the user chooses; Cancel writes noth
     expect(textOf(byTest(handle.current, "meetings-toolbar-error"))).toContain("Couldn't export the notes: Couldn't write /Volumes/USB/x.md: Read-only file system");
 });
 
+test("the format menu exports subtitles and other formats with matching file names", async () => {
+    saveRequests.length = 0;
+    invokeOverride = (cmd) => cmd === "save_meeting_notes" ? Promise.resolve(null) : undefined;
+    const { handle, settle } = render();
+    await settle();
+    expect(byTest(handle.current, "meetings-export-menu")).toBeUndefined();
+
+    byTest(handle.current, "meetings-export-format-btn").props.onClick();
+    await settle();
+    expect(byTest(handle.current, "meetings-export-format-btn").props["aria-expanded"]).toBe(true);
+    const menu = byTest(handle.current, "meetings-export-menu");
+    expect(textOf(menu)).toContain("SRT subtitles");
+    expect(textOf(menu)).toContain("WebVTT subtitles");
+
+    savePath = "/Users/me/Movies/Meeting_1_transcript.srt";
+    await byTest(handle.current, "meetings-export-srt-option").props.onClick();
+    await settle();
+    expect(saveRequests.at(-1)).toEqual({ defaultPath: "Meeting_1_transcript.srt", filters: [{ name: "SRT subtitles", extensions: ["srt"] }] });
+    expect(calls.findLast(c => c.cmd === "save_meeting_notes")!.args).toEqual({ meetingId: 1, format: "srt", path: savePath });
+    expect(byTest(handle.current, "meetings-export-menu")).toBeUndefined();
+
+    byTest(handle.current, "meetings-export-format-btn").props.onClick();
+    await settle();
+    savePath = "/Users/me/Movies/Meeting_1_transcript.vtt";
+    await byTest(handle.current, "meetings-export-vtt-option").props.onClick();
+    await settle();
+    expect(saveRequests.at(-1)).toEqual({ defaultPath: "Meeting_1_transcript.vtt", filters: [{ name: "WebVTT subtitles", extensions: ["vtt"] }] });
+    expect(calls.findLast(c => c.cmd === "save_meeting_notes")!.args).toEqual({ meetingId: 1, format: "vtt", path: savePath });
+
+    // Escape closes the menu without exporting.
+    const before = calls.filter(c => c.cmd === "save_meeting_notes").length;
+    byTest(handle.current, "meetings-export-format-btn").props.onClick();
+    await settle();
+    byTest(handle.current, "meetings-export-menu").props.onKeyDown({ key: "Escape" });
+    await settle();
+    expect(byTest(handle.current, "meetings-export-menu")).toBeUndefined();
+    expect(calls.filter(c => c.cmd === "save_meeting_notes")).toHaveLength(before);
+});
+
 test("export file names drop characters no file system accepts", () => {
+    expect(exportFileName("Budget review", "srt")).toBe("Budget_review_transcript.srt");
+    expect(exportFileName("Budget review", "vtt")).toBe("Budget_review_transcript.vtt");
     expect(exportFileName("In-person meeting on Oct 7, 2026", "markdown")).toBe("In-person_meeting_on_Oct_7,_2026_transcript.md");
     expect(exportFileName("Budget: Q3/Q4 <draft>?", "text")).toBe("Budget_Q3_Q4_draft_transcript.txt");
     expect(exportFileName("  ", "json")).toBe("meeting_transcript.json");
