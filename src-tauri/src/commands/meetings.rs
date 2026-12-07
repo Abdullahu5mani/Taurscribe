@@ -1777,11 +1777,92 @@ fn assignee_suffix(assignee: &str, markdown: bool) -> String {
     }
 }
 
-/// A meeting's notes as JSON, plain text or Markdown (the default).
+/// A subtitle timestamp: `HH:MM:SS,mmm` for SRT, `HH:MM:SS.mmm` for WebVTT.
+fn subtitle_stamp(ms: u64, separator: char) -> String {
+    format!(
+        "{:02}:{:02}:{:02}{}{:03}",
+        ms / 3_600_000,
+        (ms % 3_600_000) / 60_000,
+        (ms % 60_000) / 1000,
+        separator,
+        ms % 1000
+    )
+}
+
+/// The turns worth a subtitle cue, in playback order, each with a cue end that
+/// is never before its start. A blank line ends a cue in both SRT and WebVTT,
+/// so a turn's text is kept to non-empty lines.
+fn subtitle_cues(detail: &MeetingDetailRecord) -> Vec<(u64, u64, &str, String)> {
+    let mut cues: Vec<(u64, u64, &str, String)> = detail
+        .turns
+        .iter()
+        .filter_map(|t| {
+            let text = t
+                .text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.is_empty() {
+                return None;
+            }
+            let end = t.end_ms.max(t.start_ms + 1);
+            Some((t.start_ms, end, t.speaker_name.trim(), text))
+        })
+        .collect();
+    cues.sort_by_key(|c| c.0);
+    cues
+}
+
+/// Escapes text for a WebVTT cue payload, where `&`, `<` and `>` are markup.
+fn vtt_escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The transcript as SubRip subtitles, one numbered cue per turn.
+fn render_srt(detail: &MeetingDetailRecord) -> String {
+    let mut out = String::new();
+    for (i, (start, end, speaker, text)) in subtitle_cues(detail).into_iter().enumerate() {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n",
+            i + 1,
+            subtitle_stamp(start, ','),
+            subtitle_stamp(end, ',')
+        ));
+        if speaker.is_empty() {
+            out.push_str(&format!("{text}\n\n"));
+        } else {
+            out.push_str(&format!("{speaker}: {text}\n\n"));
+        }
+    }
+    out
+}
+
+/// The transcript as WebVTT subtitles, with each speaker as a voice span so
+/// players can show or style who is talking.
+fn render_vtt(detail: &MeetingDetailRecord) -> String {
+    let mut out = String::from("WEBVTT\n\n");
+    for (start, end, speaker, text) in subtitle_cues(detail) {
+        out.push_str(&format!("{} --> {}\n", subtitle_stamp(start, '.'), subtitle_stamp(end, '.')));
+        let text = vtt_escape(&text);
+        if speaker.is_empty() {
+            out.push_str(&format!("{text}\n\n"));
+        } else {
+            out.push_str(&format!("<v {}>{text}\n\n", vtt_escape(speaker)));
+        }
+    }
+    out
+}
+
+/// A meeting's notes as JSON, plain text, SRT or WebVTT subtitles, or
+/// Markdown (the default).
 fn render_meeting_notes(detail: &MeetingDetailRecord, format: &str) -> Result<String, String> {
     let stamp = |ms: u64| format!("{:02}:{:02}", ms / 60000, (ms % 60000) / 1000);
     match format.to_lowercase().as_str() {
         "json" => serde_json::to_string_pretty(detail).map_err(|e| e.to_string()),
+        "srt" => Ok(render_srt(detail)),
+        "vtt" | "webvtt" => Ok(render_vtt(detail)),
         "txt" | "text" => {
             let mut out = format!("TITLE: {}\nCATEGORY: {}\nDATE: {}\n\n", detail.title, detail.category, detail.created_at);
             out.push_str("SUMMARY:\n");
@@ -2728,6 +2809,49 @@ mod vault_and_export_tests {
         assert_eq!(json["title"], "Budget review");
         assert_eq!(json["turns"].as_array().unwrap().len(), 2);
         assert_eq!(json["action_items"][1]["status"], "todo");
+    }
+
+    #[test]
+    fn notes_export_as_srt_and_webvtt_subtitles() {
+        let mut m = sample_meeting();
+        let srt = render_meeting_notes(&m, "srt").unwrap();
+        assert_eq!(
+            srt,
+            "1\n00:00:05,000 --> 00:00:06,000\nYou: Let's start.\n\n\
+             2\n01:02:03,000 --> 01:02:04,000\nSam: Done, an hour later.\n\n"
+        );
+
+        let vtt = render_meeting_notes(&m, "VTT").unwrap();
+        assert_eq!(
+            vtt,
+            "WEBVTT\n\n\
+             00:00:05.000 --> 00:00:06.000\n<v You>Let's start.\n\n\
+             01:02:03.000 --> 01:02:04.000\n<v Sam>Done, an hour later.\n\n"
+        );
+        assert_eq!(render_meeting_notes(&m, "webvtt").unwrap(), vtt);
+
+        // Out-of-order turns are sorted, blank turns are skipped, a blank line
+        // inside a turn cannot end its cue early, a zero-length turn still gets
+        // a cue end after its start, and markup is escaped in WebVTT.
+        m.turns[0].start_ms = 7_250;
+        m.turns[0].end_ms = 7_250;
+        m.turns[0].text = "a < b & c\n\n  second line ".into();
+        m.turns[1].start_ms = 1_500;
+        m.turns[1].end_ms = 2_000;
+        m.turns[1].speaker_name = "<Sam>".into();
+        let mut blank = m.turns[1].clone();
+        blank.text = "   ".into();
+        m.turns.push(blank);
+        let srt = render_meeting_notes(&m, "srt").unwrap();
+        assert_eq!(
+            srt,
+            "1\n00:00:01,500 --> 00:00:02,000\n<Sam>: Done, an hour later.\n\n\
+             2\n00:00:07,250 --> 00:00:07,251\nYou: a < b & c\nsecond line\n\n"
+        );
+        let vtt = render_meeting_notes(&m, "vtt").unwrap();
+        assert!(vtt.contains("<v &lt;Sam&gt;>Done, an hour later.\n"), "{vtt}");
+        assert!(vtt.contains("<v You>a &lt; b &amp; c\nsecond line\n\n"), "{vtt}");
+        assert_eq!(vtt.matches("-->").count(), 2, "{vtt}");
     }
 
     #[test]
