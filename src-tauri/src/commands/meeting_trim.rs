@@ -60,24 +60,20 @@ pub(crate) fn trim_rows(conn: &Connection, meeting_id: i64, start: i64, end: i64
     conn.execute(
         "DELETE FROM meeting_word_timings WHERE turn_id IN (SELECT id FROM meeting_turns WHERE meeting_id=?1)",
         params![meeting_id],
-    )
-    .ok();
+    )?;
     // Undoing an earlier speaker merge would bring back the old times.
     conn.execute(
         "DELETE FROM meeting_speaker_merges WHERE meeting_id=?1",
         params![meeting_id],
-    )
-    .ok();
+    )?;
     conn.execute(
         "DELETE FROM meeting_bookmarks WHERE meeting_id=?1 AND (at_ms<?2 OR at_ms>?3)",
         params![meeting_id, start, end],
-    )
-    .ok();
+    )?;
     conn.execute(
         "UPDATE meeting_bookmarks SET at_ms=at_ms-?2 WHERE meeting_id=?1",
         params![meeting_id, start],
-    )
-    .ok();
+    )?;
 
     let actions: Option<String> = conn.query_row(
         "SELECT action_items FROM meetings WHERE id=?1",
@@ -222,6 +218,9 @@ pub async fn trim_meeting(meeting_id: i64, start_ms: i64, end_ms: i64) -> AppRes
     let job = crate::meeting_job::MeetingJob::begin(None)?;
     let report = tauri::async_runtime::spawn_blocking(move || {
         let _job = job;
+        // Held for the whole trim: a recordings move starting meanwhile would
+        // copy the folder before the trimmed recording is written into it.
+        let _recordings = crate::storage::hold_recordings_folder();
         let conn = super::meetings::open_connection()?;
         let dir = super::meetings::get_meetings_dir()?.join("audio");
         let report = trim_in(&conn, &dir, meeting_id, start_ms, end_ms)?;

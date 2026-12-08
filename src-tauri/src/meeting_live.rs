@@ -48,6 +48,32 @@ struct State {
     skipped_from_ms: Option<u64>,
     /// Bumped per recording, so a catch-up from an earlier one stops.
     generation: u64,
+    /// A catch-up is running; stretches skipped meanwhile wait in `pending`
+    /// for it, so a pause and resume during one never starts a second.
+    catching_up: bool,
+    pending: std::collections::VecDeque<(u64, u64)>,
+}
+
+/// Queues the skipped stretch `[from, to)`. True when no catch-up is running,
+/// so the caller starts one.
+fn queue_catch_up(s: &mut State, from: u64, to: u64) -> bool {
+    s.pending.push_back((from, to));
+    !std::mem::replace(&mut s.catching_up, true)
+}
+
+/// The next stretch for the catch-up of `generation`, or None when it should
+/// stop: nothing left (its progress is cleared), or the recording changed.
+fn next_catch_up(s: &mut State, generation: u64) -> Option<(u64, u64)> {
+    if s.generation != generation {
+        return None;
+    }
+    let next = s.pending.pop_front();
+    if next.is_none() {
+        s.catching_up = false;
+        s.status.catch_up_done_ms = None;
+        s.status.catch_up_total_ms = None;
+    }
+    next
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -78,6 +104,8 @@ pub fn begin(app: &AppHandle, wav: PathBuf) {
     let paused = !LIVE_BY_DEFAULT.load(Ordering::Relaxed);
     with(|s| {
         s.generation += 1;
+        s.catching_up = false;
+        s.pending.clear();
         s.wav = Some(wav);
         s.skipped_from_ms = paused.then_some(0);
         s.status = LiveStatus {
@@ -95,6 +123,8 @@ pub fn end(app: &AppHandle) {
     crate::meeting_dictation::cancel_meeting_dictation();
     with(|s| {
         s.generation += 1;
+        s.catching_up = false;
+        s.pending.clear();
         s.status.active = false;
         s.status.paused = false;
         s.status.catch_up_done_ms = None;
@@ -191,65 +221,75 @@ fn read_mono(wav: &std::path::Path, from_ms: u64, to_ms: u64) -> Result<(Vec<f32
     Ok((mono, rate))
 }
 
-/// Transcribes the stretch the live transcriber skipped, in pieces.
-fn catch_up(app: AppHandle, generation: u64, wav: PathBuf, from_ms: u64, to_ms: u64) {
+/// Transcribes the stretches the live transcriber skipped, in pieces, one
+/// after another (see `queue_catch_up`).
+fn catch_up(app: AppHandle, generation: u64, wav: PathBuf) {
     std::thread::spawn(move || {
-        let total = to_ms.saturating_sub(from_ms);
-        set_progress(&app, generation, Some((0, total)));
         let state = app.state::<crate::state::AudioState>();
         let engine = *state.active_engine.lock_or_recover();
         let gguf = state.gguf_manager(engine);
         let Some(mut transcribe) =
             crate::commands::recording::meeting_turn_transcriber(engine, &state.whisper, gguf.as_ref())
         else {
-            set_progress(&app, generation, None);
+            // Nothing can transcribe: drop the queue (and the progress).
+            with(|s| {
+                if s.generation == generation {
+                    s.pending.clear();
+                    next_catch_up(s, generation);
+                }
+            });
+            emit_status(&app);
             return;
         };
-        // A few minutes at a time, so a long stretch never sits in memory whole.
-        const SPAN_MS: u64 = 120_000;
-        let mut at = from_ms;
-        while at < to_ms {
-            let span_end = (at + SPAN_MS).min(to_ms);
-            let Ok((audio, rate)) = read_mono(&wav, at, span_end) else {
-                break;
-            };
-            if audio.is_empty() {
-                break;
-            }
-            let mut offset = 0usize;
-            while offset < audio.len() {
-                if with(|s| s.generation != generation || !s.status.active) {
-                    return;
+        while let Some((from_ms, to_ms)) = with(|s| next_catch_up(s, generation)) {
+            let total = to_ms.saturating_sub(from_ms);
+            set_progress(&app, generation, Some((0, total)));
+            // A few minutes at a time, so a long stretch never sits in memory whole.
+            const SPAN_MS: u64 = 120_000;
+            let mut at = from_ms;
+            while at < to_ms {
+                let span_end = (at + SPAN_MS).min(to_ms);
+                let Ok((audio, rate)) = read_mono(&wav, at, span_end) else {
+                    break;
+                };
+                if audio.is_empty() {
+                    break;
                 }
-                let rest = &audio[offset..];
-                // Cut at a pause like the live transcriber; the span's end closes the last piece.
-                let len = crate::live_chunks::piece_end(rest, rate).unwrap_or(rest.len()).max(1);
-                let piece = &rest[..len.min(rest.len())];
-                let start_ms = at + offset as u64 * 1000 / rate as u64;
-                let end_ms = start_ms + piece.len() as u64 * 1000 / rate as u64;
-                if let Ok(text) = transcribe(piece, rate) {
-                    add_piece(
-                        &app,
-                        LivePiece {
-                            start_ms,
-                            end_ms,
-                            text: text.trim().to_string(),
-                            catch_up: true,
-                        },
-                    );
+                let mut offset = 0usize;
+                while offset < audio.len() {
+                    if with(|s| s.generation != generation || !s.status.active) {
+                        return;
+                    }
+                    let rest = &audio[offset..];
+                    // Cut at a pause like the live transcriber; the span's end closes the last piece.
+                    let len = crate::live_chunks::piece_end(rest, rate).unwrap_or(rest.len()).max(1);
+                    let piece = &rest[..len.min(rest.len())];
+                    let start_ms = at + offset as u64 * 1000 / rate as u64;
+                    let end_ms = start_ms + piece.len() as u64 * 1000 / rate as u64;
+                    if let Ok(text) = transcribe(piece, rate) {
+                        add_piece(
+                            &app,
+                            LivePiece {
+                                start_ms,
+                                end_ms,
+                                text: text.trim().to_string(),
+                                catch_up: true,
+                            },
+                        );
+                    }
+                    offset += piece.len();
+                    set_progress(&app, generation, Some((end_ms - from_ms, total)));
                 }
-                offset += piece.len();
-                set_progress(&app, generation, Some((end_ms - from_ms, total)));
+                at = span_end;
             }
-            at = span_end;
         }
-        set_progress(&app, generation, None);
+        emit_status(&app);
     });
 }
 
 /// Pause or resume the live transcript. Resuming catches up on what was skipped.
 pub fn set_paused(app: &AppHandle, paused: bool) -> Result<LiveStatus, String> {
-    let resume = with(|s| {
+    let start = with(|s| {
         if !s.status.active {
             return Err("No meeting is recording.".to_string());
         }
@@ -258,17 +298,38 @@ pub fn set_paused(app: &AppHandle, paused: bool) -> Result<LiveStatus, String> {
         if paused || !was {
             return Ok(None);
         }
-        let from = s.skipped_from_ms.take().unwrap_or(s.status.position_ms);
-        // The file is written about every two seconds; the live transcriber
-        // picks up from now, so catch-up stops where the file is.
-        let to = s.status.position_ms;
-        Ok(s.wav.clone().filter(|_| to > from).map(|w| (s.generation, w, from, to)))
+        Ok(skipped_stretch(s))
     })?;
-    if let Some((generation, wav, from, to)) = resume {
-        catch_up(app.clone(), generation, wav, from, to);
+    if let Some((generation, wav)) = start {
+        catch_up(app.clone(), generation, wav);
     }
     emit_status(app);
     Ok(snapshot())
+}
+
+/// Transcribes the stretch the live preview skipped while another
+/// recording's final pass had the engine, as a resume does.
+pub fn catch_up_skipped(app: &AppHandle) {
+    let start = with(|s| {
+        if !s.status.active || s.status.paused {
+            return None;
+        }
+        skipped_stretch(s)
+    });
+    if let Some((generation, wav)) = start {
+        catch_up(app.clone(), generation, wav);
+        emit_status(app);
+    }
+}
+
+/// Queues a catch-up from the noted skip to now; Some when one must start.
+fn skipped_stretch(s: &mut State) -> Option<(u64, PathBuf)> {
+    let from = s.skipped_from_ms.take().unwrap_or(s.status.position_ms);
+    // The file is written about every two seconds; the live transcriber
+    // picks up from now, so catch-up stops where the file is.
+    let to = s.status.position_ms;
+    let wav = s.wav.clone().filter(|_| to > from)?;
+    queue_catch_up(s, from, to).then_some((s.generation, wav))
 }
 
 #[tauri::command]
@@ -317,6 +378,29 @@ mod tests {
         // Past the end of what's written: only what's there.
         assert_eq!(read_mono(&path, 2800, 9000).unwrap().0.len(), 200);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_resume_during_a_catch_up_queues_behind_it() {
+        let mut s = State {
+            generation: 3,
+            ..Default::default()
+        };
+        assert!(queue_catch_up(&mut s, 0, 5000), "the first resume starts a catch-up");
+        assert!(!queue_catch_up(&mut s, 8000, 9000), "a second resume waits for it");
+        assert_eq!(next_catch_up(&mut s, 3), Some((0, 5000)));
+        assert_eq!(next_catch_up(&mut s, 3), Some((8000, 9000)));
+        s.status.catch_up_done_ms = Some(1000);
+        s.status.catch_up_total_ms = Some(1000);
+        assert_eq!(next_catch_up(&mut s, 3), None);
+        assert!(!s.catching_up);
+        assert_eq!((s.status.catch_up_done_ms, s.status.catch_up_total_ms), (None, None));
+        // Done: the next resume starts one again.
+        assert!(queue_catch_up(&mut s, 9000, 9500));
+        // A catch-up from an earlier recording stops and leaves this one's queue.
+        assert_eq!(next_catch_up(&mut s, 2), None);
+        assert!(s.catching_up);
+        assert_eq!(s.pending.len(), 1);
     }
 
     #[test]

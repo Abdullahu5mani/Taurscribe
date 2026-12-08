@@ -11,6 +11,7 @@ use nnnoiseless::DenoiseState;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 const RATE: usize = 48_000;
@@ -23,7 +24,11 @@ const NEEDED: usize = 80;
 const WINDOW: usize = 300;
 
 /// Set by auto-record just before it starts a call; taken by that start.
-static REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Timed so a request whose start never reached `begin` can't arm a later,
+/// unrelated recording.
+static REQUESTED: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long a request waits for its start to reach `begin`.
+const REQUEST_TTL: Duration = Duration::from_secs(10);
 /// The current recording is waiting (armed and nobody heard yet).
 static WAITING: AtomicBool = AtomicBool::new(false);
 /// The current recording was armed (so a stop while waiting saves nothing).
@@ -33,7 +38,12 @@ static ARMED_PLATFORM: Mutex<String> = Mutex::new(String::new());
 /// Auto-record asks for the next call recording to wait for others.
 #[tauri::command]
 pub fn request_meeting_wait_for_others() {
-    REQUESTED.store(true, Ordering::Release);
+    *REQUESTED.lock_or_recover() = Some(Instant::now());
+}
+
+/// A start failed before it could take the request.
+pub fn clear_request() {
+    REQUESTED.lock_or_recover().take();
 }
 
 /// Whether the call being recorded is still waiting for someone else to talk.
@@ -50,7 +60,10 @@ pub fn waits_for_others(platform: &str) -> bool {
 /// Called when a recording starts: arms waiting if auto-record asked for it
 /// and the call is on a platform that needs it. Any start clears the request.
 pub fn begin(platform: Option<&str>, is_call: bool) -> bool {
-    let requested = REQUESTED.swap(false, Ordering::AcqRel);
+    let requested = REQUESTED
+        .lock_or_recover()
+        .take()
+        .is_some_and(|at| at.elapsed() <= REQUEST_TTL);
     let arm = requested && is_call && platform.is_some_and(waits_for_others);
     ARMED.store(arm, Ordering::Release);
     WAITING.store(arm, Ordering::Release);
@@ -247,6 +260,24 @@ mod tests {
         // The next recording starts clean: not armed, not waiting.
         assert!(!begin(Some("discord"), true));
         assert!(!is_waiting() && !finish());
+    }
+
+    #[test]
+    fn a_request_left_by_a_failed_start_does_not_arm_a_later_recording() {
+        let _turn = SHARED_STATE.lock_or_recover();
+        request_meeting_wait_for_others();
+        clear_request();
+        assert!(!begin(Some("discord"), true), "the failed start cleared it");
+        // A request whose start never reached `begin` expires.
+        let stale = Instant::now().checked_sub(REQUEST_TTL + Duration::from_secs(1));
+        if let Some(stale) = stale {
+            *REQUESTED.lock_or_recover() = Some(stale);
+            assert!(!begin(Some("discord"), true), "a stale request is ignored");
+            assert!(!is_waiting() && !finish());
+        }
+        request_meeting_wait_for_others();
+        assert!(begin(Some("discord"), true), "a fresh request still arms");
+        assert!(finish());
     }
 
     #[test]

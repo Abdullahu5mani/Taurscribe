@@ -291,6 +291,11 @@ pub fn remember(meeting_id: i64, call_key: &str, wav: &Path, duration_ms: u64, e
     let Some(d) = dir() else { return };
     let dest = d.join(format!("meeting_{meeting_id}.wav"));
     let old = load();
+    let old_claimed = old.as_ref().is_some_and(|o| is_claimed(o.meeting_id));
+    if !may_replace(old.as_ref(), meeting_id, old_claimed) {
+        log::info!("[MEETING] Not keeping meeting {meeting_id} for continuing: a rejoin has claimed the kept recording");
+        return;
+    }
     // A hard link costs nothing; the caller then deletes its own name for the file.
     if dest != wav {
         let _ = std::fs::remove_file(&dest); // an older version of the same meeting
@@ -321,6 +326,15 @@ pub fn remember(meeting_id: i64, call_key: &str, wav: &Path, duration_ms: u64, e
         std::thread::sleep(window);
         cleanup_expired();
     });
+}
+
+/// Whether meeting `meeting_id` may replace the kept recording `old`. Only one
+/// is kept, and one a rejoin in progress has claimed must stay for it.
+fn may_replace(old: Option<&Pending>, meeting_id: i64, old_claimed: bool) -> bool {
+    match old {
+        Some(o) => o.meeting_id == meeting_id || !old_claimed,
+        None => true,
+    }
 }
 
 /// Writes `first` + `GAP_SECONDS` of silence + `second` to `out`, in

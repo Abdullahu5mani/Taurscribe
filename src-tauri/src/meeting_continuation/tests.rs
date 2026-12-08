@@ -14,6 +14,21 @@ fn active_continuation_survives_original_window() {
     assert!(should_discard(&p, false, 1_000, 10));
 }
 
+#[test]
+fn a_kept_recording_claimed_by_a_rejoin_is_not_replaced_by_another_call() {
+    let kept = Pending {
+        meeting_id: 1,
+        call_key: "meet|chrome|abc".into(),
+        wav: PathBuf::from("/nonexistent/taurscribe-test.wav"),
+        ended_at: 100,
+        duration_ms: 1_000,
+    };
+    assert!(!may_replace(Some(&kept), 2, true), "another call's meeting deleted the claimed recording");
+    assert!(may_replace(Some(&kept), 2, false));
+    assert!(may_replace(Some(&kept), 1, true), "the continued meeting itself updates it");
+    assert!(may_replace(None, 2, false));
+}
+
 fn info(url: &str, title: &str) -> MeetingInfo {
     MeetingInfo {
         pid: 1,
