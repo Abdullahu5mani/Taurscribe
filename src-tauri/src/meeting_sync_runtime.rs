@@ -1,10 +1,11 @@
 //! The minute loop and the commands that start, point, and ask for a pass.
 use super::{
-    load_config, recover_pending_sync_folder, save_config, switch_sync_folder, sync_pass, this_device, DeviceInfo,
-    PassReport, SyncConfig,
+    finish_pending_sync_folder, has_pending_sync_folder, load_config, recover_pending_sync_folder, save_config,
+    switch_sync_folder, sync_pass, this_device, DeviceInfo, PassReport, SyncConfig,
 };
 use crate::error::{AppError, AppResult};
 use crate::lock::Recover as _;
+use rusqlite::Connection;
 use serde::Serialize;
 use std::path::Path;
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -57,7 +58,9 @@ fn runtime() -> &'static Runtime {
 }
 
 fn status() -> SyncStatus {
-    with_devices(runtime().status.lock_or_recover().clone())
+    // Bound first: a guard in the call argument would stay locked while the DB opens.
+    let snapshot = runtime().status.lock_or_recover().clone();
+    with_devices(snapshot)
 }
 
 /// Adds the computers known here (names may have changed since).
@@ -77,26 +80,67 @@ pub fn request_sync() {
     rt.signal.notify_all();
 }
 
-fn run_pass(app: Option<&AppHandle>) -> SyncStatus {
+fn finish_status(app: Option<&AppHandle>, snapshot: SyncStatus) -> SyncStatus {
+    let snapshot = with_devices(snapshot);
+    if let Some(app) = app {
+        let _ = app.emit(crate::events::MEETING_SYNC_STATUS, &snapshot);
+    }
+    snapshot
+}
+
+fn update_status_config(s: &mut SyncStatus, folder: Option<String>, include_audio: bool, folder_changed: bool) {
+    if folder_changed || s.folder != folder {
+        s.last_sync = None;
+        s.last_error = None;
+        s.last_report = None;
+    }
+    s.folder = folder;
+    s.include_audio = include_audio;
+}
+
+pub(super) fn run_pass(app: Option<&AppHandle>) -> SyncStatus {
     let rt = runtime();
     let _one = rt.pass_lock.lock_or_recover();
+    if !has_pending_sync_folder() && load_config().folder.is_none() {
+        return status();
+    }
+    // A pass writes audio and DB paths under the recordings folder.
+    let _recordings = crate::storage::hold_recordings_folder();
+    let conn = match crate::commands::meetings::open_connection().and_then(|conn| {
+        finish_pending_sync_folder(&conn)?;
+        Ok(conn)
+    }) {
+        Ok(conn) => conn,
+        Err(e) => {
+            log::warn!("[SYNC] {e}");
+            let snapshot = {
+                let mut s = rt.status.lock_or_recover();
+                s.running = false;
+                s.last_error = Some(e.to_string());
+                s.clone()
+            };
+            return finish_status(app, snapshot);
+        }
+    };
     let config = load_config();
     let Some(folder) = config.folder.clone() else {
-        return status();
+        let snapshot = {
+            let mut s = rt.status.lock_or_recover();
+            update_status_config(&mut s, None, config.include_audio, false);
+            s.clone()
+        };
+        return finish_status(app, snapshot);
     };
     {
         let mut s = rt.status.lock_or_recover();
+        update_status_config(&mut s, config.folder.clone(), config.include_audio, false);
         s.running = true;
-        s.folder = config.folder.clone();
-        s.include_audio = config.include_audio;
     }
     if let Some(app) = app {
         let _ = app.emit(crate::events::MEETING_SYNC_STATUS, status());
     }
-    let result = crate::commands::meetings::open_connection().and_then(|conn| {
-        let recordings = crate::commands::meetings::get_meetings_dir()?;
-        sync_pass(&conn, Path::new(&folder), config.include_audio, &recordings)
-    });
+    let result = crate::commands::meetings::get_meetings_dir()
+        .and_then(|recordings| sync_pass(&conn, Path::new(&folder), config.include_audio, &recordings));
     let snapshot = {
         let mut s = rt.status.lock_or_recover();
         s.running = false;
@@ -136,11 +180,7 @@ fn run_pass(app: Option<&AppHandle>) -> SyncStatus {
         }
         s.clone()
     };
-    let snapshot = with_devices(snapshot);
-    if let Some(app) = app {
-        let _ = app.emit(crate::events::MEETING_SYNC_STATUS, &snapshot);
-    }
-    snapshot
+    finish_status(app, snapshot)
 }
 
 /// Syncs once a minute, and whenever [`request_sync`] asks, while a folder is set.
@@ -153,7 +193,7 @@ pub fn start_background_sync(app: AppHandle) {
         // Let startup settle before the first pass.
         std::thread::sleep(Duration::from_secs(5));
         loop {
-            if load_config().folder.is_some() {
+            if load_config().folder.is_some() || has_pending_sync_folder() {
                 run_pass(Some(&app));
             }
             let rt = runtime();
@@ -170,13 +210,42 @@ pub fn start_background_sync(app: AppHandle) {
     });
 }
 
+/// Async so opening the database for the computers list stays off the main thread.
 #[tauri::command]
-pub fn get_meeting_sync() -> SyncStatus {
-    status()
+pub async fn get_meeting_sync() -> SyncStatus {
+    tauri::async_runtime::spawn_blocking(status).await.unwrap_or_else(|e| {
+        log::warn!("[SYNC] Could not read the sync status: {e}");
+        runtime().status.lock_or_recover().clone()
+    })
+}
+
+fn apply_sync_config(folder: Option<String>, include_audio: Option<bool>) -> AppResult<SyncStatus> {
+    let rt = runtime();
+    let _one = rt.pass_lock.lock_or_recover();
+    let previous = load_config();
+    let include_audio = include_audio.unwrap_or(previous.include_audio);
+    let folder_changed = previous.folder != folder;
+    if folder_changed {
+        switch_sync_folder(&crate::commands::meetings::open_connection()?, folder.clone(), include_audio)?;
+    } else {
+        save_config(&SyncConfig {
+            folder: folder.clone(),
+            include_audio,
+        })?;
+    }
+    let snapshot = {
+        let mut s = rt.status.lock_or_recover();
+        update_status_config(&mut s, folder, include_audio, folder_changed);
+        s.clone()
+    };
+    drop(_one);
+    request_sync();
+    Ok(with_devices(snapshot))
 }
 
 /// Sets (or, with no folder, turns off) the sync folder. A new folder starts
 /// fresh: this computer's meetings are written to it and its meetings come in.
+/// Turning off, or back on for the same folder, keeps what was synced.
 #[tauri::command]
 pub async fn set_meeting_sync(folder: Option<String>, include_audio: bool) -> AppResult<SyncStatus> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -194,90 +263,48 @@ pub async fn set_meeting_sync(folder: Option<String>, include_audio: bool) -> Ap
             std::fs::write(&probe, b"ok").map_err(|e| format!("Taurscribe can't write to that folder: {e}"))?;
             let _ = std::fs::remove_file(probe);
         }
-        let rt = runtime();
-        let _one = rt.pass_lock.lock_or_recover();
-        let previous = load_config();
-        if previous.folder != folder {
-            switch_sync_folder(&crate::commands::meetings::open_connection()?, folder.clone(), include_audio)?;
-        } else {
-            save_config(&SyncConfig {
-                folder: folder.clone(),
-                include_audio,
-            })?;
-        }
-        let mut s = rt.status.lock_or_recover();
-        s.folder = folder;
-        s.include_audio = include_audio;
-        if previous.folder != s.folder {
-            s.last_sync = None;
-            s.last_error = None;
-            s.last_report = None;
-        }
-        Ok(s.clone())
+        apply_sync_config(folder, Some(include_audio))
     })
     .await?
-    .inspect(|_| request_sync())
+}
+
+async fn edit_sync_device(
+    missing_folder_error: &'static str,
+    edit: impl FnOnce(&Connection, &Path, &DeviceInfo) -> AppResult<()> + Send + 'static,
+) -> AppResult<SyncStatus> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _one = runtime().pass_lock.lock_or_recover();
+        let folder = load_config().folder.ok_or(missing_folder_error)?;
+        let conn = crate::commands::meetings::open_connection()?;
+        edit(&conn, Path::new(&folder), &this_device())?;
+        Ok::<_, AppError>(status())
+    })
+    .await?
 }
 
 /// Renames a computer (this one or another) for every computer sharing the folder.
 #[tauri::command]
 pub async fn rename_sync_device(id: String, name: String) -> AppResult<SyncStatus> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let folder = load_config().folder.ok_or("Turn on syncing to name computers.")?;
-        super::devices::rename_device(
-            &crate::commands::meetings::open_connection()?,
-            Path::new(&folder),
-            &id,
-            &name,
-            &this_device(),
-        )?;
-        Ok::<_, AppError>(status())
+    edit_sync_device("Turn on syncing to name computers.", move |conn, folder, me| {
+        super::devices::rename_device(conn, folder, &id, &name, me)
     })
-    .await?
+    .await
 }
 
 /// Gives a computer a color for every computer sharing the folder, so you can
 /// tell where something was made at a glance; `None` uses the automatic one.
 #[tauri::command]
 pub async fn set_sync_device_color(id: String, color: Option<String>) -> AppResult<SyncStatus> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let folder = load_config()
-            .folder
-            .ok_or("Turn on syncing to give computers colors.")?;
-        super::devices::color_device(
-            &crate::commands::meetings::open_connection()?,
-            Path::new(&folder),
-            &id,
-            color.as_deref(),
-            &this_device(),
-        )?;
-        Ok::<_, AppError>(status())
+    edit_sync_device("Turn on syncing to give computers colors.", move |conn, folder, me| {
+        super::devices::color_device(conn, folder, &id, color.as_deref(), me)
     })
-    .await?
+    .await
 }
 
 /// Points syncing at `folder` (one-click setup's shared folder), keeping the
 /// recordings choice. A different folder starts fresh, as with the picker.
 pub fn use_folder(folder: &Path) -> AppResult<()> {
-    let rt = runtime();
-    let _one = rt.pass_lock.lock_or_recover();
-    let previous = load_config();
-    let folder = Some(folder.to_string_lossy().into_owned());
-    if previous.folder != folder {
-        switch_sync_folder(
-            &crate::commands::meetings::open_connection()?,
-            folder.clone(),
-            previous.include_audio,
-        )?;
-    } else {
-        save_config(&SyncConfig {
-            folder: folder.clone(),
-            include_audio: previous.include_audio,
-        })?;
-    }
-    rt.status.lock_or_recover().folder = folder;
-    drop(_one);
-    request_sync();
+    apply_sync_config(Some(folder.to_string_lossy().into_owned()), None)?;
     Ok(())
 }
 
