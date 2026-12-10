@@ -18,7 +18,7 @@ fn a_recording_starts_while_its_model_is_still_loading() {
     let state = AudioState::new(
         crate::whisper::WhisperManager::new(),
         crate::gguf_asr::GgufAsrManager::granite(),
-        crate::vad::VADManager::new().unwrap(),
+        crate::vad::VADManager::new(),
         crate::gguf_asr::GgufAsrManager::cohere(),
     );
     for engine in [
@@ -102,4 +102,75 @@ fn a_failed_meeting_start_removes_the_partial_file_and_waits_for_the_writer() {
     assert!(!crate::recording_recovery::open_marker(&path).exists());
     assert!(level_stop.load(Ordering::Relaxed));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_a_dictation_naming_its_engine_and_model_may_share_a_load() {
+    use crate::audio::CaptureMode;
+    assert_eq!(
+        joinable_load_request(CaptureMode::Dictation, Some("granite"), Some("granite-speech-5")),
+        Some((ASREngine::Granite, "granite-speech-5".to_string()))
+    );
+    // Whisper catalog ids are matched as the list ids loads use.
+    assert_eq!(
+        joinable_load_request(CaptureMode::Dictation, Some("whisper"), Some("whisper-tiny-en")),
+        Some((ASREngine::Whisper, "tiny.en".to_string()))
+    );
+    assert_eq!(joinable_load_request(CaptureMode::Call, Some("granite"), Some("g")), None);
+    assert_eq!(joinable_load_request(CaptureMode::InPerson, Some("granite"), Some("g")), None);
+    assert_eq!(joinable_load_request(CaptureMode::Dictation, None, Some("g")), None);
+    assert_eq!(joinable_load_request(CaptureMode::Dictation, Some("granite"), None), None);
+    assert_eq!(joinable_load_request(CaptureMode::Dictation, Some("granite"), Some("  ")), None);
+}
+
+/// A dictation that joined a load starts capture without loading anything:
+/// the loader holds the engine's lock, so starting the session must not wait
+/// on it, and the transcriber's first chunk queues behind the load.
+#[test]
+fn a_joined_dictation_starts_while_the_loader_holds_the_engine() {
+    let state = AudioState::new(
+        crate::whisper::WhisperManager::new(),
+        crate::gguf_asr::GgufAsrManager::granite(),
+        crate::vad::VADManager::new(),
+        crate::gguf_asr::GgufAsrManager::cohere(),
+    );
+    let loading = state.begin_exclusive_model_operation().unwrap();
+    state.engine_loading.store(true, Ordering::Release);
+    let progress = loading.announce_load(ASREngine::Granite, Some("granite-a")).unwrap();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let loader = {
+        let state = state.clone();
+        std::thread::spawn(move || {
+            let _engine = state.granite.lock().unwrap();
+            progress.holds_engine("granite-a");
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+    };
+    locked_rx.recv().unwrap();
+    let joined = state
+        .join_model_load(ASREngine::Granite, "granite-a", std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(matches!(joined, crate::state::ModelLoadJoin::Joined(_)));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let starter = {
+        let state = state.clone();
+        std::thread::spawn(move || {
+            reset_engine_context(&state, ASREngine::Granite);
+            done_tx.send(()).unwrap();
+        })
+    };
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the session started without waiting for the load");
+    // The live transcriber can't reach the engine until the loader is done.
+    assert!(state.granite.try_lock().is_err());
+    release_tx.send(()).unwrap();
+    loader.join().unwrap();
+    starter.join().unwrap();
+    state.engine_loading.store(false, Ordering::Release);
+    assert!(loading.finish_load());
+    drop(joined);
+    assert!(state.begin_exclusive_model_operation().is_ok());
 }

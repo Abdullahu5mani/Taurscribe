@@ -18,6 +18,7 @@ pub mod history;
 pub mod llm;
 pub mod meeting_actions;
 pub mod meeting_import;
+pub mod meeting_transcript_import;
 pub mod meeting_trim;
 pub mod meeting_video;
 pub mod misc;

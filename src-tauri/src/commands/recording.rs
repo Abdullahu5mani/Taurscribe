@@ -190,9 +190,37 @@ fn whisper_final_pass(
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     decoding: crate::whisper::Decoding,
 ) -> Result<String, String> {
-    let reading = capture_plan::meeting_turn(cancel.as_ref())?;
-    let whisper = whisper_arc.lock_or_recover();
-    let mut audio_data = whisper.load_audio(path)?;
+    whisper_final_pass_with(
+        whisper_arc,
+        cancel.as_ref(),
+        || {
+            log::info!("[I/O] Loading audio file: {}", path);
+            crate::audio_decode::decode_audio_mono_16k(Path::new(path))
+        },
+        |audio_data, padding, threshold| {
+            vad_arc
+                .lock_or_recover()
+                .get_speech_timestamps_hysteresis(audio_data, padding, threshold, threshold * 0.5)
+        },
+        |whisper, chunk| {
+            whisper
+                .transcribe_full(chunk, prompt, cancel.clone(), decoding)
+                .map(|result| result.text)
+        },
+    )
+}
+
+fn whisper_final_pass_with<W>(
+    whisper_arc: &Arc<std::sync::Mutex<W>>,
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    load_audio: impl FnOnce() -> Result<Vec<f32>, String>,
+    find_speech: impl FnOnce(&[f32], usize, f32) -> Result<Vec<(f32, f32)>, String>,
+    mut transcribe_chunk: impl FnMut(&mut W, &[f32]) -> Result<String, String>,
+) -> Result<String, String> {
+    if let Some(cancel) = cancel {
+        crate::meeting_job::check(cancel.as_ref())?;
+    }
+    let mut audio_data = load_audio()?;
 
     // Pad 400ms of silence so trailing words aren't clipped by VAD or Whisper
     audio_data.extend(std::iter::repeat_n(0.0_f32, 16000 * 400 / 1000));
@@ -201,7 +229,6 @@ fn whisper_final_pass(
     audio_preprocess::preprocess_assembled_speech_16k(&mut audio_data);
 
     log::info!("[PROCESSING] Applying VAD filtering for Whisper...");
-    let mut vad = vad_arc.lock_or_recover();
     // For short recordings (< 4s, likely a single word or phrase), use a
     // more permissive VAD threshold and wider padding so short utterances
     // aren't accidentally filtered out.
@@ -216,8 +243,7 @@ fn whisper_final_pass(
         (500_usize, 0.35_f32)
     };
     let finding_speech = std::time::Instant::now();
-    let timestamps =
-        vad.get_speech_timestamps_hysteresis(&audio_data, vad_padding, vad_threshold, vad_threshold * 0.5)?;
+    let timestamps = find_speech(&audio_data, vad_padding, vad_threshold)?;
     log::info!(
         "[TIMING] Whisper speech detection {}ms",
         finding_speech.elapsed().as_millis()
@@ -239,17 +265,10 @@ fn whisper_final_pass(
         clean
     };
 
-    // Release locks before transcription to avoid deadlock
-    drop(whisper);
-    drop(vad);
-    drop(reading);
-
-    transcribe_final_pass_chunks(&clean, cancel.as_deref(), |chunk| {
-        let _turn = capture_plan::meeting_turn(cancel.as_ref())?;
+    transcribe_final_pass_chunks(&clean, cancel.map(Arc::as_ref), |chunk| {
+        let _turn = capture_plan::meeting_turn(cancel)?;
         let mut whisper = whisper_arc.lock_or_recover();
-        whisper
-            .transcribe_full(chunk, prompt, cancel.clone(), decoding)
-            .map(|result| result.text)
+        transcribe_chunk(&mut whisper, chunk)
     })
 }
 
@@ -342,22 +361,54 @@ pub async fn start_recording(
     })
     .await;
     let _recording_transition = Arc::new(state.begin_recording_session_transition()?);
-    let _model_operation = Arc::new(state.begin_model_operation()?);
+    // Resolved once and kept on the session. Stop asks this plan; it does not match the mode again.
+    let mode = capture_mode(&state, audio_source.as_deref());
+    let (model_operation, joined_load) = match state.begin_model_operation() {
+        Ok(operation) => (operation, false),
+        // A model is loading (the one restored at launch, say). A dictation
+        // that wants that same model shares the load and starts listening now.
+        Err(busy) => match joinable_load_request(mode, engine.as_deref(), model_id.as_deref()) {
+            Some((target_engine, id)) => {
+                let join_state = (*state).clone();
+                let joined = tauri::async_runtime::spawn_blocking(move || {
+                    join_state.join_model_load(target_engine, &id, JOIN_LOAD_WAIT)
+                })
+                .await
+                .map_err(|e| format!("Could not start the recording: {e}"))?;
+                match joined {
+                    Ok(crate::state::ModelLoadJoin::Joined(operation)) => (operation, true),
+                    Ok(crate::state::ModelLoadJoin::Idle(operation)) => (operation, false),
+                    Err(message) => return Ok(CommandResult::err("engine_loading", message)),
+                }
+            }
+            None => return Err(busy),
+        },
+    };
+    let _model_operation = Arc::new(model_operation);
     // Guard: reject if already recording (e.g. spam hotkey)
     if state.recording_handle.lock_or_recover().is_some() {
+        crate::meeting_wait::clear_request();
         return Ok(CommandResult::err("already_recording", "Already recording"));
     }
     let mut file_priority = crate::asr_priority::shared().foreground();
 
-    // Resolved once and kept on the session. Stop asks this plan; it does not match the mode again.
-    let mode = capture_mode(&state, audio_source.as_deref());
     let plan = capture_plan::CapturePlan::resolve(mode, denoise, speakers);
-    if let Err(error) = plan.admit(
-        &mut file_priority,
-        &state,
-        &app_handle,
-        profile_vocabulary.unwrap_or_default(),
-    ) {
+    // A call's permission check can probe system audio and wait up to 1.5 s.
+    let admit_state = (*state).clone();
+    let admit_app = app_handle.clone();
+    let (file_priority, admitted) = tauri::async_runtime::spawn_blocking(move || {
+        let admitted = plan.admit(
+            &mut file_priority,
+            &admit_state,
+            &admit_app,
+            profile_vocabulary.unwrap_or_default(),
+        );
+        (file_priority, admitted)
+    })
+    .await
+    .map_err(|e| format!("Could not admit the recording: {e}"))?;
+    if let Err(error) = admitted {
+        release_meeting_start(&app_handle, plan.is_meeting());
         return Ok(match error {
             capture_plan::AdmitError::Rejected(result) => result,
             capture_plan::AdmitError::Failed(message) => command_for_start_error(message),
@@ -379,7 +430,16 @@ pub async fn start_recording(
                 .as_deref()
                 .and_then(parse_engine)
                 .unwrap_or(*state.active_engine.lock_or_recover());
-            if let Some(id) = model_id.as_deref() {
+            if joined_load {
+                // The model is loading under the load this recording joined:
+                // its loader holds the engine's lock until the model is ready,
+                // so the live transcriber queues behind it. Nothing loads here.
+                *state.active_engine.lock_or_recover() = target_engine;
+                let _ = app_handle.emit(
+                    crate::events::RECORDING_MODEL_LOADING,
+                    serde_json::json!({ "loading": true, "model_id": model_id }),
+                );
+            } else if let Some(id) = model_id.as_deref() {
                 if state.final_pass_active() && model_is_unloaded(&state, target_engine, id)? {
                     return Err(
                         "Use an already loaded speech model while the previous meeting is being transcribed".into(),
@@ -391,6 +451,10 @@ pub async fn start_recording(
                     // the live transcriber waits on the model's lock, the audio is
                     // already being written, and the final pass uses the whole file.
                     *state.active_engine.lock_or_recover() = target_engine;
+                    // The loader reports back once it holds the model's lock; a
+                    // running file chunk holds that lock for longer than the
+                    // loader's start is given. New chunks already wait for us.
+                    file_priority.wait_for_file_chunk();
                     spawn_background_model_load(
                         &app_handle,
                         &state,
@@ -446,6 +510,7 @@ pub async fn start_recording(
     if !matches!(&result, Ok(Ok(_))) {
         crate::meeting_continuation::release_recording_claim();
         *state_for_event.recording_meeting.lock_or_recover() = None;
+        release_meeting_start(&app_for_event, plan.is_meeting());
     }
     result
         .map(|result| match result {
@@ -461,6 +526,32 @@ pub async fn start_recording(
             Err(message) => command_for_start_error(message),
         })
         .map_err(|e| format!("start_recording task failed: {}", e))
+}
+
+/// How long a dictation waits for a load that has not taken its engine's lock yet.
+const JOIN_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The engine and model a recording may share an in-flight load of: only a
+/// dictation that names both. Meetings keep waiting for loads to finish.
+fn joinable_load_request(
+    mode: crate::audio::CaptureMode,
+    engine: Option<&str>,
+    model_id: Option<&str>,
+) -> Option<(ASREngine, String)> {
+    if mode.is_meeting() {
+        return None;
+    }
+    let engine = parse_engine(engine?)?;
+    let id = model_id?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    // Settings name Whisper models by catalog id; loads use the list id.
+    let id = match engine {
+        ASREngine::Whisper => super::model_registry::whisper_list_id(id).unwrap_or_else(|| id.to_string()),
+        _ => id.to_string(),
+    };
+    Some((engine, id))
 }
 
 fn command_for_start_error(message: String) -> CommandResult<String> {
@@ -733,7 +824,6 @@ fn vad_gated_transcribe(
     vad: &std::sync::Arc<std::sync::Mutex<crate::vad::VADManager>>,
     transcribe: &mut impl FnMut(&[f32], u32) -> Result<String, String>,
     method: &str,
-    emoji: &str,
     app: &AppHandle,
     session_transcript: &std::sync::Arc<std::sync::Mutex<String>>,
     user_denoise: bool,
@@ -767,8 +857,7 @@ fn vad_gated_transcribe(
 
     if is_speech > 0.25 {
         log::info!(
-            "[PROCESSING] {} Speech ({:.0}%) - {} transcribing {:.2}s chunk...",
-            emoji,
+            "[PROCESSING] Speech ({:.0}%) - {} transcribing {:.2}s chunk...",
             is_speech * 100.0,
             method,
             pcm16.len() as f32 / 16000.0,
@@ -786,8 +875,7 @@ fn vad_gated_transcribe(
                 }
                 let elapsed = start.elapsed().as_millis() as u32;
                 log::info!(
-                    "[TRANSCRIPT] {} \"{}\" (took {}ms)",
-                    emoji,
+                    "[TRANSCRIPT] \"{}\" (took {}ms)",
                     crate::log_file::spoken(text.trim()),
                     elapsed
                 );
@@ -816,7 +904,7 @@ fn vad_gated_transcribe(
         }
     } else {
         log::info!(
-            "[VAD] 🔇 Silence ({:.0}%) - Skipping {} chunk",
+            "[VAD] Silence ({:.0}%) - Skipping {} chunk",
             (1.0 - is_speech) * 100.0,
             method,
         );
@@ -857,7 +945,9 @@ fn write_until_stopped<W: std::io::Write + std::io::Seek>(
     // One block per captured buffer, as 16-bit samples (see `recording_spec`).
     let write = |writer: &mut hound::WavWriter<W>, samples: Vec<f32>, written: &mut u64| -> Result<bool, String> {
         let room = usize::try_from(capacity.saturating_sub(*written)).unwrap_or(usize::MAX);
-        let n = samples.len().min(room);
+        // Cut on a whole frame, or a full stereo file can't be read back.
+        let channels = usize::from(writer.spec().channels.max(1));
+        let n = samples.len().min(room / channels * channels);
         let mut block = writer.get_i16_writer(n as u32);
         for &sample in &samples[..n] {
             block.write_sample(to_i16(sample));
@@ -1028,9 +1118,10 @@ impl LiveTranscriber {
     ) {
         let source_frames = chunk.len() as u64;
         if let Some(gguf) = &self.gguf {
-            let mut manager = gguf.lock_or_recover();
+            // Lock the engine only for decode, not for the speech gate,
+            // denoise and VAD (same as the final pass).
             let mut transcribe = |c: &[f32], sr| {
-                let result = manager.transcribe_chunk(c, sr, None);
+                let result = gguf.lock_or_recover().transcribe_chunk(c, sr, None);
                 if result.is_err() {
                     self.capture_loss
                         .preview_frames
@@ -1044,7 +1135,6 @@ impl LiveTranscriber {
                 &self.vad,
                 &mut transcribe,
                 engine_label(self.active_engine),
-                "🔊",
                 &self.app,
                 transcript,
                 self.denoise,
@@ -1059,15 +1149,18 @@ impl LiveTranscriber {
                     ("chunk_audio_bytes", chunk.len() * std::mem::size_of::<f32>()),
                 ],
             );
-            let mut wm = self.whisper.lock_or_recover();
-            let mut transcribe = |c: &[f32], sr| wm.transcribe_chunk(c, sr).map_err(|e| e.to_string());
+            let mut transcribe = |c: &[f32], sr| {
+                self.whisper
+                    .lock_or_recover()
+                    .transcribe_chunk(c, sr)
+                    .map_err(|e| e.to_string())
+            };
             vad_gated_transcribe(
                 chunk,
                 self.sample_rate,
                 &self.vad,
                 &mut transcribe,
                 "Whisper",
-                "🎙️",
                 &self.app,
                 transcript,
                 self.denoise,
@@ -1095,7 +1188,7 @@ impl LiveTranscriber {
         if let Ok(text) = wm.transcribe_chunk(&pcm16, 16000) {
             let text = strip_whitelisted_sound_captions(&text);
             if !text.trim().is_empty() {
-                log::info!("[TRANSCRIPT] 🎙️ (Tail) \"{}\"", crate::log_file::spoken(text.trim()));
+                log::info!("[TRANSCRIPT] (Tail) \"{}\"", crate::log_file::spoken(text.trim()));
                 let _ = self.app.emit(
                     crate::events::TRANSCRIPTION_CHUNK,
                     crate::types::TranscriptionChunk {
@@ -1156,6 +1249,8 @@ impl LiveTranscriber {
         // starts at `received - buffer.len()` (for `meeting_live` times).
         let mut received = 0u64;
         let to_ms = |samples: u64| samples * 1000 / u64::from(sample_rate.max(1));
+        // A meeting's preview skipped audio while another final pass ran.
+        let mut skipped_for_final_pass = false;
 
         while !stop.load(Ordering::Relaxed) {
             let samples = match whisper_rx.recv_timeout(std::time::Duration::from_millis(50)) {
@@ -1174,6 +1269,8 @@ impl LiveTranscriber {
                 // Paused to save power: skip it, noting where for the catch-up.
                 if crate::meeting_live::is_paused() {
                     crate::meeting_live::note_skipped_from(to_ms(before - buffer.len() as u64));
+                    // The user's resume catches up on this gap too.
+                    skipped_for_final_pass = false;
                     buffer.clear();
                     new_audio = 0;
                     continue;
@@ -1182,8 +1279,16 @@ impl LiveTranscriber {
             // Pause only the live preview while earlier recordings own inference.
             // The independent writer keeps every frame, and preview resumes once idle.
             if self.final_passes.load(Ordering::Acquire) > 0 {
+                if self.meeting && !skipped_for_final_pass {
+                    crate::meeting_live::note_skipped_from(to_ms(before - buffer.len() as u64));
+                    skipped_for_final_pass = true;
+                }
                 buffer.clear();
                 continue;
+            }
+            if std::mem::take(&mut skipped_for_final_pass) {
+                // Resuming is what transcribes a skipped stretch of a meeting.
+                crate::meeting_live::catch_up_skipped(&self.app);
             }
             new_audio += samples.len();
             buffer.extend(samples);
@@ -1316,7 +1421,7 @@ impl LiveTranscriber {
             let tail_secs = tail.len() as f32 / sample_rate as f32;
             if self.active_engine == ASREngine::Whisper && tail_secs < 3.0 {
                 log::info!(
-                    "[PROCESSING] 🎙️ Short tail ({:.2}s) — checking speech before Whisper",
+                    "[PROCESSING] Short tail ({:.2}s) — checking speech before Whisper",
                     tail_secs
                 );
                 self.transcribe_whisper_tail(&tail, transcript);
@@ -1654,6 +1759,18 @@ fn release_failed_start(
     crate::recording_recovery::discard_recording_files(path);
 }
 
+/// Undoes a meeting's start for a recording that ends without a stop (a
+/// cancel or a failed start): the live transcript, a meeting dictation, and
+/// the wait-for-others request and state.
+fn release_meeting_start(app: &AppHandle, meeting: bool) {
+    if meeting {
+        crate::meeting_live::end(app);
+    }
+    crate::meeting_wait::clear_request();
+    let _ = crate::meeting_wait::finish();
+    crate::meeting_wait::emit(app);
+}
+
 /// The blocking core of start_recording, run inside spawn_blocking: pick the
 /// input, prepare the session, start the writer / transcriber / level threads,
 /// then start the capture (mic stream or two-channel meeting capture).
@@ -1808,10 +1925,17 @@ fn start_recording_blocking(
         dual_channel_thread: dual.map(|d| d.capture_thread),
     });
     // The writer can fail before capture is registered (e.g. a full disk).
-    if let Some(message) = writer_failure.lock_or_recover().clone() {
-        if let Some(handle) = state.recording_handle.lock_or_recover().take() {
+    // Locks released before the teardown: it waits for the capture threads,
+    // and a lock in an `if let` condition stays held for the whole block.
+    let writer_failed = writer_failure.lock_or_recover().clone();
+    if let Some(message) = writer_failed {
+        let handle = state.recording_handle.lock_or_recover().take();
+        if let Some(handle) = handle {
             let _ = teardown_recording(handle, 0);
         }
+        // As for a capture that never started: no WAV, no recovery entry.
+        crate::recording_recovery::discard_recording_files(&path);
+        *state.last_recording_path.lock_or_recover() = None;
         return Err(message);
     }
 
@@ -1993,13 +2117,13 @@ pub fn resume_recording(state: State<'_, AudioState>) -> Result<CommandResult<St
 #[tauri::command]
 pub async fn cancel_recording(state: State<'_, AudioState>, app: AppHandle) -> Result<CommandResult<()>, String> {
     let _recording_transition = Arc::new(state.begin_recording_session_transition()?);
-    let _model_operation = Arc::new(state.begin_model_operation()?);
+    let _model_operation = Arc::new(state.begin_recording_end_operation()?);
     state.recording_paused.store(false, Ordering::Relaxed);
 
     let Some(recording) = state.recording_handle.lock_or_recover().take() else {
         return Ok(CommandResult::err("not_recording", "Not recording"));
     };
-    let _ = capture_plan::CapturePlan::take_session();
+    let meeting = capture_plan::CapturePlan::take_session().map_or(recording.mode.is_meeting(), |plan| plan.is_meeting());
     let file_priority = state.recording_file_priority.lock_or_recover().take();
     emit_recording_state(&app, &state);
     let last_recording_path = state.last_recording_path.lock_or_recover().clone();
@@ -2008,11 +2132,13 @@ pub async fn cancel_recording(state: State<'_, AudioState>, app: AppHandle) -> R
 
     let worker_operation = _model_operation.clone();
     let worker_transition = _recording_transition.clone();
+    let worker_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _operation = worker_operation;
         let _transition = worker_transition;
         let _file_priority = file_priority;
         let teardown_result = teardown_recording(recording, 0);
+        release_meeting_start(&worker_app, meeting);
         crate::meeting_continuation::release_recording_claim();
         session_transcript.lock_or_recover().clear();
         if let Some(path) = last_recording_path {
@@ -2662,7 +2788,7 @@ pub async fn stop_recording(
     }
     let recording_transition = state.begin_recording_session_transition()?;
     let final_passes = state.final_passes.clone();
-    let model_operation = Arc::new(state.begin_model_operation()?);
+    let model_operation = Arc::new(state.begin_recording_end_operation()?);
     // --- Quick state access (non-blocking, just mutex snapshots) ---
     state.recording_paused.store(false, Ordering::Relaxed);
 
@@ -2706,15 +2832,15 @@ pub async fn stop_recording(
     // a small Whisper preview is still redone with Granite. The preview's
     // model keeps serving dictation.
     let meeting_upgrade = if is_meeting {
-        let gguf_ids = |engine: ASREngine| -> Vec<String> {
-            state
-                .gguf_manager(engine)
-                .and_then(|g| g.try_lock().ok().and_then(|g| g.list_available_models().ok()))
+        // Read from disk, not the managers: the live preview can still hold
+        // an engine's lock here, and a busy lock read as "nothing installed".
+        let gguf_ids = |models: &[crate::gguf_asr::GgufModelSpec]| -> Vec<String> {
+            crate::gguf_asr::list_available(models)
                 .map(|models| models.into_iter().map(|m| m.id).collect())
                 .unwrap_or_default()
         };
-        let granite_installed = gguf_ids(ASREngine::Granite);
-        let cohere_installed = gguf_ids(ASREngine::Cohere);
+        let granite_installed = gguf_ids(crate::gguf_asr::GRANITE_MODELS);
+        let cohere_installed = gguf_ids(crate::gguf_asr::COHERE_MODELS);
         let defaults_installed: Vec<String> = cohere_installed.iter().chain(&granite_installed).cloned().collect();
         let chosen = capture_plan::final_model_choice(
             capture_plan::meeting_model_setting().as_deref(),
@@ -2771,7 +2897,9 @@ pub async fn stop_recording(
     //     macOS AppKit event loop stays responsive (thread joins, VAD, Whisper). ---
     let app_for_final = app.clone();
     let vocabulary = session_vocabulary(&state);
-    let worker_operation = model_operation.clone();
+    // Moved, not cloned: the worker drops the last hold before its unload.
+    let worker_operation = model_operation;
+    let worker_state = (*state).clone();
     let task = crate::memory::spawn_inference_worker(move || {
         let _operation = worker_operation;
         let _continuation_claim = continuation_claim;
@@ -2879,22 +3007,35 @@ pub async fn stop_recording(
                 log::warn!("[MEETING] Could not reload the dictation model: {error}");
             }
         }
+        // The unload waits for no model operation, transition or meeting job
+        // to be active, so this stop lets go of its own first.
+        drop((_operation, transition, meeting_processing));
+        release_models_after_stop(&worker_state, &app_for_final, meeting_engine);
         result
     })
     .await;
     let outcome = task.unwrap_or_else(|e| Err(format!("stop_recording task failed: {}", e)));
     log_stop_step(started, "returned to the app");
 
+    match outcome {
+        Ok(outcome) => Ok(CommandResult::ok(outcome)),
+        Err(message) => Ok(CommandResult::err("recording_stop_failed", message)),
+    }
+}
+
+/// After a stop: unload what only this meeting needed, and everything when set
+/// to unload right after each transcription. Runs on the stop's worker, so a
+/// cancelled command (the control-server client went away) still does it.
+fn release_models_after_stop(state: &AudioState, app: &AppHandle, meeting_engine: Option<ASREngine>) {
     state.touch_activity();
-    drop(model_operation);
     // An engine loaded only for this meeting's pass isn't kept in memory beside
     // the dictation model, unless dictation now uses that engine itself or
     // another meeting is still processing or waiting (the last one unloads).
-    if let Some(engine) = meeting_engine_to_unload(
-        meeting_engine,
-        *state.active_engine.lock_or_recover(),
-        crate::meeting_job::idle(),
-    ) {
+    // Read the engine first: a lock taken inside an `if let` condition stays
+    // held for the whole block, and the tray update below locks it again
+    // (this hung the app on the MacBook Air).
+    let dictation_engine = *state.active_engine.lock_or_recover();
+    if let Some(engine) = meeting_engine_to_unload(meeting_engine, dictation_engine, crate::meeting_job::idle()) {
         match engine {
             ASREngine::Whisper => {
                 if let Ok(mut whisper) = state.whisper.lock() {
@@ -2907,7 +3048,7 @@ pub async fn stop_recording(
                 }
             }
         }
-        crate::tray::reconcile_model_loaded_tray(&app, &state);
+        crate::tray::reconcile_model_loaded_tray(app, state);
     }
 
     // If configured to unload immediately after each transcription, free VRAM
@@ -2920,7 +3061,7 @@ pub async fn stop_recording(
         if let Ok(unloaded) = state.unload_all_loaded_asr() {
             if !unloaded.is_empty() {
                 crate::memory::trim_process_memory();
-                crate::tray::reconcile_model_loaded_tray(&app, &state);
+                crate::tray::reconcile_model_loaded_tray(app, state);
                 let _ = app.emit(crate::events::MODEL_UNLOADED, ());
                 let _ = app.emit(
                     crate::events::MODEL_AUTO_UNLOADED,
@@ -2929,14 +3070,9 @@ pub async fn stop_recording(
                         "unloaded_engines": unloaded,
                     }),
                 );
-                let _ = crate::tray::update_tray_icon(&app, crate::types::AppState::Ready);
+                let _ = crate::tray::update_tray_icon(app, crate::types::AppState::Ready);
             }
         }
-    }
-
-    match outcome {
-        Ok(outcome) => Ok(CommandResult::ok(outcome)),
-        Err(message) => Ok(CommandResult::err("recording_stop_failed", message)),
     }
 }
 
@@ -3111,7 +3247,7 @@ mod meeting_save_regression_tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        let turns = crate::commands::meetings::stored_turns(&f.conn, saved.id);
+        let turns = crate::commands::meetings::stored_turns(&f.conn, saved.id).unwrap();
         let audio_exists = saved.audio.exists();
         let in_audio_dir = saved.audio.parent() == Some(f.audio_dir.as_path());
         let deleted_still_there: i64 = f
