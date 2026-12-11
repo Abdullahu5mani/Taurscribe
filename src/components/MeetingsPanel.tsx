@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { MutableRefObject, ReactNode, RefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -11,6 +11,7 @@ import { MeetingLibrary, type ImportPreviewParagraphs, type LibraryProcessing } 
 import { MeetingDetail, meetingSummaryText, transcriptText, type DetailCommands, type MeetingJump, type OpenMeetingSnapshot } from "./MeetingDetail";
 import { MeetingMenu, type ExportFormat, type MeetingMenuPage } from "./MeetingMenu";
 import { MeetingRecordingImport, type MeetingImportRequest } from "./MeetingRecordingImport";
+import { MeetingTranscriptImport } from "./MeetingTranscriptImport";
 import { MeetingReviewModal } from "./MeetingReviewModal";
 import { Menu } from "./Menu";
 import { Presence } from "./Presence";
@@ -35,6 +36,94 @@ import "./MeetingWorkspace.css";
 import "./MeetingStudio.css";
 
 export { dayBucket, exportFileName, speakerInitials };
+
+interface MeetingActionsMenuProps {
+  moreOpen: boolean;
+  morePoint: { x: number; y: number } | null;
+  moreAnchorRef: RefObject<HTMLButtonElement | null>;
+  menuTargetId: number | null;
+  menuPage: MeetingMenuPage;
+  onMenuPage: (page: MeetingMenuPage) => void;
+  onClose: () => void;
+  meetings: MeetingSummaryRecord[];
+  selectedMeetingId: number | null;
+  showArchived: boolean;
+  ignoredSites: string[];
+  snapshot: OpenMeetingSnapshot | null;
+  commandsRef: MutableRefObject<DetailCommands | null>;
+  runMenu: (action: () => void) => () => void;
+  onSelectMeeting: (id: number) => void;
+  onFocusTitle: (id: number) => void;
+  onLoadMeeting: (id: number) => Promise<MeetingDetailRecord | null>;
+  onCopyTranscript: (meeting: MeetingDetailRecord) => Promise<void>;
+  onCopySummary: (meeting: MeetingDetailRecord) => Promise<void>;
+  onCopyLink: (url: string) => Promise<void>;
+  onExport: (format: ExportFormat, target: { id: number; title: string }) => Promise<void>;
+  onReveal: (path: string | null | undefined) => void;
+  onSetArchived: (meetingId: number, archived: boolean) => Promise<void>;
+  onToggleIgnoredSite: (site: string) => Promise<void>;
+  onDelete: (target: Pick<MeetingSummaryRecord, "id" | "title" | "created_at" | "duration_ms">) => void;
+  onEditDetails: (meetingId: number) => void;
+  onMoveToFiles: (meeting: MeetingDetailRecord) => Promise<void>;
+}
+
+export function MeetingActionsMenu({
+  moreOpen, morePoint, moreAnchorRef, menuTargetId, menuPage, onMenuPage, onClose,
+  meetings, selectedMeetingId, showArchived, ignoredSites, snapshot, commandsRef, runMenu,
+  onSelectMeeting, onFocusTitle, onLoadMeeting, onCopyTranscript, onCopySummary, onCopyLink,
+  onExport, onReveal, onSetArchived, onToggleIgnoredSite, onDelete, onEditDetails, onMoveToFiles,
+}: MeetingActionsMenuProps) {
+  const fileManager = navigator.userAgent.includes("Windows") ? "Explorer" : "Finder";
+  const row = menuTargetId === null ? null : meetings.find(m => m.id === menuTargetId) ?? null;
+  const meeting = snapshot?.meeting ?? null;
+  const meetingArchived = meetings.find(m => m.id === meeting?.id)?.archived ?? showArchived;
+  const meetingSite = ignorableSite(meeting);
+  const rowSite = row ? ignorableSite(row) : null;
+  return (
+    <Menu anchorRef={menuTargetId === null ? moreAnchorRef : undefined} anchorPoint={morePoint} open={moreOpen} onClose={onClose}
+      label="Meeting actions" page={menuPage} onBack={menuPage === "main" ? undefined : () => onMenuPage("main")}>
+      {row ? (
+        <MeetingMenu variant="row" page={menuPage} onPage={onMenuPage} isOpen={row.id === selectedMeetingId}
+          archived={!!row.archived} hasAudio={row.has_audio && !row.audio_missing} hasLink={!!row.url} hasSummary fileManager={fileManager} run={runMenu}
+          site={rowSite} siteIgnored={!!rowSite && ignoredSites.includes(rowSite)}
+          on={{
+            open: () => onSelectMeeting(row.id),
+            rename: () => { if (selectedMeetingId !== row.id) onSelectMeeting(row.id); onFocusTitle(row.id); },
+            copyTranscript: () => { void onLoadMeeting(row.id).then(m => { if (m) void onCopyTranscript(m); }); },
+            copySummary: () => { void onLoadMeeting(row.id).then(m => { if (m) void onCopySummary(m); }); },
+            copyLink: () => void onCopyLink(row.url),
+            exportAs: format => void onExport(format, row),
+            reveal: () => { void onLoadMeeting(row.id).then(m => { if (m) onReveal(m.audio_path); }); },
+            archive: () => void onSetArchived(row.id, !row.archived),
+            ignoreSite: () => { if (rowSite) void onToggleIgnoredSite(rowSite); },
+            remove: () => onDelete(row),
+          }} />
+      ) : (
+        <MeetingMenu variant="detail" page={menuPage} onPage={onMenuPage} disabled={!meeting}
+          hasAudio={!!meeting?.audio_path && !meeting.audio_missing && !snapshot?.audioFailed} hasLink={!!meeting?.url}
+          hasSummary={!!meeting && (meeting.summary.length > 0 || (snapshot?.actionItems.length ?? 0) > 0)}
+          canMoveToFiles={meeting?.recording_sources?.length === 1} archived={meetingArchived} fileManager={fileManager} run={runMenu}
+          site={meetingSite} siteIgnored={!!meetingSite && ignoredSites.includes(meetingSite)}
+          on={{
+            copyTranscript: () => { if (meeting) void onCopyTranscript(meeting); },
+            copySummary: () => { if (meeting) void onCopySummary(meeting); },
+            copyLink: () => { if (meeting) void onCopyLink(meeting.url); },
+            exportAs: format => { if (meeting) void onExport(format, meeting); },
+            rename: () => { if (meeting) onFocusTitle(meeting.id); },
+            editDetails: () => { if (meeting) onEditDetails(meeting.id); },
+            search: () => commandsRef.current?.focusTranscriptSearch(),
+            reveal: () => onReveal(meeting?.audio_path),
+            moveToFiles: () => { if (meeting) void onMoveToFiles(meeting); },
+            archive: () => { if (meeting) void onSetArchived(meeting.id, !meetingArchived); },
+            ignoreSite: () => { if (meetingSite) void onToggleIgnoredSite(meetingSite); },
+            retranscribe: () => commandsRef.current?.showView("tools"),
+            trim: meeting?.audio_path && !meeting.audio_missing ? () => commandsRef.current?.scrollTrim() : undefined,
+            remove: () => { if (meeting) onDelete(meeting); },
+          }} />
+      )}
+    </Menu>
+  );
+}
 
 interface MeetingsPanelProps {
   focusRequest?: MeetingFocus | null;
@@ -518,62 +607,9 @@ export function MeetingsPanel({
     error: processingError,
   };
 
-  function MeetingActionsMenu() {
-    const fileManager = navigator.userAgent.includes("Windows") ? "Explorer" : "Finder";
-    const reveal = (path: string | null | undefined) => {
-      if (path) void invoke("reveal_file_source", { path }).catch(err => setToolbarError(`Couldn't show the recording: ${err}`));
-    };
-    const row = menuTargetId === null ? null : meetings.find(m => m.id === menuTargetId) ?? null;
-    const snap = snapshotRef.current;
-    const meeting = snap?.meeting ?? null;
-    const meetingArchived = meetings.find(m => m.id === meeting?.id)?.archived ?? showArchived;
-    const meetingSite = ignorableSite(meeting);
-    const rowSite = row ? ignorableSite(row) : null;
-    return (
-      <Menu anchorRef={menuTargetId === null ? moreAnchorRef : undefined} anchorPoint={morePoint} open={moreOpen} onClose={() => setMoreOpen(false)}
-        label="Meeting actions" page={menuPage} onBack={menuPage === "main" ? undefined : () => setMenuPage("main")}>
-        {row ? (
-          <MeetingMenu variant="row" page={menuPage} onPage={setMenuPage} isOpen={row.id === selectedMeetingId}
-            archived={!!row.archived} hasAudio={row.has_audio && !row.audio_missing} hasLink={!!row.url} hasSummary fileManager={fileManager} run={runMenu}
-            site={rowSite} siteIgnored={!!rowSite && ignoredSites.includes(rowSite)}
-            on={{
-              open: () => selectMeeting(row.id),
-              rename: () => { if (selectedMeetingId !== row.id) selectMeeting(row.id); focusTitleWhenReady(row.id); },
-              copyTranscript: () => { void meetingRecord(row.id).then(m => { if (m) void handleCopyTranscript(m); }); },
-              copySummary: () => { void meetingRecord(row.id).then(m => { if (m) void copyText(summaryOf(m), "summary"); }); },
-              copyLink: () => void copyText(row.url, "meeting link"),
-              exportAs: format => void handleExport(format, row),
-              reveal: () => { void meetingRecord(row.id).then(m => { if (m) reveal(m.audio_path); }); },
-              archive: () => void setMeetingArchived(row.id, !row.archived),
-              ignoreSite: () => { if (rowSite) void toggleIgnoredSite(rowSite); },
-              remove: () => openDeleteDialog(row),
-            }} />
-        ) : (
-          <MeetingMenu variant="detail" page={menuPage} onPage={setMenuPage} disabled={!meeting}
-            hasAudio={!!meeting?.audio_path && !meeting.audio_missing && !snap?.audioFailed} hasLink={!!meeting?.url}
-            hasSummary={!!meeting && (meeting.summary.length > 0 || (snap?.actionItems.length ?? 0) > 0)}
-            canMoveToFiles={meeting?.recording_sources?.length === 1} archived={meetingArchived} fileManager={fileManager} run={runMenu}
-            site={meetingSite} siteIgnored={!!meetingSite && ignoredSites.includes(meetingSite)}
-            on={{
-              copyTranscript: () => { if (meeting) void handleCopyTranscript(meeting); },
-              copySummary: () => { if (meeting) void copyText(summaryOf(meeting), "summary"); },
-              copyLink: () => { if (meeting) void copyText(meeting.url, "meeting link"); },
-              exportAs: format => { if (meeting) void handleExport(format, meeting); },
-              rename: () => { if (meeting) focusTitleWhenReady(meeting.id); },
-              editDetails: () => { if (meeting) setReviewMeetingId(meeting.id); },
-              search: () => commandsRef.current?.focusTranscriptSearch(),
-              reveal: () => reveal(meeting?.audio_path),
-              moveToFiles: () => { if (meeting) void moveMeetingToFiles(meeting); },
-              archive: () => { if (meeting) void setMeetingArchived(meeting.id, !meetingArchived); },
-              ignoreSite: () => { if (meetingSite) void toggleIgnoredSite(meetingSite); },
-              retranscribe: () => commandsRef.current?.showView("tools"),
-              trim: meeting?.audio_path && !meeting.audio_missing ? () => commandsRef.current?.scrollTrim() : undefined,
-              remove: () => { if (meeting) openDeleteDialog(meeting); },
-            }} />
-        )}
-      </Menu>
-    );
-  }
+  const revealFileSource = (path: string | null | undefined) => {
+    if (path) void invoke("reveal_file_source", { path }).catch(err => setToolbarError(`Couldn't show the recording: ${err}`));
+  };
 
   return (
     <div ref={meetingDropTargetRef} className="meetings-panel meetings-panel--workspace" data-testid="meetings-panel">
@@ -613,6 +649,8 @@ export function MeetingsPanel({
             hasDiarizationModel={hasDiarizationModel} onProcessingChange={onImportProcessingChange}
             onComplete={id => { setSelectedPlatform("All"); setSearchQuery(""); selectMeeting(id); void loadMeetings(); }}
             request={importRequest} />
+          <MeetingTranscriptImport blocked={isVaultOpen || reviewMeetingId !== null}
+            onComplete={id => { setSelectedPlatform("All"); setSearchQuery(""); selectMeeting(id); void loadMeetings(); }} />
         </div>
       </div>
 
@@ -716,7 +754,16 @@ export function MeetingsPanel({
           </div>
         )}
       </div>
-      <MeetingActionsMenu />
+      <MeetingActionsMenu
+        moreOpen={moreOpen} morePoint={morePoint} moreAnchorRef={moreAnchorRef} menuTargetId={menuTargetId}
+        menuPage={menuPage} onMenuPage={setMenuPage} onClose={() => setMoreOpen(false)}
+        meetings={meetings} selectedMeetingId={selectedMeetingId} showArchived={showArchived} ignoredSites={ignoredSites}
+        snapshot={snapshotRef.current} commandsRef={commandsRef} runMenu={runMenu}
+        onSelectMeeting={selectMeeting} onFocusTitle={focusTitleWhenReady} onLoadMeeting={meetingRecord}
+        onCopyTranscript={handleCopyTranscript} onCopySummary={meeting => copyText(summaryOf(meeting), "summary")}
+        onCopyLink={url => copyText(url, "meeting link")} onExport={handleExport} onReveal={revealFileSource}
+        onSetArchived={setMeetingArchived} onToggleIgnoredSite={toggleIgnoredSite} onDelete={openDeleteDialog}
+        onEditDetails={setReviewMeetingId} onMoveToFiles={moveMeetingToFiles} />
       <Presence show={!!deleteTarget}>{deleteTarget && (
         <DeleteMeetingDialog title={deleteTarget.title} createdAt={deleteTarget.created_at} durationMs={deleteTarget.duration_ms}
           busy={deleting} error={deleteError} onConfirm={() => void handleDeleteMeeting()} onCancel={() => { setDeleteTarget(null); setDeleteError(""); }} />

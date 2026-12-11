@@ -11,6 +11,7 @@ import { ENGINE_IDS, type EngineId } from "../types/engine";
 import { ENGINES } from "../utils/engines";
 import type { EngineSelectionState } from "../types/session";
 import { loadEngineModel } from "../utils/engineLoader";
+import { setInFlightLoad } from "../utils/inFlightLoad";
 import { LOAD_MODEL_ON_LAUNCH_KEY } from "./useAutoUnload";
 import { settingsStore } from "../settings";
 import { log } from "../utils/log";
@@ -293,6 +294,8 @@ export function useInitialLoad({
                         }
                         if (!loadOnStartup) return;
                         isLoadingRef.current = true;
+                        // A dictation for this model may start during the load (utils/inFlightLoad.ts).
+                        setInFlightLoad({ engine, modelId: target });
                         setIsLoading(true);
                         setLoadingMessage(spec.launchLoading(target));
                         try {
@@ -304,8 +307,13 @@ export function useInitialLoad({
                             setHeaderStatus(spec.launchLoaded);
                         } catch (e) {
                             if (engine === "granite" && cancelled) return;
+                            // A dictation started before this load reached the
+                            // backend: its recording loads the model instead.
+                            const code = (e as { code?: string })?.code;
+                            if (code === "already_recording" || String(e).includes("operation is in progress")) return;
                             if (!cancelled) setHeaderStatus(`${spec.launchFailed}: ${e instanceof Error ? e.message : e}`, 5000);
                         } finally {
+                            setInFlightLoad(null);
                             if (!cancelled) {
                                 isLoadingRef.current = false;
                                 setIsLoading(false);
@@ -314,7 +322,13 @@ export function useInitialLoad({
                         }
                     };
                     showWindow();
-                    if (launchEngine(savedEngine)) await loadOnLaunch(savedEngine);
+                    // Not awaited: the model loads in the background while the
+                    // window is usable. Awaiting it kept the full-window
+                    // "Loading model…" overlay up (and the app unclickable)
+                    // until the load finished. The engine picker still shows
+                    // "Loading…" from isLoading, and loadOnLaunch handles its
+                    // own errors.
+                    if (launchEngine(savedEngine)) void loadOnLaunch(savedEngine);
                 } catch (storeErr) {
                     log.warn("Store load failed:", storeErr);
                     if (!cancelled) setShowSetupWizard(true);
