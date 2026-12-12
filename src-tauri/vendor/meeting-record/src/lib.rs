@@ -1121,6 +1121,19 @@ pub mod meetings {
     pub fn watching() -> bool {
         super::meetings_watching()
     }
+
+    /// macOS: `hook` runs with a browser's pid before scans read its
+    /// accessibility tree for the tab URL. Chromium and Electron expose no web
+    /// content until their page accessibility (`AXManualAccessibility` /
+    /// `AXEnhancedUserInterface`) is turned on, a setting that outlives this
+    /// process; the library never sets it, so a hook that turns it on must
+    /// also turn it back off. `None` (the default) reads only what the browser
+    /// already exposes.
+    #[cfg(target_os = "macos")]
+    pub fn set_page_accessibility_hook(hook: Option<extern "C" fn(pid: i32)>) {
+        // SAFETY: the Swift side only stores the pointer under a lock.
+        unsafe { crate::sys::mrec_set_page_accessibility_hook(hook) }
+    }
 }
 
 pub mod capture {

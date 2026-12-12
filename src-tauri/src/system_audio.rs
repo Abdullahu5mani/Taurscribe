@@ -8,6 +8,12 @@
 //! to a marker file in the app data folder, so `unmute()` after a crash (it runs
 //! at startup) restores exactly that and nothing else: a device the user had
 //! muted stays muted, and an app launch never unmutes a muted computer.
+//!
+//! While anything is muted, a small watchdog process (this executable with a
+//! hidden flag, see `run_restore_watchdog`) waits for the app to exit. If the
+//! app crashes or is force-quit, the watchdog restores the outputs within about
+//! half a second instead of leaving the speakers muted until the next launch.
+//! A reboot or logout kills both; the next launch restores as before.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -50,6 +56,25 @@ fn marker_path() -> Option<std::path::PathBuf> {
         .map(|d| d.join("audio-muted-by-taurscribe.json"))
 }
 
+/// Serialises the marker's read-modify-write across processes (the app, its
+/// watchdog, and the next launch). Held until the returned file is dropped.
+fn lock_marker_file() -> Option<std::fs::File> {
+    let path = marker_path()?.with_extension("lock");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .ok()?;
+    if let Err(e) = file.lock() {
+        log::warn!("[AUDIO] Could not lock the mute record: {}", e);
+    }
+    Some(file)
+}
+
 fn load_marker() -> Option<MutedByUs> {
     let text = std::fs::read_to_string(marker_path()?).ok()?;
     serde_json::from_str(&text).ok()
@@ -77,6 +102,7 @@ fn clear_marker() {
 /// alone (and are not unmuted later).
 pub fn mute() -> Result<(), String> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = lock_marker_file();
     // A previous mute that was never restored (e.g. two mutes in a row) is
     // still ours: keep its record so the later unmute restores it.
     let mut state = load_marker().unwrap_or_default();
@@ -85,6 +111,7 @@ pub fn mute() -> Result<(), String> {
         clear_marker();
     } else {
         save_marker(&state);
+        watchdog::ensure_running();
     }
     Ok(())
 }
@@ -93,7 +120,9 @@ pub fn mute() -> Result<(), String> {
 /// nothing, so it is safe to call at startup, on exit and after every recording.
 pub fn unmute() -> Result<(), String> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = lock_marker_file();
     let Some(mut state) = load_marker() else {
+        watchdog::stop();
         return Ok(());
     };
     let had_changes = !state.devices.is_empty();
@@ -106,6 +135,7 @@ pub fn unmute() -> Result<(), String> {
     let result = platform::unmute(&mut state);
     if state.is_empty() {
         clear_marker();
+        watchdog::stop();
     } else {
         // Keep only failed restorations so a disconnected output can be retried
         // after reconnecting. Never forget it just because a command failed.
@@ -153,6 +183,334 @@ fn restore_outputs(
         Ok(())
     } else {
         Err(errors.join("; "))
+    }
+}
+
+// ── Crash watchdog ──────────────────────────────────────────────────────────
+
+/// Hidden argument that turns the executable into the restore watchdog
+/// (dispatched in `main.rs` before Tauri, the tray or any model starts).
+pub const WATCHDOG_FLAG: &str = "--_restore-audio-watchdog";
+
+/// Entry point for `taurscribe --_restore-audio-watchdog --parent <pid>
+/// --parent-start <time>`. Waits until the app that muted the outputs exits,
+/// then restores whatever the mute record still lists. Exits on its own as soon
+/// as the record is gone (the app unmuted normally).
+pub fn run_restore_watchdog(args: &[String]) -> Result<(), String> {
+    let parent = watchdog::parse_args(args)?;
+    watchdog::ignore_terminal_signals();
+    let mut watch = watchdog::ParentWatch::open(parent);
+    loop {
+        let alive = watch.wait_alive(watchdog::POLL);
+        match watchdog::next_step(watchdog::read_marker_state(), alive) {
+            watchdog::Step::Wait => {}
+            watchdog::Step::Exit => return Ok(()),
+            watchdog::Step::Restore => {
+                // One retry for a transient failure (e.g. coreaudiod restarting).
+                // Anything still failing (an unplugged output) stays recorded
+                // for the next launch, as before.
+                if unmute().is_err() {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    return unmute();
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+mod watchdog {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    pub(super) const POLL: Duration = Duration::from_millis(500);
+
+    /// The watchdog this process started, if any. At most one per app process.
+    static CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+    /// The app process being watched: a PID plus its start time, so a reused
+    /// PID is never mistaken for the app.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Parent {
+        pub pid: u32,
+        pub start: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum MarkerState {
+        /// No record, or one listing nothing: nothing of ours is muted.
+        Clear,
+        /// The record lists outputs (or could not be parsed mid-write).
+        Pending,
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub(super) enum Step {
+        Wait,
+        Exit,
+        Restore,
+    }
+
+    /// What the watchdog does next. A cleared record always wins: the app (or
+    /// a later launch) already restored, so a dead parent needs nothing more.
+    pub(super) fn next_step(marker: MarkerState, parent_alive: bool) -> Step {
+        match (marker, parent_alive) {
+            (MarkerState::Clear, _) => Step::Exit,
+            (MarkerState::Pending, true) => Step::Wait,
+            (MarkerState::Pending, false) => Step::Restore,
+        }
+    }
+
+    /// The process with this PID is the parent only if it started at the
+    /// recorded time; `None` means no live process has the PID.
+    pub(super) fn is_same_process(observed_start: Option<u64>, parent: Parent) -> bool {
+        observed_start == Some(parent.start)
+    }
+
+    pub(super) fn read_marker_state() -> MarkerState {
+        let Some(path) = super::marker_path() else {
+            return MarkerState::Clear;
+        };
+        // Under the cross-process lock, so a half-written record is never read.
+        let _file_lock = super::lock_marker_file();
+        match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => MarkerState::Clear,
+            // Unreadable or unparsable: keep watching rather than give up.
+            Err(_) => MarkerState::Pending,
+            Ok(text) => match serde_json::from_str::<super::MutedByUs>(&text) {
+                Ok(state) if state.is_empty() => MarkerState::Clear,
+                _ => MarkerState::Pending,
+            },
+        }
+    }
+
+    pub(super) fn parse_args(args: &[String]) -> Result<Parent, String> {
+        let (mut pid, mut start) = (None, None);
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let value = it.next().ok_or_else(|| format!("{arg} needs a value"))?;
+            match arg.as_str() {
+                "--parent" => pid = value.parse::<u32>().ok(),
+                "--parent-start" => start = value.parse::<u64>().ok(),
+                _ => return Err(format!("unknown watchdog argument: {arg}")),
+            }
+        }
+        match (pid, start) {
+            (Some(pid), Some(start)) if pid != 0 => Ok(Parent { pid, start }),
+            _ => Err("watchdog needs --parent <pid> --parent-start <time>".into()),
+        }
+    }
+
+    /// Starts the watchdog for this process unless it is already running.
+    /// Called with the marker lock held, right after a non-empty record is saved.
+    pub(super) fn ensure_running() {
+        if cfg!(test) {
+            return; // never spawn the test binary
+        }
+        let mut slot = CHILD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = slot.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+        }
+        *slot = None;
+        match spawn() {
+            Ok(child) => *slot = Some(child),
+            Err(e) => log::warn!("[AUDIO] Could not start the mute watchdog: {}", e),
+        }
+    }
+
+    /// Ends the watchdog once nothing of ours is muted any more. It would exit
+    /// by itself within one poll; this just makes it immediate.
+    pub(super) fn stop() {
+        let child = CHILD.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn spawn() -> Result<std::process::Child, String> {
+        use std::process::{Command, Stdio};
+        let pid = std::process::id();
+        let start = process_start(pid).ok_or("cannot read this process's start time")?;
+        // The executable itself, not `open`/LaunchServices: on macOS it never
+        // checks in with the window server, so no Dock icon appears.
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let command = || {
+            let mut cmd = Command::new(&exe);
+            cmd.arg(super::WATCHDOG_FLAG)
+                .arg("--parent")
+                .arg(pid.to_string())
+                .arg("--parent-start")
+                .arg(start.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // Own process group: Ctrl+C or a hangup aimed at the app's
+            // terminal (dev runs) must not take the watchdog down with it.
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            cmd
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+            // No console window, even for a console-subsystem debug build.
+            let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+            // Leave a kill-on-close job (some launchers use one) so the
+            // watchdog survives the app; not every job allows breaking away.
+            if let Ok(child) = command().creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB).spawn() {
+                return Ok(child);
+            }
+            command().creation_flags(flags).spawn().map_err(|e| e.to_string())
+        }
+        #[cfg(not(windows))]
+        command().spawn().map_err(|e| e.to_string())
+    }
+
+    pub(super) fn ignore_terminal_signals() {
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+        }
+    }
+
+    /// Start time of a live process in a platform-specific unit, or `None` if
+    /// there is no such process (a zombie counts as exited).
+    #[cfg(target_os = "macos")]
+    pub(super) fn process_start(pid: u32) -> Option<u64> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut _ as *mut libc::c_void,
+                size,
+            )
+        };
+        if read != size || info.pbi_status == libc::SZOMB {
+            return None;
+        }
+        Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn process_start(pid: u32) -> Option<u64> {
+        parse_proc_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    }
+
+    /// Field 22 (starttime) of `/proc/<pid>/stat`, `None` for a zombie or dead
+    /// process. The command name (field 2) may contain spaces and parentheses,
+    /// so fields are counted after its last `)`.
+    #[cfg(any(target_os = "linux", test))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn parse_proc_stat(stat: &str) -> Option<u64> {
+        let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace();
+        let state = fields.next()?;
+        if state == "Z" || state == "X" || state == "x" {
+            return None;
+        }
+        // After the state (field 3), starttime is field 22: 19 fields later.
+        fields.nth(18)?.parse().ok()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn process_start(pid: u32) -> Option<u64> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let start = creation_time(handle);
+            let _ = CloseHandle(handle);
+            start
+        }
+    }
+
+    #[cfg(windows)]
+    fn creation_time(handle: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::GetProcessTimes;
+        let (mut created, mut exited, mut kernel, mut user) =
+            (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
+    /// Watches the parent. Windows holds a process handle (which also pins the
+    /// PID, so it cannot be reused while watched); Unix re-checks PID + start
+    /// time on every poll.
+    pub(super) struct ParentWatch {
+        #[cfg(windows)]
+        handle: Option<windows::Win32::Foundation::HANDLE>,
+        #[cfg(not(windows))]
+        parent: Parent,
+    }
+
+    #[cfg(not(windows))]
+    impl ParentWatch {
+        pub(super) fn open(parent: Parent) -> Self {
+            ParentWatch { parent }
+        }
+
+        /// Sleeps up to `poll`, then reports whether the parent is still running.
+        pub(super) fn wait_alive(&mut self, poll: Duration) -> bool {
+            std::thread::sleep(poll);
+            is_same_process(process_start(self.parent.pid), self.parent)
+        }
+    }
+
+    #[cfg(windows)]
+    impl ParentWatch {
+        pub(super) fn open(parent: Parent) -> Self {
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            };
+            let handle = unsafe {
+                OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, parent.pid)
+            }
+            .ok()
+            .and_then(|handle| {
+                if is_same_process(creation_time(handle), parent) {
+                    Some(handle)
+                } else {
+                    let _ = unsafe { CloseHandle(handle) };
+                    None
+                }
+            });
+            ParentWatch { handle }
+        }
+
+        /// Returns early (false) the moment the parent exits.
+        pub(super) fn wait_alive(&mut self, poll: Duration) -> bool {
+            use windows::Win32::Foundation::WAIT_TIMEOUT;
+            use windows::Win32::System::Threading::WaitForSingleObject;
+            let Some(handle) = self.handle else {
+                std::thread::sleep(poll);
+                return false;
+            };
+            let waited = unsafe { WaitForSingleObject(handle, poll.as_millis() as u32) };
+            waited == WAIT_TIMEOUT
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for ParentWatch {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+            }
+        }
     }
 }
 
@@ -716,6 +1074,60 @@ mod tests {
             panic!("an old marker cannot identify which output to restore")
         })
         .unwrap();
+    }
+
+    #[test]
+    fn watchdog_restores_only_when_the_parent_is_gone_and_something_is_still_muted() {
+        use watchdog::{next_step, MarkerState, Step};
+        assert_eq!(next_step(MarkerState::Pending, true), Step::Wait);
+        assert_eq!(next_step(MarkerState::Pending, false), Step::Restore);
+        // The app unmuted normally (or a later launch already restored).
+        assert_eq!(next_step(MarkerState::Clear, true), Step::Exit);
+        assert_eq!(next_step(MarkerState::Clear, false), Step::Exit);
+    }
+
+    #[test]
+    fn watchdog_never_mistakes_a_reused_pid_for_the_app() {
+        let parent = watchdog::Parent { pid: 4242, start: 1_000 };
+        assert!(watchdog::is_same_process(Some(1_000), parent));
+        assert!(!watchdog::is_same_process(Some(1_001), parent), "PID reused by a later process");
+        assert!(!watchdog::is_same_process(None, parent), "no such process");
+    }
+
+    #[test]
+    fn watchdog_arguments_need_a_parent_and_its_start_time() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            watchdog::parse_args(&args(&["--parent", "12", "--parent-start", "34"])).unwrap(),
+            watchdog::Parent { pid: 12, start: 34 }
+        );
+        for bad in [
+            &["--parent", "12"][..],
+            &["--parent-start", "34"],
+            &["--parent", "0", "--parent-start", "34"],
+            &["--parent", "x", "--parent-start", "34"],
+            &["--parent", "12", "--parent-start"],
+            &["--parent", "12", "--parent-start", "34", "--other", "1"],
+        ] {
+            assert!(watchdog::parse_args(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn linux_proc_stat_start_time_survives_odd_command_names_and_skips_zombies() {
+        let rest = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20 21";
+        assert_eq!(watchdog::parse_proc_stat(&format!("123 (taurscribe) {rest}")), Some(987654));
+        assert_eq!(watchdog::parse_proc_stat(&format!("123 (a) b (c) {rest}")), Some(987654));
+        let zombie = rest.replacen('S', "Z", 1);
+        assert_eq!(watchdog::parse_proc_stat(&format!("123 (taurscribe) {zombie}")), None);
+        assert_eq!(watchdog::parse_proc_stat("123 (taurscribe) S 1 2"), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn this_process_has_a_stable_start_time() {
+        let start = watchdog::process_start(std::process::id()).expect("own start time");
+        assert_eq!(watchdog::process_start(std::process::id()), Some(start));
     }
 
     #[cfg(target_os = "macos")]

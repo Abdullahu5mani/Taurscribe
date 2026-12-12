@@ -10,6 +10,16 @@ fn main() {
         }
         return;
     }
+    // Internal: restores system audio if the app that muted it dies. No Tauri,
+    // window, tray, allocator setup or models; not listed in the CLI help.
+    if std::env::args().nth(1).as_deref() == Some(taurscribe_lib::system_audio::WATCHDOG_FLAG) {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        if let Err(error) = taurscribe_lib::system_audio::run_restore_watchdog(&args) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--_benchmark-worker") {
         let args: Vec<_> = std::env::args().skip(2).collect();
         if let Err(error) = taurscribe_lib::commands::benchmark::run_benchmark_worker(&args) {

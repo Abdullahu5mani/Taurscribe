@@ -23,6 +23,7 @@ pub use linux::{is_wayland_session, select_text_injection_backend};
 
 #[cfg(target_os = "windows")]
 pub(crate) use clipboard::foreground_executable;
+pub(crate) use clipboard::restore_pending_clipboard;
 
 pub static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -31,6 +32,8 @@ pub static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[tauri::command]
 pub async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // Don't write in the middle of a paste's save/set/restore.
+        let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("The clipboard isn't available: {e}"))?;
         clipboard
             .set_text(text)
@@ -292,17 +295,20 @@ fn frontmost_bundle_id() -> Option<String> {
 fn ax_insert(text: &str) -> bool {
     use accessibility_sys::{
         kAXErrorSuccess, AXUIElementCopyAttributeValue, AXUIElementCreateSystemWide, AXUIElementSetAttributeValue,
+        AXUIElementSetMessagingTimeout,
     };
     use core_foundation::{
         base::{CFRelease, CFTypeRef, TCFType},
         string::CFString,
     };
 
+    const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.15;
     unsafe {
         let system = AXUIElementCreateSystemWide();
         if system.is_null() {
             return false;
         }
+        AXUIElementSetMessagingTimeout(system, AX_MESSAGING_TIMEOUT_SECS);
 
         let cf_focused_attr = CFString::new("AXFocusedUIElement");
         let mut focused: CFTypeRef = std::ptr::null();
@@ -314,10 +320,13 @@ fn ax_insert(text: &str) -> bool {
             return false;
         }
 
+        let focused_el = focused as *mut std::ffi::c_void as accessibility_sys::AXUIElementRef;
+        AXUIElementSetMessagingTimeout(focused_el, AX_MESSAGING_TIMEOUT_SECS);
+
         let cf_text = CFString::new(text);
         let cf_selected_attr = CFString::new("AXSelectedText");
         let err = AXUIElementSetAttributeValue(
-            focused as *mut std::ffi::c_void as accessibility_sys::AXUIElementRef,
+            focused_el,
             cf_selected_attr.as_CFTypeRef() as *const _,
             cf_text.as_CFTypeRef(),
         );

@@ -75,6 +75,7 @@ pub(super) fn insert(text: &str) -> Result<(), String> {
             settle_ms: 50,
             restore_ms: 800,
             modifier_chord: false,
+            remote_client: false,
         },
         false,
         None,
@@ -273,29 +274,62 @@ fn try_uinput_ctrl_v() -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn try_ydotool_ctrl_v() -> Result<(), String> {
-    let status = std::process::Command::new("ydotool")
-        .args(["key", "29:1", "47:1", "47:0", "29:0"])
-        .status()
-        .map_err(|e| format!("ydotool spawn error: {e}"))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("ydotool exited with code: {:?}", status.code()))
-    }
+    run_key_helper("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"], KEY_HELPER_TIMEOUT)
 }
 
 #[cfg(target_os = "linux")]
 fn try_wtype_ctrl_v() -> Result<(), String> {
-    let status = std::process::Command::new("wtype")
-        .args(["-M", "ctrl", "-k", "v", "-m", "ctrl"])
-        .status()
-        .map_err(|e| format!("wtype spawn error: {e}"))?;
+    run_key_helper("wtype", &["-M", "ctrl", "-k", "v", "-m", "ctrl"], KEY_HELPER_TIMEOUT)
+}
 
+/// A key press takes milliseconds; a helper still running after this is hung.
+#[cfg(target_os = "linux")]
+const KEY_HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Runs a key helper, killing it if it doesn't exit within `timeout`.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn run_key_helper(program: &str, args: &[&str], timeout: std::time::Duration) -> Result<(), String> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("{program} spawn error: {e}"))?;
+    let began = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("{program} wait error: {e}"))? {
+            break status;
+        }
+        if began.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{program} timed out after {} ms", timeout.as_millis()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     if status.success() {
         Ok(())
     } else {
-        Err(format!("wtype exited with code: {:?}", status.code()))
+        Err(format!("{program} exited with code: {:?}", status.code()))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod key_helper_tests {
+    use super::run_key_helper;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_hung_key_helper_is_killed_at_the_timeout() {
+        let began = Instant::now();
+        let error = run_key_helper("sleep", &["30"], Duration::from_millis(200)).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_key_helper_exit_status_is_reported() {
+        assert!(run_key_helper("true", &[], Duration::from_secs(5)).is_ok());
+        let error = run_key_helper("false", &[], Duration::from_secs(5)).unwrap_err();
+        assert!(error.contains("exited with code"), "{error}");
     }
 }
 

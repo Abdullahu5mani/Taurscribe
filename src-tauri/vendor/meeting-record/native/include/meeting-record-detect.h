@@ -120,6 +120,17 @@ mrec_status mrec_watch_stop(void);
 int32_t mrec_is_watching(void);
 
 /*
+ * macOS: called with a browser's pid before its accessibility tree is read for
+ * the tab URL. Chromium and Electron expose no web content until their page
+ * accessibility (AXManualAccessibility / AXEnhancedUserInterface) is on, and
+ * that setting outlives the caller, so the library never sets it: the hook
+ * may turn it on and is responsible for turning it back off. NULL (the
+ * default) reads only what the browser already exposes.
+ */
+typedef void (*mrec_page_accessibility_hook)(int32_t pid);
+void mrec_set_page_accessibility_hook(mrec_page_accessibility_hook hook);
+
+/*
  * Needed only for titles, URLs and participants, never for deciding whether to
  * record. Backed by AXIsProcessTrusted, so this is a real preflight check.
  *

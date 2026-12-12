@@ -10,7 +10,12 @@ import Foundation
 /// Three constraints:
 ///  * AX calls are synchronous IPC into the target app, so a hung app blocks the
 ///    caller. Every element gets a messaging timeout.
-///  * Chromium and Electron build no tree until `AXEnhancedUserInterface` is set.
+///  * Chromium and Electron build no web tree until their page accessibility is
+///    turned on. That is a setting in another app that outlives this process,
+///    so the library never changes it itself: it asks the host's hook (see
+///    `setPageAccessibilityHook`), which decides which flag to set and turns it
+///    back off when it is no longer needed. Without a hook the URL comes only
+///    from what the browser already exposes.
 ///  * Trees run to thousands of elements, so traversal is bounded by depth and
 ///    node count.
 enum Accessibility {
@@ -60,10 +65,31 @@ enum Accessibility {
         copyAttribute(element, attribute) as? [AXUIElement] ?? []
     }
 
-    /// Without this, `AXWebArea` does not exist in Chromium or Electron trees.
-    private static func enableEnhancedInterface(_ app: AXUIElement) {
-        AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString,
-                                     kCFBooleanTrue)
+    // MARK: - Page accessibility
+
+    /// Called with a browser's pid before its tree is read.
+    typealias PageAccessibilityHook = @convention(c) (Int32) -> Void
+
+    private final class HookBox: @unchecked Sendable {
+        let lock = NSLock()
+        var hook: PageAccessibilityHook?
+    }
+    private static let pageHook = HookBox()
+
+    static func setPageAccessibilityHook(_ hook: PageAccessibilityHook?) {
+        pageHook.lock.lock()
+        pageHook.hook = hook
+        pageHook.lock.unlock()
+    }
+
+    /// Without page accessibility, `AXWebArea` does not exist in Chromium or
+    /// Electron trees. The host owns the flag: it sets only what was off and
+    /// restores it later.
+    private static func requestPageAccessibility(_ pid: pid_t) {
+        pageHook.lock.lock()
+        let hook = pageHook.hook
+        pageHook.lock.unlock()
+        hook?(pid)
     }
 
     // MARK: - Titles
@@ -100,8 +126,8 @@ enum Accessibility {
     /// the user typed rather than the canonical URL.
     static func browserURL(pid: pid_t) -> String? {
         guard isTrusted() else { return nil }
+        requestPageAccessibility(pid)
         let app = application(pid)
-        enableEnhancedInterface(app)
 
         let windows = elementsAttribute(app, kAXWindowsAttribute as String)
         let deadline = ProcessInfo.processInfo.systemUptime + traversalTimeout

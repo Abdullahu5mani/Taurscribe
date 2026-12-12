@@ -2,6 +2,9 @@
 #[cfg(target_os = "macos")]
 use tauri::AppHandle;
 
+#[path = "text_injection_clipboard_snapshot.rs"]
+mod snapshot;
+
 #[derive(Clone, Copy)]
 pub(super) struct PasteTiming {
     pub(super) settle_ms: u64,
@@ -12,6 +15,9 @@ pub(super) struct PasteTiming {
     /// key press: a V event merely flagged with Command arrives as a plain "v".
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) modifier_chord: bool,
+    /// The target is a remote desktop client: it reads the clipboard as a
+    /// clipboard monitor, so the transcript isn't hidden from monitors.
+    pub(super) remote_client: bool,
 }
 
 impl PasteTiming {
@@ -19,6 +25,7 @@ impl PasteTiming {
         settle_ms: 50,
         restore_ms: 300,
         modifier_chord: false,
+        remote_client: false,
     };
     /// Remote desktop clients poll the pasteboard and send its contents to the
     /// remote machine on their own schedule, and the remote app fetches the
@@ -28,48 +35,17 @@ impl PasteTiming {
         settle_ms: 800,
         restore_ms: 2500,
         modifier_chord: true,
+        remote_client: true,
     };
 }
 
-enum SavedClipboard {
-    Text(String),
-    Image(arboard::ImageData<'static>),
-    Nothing,
+fn clipboard_lock() -> std::sync::MutexGuard<'static, ()> {
+    super::CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl SavedClipboard {
-    fn take(clipboard: &mut arboard::Clipboard) -> Self {
-        if let Ok(t) = clipboard.get_text() {
-            SavedClipboard::Text(t)
-        } else if let Ok(img) = clipboard.get_image() {
-            SavedClipboard::Image(arboard::ImageData {
-                width: img.width,
-                height: img.height,
-                bytes: std::borrow::Cow::Owned(img.bytes.into_owned()),
-            })
-        } else {
-            SavedClipboard::Nothing
-        }
-    }
-
-    fn restore(self, clipboard: &mut arboard::Clipboard) {
-        match self {
-            SavedClipboard::Text(t) => {
-                let _ = clipboard.set_text(t);
-            }
-            SavedClipboard::Image(img) => {
-                let _ = clipboard.set_image(img);
-            }
-            SavedClipboard::Nothing => {}
-        }
-    }
-
-    /// Puts this back on `clipboard` however the paste ends: a failed paste
-    /// keystroke used to return early and leave the transcript there for good.
-    fn restore_on_drop(self, clipboard: arboard::Clipboard) -> RestoreOnDrop<arboard::Clipboard> {
-        RestoreOnDrop::new(clipboard, move |c: &mut arboard::Clipboard| self.restore(c))
-    }
-}
+/// Pastes run one at a time, so a second paste saves the user's clipboard
+/// rather than the first paste's transcript.
+static PASTE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Owns `target` and runs `restore` on it once: when `finish` is called, or
 /// when it is dropped (an early return or `?`), unless `keep` said not to.
@@ -135,7 +111,7 @@ pub(super) fn paste_clipboard(
     #[cfg(not(target_os = "windows"))]
     let _ = nudge_clipboard;
 
-    let _guard = super::CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _paste = PASTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // Classic cmd.exe ("ConsoleWindowClass") does not process Ctrl+V from
     // synthetic SendInput. Detect it before the clipboard is touched.
@@ -147,25 +123,31 @@ pub(super) fn paste_clipboard(
     #[cfg(target_os = "windows")]
     wait_for_windows_modifiers()?;
 
-    let mut clipboard = match arboard::Clipboard::new() {
+    // CLIPBOARD_LOCK covers only clipboard reads and writes, not the sleeps
+    // and the keystroke, so a Copy isn't stuck behind a slow paste.
+    let writing = clipboard_lock();
+    let clipboard = match arboard::Clipboard::new() {
         Ok(c) => c,
         Err(e) => {
             log::warn!("[INSERT] Clipboard init failed: {}", e);
             return Err(format!("clipboard_init:{e}"));
         }
     };
-    let previous = SavedClipboard::take(&mut clipboard);
-    if let Err(e) = clipboard.set_text(text) {
+    // Saves every format on the clipboard, then writes the transcript marked
+    // so clipboard managers and the clipboard history skip it.
+    if let Err(e) = snapshot::write_transcript(text, timing.remote_client) {
         log::warn!("[INSERT] Failed to set clipboard: {}", e);
         return Err(format!("clipboard_set:{e}"));
     }
     // From here every return, the `?` on the paste keystroke included, puts
-    // the previous clipboard back.
+    // the previous clipboard back (unless something newer was copied). The
+    // arboard handle stays open until then: on X11 it serves the transcript.
     #[allow(unused_mut)]
-    let mut clipboard = previous.restore_on_drop(clipboard);
-
-    #[cfg(target_os = "windows")]
-    let written_revision = clipboard_revision();
+    let mut clipboard = RestoreOnDrop::new(clipboard, |_: &mut arboard::Clipboard| {
+        let _guard = clipboard_lock();
+        snapshot::restore_pending();
+    });
+    drop(writing);
 
     // Jump's viewer sends the clipboard only when its window gains focus; the
     // wait below (remote timing) covers the trip to the remote computer.
@@ -190,8 +172,14 @@ pub(super) fn paste_clipboard(
     std::thread::sleep(std::time::Duration::from_millis(timing.settle_ms));
 
     #[cfg(target_os = "windows")]
-    if clipboard.get_text().map(|value| value != text).unwrap_or(true) {
+    let still_ours = {
+        let _guard = clipboard_lock();
+        clipboard.get_text().is_ok_and(|value| value == text)
+    };
+    #[cfg(target_os = "windows")]
+    if !still_ours {
         log::warn!("[INSERT] The clipboard changed before Ctrl+V (another app, or the remote session's clipboard sync)");
+        snapshot::forget_pending();
         clipboard.keep();
         return Err(
             "Another application changed the clipboard before paste. Your transcript is kept in Taurscribe.".into(),
@@ -206,14 +194,16 @@ pub(super) fn paste_clipboard(
     // 150 ms was too short for heavy apps (Word, LibreOffice) that process
     // paste asynchronously through their own undo/format pipeline.
     std::thread::sleep(std::time::Duration::from_millis(timing.restore_ms));
-    #[cfg(target_os = "windows")]
-    if clipboard_revision() != written_revision {
-        // Jump clipboard sync or a user's new Copy takes precedence over restoring stale data.
-        clipboard.keep();
-        return Ok(());
-    }
+    // Jump clipboard sync or a user's new Copy takes precedence over restoring stale data.
     clipboard.finish();
     Ok(())
+}
+
+/// Puts back the clipboard a paste in progress saved. Exit cleanup calls it so
+/// quitting during the restore wait doesn't leave the transcript behind.
+pub(crate) fn restore_pending_clipboard() {
+    let _guard = clipboard_lock();
+    snapshot::restore_pending();
 }
 
 #[cfg(target_os = "macos")]
@@ -507,12 +497,18 @@ pub(super) fn simulate_enigo_ctrl_v() -> Result<(), String> {
             return Err(format!("enigo_init:{e:?}"));
         }
     };
-    let _ = enigo.key(Key::Control, Direction::Press);
+    enigo
+        .key(Key::Control, Direction::Press)
+        .map_err(|e| format!("enigo_ctrl_press:{e:?}"))?;
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let _ = enigo.key(ctrl_v_key(), Direction::Click);
+    let paste = enigo.key(ctrl_v_key(), Direction::Press);
+    // Always release both keys, including when an earlier press fails.
+    let release_v = enigo.key(ctrl_v_key(), Direction::Release);
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let _ = enigo.key(Key::Control, Direction::Release);
-    Ok(())
+    let release_ctrl = enigo.key(Key::Control, Direction::Release);
+    paste.map_err(|e| format!("enigo_v_press:{e:?}"))?;
+    release_v.map_err(|e| format!("enigo_v_release:{e:?}"))?;
+    release_ctrl.map_err(|e| format!("enigo_ctrl_release:{e:?}"))
 }
 
 /// macOS fix: Simulate Cmd+V using CGEvent instead of enigo.

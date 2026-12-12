@@ -101,6 +101,15 @@ extern "C" {
     pub fn mrec_is_watching() -> i32;
 }
 
+/// Called with a browser's pid before its accessibility tree is read.
+#[cfg(target_os = "macos")]
+pub type PageAccessibilityHook = extern "C" fn(pid: i32);
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    pub fn mrec_set_page_accessibility_hook(hook: Option<PageAccessibilityHook>);
+}
+
 #[cfg(test)]
 mod tests {
     use std::mem;

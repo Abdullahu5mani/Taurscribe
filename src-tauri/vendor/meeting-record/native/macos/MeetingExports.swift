@@ -138,9 +138,15 @@ public func mrec_scan(_ out: UnsafeMutableRawPointer?,
 // MARK: - Watching
 
 private final class WatchSession {
+    enum State {
+        case idle
+        case running(MeetingWatcher)
+        case stopping
+    }
+
     static let shared = WatchSession()
     let lock = NSLock()
-    var watcher: MeetingWatcher?
+    var state: State = .idle
 }
 
 @_cdecl("mrec_watch_start")
@@ -151,10 +157,10 @@ public func mrec_watch_start(_ callback: MrecMeetingCallback?,
     session.lock.lock()
     defer { session.lock.unlock() }
 
-    if session.watcher != nil { return -3 /* ALREADY_RUNNING */ }
+    guard case .idle = session.state else { return -3 /* ALREADY_RUNNING */ }
     let watcher = MeetingWatcher(callback: callback, userData: userData)
+    session.state = .running(watcher)
     watcher.start()
-    session.watcher = watcher
     return 0
 }
 
@@ -162,11 +168,22 @@ public func mrec_watch_start(_ callback: MrecMeetingCallback?,
 public func mrec_watch_stop() -> Int32 {
     let session = WatchSession.shared
     session.lock.lock()
-    defer { session.lock.unlock() }
+    guard case .running(let watcher) = session.state else {
+        session.lock.unlock()
+        return -4 /* NOT_RUNNING */
+    }
+    session.state = .stopping
+    session.lock.unlock()
 
-    guard let watcher = session.watcher else { return -4 /* NOT_RUNNING */ }
+    defer {
+        session.lock.lock()
+        session.state = .idle
+        session.lock.unlock()
+    }
+    // Stop outside the lock: off-queue stop syncs with the watcher's serial
+    // queue, which may be mid-AX scan; holding the lock would block concurrent
+    // status/start calls and deadlock if a callback calls back into this API.
     watcher.stop()
-    session.watcher = nil
     return 0
 }
 
@@ -175,7 +192,17 @@ public func mrec_is_watching() -> Int32 {
     let session = WatchSession.shared
     session.lock.lock()
     defer { session.lock.unlock() }
-    return session.watcher != nil ? 1 : 0
+    if case .running = session.state { return 1 }
+    return 0
+}
+
+// MARK: - Page accessibility
+
+public typealias MrecPageAccessibilityHook = @convention(c) (Int32) -> Void
+
+@_cdecl("mrec_set_page_accessibility_hook")
+public func mrec_set_page_accessibility_hook(_ hook: MrecPageAccessibilityHook?) {
+    Accessibility.setPageAccessibilityHook(hook)
 }
 
 // MARK: - Accessibility permission

@@ -7,6 +7,9 @@
 //!   reports and crash reports are turned off.
 //! - **Run**: a background helper with its own settings, its web page on
 //!   127.0.0.1 only, behind a random key. Taurscribe stops it when it quits.
+//!   It syncs on a port of its own (chosen once, never Syncthing's 22000) and
+//!   announces itself on Taurscribe's local discovery port (21136, not
+//!   Syncthing's 21027), so a Syncthing you run yourself keeps its ports.
 //! - **Find**: every Taurscribe with syncing on says hello on the local network
 //!   (a small UDP broadcast with its name and Syncthing ID), so the other
 //!   computers can list it. macOS asks once to allow finding local devices.
@@ -18,9 +21,7 @@ use crate::error::AppResult;
 use crate::lock::Recover as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
-#[cfg(test)]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -37,12 +38,15 @@ const NEARBY_FOR: Duration = Duration::from_secs(20);
 mod helper;
 
 pub use helper::stop;
-use helper::{api, asset, binary, download, load, running, save, start, FOLDER_ID, HelperConfig};
+use helper::{
+    api, asset, binary, ensure_installed_and_started, load, running, start, stop_async, update_config, FOLDER_ID,
+    HelperConfig,
+};
 
 #[cfg(test)]
 use helper::{
-    configure_or_stop, extract_binary, is_our_helper, root, sha256_hex, stop_leftovers, Running, HELPER,
-    VERSION,
+    extract_binary, finish_starting, is_our_helper, load_in, root, run_serialized_start, sha256_hex, stop_leftovers,
+    stop_with, update_config_in, HelperState, Running, HELPER, VERSION,
 };
 
 /// The folder synced between computers when Taurscribe sets it up.
@@ -106,10 +110,19 @@ mod beacon {
         RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
+    #[cfg(test)]
+    pub(super) fn is_running() -> bool {
+        RUNNING.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Says hello every few seconds and listens for the others.
     pub fn start(my_id: String, name: String, platform: String) {
+        start_on(BEACON_PORT, my_id, name, platform);
+    }
+
+    pub(super) fn start_on(port: u16, my_id: String, name: String, platform: String) -> bool {
         if !claim_start() {
-            return;
+            return false;
         }
         let hello = serde_json::to_vec(&Hello {
             taurscribe: 1,
@@ -119,8 +132,8 @@ mod beacon {
         })
         .unwrap_or_default();
         std::thread::spawn(move || {
-            let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", BEACON_PORT)) else {
-                log::warn!("[SYNC] Couldn't listen for nearby computers on port {BEACON_PORT}");
+            let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", port)) else {
+                log::warn!("[SYNC] Couldn't listen for nearby computers on port {port}");
                 finished();
                 return;
             };
@@ -132,7 +145,9 @@ mod beacon {
                 while running().is_some() {
                     if last.elapsed() >= BEACON_EVERY {
                         last = Instant::now();
-                        let _ = socket.send_to(&hello, ("255.255.255.255", BEACON_PORT));
+                        if port != 0 {
+                            let _ = socket.send_to(&hello, ("255.255.255.255", port));
+                        }
                     }
                     if let Ok((n, _)) = socket.recv_from(&mut buf) {
                         if let Some(h) = parse(&buf[..n]) {
@@ -149,6 +164,7 @@ mod beacon {
                 }
             }
         });
+        true
     }
 
     #[cfg(test)]
@@ -242,63 +258,90 @@ pub struct SetupStatus {
 }
 
 async fn status() -> SetupStatus {
-    let config = load();
+    status_with(running(), &load()).await
+}
+
+async fn status_with(running_helper: Option<(u16, String, String)>, config: &HelperConfig) -> SetupStatus {
     let mut s = SetupStatus {
         available: asset().is_some(),
         installed: binary().map(|b| b.is_file()).unwrap_or(false),
         folder: default_folder().map(|f| f.to_string_lossy().into_owned()),
         ..Default::default()
     };
-    let Some((port, key, _my_id)) = running() else {
+    let Some((port, key, _my_id)) = running_helper else {
         return s;
     };
     s.running = true;
-    let connections = api(port, &key, reqwest::Method::GET, "/rest/system/connections", None)
-        .await
-        .unwrap_or_default();
-    let stats = api(port, &key, reqwest::Method::GET, "/rest/stats/device", None)
-        .await
-        .unwrap_or_default();
-    let get = |path: String| {
-        let key = key.clone();
-        async move {
-            api(port, &key, reqwest::Method::GET, &path, None)
-                .await
-                .unwrap_or_default()
-        }
-    };
-    let db = get(format!("/rest/db/status?folder={FOLDER_ID}")).await;
-    let errors = get(format!("/rest/folder/errors?folder={FOLDER_ID}")).await;
-    s.folder_state = db["state"].as_str().unwrap_or("").to_string();
-    s.receiving = db["needTotalItems"].as_u64().unwrap_or(0);
-    s.folder_errors = folder_errors(&db, &errors);
+    let db_path = format!("/rest/db/status?folder={FOLDER_ID}");
+    let errors_path = format!("/rest/folder/errors?folder={FOLDER_ID}");
+    let (connections_res, stats_res, db_res, errors_res, pending_res) = tokio::join!(
+        api(port, &key, reqwest::Method::GET, "/rest/system/connections", None),
+        api(port, &key, reqwest::Method::GET, "/rest/stats/device", None),
+        api(port, &key, reqwest::Method::GET, &db_path, None),
+        api(port, &key, reqwest::Method::GET, &errors_path, None),
+        api(port, &key, reqwest::Method::GET, "/rest/cluster/pending/devices", None),
+    );
     let nearby = beacon::nearby();
-    for (id, name) in &config.paired {
-        let connection = &connections["connections"][id];
-        let last_seen = seen_at(&stats[id]);
-        let completion = if connection["connected"].as_bool() == Some(true) {
-            get(format!("/rest/db/completion?folder={FOLDER_ID}&device={id}")).await
-        } else {
-            serde_json::Value::Null
-        };
-        s.paired.push(Peer {
-            state: peer_state(connection, &completion, last_seen.as_deref()).to_string(),
-            need_items: completion["needItems"].as_u64().unwrap_or(0),
-            last_seen,
-            id: id.clone(),
-            name: nearby
-                .iter()
-                .find(|h| &h.st == id)
-                .map(|h| h.name.clone())
-                .unwrap_or_else(|| name.clone()),
-            platform: nearby
-                .iter()
-                .find(|h| &h.st == id)
-                .map(|h| h.platform.clone())
-                .unwrap_or_default(),
-            paired: true,
-            connected: connection["connected"].as_bool().unwrap_or(false),
-        });
+
+    match (connections_res, stats_res) {
+        (Ok(connections), Ok(stats)) => {
+            let paired_entries: Vec<(&String, &String)> = config.paired.iter().collect();
+            let completions = futures_util::future::join_all(paired_entries.iter().map(|(id, _)| {
+                let connected = connections["connections"][*id]["connected"].as_bool() == Some(true);
+                let path = format!("/rest/db/completion?folder={FOLDER_ID}&device={id}");
+                let key = key.clone();
+                async move {
+                    if connected {
+                        api(port, &key, reqwest::Method::GET, &path, None)
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        serde_json::Value::Null
+                    }
+                }
+            }))
+            .await;
+
+            for ((id, name), completion) in paired_entries.into_iter().zip(completions) {
+                let connection = &connections["connections"][id];
+                let last_seen = seen_at(&stats[id]);
+                let hello = nearby.iter().find(|h| &h.st == id);
+                s.paired.push(Peer {
+                    state: peer_state(connection, &completion, last_seen.as_deref()).to_string(),
+                    need_items: completion["needItems"].as_u64().unwrap_or(0),
+                    last_seen,
+                    id: id.clone(),
+                    name: hello.map(|h| h.name.clone()).unwrap_or_else(|| name.clone()),
+                    platform: hello.map(|h| h.platform.clone()).unwrap_or_default(),
+                    paired: true,
+                    connected: connection["connected"].as_bool().unwrap_or(false),
+                });
+            }
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            s.error = Some(e.to_string());
+            for (id, name) in &config.paired {
+                let hello = nearby.iter().find(|h| &h.st == id);
+                s.paired.push(Peer {
+                    id: id.clone(),
+                    name: hello.map(|h| h.name.clone()).unwrap_or_else(|| name.clone()),
+                    platform: hello.map(|h| h.platform.clone()).unwrap_or_default(),
+                    paired: true,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    match (db_res, errors_res) {
+        (Ok(db), Ok(errors)) => {
+            s.folder_state = db["state"].as_str().unwrap_or("").to_string();
+            s.receiving = db["needTotalItems"].as_u64().unwrap_or(0);
+            s.folder_errors = folder_errors(&db, &errors);
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            s.error.get_or_insert_with(|| e.to_string());
+        }
     }
     for h in &nearby {
         if !config.paired.contains_key(&h.st) {
@@ -310,8 +353,8 @@ async fn status() -> SetupStatus {
             });
         }
     }
-    if let Ok(pending) = api(port, &key, reqwest::Method::GET, "/rest/cluster/pending/devices", None).await {
-        s.requests = requests_from(&pending, &config, &nearby);
+    if let Ok(pending) = pending_res {
+        s.requests = requests_from(&pending, config, &nearby);
     }
     s
 }
@@ -393,8 +436,14 @@ fn watch_requests() {
     });
 }
 
+fn peer_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Adds a computer and shares the folder with it (Pair, or Accept).
 async fn add_peer(id: &str, name: &str) -> AppResult<()> {
+    let _peer_guard = peer_lock().lock().await;
     let (port, key, my_id) = running().ok_or("Syncing isn't running.")?;
     if id == my_id || id.len() < 50 {
         return Err("That isn't another computer.".into());
@@ -427,10 +476,37 @@ async fn add_peer(id: &str, name: &str) -> AppResult<()> {
         )
         .await?;
     }
-    let mut config = load();
-    config.paired.insert(id.to_string(), name.to_string());
-    config.ignored.retain(|x| x != id);
-    save(&config)?;
+    update_config(|config| {
+        config.paired.insert(id.to_string(), name.to_string());
+        config.ignored.retain(|x| x != id);
+    })?;
+    Ok(())
+}
+
+async fn enable_with_folder<F>(
+    folder: &Path,
+    start_helper: impl std::future::Future<Output = AppResult<()>>,
+    use_folder_fn: F,
+    save_enabled: impl FnOnce() -> AppResult<()>,
+) -> AppResult<()>
+where
+    F: FnOnce(&Path) -> AppResult<()> + Send + 'static,
+{
+    start_helper.await?;
+    // Pointing sync at the folder waits for a running pass; keep that off the async workers.
+    let owned = folder.to_path_buf();
+    let used = tauri::async_runtime::spawn_blocking(move || use_folder_fn(&owned))
+        .await
+        .map_err(crate::error::AppError::from)
+        .and_then(|r| r);
+    if let Err(e) = used {
+        stop_async().await;
+        return Err(e);
+    }
+    if let Err(e) = save_enabled() {
+        stop_async().await;
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -439,15 +515,14 @@ async fn add_peer(id: &str, name: &str) -> AppResult<()> {
 #[tauri::command]
 pub async fn sync_setup_enable(app: AppHandle) -> AppResult<SetupStatus> {
     let _ = APP.set(app.clone());
-    if !binary()?.is_file() {
-        download(&app).await?;
-    }
     let folder = default_folder().ok_or("Couldn't find your home folder.")?;
-    start(&folder).await?;
-    let mut config = load();
-    config.enabled = true;
-    save(&config)?;
-    crate::meeting_sync::use_folder(&folder)?;
+    enable_with_folder(
+        &folder,
+        ensure_installed_and_started(&app, &folder),
+        crate::meeting_sync::use_folder,
+        || update_config(|c| c.enabled = true).map(|_| ()),
+    )
+    .await?;
     Ok(status().await)
 }
 
@@ -455,10 +530,8 @@ pub async fn sync_setup_enable(app: AppHandle) -> AppResult<SetupStatus> {
 /// meetings in it stay where they are.
 #[tauri::command]
 pub async fn sync_setup_disable() -> AppResult<SetupStatus> {
-    stop();
-    let mut config = load();
-    config.enabled = false;
-    save(&config)?;
+    stop_async().await;
+    update_config(|config| config.enabled = false)?;
     Ok(status().await)
 }
 
@@ -554,11 +627,11 @@ pub async fn sync_setup_refresh() -> AppResult<SetupStatus> {
 /// Turn down a request; it isn't shown again.
 #[tauri::command]
 pub async fn sync_setup_ignore(id: String) -> AppResult<SetupStatus> {
-    let mut config = load();
-    if !config.ignored.contains(&id) {
-        config.ignored.push(id);
-    }
-    save(&config)?;
+    update_config(|config| {
+        if !config.ignored.contains(&id) {
+            config.ignored.push(id);
+        }
+    })?;
     Ok(status().await)
 }
 
@@ -850,6 +923,180 @@ mod tests {
         let _ = std::fs::remove_dir_all(crate::test_profile::settings_dir().unwrap());
         let _ = std::fs::remove_dir_all(folder);
     }
+
+    #[test]
+    fn status_fetches_endpoints_and_peer_completions_concurrently() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_srv = Arc::clone(&max_in_flight);
+
+        let peer_a = "A".repeat(56);
+        let peer_b = "B".repeat(56);
+        let connections_body = serde_json::json!({
+            "connections": {
+                peer_a.clone(): { "connected": true, "paused": false },
+                peer_b.clone(): { "connected": true, "paused": false },
+            }
+        })
+        .to_string();
+
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten().take(7) {
+                let in_flight = Arc::clone(&in_flight_srv);
+                let max_in_flight = Arc::clone(&max_srv);
+                let connections_body = connections_body.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("");
+                    let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(active, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(150));
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                    let body = if path.starts_with("/rest/system/connections") {
+                        connections_body
+                    } else if path.starts_with("/rest/db/status") {
+                        r#"{"state":"idle","needTotalItems":0}"#.to_string()
+                    } else if path.starts_with("/rest/db/completion") {
+                        r#"{"remoteState":"valid","needItems":0}"#.to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = conn.write_all(reply.as_bytes());
+                });
+            }
+        });
+
+        let mut cfg = HelperConfig::default();
+        cfg.paired.insert(peer_a, "Desk Mac".into());
+        cfg.paired.insert(peer_b, "Laptop".into());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let s = rt.block_on(status_with(Some((port, "k".into(), "me".into())), &cfg));
+        let elapsed = started.elapsed();
+
+        assert!(s.running);
+        assert_eq!(s.folder_state, "idle");
+        assert_eq!(s.paired.len(), 2);
+        assert!(s.paired.iter().all(|p| p.connected && p.state == "up_to_date"));
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 3,
+            "expected concurrent status GETs, max_in_flight={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "7 requests at 150ms took {:?} (expected ~300ms concurrently, not >=1050ms sequentially)",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn failed_status_calls_report_error_instead_of_never_connected() {
+        use std::io::{Read, Write};
+
+        let run_with = |expected: usize, fail_prefix: &'static str, peer_id: String| -> SetupStatus {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let connections_body = serde_json::json!({
+                "connections": {
+                    peer_id.clone(): { "connected": true, "paused": false },
+                }
+            })
+            .to_string();
+
+            let server = std::thread::spawn(move || {
+                for mut conn in listener.incoming().flatten().take(expected) {
+                    let mut buf = [0u8; 4096];
+                    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("");
+                    let reply = if path.starts_with(fail_prefix) {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        let body = if path.starts_with("/rest/system/connections") {
+                            connections_body.as_str()
+                        } else if path.starts_with("/rest/db/status") {
+                            r#"{"state":"syncing","needTotalItems":3,"error":"disk full"}"#
+                        } else if path.starts_with("/rest/db/completion") {
+                            r#"{"remoteState":"valid","needItems":0}"#
+                        } else {
+                            "{}"
+                        };
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = conn.write_all(reply.as_bytes());
+                }
+            });
+
+            let mut cfg = HelperConfig::default();
+            cfg.paired.insert(peer_id, "Desk Mac".into());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let status = rt.block_on(status_with(Some((port, "k".into(), "me".into())), &cfg));
+            server.join().unwrap();
+            status
+        };
+
+        for fail_prefix in ["/rest/system/connections", "/rest/stats/device"] {
+            let s = run_with(5, fail_prefix, "P".repeat(56));
+            assert!(s.running);
+            assert!(
+                s.error.as_deref().is_some_and(|e| e.contains("500")),
+                "expected error for {fail_prefix}, got {:?}",
+                s.error
+            );
+            assert_eq!(s.paired.len(), 1);
+            assert_eq!(s.paired[0].name, "Desk Mac");
+            assert!(s.paired[0].paired);
+            assert!(!s.paired[0].connected);
+            assert_eq!(s.paired[0].state, "");
+            assert_eq!(s.paired[0].last_seen, None);
+            assert_eq!(s.paired[0].need_items, 0);
+        }
+
+        for fail_prefix in ["/rest/db/status", "/rest/folder/errors"] {
+            let s = run_with(6, fail_prefix, "Q".repeat(56));
+            assert!(s.running);
+            assert!(
+                s.error.as_deref().is_some_and(|e| e.contains("500")),
+                "expected error for {fail_prefix}, got {:?}",
+                s.error
+            );
+            assert!(s.folder_state.is_empty());
+            assert_eq!(s.receiving, 0);
+            assert!(s.folder_errors.is_empty());
+            assert_eq!(s.paired.len(), 1);
+            assert!(s.paired[0].connected);
+            assert_eq!(s.paired[0].state, "up_to_date");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -859,30 +1106,67 @@ mod helper_lifecycle_tests {
     /// These tests share the process-wide HELPER and beacon flag.
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    /// A stand-in for a Syncthing child: a local `sleep`, never Syncthing.
     #[cfg(unix)]
+    fn spawn_dummy_child() -> std::process::Child {
+        Command::new("/bin/sleep").arg("30").spawn().unwrap()
+    }
+
+    #[cfg(windows)]
+    fn spawn_dummy_child() -> std::process::Child {
+        Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 > nul"])
+            .spawn()
+            .unwrap()
+    }
+
+    /// A stand-in for a Syncthing child: never Syncthing.
     fn dummy_helper() -> Running {
         Running {
-            child: Command::new("/bin/sleep").arg("30").spawn().unwrap(),
+            child: spawn_dummy_child(),
             port: 0,
             api_key: "test".into(),
             my_id: "TEST-ID".into(),
         }
     }
 
+    fn wait_beacon_stopped() {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while beacon::is_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn the_beacon_starts_again_after_sync_is_turned_off_and_on_but_never_twice() {
         let _serial = SERIAL.lock_or_recover();
-        beacon::finished();
-        // Turning sync on starts the beacon; a second start meanwhile doesn't.
-        assert!(beacon::claim_start());
-        assert!(!beacon::claim_start(), "two beacons at once");
-        // Turning sync off ends the beacon thread's loop, which clears the claim.
         stop();
-        beacon::finished();
-        // Turning it on again starts a new one.
-        assert!(beacon::claim_start(), "discovery stays off after re-enabling sync");
-        beacon::finished();
+        wait_beacon_stopped();
+        assert!(!beacon::is_running());
+
+        *HELPER.lock_or_recover() = Some(HelperState::Running(dummy_helper()));
+        // Turning sync on starts the real beacon thread on an ephemeral port; a second start doesn't.
+        assert!(beacon::start_on(0, "TEST-ID".into(), "This Mac".into(), "macos".into()));
+        assert!(beacon::is_running());
+        assert!(
+            !beacon::start_on(0, "TEST-ID".into(), "This Mac".into(), "macos".into()),
+            "two beacons at once"
+        );
+        // Turning sync off ends the beacon thread's loop, which clears RUNNING naturally.
+        stop();
+        wait_beacon_stopped();
+        assert!(
+            !beacon::is_running(),
+            "beacon thread did not exit and clear RUNNING after stop()"
+        );
+        // Turning it on again starts a new beacon thread.
+        *HELPER.lock_or_recover() = Some(HelperState::Running(dummy_helper()));
+        assert!(
+            beacon::start_on(0, "TEST-ID".into(), "This Mac".into(), "macos".into()),
+            "discovery stays off after re-enabling sync"
+        );
+        stop();
+        wait_beacon_stopped();
+        assert!(!beacon::is_running());
     }
 
     /// A local server that answers every request with 500, standing in for a
@@ -902,33 +1186,35 @@ mod helper_lifecycle_tests {
         port
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failed_configuration_stops_the_helper_so_a_retry_sets_everything_up() {
         let _serial = SERIAL.lock_or_recover();
         let port = failing_api();
-        let mut helper = dummy_helper();
-        helper.port = port;
-        let pid = helper.child.id();
-        *HELPER.lock_or_recover() = Some(helper);
+        let child = spawn_dummy_child();
+        let pid = child.id();
+        *HELPER.lock_or_recover() = Some(HelperState::Starting(child));
         let folder = std::env::temp_dir().join(format!("taurscribe-sync-cfg-{:016x}", rand::random::<u64>()));
-        let result = tauri::async_runtime::block_on(configure_or_stop(
+        let result = tauri::async_runtime::block_on(finish_starting(
             port,
-            "test",
-            "TEST-ID",
+            "test".into(),
+            "TEST-ID".into(),
             "This Mac",
             &folder,
             &HelperConfig::default(),
+            pid,
         ));
         let _ = std::fs::remove_dir_all(&folder);
         assert!(result.is_err(), "Syncthing's 500 is reported");
         assert!(running().is_none(), "a half-set-up helper is left recorded as running");
-        // Its process is gone too (stop() kills and waits for it).
-        let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
-        assert!(!alive.success(), "the helper process is still running");
+        assert!(HELPER.lock_or_recover().is_none());
+        #[cfg(unix)]
+        {
+            let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
+            assert!(!alive.success(), "the helper process is still running");
+        }
+        let _ = pid;
     }
 
-    #[cfg(unix)]
     #[test]
     fn stopping_the_helper_ends_its_process() {
         // What every exit runs (lib.rs release_outside_resources, also the
@@ -936,10 +1222,127 @@ mod helper_lifecycle_tests {
         let _serial = SERIAL.lock_or_recover();
         let helper = dummy_helper();
         let pid = helper.child.id();
-        *HELPER.lock_or_recover() = Some(helper);
+        *HELPER.lock_or_recover() = Some(HelperState::Running(helper));
         stop();
         assert!(running().is_none());
-        let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
-        assert!(!alive.success(), "the helper process is still running");
+        #[cfg(unix)]
+        {
+            let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
+            assert!(!alive.success(), "the helper process is still running");
+        }
+        let _ = pid;
+    }
+
+    #[test]
+    fn starting_helper_is_hidden_from_running_but_reaped_by_stop() {
+        let _serial = SERIAL.lock_or_recover();
+        let child = spawn_dummy_child();
+        let pid = child.id();
+        *HELPER.lock_or_recover() = Some(HelperState::Starting(child));
+        assert!(running().is_none(), "Starting helper must not be exposed as running");
+        stop();
+        assert!(HELPER.lock_or_recover().is_none());
+        #[cfg(unix)]
+        {
+            let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
+            assert!(!alive.success(), "Starting child process was not reaped by stop()");
+        }
+        let _ = pid;
+    }
+
+    #[test]
+    fn stop_does_not_hold_helper_mutex_while_reaping_child() {
+        let _serial = SERIAL.lock_or_recover();
+        *HELPER.lock_or_recover() = Some(HelperState::Running(dummy_helper()));
+        stop_with(|mut child| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(running());
+            });
+            let observed = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("HELPER mutex was held across child reaping");
+            assert!(observed.is_none());
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        assert!(HELPER.lock_or_recover().is_none());
+    }
+
+    #[test]
+    fn concurrent_start_calls_serialize_and_spawn_only_one_helper() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _serial = SERIAL.lock_or_recover();
+        stop();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let make_start = || {
+            let spawns = Arc::clone(&spawns);
+            async move {
+                run_serialized_start(|| async move {
+                    spawns.fetch_add(1, Ordering::SeqCst);
+                    let child = spawn_dummy_child();
+                    *HELPER.lock_or_recover() = Some(HelperState::Starting(child));
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let mut guard = HELPER.lock_or_recover();
+                    if let Some(HelperState::Starting(child)) = guard.take() {
+                        *guard = Some(HelperState::Running(Running {
+                            child,
+                            port: 12345,
+                            api_key: "k".into(),
+                            my_id: "ID".into(),
+                        }));
+                    }
+                    Ok(())
+                })
+                .await
+            }
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (r1, r2) = rt.block_on(async { tokio::join!(make_start(), make_start()) });
+        assert!(r1.is_ok());
+        assert!(r2.is_ok());
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "concurrent starts spawned more than one helper");
+        assert!(running().is_some());
+        stop();
+        assert!(running().is_none());
+    }
+
+    #[test]
+    fn enable_stops_helper_and_leaves_disabled_when_use_folder_fails() {
+        let _serial = SERIAL.lock_or_recover();
+        stop();
+        let dir = std::env::temp_dir().join(format!("taurscribe-st-enable-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = dummy_helper();
+        let pid = helper.child.id();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(enable_with_folder(
+            &dir,
+            async move {
+                *HELPER.lock_or_recover() = Some(HelperState::Running(helper));
+                Ok(())
+            },
+            |_| Err("folder not writable".into()),
+            || update_config_in(&dir, |c| c.enabled = true).map(|_| ()),
+        ));
+        assert!(res.is_err());
+        assert!(!load_in(&dir).enabled, "config.enabled must not be persisted when use_folder fails");
+        assert!(running().is_none(), "helper must be stopped when use_folder fails");
+        #[cfg(unix)]
+        {
+            let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
+            assert!(!alive.success(), "helper process must be killed when use_folder fails");
+        }
+        let _ = pid;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
