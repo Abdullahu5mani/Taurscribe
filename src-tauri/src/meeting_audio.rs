@@ -148,8 +148,8 @@ fn for_each_wav_frame(
     Ok((spec, samples / channels as u64))
 }
 
-/// A WAV's format, both channels' samples, the measured echo delay (if any)
-/// and its frame count.
+/// A WAV's format, per-channel gains, per-channel RMS, optional channel
+/// correlation, and frame count.
 type WavMeasure = (hound::WavSpec, Vec<f32>, Vec<f32>, Option<f32>, u64);
 
 fn measure_wav(path: &Path) -> Result<WavMeasure, String> {
@@ -800,7 +800,7 @@ mod tests {
                 .unwrap();
             // A quiet caller in half-second bursts over a faint (-70 dBFS) floor.
             let burst = (i / 24_000) % 2 == 0;
-            let floor = 0.0003 * ((i * 7919 % 1000) as f32 / 500.0 - 1.0);
+            let floor = 0.0003 * ((i as u64 * 7919 % 1000) as f32 / 500.0 - 1.0);
             writer
                 .write_sample(if i >= 48_000 * 5 { if burst { 0.01 * tone } else { floor } } else { 0.0 })
                 .unwrap();

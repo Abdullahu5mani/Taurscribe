@@ -106,15 +106,20 @@ pub fn trim_process_memory() {
             }
 
             let handle = GetCurrentProcess();
-            if !handle.is_null() {
-                let result = EmptyWorkingSet(handle);
-                if result == 0 {
-                    log::warn!("[MEMORY] EmptyWorkingSet failed");
-                }
+            let result = EmptyWorkingSet(handle);
+            if result == 0 {
+                log::warn!("[MEMORY] EmptyWorkingSet failed");
             }
         }
     }
 
+    release_free_heap();
+}
+
+/// Gives the heap's free pages back to the system (macOS, Linux). Unlike
+/// `trim_process_memory` on Windows it never pages out memory in use, so it is
+/// safe while a model is loaded: the next dictation pays nothing for it.
+pub fn release_free_heap() {
     #[cfg(target_os = "linux")]
     {
         unsafe {
@@ -136,6 +141,13 @@ pub fn trim_process_memory() {
             let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
+}
+
+/// Whether the watchdog should hand free heap back now: the window is hidden,
+/// nothing has happened for a minute, and nothing new has happened since the
+/// last release (`released_at` holds the activity stamp it was done for).
+pub(crate) fn should_release_hidden_heap(hidden: bool, busy: bool, last_activity: u64, now: u64, released_at: Option<u64>) -> bool {
+    hidden && !busy && now.saturating_sub(last_activity) >= 60 && released_at != Some(last_activity)
 }
 
 pub fn process_memory_stats() -> ProcessMemoryStats {
@@ -286,9 +298,6 @@ fn windows_process_memory_stats() -> Option<ProcessMemoryStats> {
         }
 
         let handle = GetCurrentProcess();
-        if handle.is_null() {
-            return None;
-        }
 
         let mut counters = ProcessMemoryCountersEx {
             cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
@@ -357,16 +366,17 @@ pub(crate) fn request_idle_reclaim() {
 }
 pub(crate) fn reclaim_idle(state: &crate::state::AudioState) {
     use std::sync::atomic::Ordering;
+    // Checked without taking the model gate: holding it, even briefly, made
+    // a Load, delete or move started right after an unload fail as busy. The
+    // trim is safe alongside anything, and the speaker session is only
+    // released when its lock is free.
     if IDLE_RECLAIMS.load(Ordering::Acquire) == 0
         || state.any_asr_loaded()
-        || state.recording_transition_active()
         || state.engine_loading.load(Ordering::Acquire)
+        || !state.manual_model_unload_available()
     {
         return;
     }
-    let Ok(_idle) = state.begin_model_operation() else {
-        return;
-    };
     if IDLE_RECLAIMS
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
         .is_ok()
@@ -396,6 +406,21 @@ pub fn prepare_app_allocator() -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod hidden_heap_tests {
+    use super::should_release_hidden_heap as release;
+
+    #[test]
+    fn releases_once_per_quiet_spell_while_hidden() {
+        assert!(!release(false, false, 0, 1_000, None), "window shown");
+        assert!(!release(true, true, 0, 1_000, None), "recording or loading");
+        assert!(!release(true, false, 990, 1_000, None), "used in the last minute");
+        assert!(release(true, false, 900, 1_000, None));
+        assert!(!release(true, false, 900, 2_000, Some(900)), "already done for this spell");
+        assert!(release(true, false, 1_500, 2_000, Some(900)), "a dictation since");
+    }
+}
+
+#[cfg(test)]
 mod worker_memory_tests {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -420,5 +445,24 @@ mod worker_memory_tests {
         .unwrap();
         assert_eq!(result, 42);
         assert!(released.load(Ordering::Acquire));
+    }
+
+    /// Idle reclaim waits while any audio or model work is running and never
+    /// takes the model gate itself.
+    #[test]
+    fn idle_reclaim_skips_busy_work_and_leaves_the_gate_free() {
+        let state = crate::state::AudioState::new(
+            crate::whisper::WhisperManager::new(),
+            crate::gguf_asr::GgufAsrManager::granite(),
+            crate::vad::VADManager::new(),
+            crate::gguf_asr::GgufAsrManager::cohere(),
+        );
+        super::request_idle_reclaim();
+        let busy = state.begin_model_operation().unwrap();
+        super::reclaim_idle(&state);
+        assert_eq!(super::IDLE_RECLAIMS.load(Ordering::Acquire), 2);
+        drop(busy);
+        super::reclaim_idle(&state);
+        assert!(state.begin_exclusive_model_operation().is_ok());
     }
 }
