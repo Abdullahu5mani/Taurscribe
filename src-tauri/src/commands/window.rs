@@ -1,6 +1,6 @@
 //! Main window and dictation overlay commands, plus opening app folders.
 use serde::Deserialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use tauri::Manager;
 
 /// Overlay phases the app already sends. Any other string is forwarded unchanged.
@@ -106,53 +106,18 @@ pub fn show_main_window(app: tauri::AppHandle) {
 /// Whether the menu-bar icon is shown (Settings → General); kept in step by
 /// `set_tray_icon_visible` and at startup.
 pub static TRAY_ICON_SHOWN: AtomicBool = AtomicBool::new(true);
-/// Whether Taurscribe currently has a Dock icon (macOS).
-static DOCK_ICON_SHOWN: AtomicBool = AtomicBool::new(true);
-
-/// macOS: gives Taurscribe a Dock icon or takes it away. With its window
-/// closed to the menu bar it runs without one (an "accessory" app, as Handy
-/// does): macOS then puts the dictation overlay over other apps' full-screen
-/// Spaces more reliably. Without a menu-bar icon it keeps the Dock icon, the
-/// only way back to the window. Elsewhere this does nothing.
-pub fn set_dock_icon(app: &tauri::AppHandle, shown: bool) {
-    let shown = shown || !TRAY_ICON_SHOWN.load(Ordering::Relaxed);
-    if DOCK_ICON_SHOWN.swap(shown, Ordering::Relaxed) == shown {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let policy = if shown {
-            tauri::ActivationPolicy::Regular
-        } else {
-            tauri::ActivationPolicy::Accessory
-        };
-        match app.set_activation_policy(policy) {
-            Ok(()) => log::info!("[WINDOW] Dock icon {}", if shown { "shown" } else { "hidden" }),
-            Err(e) => log::warn!("[WINDOW] Couldn't change the Dock icon: {e}"),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = app;
-}
-
-/// Startup: whether Taurscribe already runs without a Dock icon (it launched
-/// hidden, see lib.rs).
-pub fn dock_icon_hidden_at_launch() {
-    DOCK_ICON_SHOWN.store(false, Ordering::Relaxed);
-}
-
-/// Shows, restores and focuses the main window, with its Dock icon back.
+/// Shows, restores and focuses the main window.
 /// Every way back to the window (tray click or menu, Dock, a second launch,
 /// the startup fallback) comes through here, so this is where the frontend
 /// learns the window is visible again (it set itself hidden on close).
 pub fn reveal_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     use tauri::Emitter;
     let window = app.get_webview_window("main")?;
-    set_dock_icon(app, true);
     let _ = window.show();
     let _ = window.unminimize();
     let _ = window.set_focus();
     let _ = window.emit(crate::events::WINDOW_RESTORED, ());
+    crate::tray::refresh_app_badge(app);
     Some(window)
 }
 
@@ -208,7 +173,10 @@ pub fn set_overlay_state(
 /// that requires a restart (e.g. Accessibility on macOS) to take effect.
 #[tauri::command]
 pub fn relaunch_app(app: tauri::AppHandle) {
-    app.restart();
+    // A sync command runs on the main thread, where `restart()` skips the
+    // exit events; `request_restart` goes through `RunEvent::Exit`, so the
+    // exit cleanup (Syncthing, CLI endpoint, engine unload) still runs.
+    app.request_restart();
 }
 
 /// Open one of the app's storage folders in the system file manager.
@@ -233,4 +201,36 @@ pub fn open_app_folder(app: tauri::AppHandle, folder: AppFolder) -> Result<(), S
     app.opener()
         .open_path(path.to_string_lossy().as_ref(), None::<&str>)
         .map_err(|e| format!("Failed to open folder: {}", e))
+}
+
+/// Asks WebKit to collect the hidden page's garbage, in Taurscribe's own web
+/// process only. Once the window has taken its views down (useWindowParked),
+/// this lets the page's freed DOM and JavaScript memory go back to the system
+/// instead of waiting for memory pressure. The selector is WebKit SPI, so it
+/// is only sent where WebKit answers to it.
+#[cfg(target_os = "macos")]
+pub(crate) fn collect_hidden_page_garbage(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    let _ = window.with_webview(|webview| unsafe {
+        use objc2::runtime::AnyObject;
+        use objc2::{msg_send, sel};
+        let view = webview.inner() as *mut AnyObject;
+        if view.is_null() {
+            return;
+        }
+        let config: *mut AnyObject = msg_send![view, configuration];
+        if config.is_null() {
+            return;
+        }
+        let pool: *mut AnyObject = msg_send![config, processPool];
+        if pool.is_null() {
+            return;
+        }
+        let collect = sel!(_garbageCollectJavaScriptObjectsForTesting);
+        let answers: bool = msg_send![pool, respondsToSelector: collect];
+        if answers {
+            let _: () = msg_send![pool, _garbageCollectJavaScriptObjectsForTesting];
+            log::info!("[MEMORY] Window hidden and idle: collected the page's garbage");
+        }
+    });
 }

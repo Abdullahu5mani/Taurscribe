@@ -61,12 +61,13 @@ pub mod speaker_embedding;
 mod state;
 pub mod storage;
 pub mod sync_setup;
-mod system_audio;
+pub mod system_audio;
 mod test_profile;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod text_injection;
 pub mod tick;
+pub mod transcript_import;
 mod tray;
 pub mod types;
 pub mod ui_sounds;
@@ -94,7 +95,14 @@ fn saved_setting(key: &str) -> Option<bool> {
 /// left (the window-state plugin). Where the screen has less room
 /// (a 1366×768 laptop, or 1440p at 200% scaling, both ~720 px tall above the
 /// taskbar) its bottom would sit under the taskbar, so shrink it to fit.
+/// Also run when the window changes screens: a size saved on a big display
+/// (a 1920-wide remote-desktop screen) overflowed a MacBook Air's own screen
+/// once the remote session ended. A maximized or full-screen window is left
+/// alone: it is sized by the system, and its frame can overhang the work area.
 fn fit_window_to_screen(window: &tauri::WebviewWindow) {
+    if window.is_fullscreen().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
+        return;
+    }
     let (Ok(Some(monitor)), Ok(outer), Ok(inner), Ok(pos)) = (
         window.current_monitor(),
         window.outer_size(),
@@ -144,6 +152,7 @@ fn focus_main_window(app_handle: &tauri::AppHandle) {
 pub(crate) fn release_outside_resources() {
     cli_server::remove_endpoint();
     sync_setup::stop();
+    meeting_detector::restore_browser_accessibility();
 }
 
 fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
@@ -151,24 +160,50 @@ fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
     // destructors. Without this, ggml_metal_device's unique_ptr destructor
     // races with a background dispatch queue that may still be initializing
     // Metal resource sets, causing ggml_abort → SIGABRT on quit.
+    // An engine stays locked for a whole transcription or load, so waiting
+    // for it would freeze the main thread on quit: cancel what can be
+    // cancelled, unload the idle engines and leave busy ones to the OS.
     log::info!("[EXIT] App exiting — cleaning up AI engine resources...");
+    crate::text_injection::restore_pending_clipboard();
+    let _ = crate::meeting_job::cancel(None);
     if let Some(state) = app_handle.try_state::<AudioState>() {
-        if let Ok(mut whisper) = state.whisper.lock() {
-            whisper.unload();
+        let wait = std::time::Duration::from_millis(250);
+        match lock_within(&state.whisper, wait) {
+            Some(mut whisper) => whisper.unload(),
+            None => log::warn!("[EXIT] Whisper is busy; skipping its unload"),
         }
-        if let Ok(mut granite) = state.granite.lock() {
-            granite.unload();
+        match lock_within(&state.granite, wait) {
+            Some(mut granite) => granite.unload(),
+            None => log::warn!("[EXIT] Granite is busy; skipping its unload"),
         }
-        if let Ok(mut cohere) = state.cohere.lock() {
-            cohere.unload();
+        match lock_within(&state.cohere, wait) {
+            Some(mut cohere) => cohere.unload(),
+            None => log::warn!("[EXIT] Cohere is busy; skipping its unload"),
         }
-        if let Ok(mut llm) = state.llm.lock() {
-            *llm = None;
+        match lock_within(&state.llm, wait) {
+            Some(mut llm) => *llm = None,
+            None => log::warn!("[EXIT] The LLM is busy; skipping its unload"),
         }
     }
     // Restore system audio if the app exits mid-recording (no-op otherwise)
     let _ = system_audio::unmute();
     log::info!("[EXIT] Cleanup complete");
+}
+
+/// `lock` once it is free, waiting at most `wait`; None while another thread
+/// keeps holding it.
+fn lock_within<T>(lock: &std::sync::Mutex<T>, wait: std::time::Duration) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    }
 }
 
 /// MAIN ENTRY POINT
@@ -228,10 +263,7 @@ pub fn run() {
 
     // 2. Initialize VAD
     log::info!("[INFO] Initializing Voice Activity Detection...");
-    let vad = VADManager::new().unwrap_or_else(|e| {
-        log::error!("[ERROR] Failed to initialize VAD: {}", e);
-        panic!("VAD initialization failed");
-    });
+    let vad = VADManager::new();
     log::info!("[SUCCESS] VAD initialized successfully");
 
     // 3. Granite Speech 5 and Cohere Transcribe 2 managers (models load on demand).
@@ -358,6 +390,8 @@ pub fn run() {
             commands::meeting_import::get_meeting_import_status,
             commands::meeting_import::cancel_meeting_processing,
             commands::meeting_import::reseparate_meeting_speakers,
+            commands::meeting_transcript_import::preview_meeting_transcript,
+            commands::meeting_transcript_import::import_meeting_transcript,
             commands::meeting_trim::trim_meeting,
             ui_sounds::play_ui_sound,
             commands::meeting_import::reprocess_meeting,
@@ -487,14 +521,6 @@ pub fn run() {
         ])
         .build(context)
         .expect("error while building tauri application");
-    // Launching hidden to the menu bar: start without a Dock icon (see
-    // `set_dock_icon`). Set here, before launch finishes: switching a running
-    // app from a Dock icon to none is less reliable.
-    #[cfg(target_os = "macos")]
-    if saved_setting("start_hidden") == Some(true) && saved_setting("show_tray_icon") != Some(false) {
-        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-        commands::window::dock_icon_hidden_at_launch();
-    }
     app.run(|app_handle, event| {
         match event {
             #[cfg(target_os = "macos")]
@@ -522,9 +548,12 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     // If the app crashed mid-recording while it had system audio muted,
     // restore it now. Audio the user muted themselves is left alone.
-    if let Err(e) = system_audio::unmute() {
-        log::warn!("[WARN] Restoring system audio on startup failed: {}", e);
-    }
+    // Off the setup thread: a hung CoreAudio or pactl call must not block launch.
+    std::thread::spawn(|| {
+        if let Err(e) = system_audio::unmute() {
+            log::warn!("[WARN] Restoring system audio on startup failed: {}", e);
+        }
+    });
 
     start_meeting_maintenance();
     // After an update, settle the system-audio check now rather than as a meeting starts.
@@ -558,6 +587,8 @@ fn start_meeting_maintenance() {
     // Older meetings kept their raw WAV; convert them to small playback
     // copies in the background (can take a while for long recordings).
     std::thread::spawn(|| {
+        // Keeps a recordings folder move out until this is done.
+        let _recordings = storage::hold_recordings_folder();
         match recording_recovery::recover_from_app_dirs() {
             Ok(n) if n > 0 => log::info!("[INFO] Recovered {n} meeting recording(s) interrupted by a quit"),
             Err(e) => log::warn!("[WARN] Could not recover interrupted meeting recordings: {e}"),
@@ -701,6 +732,11 @@ fn start_background_services(app: &mut tauri::App) {
 
     mcp_server::strip_settings_bom();
     gpu::load_preferred_device();
+    // Detect GPUs once off the main thread, so the first model load doesn't
+    // run the shell-out probes while it holds an engine lock.
+    std::thread::spawn(|| {
+        gpu::devices();
+    });
     storage::allow_recordings_in_asset_scope(app.handle());
 
     // A kept recording for continuing a meeting outlives its window if the
@@ -730,11 +766,43 @@ fn start_background_services(app: &mut tauri::App) {
 fn start_auto_unload_watchdog(auto_unload_handle: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut ticks: u64 = 0;
+        // Activity stamp the free heap was last handed back for; cleared when
+        // the window is shown so the next hide releases again.
+        let mut heap_released_at: Option<u64> = None;
+        // Minute checks the window has been hidden for in a row. The page takes
+        // its views down a minute after the hide, so wait for that first.
+        let mut hidden_checks: u32 = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             ticks += 1;
             let state = auto_unload_handle.state::<AudioState>();
             crate::memory::reclaim_idle(&state);
+            // Closed to the tray and quiet: give freed heap pages back once,
+            // with the model still loaded (macOS keeps them charged otherwise).
+            if ticks.is_multiple_of(12) {
+                let hidden = auto_unload_handle
+                    .get_webview_window("main")
+                    .is_some_and(|w| !w.is_visible().unwrap_or(true));
+                hidden_checks = if hidden { hidden_checks.saturating_add(1) } else { 0 };
+                if !hidden {
+                    heap_released_at = None;
+                } else {
+                    let busy = state.engine_loading.load(std::sync::atomic::Ordering::Relaxed)
+                        || state.recording_handle.lock_or_recover().is_some();
+                    let last = state.last_activity_timestamp.load(std::sync::atomic::Ordering::Relaxed);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    if crate::memory::should_release_hidden_heap(hidden_checks >= 3, busy, last, now, heap_released_at) {
+                        crate::memory::release_free_heap();
+                        #[cfg(target_os = "macos")]
+                        commands::window::collect_hidden_page_garbage(&auto_unload_handle);
+                        heap_released_at = Some(last);
+                        log::info!("[MEMORY] Window hidden and idle: returned free heap pages");
+                    }
+                }
+            }
             // A load refused for lack of memory is tried again once there's
             // room (checked every 30 s), so the next dictation doesn't pay for
             // the whole load. The window runs it, as the tray's Load Model does.
@@ -808,6 +876,18 @@ fn start_auto_unload_watchdog(auto_unload_handle: tauri::AppHandle) {
 
 /// Closing the main window either hides it to the tray or quits, as set.
 fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    // The screen may have changed under the window (a display unplugged, a
+    // remote-desktop session ended): fit it again. Only acts when it's too big.
+    if window.label() == "main"
+        && matches!(
+            event,
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. } | tauri::WindowEvent::Focused(true)
+        )
+    {
+        if let Some(main) = window.app_handle().get_webview_window("main") {
+            fit_window_to_screen(&main);
+        }
+    }
     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
         // Check the user's preferred close behavior (persisted in settings.json
         // and applied to AudioState at startup via set_close_behavior command).
@@ -840,7 +920,6 @@ fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             CloseAction::HideToTray => {
                 let _ = window.hide();
                 api.prevent_close();
-                commands::window::set_dock_icon(window.app_handle(), false);
                 // Tell the frontend the window is now hidden.
                 use tauri::Emitter;
                 let _ = window.emit(crate::events::WINDOW_HIDDEN, ());
@@ -862,7 +941,7 @@ enum CloseAction {
 
 /// Only the main window's close follows the close-button setting. Hiding it
 /// needs a way back: the tray icon, or on macOS the Dock icon, which stays
-/// while the tray icon is off (`set_dock_icon`).
+/// whenever the app runs.
 fn close_action(label: &str, behavior: crate::types::CloseBehavior, tray_shown: bool, has_dock: bool) -> CloseAction {
     if label != "main" {
         return CloseAction::Keep;
@@ -927,5 +1006,35 @@ mod window_close_tests {
         assert!(launches_hidden(Some(true), Some(false), true), "macOS: the Dock icon stays");
         assert!(!launches_hidden(None, None, true));
         assert!(!launches_hidden(Some(false), None, false));
+    }
+}
+
+#[cfg(test)]
+mod exit_lock_tests {
+    use super::lock_within;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_busy_engine_is_skipped_after_the_bounded_wait() {
+        let engine = Arc::new(Mutex::new(0));
+        let held = engine.lock().unwrap();
+        let started = Instant::now();
+        assert!(lock_within(&engine, Duration::from_millis(50)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(held);
+        assert!(lock_within(&engine, Duration::from_millis(50)).is_some());
+    }
+
+    #[test]
+    fn a_poisoned_engine_lock_is_still_taken() {
+        let engine = Arc::new(Mutex::new(0));
+        let poisoner = engine.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(lock_within(&engine, Duration::ZERO).is_some());
     }
 }

@@ -133,10 +133,6 @@ pub fn set_close_behavior(state: State<AudioState>, behavior: String) -> Result<
 #[tauri::command]
 pub fn set_tray_icon_visible(app: tauri::AppHandle, visible: bool) -> Result<(), String> {
     super::window::TRAY_ICON_SHOWN.store(visible, std::sync::atomic::Ordering::Relaxed);
-    if !visible {
-        // The Dock icon is then the only way back to the window.
-        super::window::set_dock_icon(&app, true);
-    }
     match app.tray_by_id("main-tray") {
         Some(tray) => tray.set_visible(visible).map_err(|e| e.to_string()),
         None => Err("Tray icon not found".to_string()),
@@ -185,8 +181,9 @@ pub fn set_tray_state(
 
     let loaded = state.model_loaded.load(std::sync::atomic::Ordering::Relaxed);
     let meeting_info = meeting_platform.as_deref().zip(meeting_pid);
-    let is_recording = matches!(app_state, AppState::Recording | AppState::Paused);
-    tray::update_tray_menu(&app, loaded, meeting_info, is_recording);
+    // From the tray's lasting state: an error shown during a recording must
+    // not offer "Record call" or drop the recording line.
+    tray::update_tray_menu(&app, loaded, meeting_info, tray::is_recording());
 
     Ok(())
 }
@@ -202,7 +199,7 @@ mod status_tests {
         AudioState::new(
             crate::whisper::WhisperManager::new(),
             GgufAsrManager::granite(),
-            crate::vad::VADManager::new().unwrap(),
+            crate::vad::VADManager::new(),
             GgufAsrManager::cohere(),
         )
     }
