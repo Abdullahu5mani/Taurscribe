@@ -1,7 +1,8 @@
 /**
  * Dev-only stand-in for the Tauri backend, used by #preview/app to render the
  * whole app in a normal browser with example data (README screenshots and
- * GIFs). Nothing here ships: it is only imported from src/dev/Preview.tsx.
+ * GIFs). Nothing here ships: it is only imported from src/dev/Preview.tsx and
+ * tests/app/appSmoke.test.tsx.
  *
  * The data is made up. The backend keeps a little state so the demo behaves:
  * starting a recording streams audio levels, stopping it returns a transcript
@@ -129,6 +130,23 @@ history.push(
 
 const turn = (speaker_id: string, speaker_name: string, start: number, end: number, channel: number, text: string) =>
     ({ speaker_id, speaker_name, start_ms: start * 1000, end_ms: end * 1000, channel, text, snippet_path: null, candidate_snippets: [], current_snippet_idx: 0 });
+
+/** A rough stand-in for the backend's transcript parser: "Name: text" lines,
+ * else paragraphs. A chosen file reads as a short two-person call. */
+function demoTranscriptTurns(args: Record<string, unknown>) {
+    const text = typeof args.text === "string" && args.text.trim() ? args.text
+        : args.path ? "Ana: Thanks for joining.\nLeo: Happy to. Let's go through the launch checklist.\nAna: First, the installer." : "";
+    const lines = text.split(/\n\s*\n|\n(?=[^:\n]{1,40}:\s)/).map(l => l.trim()).filter(Boolean);
+    const ids = new Map<string, string>();
+    let at = 0;
+    return lines.map(line => {
+        const named = /^([^:\n]{1,40}):\s+([\s\S]+)$/.exec(line);
+        const name = named?.[1].trim() ?? "Speaker 1", said = (named?.[2] ?? line).replace(/\s+/g, " ");
+        if (!ids.has(name)) ids.set(name, `imported_${ids.size + 1}`);
+        const start = at; at += Math.max(1, said.split(" ").length * 0.4);
+        return turn(ids.get(name)!, name, start, at, 1, said);
+    });
+}
 
 const archivedMeetings = new Set<number>();
 const meetings = [
@@ -407,6 +425,15 @@ const demoLibrary: Record<string, DemoCommand> = {
     },
 };
 
+const pairDemoPeer: DemoCommand = (input) => {
+    const args = demoRecord(input);
+    const peer = [...demoSetup.nearby, ...demoSetup.requests].find(p => p.id === args.id);
+    demoSetup = { ...demoSetup, nearby: demoSetup.nearby.filter(p => p.id !== args.id), requests: demoSetup.requests.filter(p => p.id !== args.id),
+        paired: peer ? [...demoSetup.paired, { ...peer, paired: true, connected: true, state: "waiting", need_items: 12, last_seen: new Date().toISOString() }] : demoSetup.paired };
+    emitDemo("sync-pair-requests", demoSetup.requests);
+    return { ...demoSetup };
+};
+
 const demoSync: Record<string, DemoCommand> = {
     "get_meeting_sync": (_input) => {
         return { ...syncStatus };
@@ -431,26 +458,8 @@ const demoSync: Record<string, DemoCommand> = {
             return { ...demoSetup };
         })();
     },
-    "sync_setup_pair": (input) => {
-        const args = demoRecord(input);
-        {
-            const peer = [...demoSetup.nearby, ...demoSetup.requests].find(p => p.id === args.id);
-            demoSetup = { ...demoSetup, nearby: demoSetup.nearby.filter(p => p.id !== args.id), requests: demoSetup.requests.filter(p => p.id !== args.id),
-                paired: peer ? [...demoSetup.paired, { ...peer, paired: true, connected: true, state: "waiting", need_items: 12, last_seen: new Date().toISOString() }] : demoSetup.paired };
-            emitDemo("sync-pair-requests", demoSetup.requests);
-            return { ...demoSetup };
-        }
-    },
-    "sync_setup_accept": (input) => {
-        const args = demoRecord(input);
-        {
-            const peer = [...demoSetup.nearby, ...demoSetup.requests].find(p => p.id === args.id);
-            demoSetup = { ...demoSetup, nearby: demoSetup.nearby.filter(p => p.id !== args.id), requests: demoSetup.requests.filter(p => p.id !== args.id),
-                paired: peer ? [...demoSetup.paired, { ...peer, paired: true, connected: true, state: "waiting", need_items: 12, last_seen: new Date().toISOString() }] : demoSetup.paired };
-            emitDemo("sync-pair-requests", demoSetup.requests);
-            return { ...demoSetup };
-        }
-    },
+    "sync_setup_pair": pairDemoPeer,
+    "sync_setup_accept": pairDemoPeer,
     "sync_setup_reconnect": (input) => {
         const args = demoRecord(input);
         return (async () => {
@@ -721,6 +730,25 @@ const demoMeetings: Record<string, DemoCommand> = {
               };
             });
         }
+    },
+    "preview_meeting_transcript": (input) => {
+        const turns = demoTranscriptTurns(demoRecord(input));
+        if (!turns.length) throw "No transcript text was found. Paste the transcript or choose a .txt, .vtt or .srt file.";
+        const path = demoRecord(input).path as string | null;
+        return { format: turns.some(t => t.speaker_id !== "imported_1") ? "Speaker-labelled lines" : "Plain text",
+            speakers: [...new Set(turns.map(t => t.speaker_name))], turns: turns.length, words: turns.reduce((n, t) => n + t.text.split(/\s+/).length, 0),
+            duration_ms: turns[turns.length - 1].end_ms, file_name: path ? path.split("/").pop()!.replace(/\.[^.]+$/, "") : null,
+            started_at: path ? new Date(Date.now() - 24 * HOUR).toISOString() : null };
+    },
+    "import_meeting_transcript": (input) => {
+        const args = demoRecord(input);
+        const turns = demoTranscriptTurns(args);
+        if (!turns.length) throw "No transcript text was found. Paste the transcript or choose a .txt, .vtt or .srt file.";
+        const id = nextId++;
+        meetings.unshift({ ...meetings[1], id, session_id: `demo-transcript-${id}`, title: String(args.title ?? "Imported meeting"), platform: "Imported transcript", app_name: "Taurscribe", url: "",
+            created_at: String(args.startedAt ?? new Date().toISOString()), duration_ms: turns[turns.length - 1].end_ms, summary: [], action_items: [], turns });
+        emitDemo("meeting-processing-complete", { meeting_id: id, imported: true });
+        return id;
     },
     "suggest_speaker_names": (_input) => {
         return [];

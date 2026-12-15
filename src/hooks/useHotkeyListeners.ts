@@ -5,6 +5,7 @@ import type { ASREngine } from "./useEngineSwitch";
 import { EVENTS } from "../events";
 import { createMeetingDictation, type MeetingDictationController } from "./meetingDictation";
 import { OverlaySession } from "./overlaySession";
+import { inFlightLoad, mayStartDuringLoad } from "../utils/inFlightLoad";
 
 interface UseHotkeyListenersParams {
     // Recording state refs
@@ -13,8 +14,6 @@ interface UseHotkeyListenersParams {
     isMeetingRecordingRef?: React.RefObject<boolean>;
     isLoadingRef: React.RefObject<boolean>;
     activeEngineRef: React.RefObject<ASREngine>;
-    /** Meeting imports currently own the speech engine without file-job yielding. */
-    isMeetingImportingRef?: React.RefObject<boolean>;
     /** Settings > Recording > Recording overlay. */
     enableOverlayRef: React.RefObject<boolean>;
     asrModelCountsRef: MutableRefObject<{
@@ -33,6 +32,8 @@ interface UseHotkeyListenersParams {
      * When omitted, this effect owns a controller of its own.
      */
     meetingDictationRef?: React.RefObject<MeetingDictationController | null>;
+    /** Shared overlay session from useRecording so timed feedback serializes with clip IPC. */
+    overlaySession?: OverlaySession;
     handleTranscriptionChunkRef: React.RefObject<(text: string) => void>;
     playErrorRef: React.RefObject<() => void>;
     setHeaderStatusRef: React.RefObject<(msg: string, dur?: number) => void>;
@@ -68,6 +69,7 @@ export function useHotkeyListeners({
     handleStopRecordingRef,
     hotkeyMayStopRef,
     meetingDictationRef,
+    overlaySession,
     handleTranscriptionChunkRef,
     playErrorRef,
     setHeaderStatusRef,
@@ -89,7 +91,6 @@ export function useHotkeyListeners({
      * start never ends a recording the key is held down for again.
      */
     const wantRecordingRef = useRef(false);
-    const overlayFeedbackHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     useEffect(() => {
         let active = true;
@@ -110,50 +111,26 @@ export function useHotkeyListeners({
         const SILENCE_THRESHOLD = 0.02;
         const SILENCE_DELAY_MS = 3000;
 
-        const clearOverlayFeedbackHide = () => {
-            if (overlayFeedbackHideTimerRef.current !== null) {
-                clearTimeout(overlayFeedbackHideTimerRef.current);
-                overlayFeedbackHideTimerRef.current = null;
-            }
-        };
-
-        const showTimedOverlayFeedback = (phase: "model_loading" | "no_model") => {
-            if (!enableOverlayRef.current) return;
-            clearOverlayFeedbackHide();
-            invoke("show_overlay").catch(() => {});
-            invoke("set_overlay_state", {
-                phase,
-                engine: activeEngineRef.current,
-            }).catch(() => {});
-            overlayFeedbackHideTimerRef.current = setTimeout(() => {
-                overlayFeedbackHideTimerRef.current = null;
-                invoke("hide_overlay").catch(() => {});
-                invoke("set_overlay_state", {
-                    phase: "hidden",
-                    engine: activeEngineRef.current,
-                }).catch(() => {});
-            }, 2500);
-        };
-
         // The hotkey dictates. While a call or in-person meeting it didn't start is
         // being recorded, a press (and a hold-to-talk release) must not end that
         // recording. `taurscribe stop` / `toggle` still do: they say so explicitly.
         const meetingBlocksHotkey = () => isRecordingRef.current && hotkeyMayStopRef?.current?.() === false;
         const fromCli = (event?: { payload?: { source?: string } | null }) =>
             event?.payload?.source === "cli";
+        const overlay = overlaySession ?? new OverlaySession(
+            {
+                enableOverlayRef,
+                activeEngineRef,
+                hotkeySessionRef: { current: false },
+                isRecordingRef,
+                isPausedRef: { current: false },
+                startingRef: { current: false },
+                activeProfileRef: { current: null },
+            },
+            { pending: () => 0, queued: () => 0, waiting: () => 0 },
+        );
         const ownedMeeting = meetingDictationRef ? null : createMeetingDictation({
-            overlay: new OverlaySession(
-                {
-                    enableOverlayRef,
-                    activeEngineRef,
-                    hotkeySessionRef: { current: false },
-                    isRecordingRef,
-                    isPausedRef: { current: false },
-                    startingRef: { current: false },
-                    activeProfileRef: { current: null },
-                },
-                { pending: () => 0, queued: () => 0, waiting: () => 0 },
-            ),
+            overlay,
             playError: () => playErrorRef.current?.(),
             setHeaderStatus: (msg, dur) => setHeaderStatusRef.current?.(msg, dur),
         });
@@ -180,13 +157,15 @@ export function useHotkeyListeners({
                     return;
                 }
 
-                clearOverlayFeedbackHide();
+                overlay.clearPendingFeedbackHide();
 
-                // Block hotkey while model is loading
-                if (isLoadingRef.current) {
+                // Block the hotkey while a model loads, unless it is the launch
+                // load of this engine's model: then capture starts at once and
+                // the backend shares that load (no speech lost, nothing loads twice).
+                if (isLoadingRef.current && !mayStartDuringLoad(inFlightLoad(), activeEngineRef.current)) {
                     wantRecordingRef.current = false;
                     playErrorRef.current?.();
-                    showTimedOverlayFeedback("model_loading");
+                    await overlay.feedback("model_loading", 2500);
                     return;
                 }
 
@@ -198,7 +177,7 @@ export function useHotkeyListeners({
                     wantRecordingRef.current = false;
                     playErrorRef.current?.();
                     triggerNoModelAttentionRef.current?.();
-                    showTimedOverlayFeedback("no_model");
+                    await overlay.feedback("no_model", 2500);
                     return;
                 }
 
@@ -291,12 +270,25 @@ export function useHotkeyListeners({
                 setHeaderStatusRef.current?.(`Mic lost, using fallback: ${deviceName}`, 6000);
             });
 
+            const stopBecause = (message: string, durationMs: number) => {
+                setHeaderStatusRef.current?.(message, durationMs);
+                wantRecordingRef.current = false;
+                if (isRecordingRef.current && !stopInProgressRef.current) {
+                    stopInProgressRef.current = true;
+                    const stop = handleStopRecordingRef.current;
+                    if (stop) void stop().finally(() => {
+                        stopInProgressRef.current = false;
+                    });
+                    else stopInProgressRef.current = false;
+                }
+            };
+
             const unsub6 = await listen<{ code?: string; message?: string } | string>(EVENTS.audioDisconnected, (event) => {
                 const payload = typeof event.payload === "string"
                     ? { code: "audio_device_disconnected", message: event.payload }
                     : event.payload;
                 const meetingLoss = payload?.code === "meeting_capture_lost";
-                setHeaderStatusRef.current?.(
+                stopBecause(
                     meetingLoss
                         ? `Meeting recording stopped: ${payload?.message ?? "call audio could not be captured"}. Saving what was recorded.`
                         : payload?.message
@@ -304,13 +296,6 @@ export function useHotkeyListeners({
                             : "Microphone disconnected! Recording stopped.",
                     meetingLoss ? 10000 : 6000
                 );
-                wantRecordingRef.current = false;
-                if (isRecordingRef.current && !stopInProgressRef.current) {
-                    stopInProgressRef.current = true;
-                    handleStopRecordingRef.current?.().finally(() => {
-                        stopInProgressRef.current = false;
-                    });
-                }
             });
 
             // A brief disk stall dropped some audio but capture is still running:
@@ -321,31 +306,13 @@ export function useHotkeyListeners({
 
             // The recording file is full: stop so what was saved gets processed.
             const unsubLengthLimit = await listen<string>(EVENTS.recordingLengthLimit, (event) => {
-                setHeaderStatusRef.current?.(event.payload, 15000);
-                wantRecordingRef.current = false;
-                if (isRecordingRef.current && !stopInProgressRef.current) {
-                    stopInProgressRef.current = true;
-                    const stop = handleStopRecordingRef.current;
-                    if (stop) void stop().finally(() => {
-                        stopInProgressRef.current = false;
-                    });
-                    else stopInProgressRef.current = false;
-                }
+                stopBecause(event.payload, 15000);
             });
 
             // The writer itself failed (disk full, file error): nothing more can
             // be saved, so stop and keep what was written.
             const unsubWriteError = await listen<string>(EVENTS.recordingWriteError, (event) => {
-                setHeaderStatusRef.current?.(event.payload, 10000);
-                wantRecordingRef.current = false;
-                if (isRecordingRef.current && !stopInProgressRef.current) {
-                    stopInProgressRef.current = true;
-                    const stop = handleStopRecordingRef.current;
-                    if (stop) void stop().finally(() => {
-                        stopInProgressRef.current = false;
-                    });
-                    else stopInProgressRef.current = false;
-                }
+                stopBecause(event.payload, 10000);
             });
 
             const unsub8 = await listen(EVENTS.modelUnloaded, () => {
@@ -409,7 +376,7 @@ export function useHotkeyListeners({
         setup();
         return () => {
             active = false;
-            clearOverlayFeedbackHide();
+            overlay.clearPendingFeedbackHide();
             unlistenStart?.();
             unlistenStop?.();
             unlistenToggle?.();

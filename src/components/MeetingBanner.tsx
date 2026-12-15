@@ -11,21 +11,12 @@ import { useMeetingWaiting, waitsForOthers, WAITING_TEXT } from "../hooks/useMee
 import { EXIT_MS, usePresence } from "../hooks/usePresence";
 import { ignorableSite, ignoreSite } from "../utils/ignoredSites";
 import { log } from "../utils/log";
+import type { MeetingInfo } from "./MeetingHeaderPill";
+
+export type { MeetingInfo };
 
 /** How long a dismissed call stays dismissed after its room stops being detected. */
 export const CALL_RESTART_GRACE_MS = 30_000;
-
-export interface MeetingInfo {
-    pid: number;
-    app_name: string;
-    title: string;
-    url: string;
-    platform: string;
-    confidence: number;
-    should_record: boolean;
-    is_using_mic: boolean;
-    is_playing_audio: boolean;
-}
 
 interface MeetingBannerProps {
     meeting: MeetingInfo | null;
@@ -239,17 +230,6 @@ export function MeetingBanner({ meeting, isRecording, isProcessing = false, onSt
             id="meeting-banner"
             data-testid="meeting-banner"
             className={`meeting-banner-container${presence.leaving ? " is-leaving" : ""}`}
-            style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                background: "var(--modal-bg)",
-                border: "1px solid var(--brand)",
-                borderRadius: "8px",
-                padding: "10px 16px",
-                margin: "8px 0 12px 0",
-                color: "var(--text-primary)"
-            }}
             role="alert"
         >
             <div className="meeting-banner-left">

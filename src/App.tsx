@@ -61,6 +61,7 @@ import { InPersonPanel } from "./components/InPersonPanel";
 import { getEngineForModelId, whisperCatalogId, whisperListId } from "./utils/engineUtils";
 import { useAutoUnload, AUTO_UNLOAD_OPTIONS, formatTimeoutLabel } from "./hooks/useAutoUnload";
 import { useSlidingIndicator } from "./hooks/useSlidingIndicator";
+import { useWindowParked } from "./hooks/useWindowParked";
 import { Menu } from "./components/Menu";
 import { OverlayScrollbarsComponent } from "overlayscrollbars-react";
 import type { EventListeners } from "overlayscrollbars";
@@ -75,6 +76,7 @@ import { settingsStore } from "./settings";
 import { setTrayState } from "./utils/tray";
 import { useTraySync } from "./hooks/useTraySync";
 import { log } from "./utils/log";
+import { mayStartDuringLoad, useInFlightLoad } from "./utils/inFlightLoad";
 // Last, so the identity rules (src/identity.css) sit above every component sheet.
 import "./identity.css";
 // Motion for things that open, close and change (after identity.css).
@@ -184,13 +186,7 @@ function App() {
   const isFileJobTranscribingRef = useSyncedRef(isFileJobTranscribing);
   const [noModelCtaAttention, setNoModelCtaAttention] = useState(false);
 
-  // macOS fix: Detect the runtime platform so we can hide/adjust UI elements
-  // that don't apply on macOS (e.g. GPU/CPU toggle, VRAM display).
   const [platform, setPlatform] = useState('');
-  // macOS fix: Track the two separate permissions involved in the hotkey flow.
-  // Accessibility is needed for text insertion into other apps; Input Monitoring
-  // is needed for the global keyboard listener to receive events system-wide.
-  // macOS fix: Track microphone permission so we can show a banner when denied.
 
   // Silence warning: shown when recording is active but no audio comes through
   // (mic muted, wrong device, hardware issue, etc.).
@@ -434,6 +430,10 @@ function App() {
     setSessionPhase,
     setSessionNotice,
   });
+  // The launch load of the active engine's model: a dictation may start during
+  // it (the backend shares the load), so it doesn't make recording "busy".
+  const inFlightLoad = useInFlightLoad();
+  const loadBlocksDictation = isLoading && !mayStartDuringLoad(inFlightLoad, activeEngine);
 
   // A recorded call stays the active call until it ends (see useActiveMeeting).
   const activeMeeting = useActiveMeeting(isRecording && isDualChannelRecording);
@@ -452,8 +452,10 @@ function App() {
   // the hotkey handler ignores while a model is loading (including at startup)
   // or the last dictation is still being transcribed, cleaned up and pasted.
   useEffect(() => {
-    invoke("cli_ui_busy", { busy: isLoading || isInitialLoading || isVoiceEnrolling }).catch(() => {});
-  }, [isLoading, isInitialLoading, isProcessingTranscript, isVoiceEnrolling]);
+    invoke("cli_ui_busy", {
+      busy: loadBlocksDictation || isInitialLoading || isProcessingTranscript || isVoiceEnrolling,
+    }).catch(() => {});
+  }, [loadBlocksDictation, isInitialLoading, isProcessingTranscript, isVoiceEnrolling]);
 
   // Handle tray menu click "Record [Platform] Call"
   // Subscribed once: re-subscribing on every render (the handler changes each
@@ -488,7 +490,8 @@ function App() {
   setLoadedEngineForwarded.current = setLoadedEngine;
 
   useEffect(() => {
-    if (isLoading) {
+    // A dictation started during the launch load shows as recording.
+    if (isLoading && !isRecording) {
       setSessionPhase("loading_model");
       return;
     }
@@ -552,7 +555,6 @@ function App() {
     granite: graniteModels.length,
     cohere2: cohere2Models.length,
   };
-  const isMeetingImportingRef = useSyncedRef(isMeetingImporting);
   const isMeetingRecordingRef = useSyncedRef(isDualChannelRecording || isInPersonRecording);
   const playErrorRef = useSyncedRef(playError);
   const setHeaderStatusRef = useSyncedRef(setHeaderStatus);
@@ -629,13 +631,13 @@ function App() {
     isMeetingRecordingRef,
     isLoadingRef,
     activeEngineRef,
-    isMeetingImportingRef,
     enableOverlayRef,
     asrModelCountsRef,
     handleStartRecordingRef,
     handleStopRecordingRef,
     hotkeyMayStopRef,
     meetingDictationRef,
+    overlaySession,
     handleTranscriptionChunkRef,
     playErrorRef,
     setHeaderStatusRef,
@@ -662,6 +664,10 @@ function App() {
   // ── Small helpers (local, use hook outputs) ──
   const modelUnloadBusy = isInitialLoading || isLoading || isRecording || isProcessingTranscript
     || isFileTranscribing || isVoiceEnrolling || pendingDictations > 0;
+  // Closed to the tray for a while with nothing running: render only what
+  // works in the background, so the web process can give back the views' memory.
+  const viewsParked = useWindowParked(modelUnloadBusy || isMeetingProcessing || isInPersonRecording
+    || inPersonOpen || libraryReview !== null);
   const handleEjectModel = async () => {
     if (modelUnloadBusy || isLoadingRef.current || isUnloadingModelRef.current
       || !engineSelectionState?.can_unload_asr) return;
@@ -836,7 +842,7 @@ function App() {
     () => downloadProgressKeys.some((key) => key.startsWith("cohere-transcribe")),
     [downloadProgressKeys],
   );
-  const recordBtnBusy = isLoading || isProcessingTranscript || isVoiceEnrolling;
+  const recordBtnBusy = loadBlocksDictation || isProcessingTranscript || isVoiceEnrolling;
   const loadControlsBusy = modelUnloadBusy || isUnloadingModel;
   const recordBtnClass =
     noModel ? "record-btn disabled" :
@@ -855,7 +861,7 @@ function App() {
         isRecording ? "Stop recording" :
           recordBtnBusy ? "Please wait…" :
             "Start recording (REC)";
-  const recordBtnDisabled = isVoiceEnrolling || isMeetingImporting || (isLoading && !isRecording) || isProcessingTranscript;
+  const recordBtnDisabled = isVoiceEnrolling || isMeetingImporting || (loadBlocksDictation && !isRecording) || isProcessingTranscript;
 
   const onRecordClick = () => {
     if (noModel) { setIsSettingsOpen(true); return; }
@@ -1022,6 +1028,15 @@ function App() {
     return () => { unlisten.forEach(p => p.then(fn => fn()).catch(() => {})); };
   }, []);
 
+  // "Use" on a downloaded speech model in Settings › Models (a catalog id).
+  const handleUseSpeechModel = useCallback((modelId: string) => {
+    const engine = getEngineForModelId(modelId);
+    const whisperId = engine === "whisper" ? whisperListId(modelId) : null;
+    if (whisperId) void handleModelChange(whisperId);
+    else if (engine === "granite") void handleSwitchToGranite(modelId);
+    else if (engine === "cohere2") void handleSwitchToCohere2(modelId);
+  }, [handleModelChange, handleSwitchToGranite, handleSwitchToCohere2]);
+
   const handleSetupComplete = useCallback(({ openSettings, useCase, modelId, pendingModelId, uses, enableFlowScribe }: SetupResult) => {
     storeRef.current?.set("setup_complete", true);
     storeRef.current?.set("onboarding_use_case", useCase);
@@ -1034,28 +1049,13 @@ function App() {
     else if (enableGrammarLM) setEnableGrammarLM(false);
     // Start on the model the wizard recommended and showed as ready; switching
     // to it also saves it as the active engine.
-    if (modelId) {
-      const engine = getEngineForModelId(modelId);
-      const whisperId = engine === "whisper" ? whisperListId(modelId) : null;
-      if (whisperId) void handleModelChange(whisperId);
-      else if (engine === "granite") void handleSwitchToGranite(modelId);
-      else if (engine === "cohere2") void handleSwitchToCohere2(modelId);
-    }
+    if (modelId) handleUseSpeechModel(modelId);
     setupModelIdRef.current = pendingModelId ?? null;
     if (openSettings) {
       setSettingsInitialTab("models");
       setIsSettingsOpen(true);
     }
-  }, [handleModelChange, handleSwitchToGranite, handleSwitchToCohere2, enableGrammarLM, setEnableGrammarLM]);
-
-  // "Use" on a downloaded speech model in Settings › Models (a catalog id).
-  const handleUseSpeechModel = useCallback((modelId: string) => {
-    const engine = getEngineForModelId(modelId);
-    const whisperId = engine === "whisper" ? whisperListId(modelId) : null;
-    if (whisperId) void handleModelChange(whisperId);
-    else if (engine === "granite") void handleSwitchToGranite(modelId);
-    else if (engine === "cohere2") void handleSwitchToCohere2(modelId);
-  }, [handleModelChange, handleSwitchToGranite, handleSwitchToCohere2]);
+  }, [handleUseSpeechModel, enableGrammarLM, setEnableGrammarLM]);
 
   // The three speech choices for this computer, as Settings › Models shows them.
   const speechMachine = useSpeechMachine();
@@ -1128,7 +1128,6 @@ function App() {
                     <line x1="12" y1="19" x2="12" y2="23" />
                     <line x1="8" y1="23" x2="16" y2="23" />
                   </svg>
-                  {/* H5 fix: aria-label names the control for screen readers */}
                   <select
                     id="mic-selector-dropdown"
                     data-testid="mic-selector-dropdown"
@@ -1369,11 +1368,9 @@ function App() {
         isDualChannelRecording={isDualChannelRecording}
         onStartDualRecording={() => handleStartRecording(false, "dual_channel")}
       />
-      <div className={`app-body ${navMode === "meetings" ? "app-body--meetings" : ""} ${isRecording ? "app-body--recording" : ""} theme-${activeEngine}`}>
+      <div className={`app-body${navMode === "meetings" ? " app-body--meetings" : ""}`}>
         <main className={`container${containerBooting ? " container--booting" : ""}`}>
           <div>
-            {/* macOS fix: Show a warning banner when the hotkey pipeline is missing
-                Input Monitoring and/or Accessibility permission. */}
             {/* One setup card for microphone, shortcut and pasting (macOS). */}
             {isMac && micPermission !== null && !setupProgress({ mic: micPermission, shortcutMissing: inputMonitoringMissing, pastingMissing: accessibilityMissing }).complete
               && !(macPermissions.dismissedForLaunch && microphoneAccess.dismissed) && (
@@ -1418,7 +1415,6 @@ function App() {
               </div>
             )}
 
-            {/* Meeting Banner V8 */}
             <MeetingBanner
               meeting={activeMeeting}
               isRecording={isRecording}
@@ -1429,6 +1425,7 @@ function App() {
             />
           </div>
 
+          {!viewsParked && (<>
           {/* Mode toggle (Mic / Meetings / Files) — top bar with Settings shortcut */}
           <div className="mode-toggle-row">
             <div
@@ -1786,9 +1783,10 @@ function App() {
             />
           </Suspense>
           )}
+          </>)}
         </main>
 
-        <QuickSettings
+        {!viewsParked && <QuickSettings
           enableGrammarLM={enableGrammarLM}
           setEnableGrammarLM={setEnableGrammarLM}
           llmStatus={llmStatus}
@@ -1814,7 +1812,7 @@ function App() {
           setSoundMuted={setMuted}
           open={quickOpen}
           onClose={closeQuick}
-        />
+        />}
       </div>
     </>
   );

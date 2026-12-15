@@ -80,7 +80,7 @@ export function useTraySync({
       void setTrayState("processing_file");
     } else if (fileTrayActiveRef.current) {
       fileTrayActiveRef.current = false;
-      void setTrayState(isRecording ? "recording" : "ready", activeMeeting);
+      void setTrayState("ready", activeMeeting);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- switches the tray only when file transcription starts or ends
   }, [isFileTranscribing, isRecording, isProcessingTranscript]);

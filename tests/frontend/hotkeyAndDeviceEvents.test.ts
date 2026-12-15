@@ -20,6 +20,7 @@ mock.module("@tauri-apps/api/core", () => ({
     invoke: async (cmd: string) => { invoked.push(cmd); return null; },
 }));
 const { useHotkeyListeners } = await import("../../src/hooks/useHotkeyListeners");
+const { setInFlightLoad, mayStartDuringLoad } = await import("../../src/utils/inFlightLoad");
 
 let events: string[];
 let statuses: string[];
@@ -38,7 +39,6 @@ beforeEach(() => {
         isLoadingRef: { current: false },
         activeEngineRef: { current: "whisper" },
         isFileTranscribingRef: { current: false },
-        isMeetingImportingRef: { current: false },
         enableOverlayRef: { current: true },
         asrModelCountsRef: { current: { whisper: 1, granite: 0, cohere2: 0 } },
         handleStartRecordingRef: { current: async () => { events.push("start"); if (startGate) await startGate; refs.isRecordingRef.current = true; } },
@@ -181,6 +181,32 @@ test("the hotkey accepts file jobs and still refuses model loading or missing mo
     expect(events).toEqual(["error-sound", "start", "error-sound", "no-model"]);
 });
 
+test("the hotkey starts during the launch load of the active engine's model, not another engine's", async () => {
+    await mount();
+    refs.isLoadingRef.current = true;
+    setInFlightLoad({ engine: "whisper", modelId: "base.en" });
+    try {
+        await fire("hotkey-start-recording");
+        expect(events).toEqual(["start"]);
+        await fire("hotkey-stop-recording");
+        expect(events).toEqual(["start", "stop"]);
+
+        setInFlightLoad({ engine: "granite", modelId: "granite-speech-5" });
+        await wait(360);
+        await fire("hotkey-start-recording");
+        expect(events).toEqual(["start", "stop", "error-sound"]);
+    } finally {
+        setInFlightLoad(null);
+        refs.isLoadingRef.current = false;
+    }
+});
+
+test("only a known load of the same engine lets a dictation start", () => {
+    expect(mayStartDuringLoad(null, "whisper")).toBe(false);
+    expect(mayStartDuringLoad({ engine: "whisper", modelId: "base.en" }, "whisper")).toBe(true);
+    expect(mayStartDuringLoad({ engine: "cohere2", modelId: "c" }, "granite")).toBe(false);
+});
+
 test("a disconnected microphone stops the recording once and says why", async () => {
     let release!: () => void;
     stopGate = new Promise((r) => { release = r; });
@@ -261,7 +287,6 @@ test("unmounting removes every listener", async () => {
 });
 
 test("a meeting import can finish in the background while a new capture starts", async () => {
-    refs.isMeetingImportingRef.current = true;
     await mount();
     await fire("hotkey-start-recording");
     expect(events).toEqual(["start"]);

@@ -47,15 +47,26 @@ export class DictationQueue {
     ignore(): ClipTicket { return EMPTY_CLIP; }
 
     join(): ClipTicket {
+        return this.enqueueClip(true);
+    }
+
+    /** Joins spoken-order paste without counting toward overlay clip totals (meeting dictation). */
+    joinUnlisted(): ClipTicket {
+        return this.enqueueClip(false);
+    }
+
+    private enqueueClip(counted: boolean): ClipTicket {
         const previous = this.pasteTurn;
         let release = () => { };
         this.pasteTurn = new Promise<void>((resolve) => { release = resolve; });
-        this.pending += 1;
-        this.deps.onCounts(this.pending, this.waitingCount);
+        if (counted) {
+            this.pending += 1;
+            this.deps.onCounts(this.pending, this.waitingCount);
+        }
         let finished = false;
         let waiting = false;
         const setWaiting = (value: boolean) => {
-            if (waiting === value || (value && finished)) return;
+            if (!counted || waiting === value || (value && finished)) return;
             waiting = value;
             this.waitingCount += value ? 1 : -1;
             this.deps.onCounts(this.pending, this.waitingCount);
@@ -85,10 +96,12 @@ export class DictationQueue {
             if (finished) return;
             setWaiting(false);
             finished = true;
-            this.pending -= 1;
-            this.deps.onCounts(this.pending, this.waitingCount);
+            if (counted) {
+                this.pending -= 1;
+                this.deps.onCounts(this.pending, this.waitingCount);
+            }
             release();
-            this.deps.onChanged();
+            if (counted) this.deps.onChanged();
         };
         return { turn, finish };
     }
@@ -106,7 +119,7 @@ export async function pasteDictation(clip: ClipTicket, text: string, skip: () =>
             throw new Error("Paste skipped because a new meeting is recording; transcript saved in history");
         }
         const typeResult = await invoke<CommandResult<null>>("type_text", { text });
-        if (!typeResult.ok) {
+        if (typeResult && !typeResult.ok) {
             return typeResult.error?.code ?? typeResult.error?.message ?? "paste_failed";
         }
         return null;

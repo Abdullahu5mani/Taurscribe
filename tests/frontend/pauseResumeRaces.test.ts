@@ -60,29 +60,27 @@ const fire = (event: string, payload: unknown) => listeners.get(event)!({ payloa
 beforeEach(() => { calls = []; argumentsByCommand = new Map(); responses = new Map(); listeners.clear(); });
 
 
-test("duplicate Pause responses cannot undo a later Resume", async () => {
+test("a second Pause while one is in flight is not sent and a later Resume stays", async () => {
     const h = fixture(); await h.handle.current.handleStartRecording();
-    const first = deferred<any>(), duplicate = deferred<any>(); let requested = 0;
-    responses.set("pause_recording", () => ++requested === 1 ? first.promise : duplicate.promise);
+    const first = deferred<any>(); let requested = 0;
+    responses.set("pause_recording", () => { requested++; return first.promise; });
     const pause = h.handle.current.handlePauseRecording();
     const repeated = h.handle.current.handlePauseRecording(); await h.settle();
-    first.resolve({ ok: true, data: "paused" }); await pause; await h.settle();
+    first.resolve({ ok: true, data: "paused" }); await pause; await repeated; await h.settle();
     await h.handle.current.handleResumeRecording(); await h.settle();
-    duplicate.resolve({ ok: true, data: "paused" }); await repeated; await h.settle();
     trace("final.duplicate-pause", { paused: h.handle.current.isPaused, requested });
     expect(requested).toBe(1);
     expect(h.handle.current.isPaused).toBe(false);
 });
 
-test("duplicate Resume responses cannot undo a later Pause", async () => {
+test("a second Resume while one is in flight is not sent and a later Pause stays", async () => {
     const h = fixture(); await h.handle.current.handleStartRecording(); await h.handle.current.handlePauseRecording();
-    const first = deferred<any>(), duplicate = deferred<any>(); let requested = 0;
-    responses.set("resume_recording", () => ++requested === 1 ? first.promise : duplicate.promise);
+    const first = deferred<any>(); let requested = 0;
+    responses.set("resume_recording", () => { requested++; return first.promise; });
     const resume = h.handle.current.handleResumeRecording();
     const repeated = h.handle.current.handleResumeRecording(); await h.settle();
-    first.resolve({ ok: true, data: "resumed" }); await resume; await h.settle();
+    first.resolve({ ok: true, data: "resumed" }); await resume; await repeated; await h.settle();
     await h.handle.current.handlePauseRecording(); await h.settle();
-    duplicate.resolve({ ok: true, data: "resumed" }); await repeated; await h.settle();
     trace("final.duplicate-resume", { paused: h.handle.current.isPaused, requested });
     expect(requested).toBe(1);
     expect(h.handle.current.isPaused).toBe(true);

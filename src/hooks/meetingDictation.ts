@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { pasteDictation, type ClipTicket, type DictationQueue } from "./dictationQueue";
 import type { OverlaySession } from "./overlaySession";
 
 /** How long a meeting dictation's result stays on the overlay. */
@@ -23,6 +24,7 @@ export interface MeetingDictationController {
  */
 export function createMeetingDictation(deps: {
     overlay: OverlaySession;
+    queue?: DictationQueue;
     playError: () => void;
     setHeaderStatus: (msg: string, dur?: number) => void;
 }): MeetingDictationController {
@@ -34,6 +36,27 @@ export function createMeetingDictation(deps: {
     let stopWanted = false;
     /** Moves on when a meeting ends: a start still in flight belongs to that meeting. */
     let generation = 0;
+    /** Local paste chain when no shared DictationQueue was supplied directly. */
+    let localPasteTurn: Promise<void> = Promise.resolve();
+
+    const takePasteTicket = (): ClipTicket => {
+        if (deps.queue) return deps.queue.joinUnlisted();
+        const previous = localPasteTurn;
+        let release = () => {};
+        localPasteTurn = new Promise<void>((resolve) => { release = resolve; });
+        let finished = false;
+        return {
+            turn: async () => {
+                await previous;
+                await deps.overlay.waitForPendingClips();
+            },
+            finish: () => {
+                if (finished) return;
+                finished = true;
+                release();
+            },
+        };
+    };
 
     const sayMeetingIsRecording = () => {
         deps.playError();
@@ -42,21 +65,25 @@ export function createMeetingDictation(deps: {
 
     const finish = async () => {
         dictating = false;
-        deps.overlay.feedback("transcribing");
+        void deps.overlay.feedback("transcribing");
+        const clip = takePasteTicket();
         try {
             const text = (await invoke<string | null>("stop_meeting_dictation")) ?? "";
             if (!text.trim()) {
-                deps.overlay.feedback("nothing_heard");
+                void deps.overlay.feedback("nothing_heard", MEETING_DICTATION_HIDE_MS);
             } else {
-                const pasted = await invoke<{ ok?: boolean }>("type_text", { text });
-                deps.overlay.feedback(pasted && pasted.ok === false ? "paste_failed" : "done");
+                const pasteError = await pasteDictation(clip, text, () => false);
+                void deps.overlay.feedback(
+                    pasteError ? "paste_failed" : "done",
+                    MEETING_DICTATION_HIDE_MS,
+                );
             }
         } catch (e) {
-            deps.overlay.feedback("hidden");
+            void deps.overlay.feedback("hidden");
             deps.setHeaderStatus(`Couldn't transcribe that dictation: ${String(e)}`, 5000);
-            return;
+        } finally {
+            clip.finish();
         }
-        setTimeout(() => deps.overlay.feedback("hidden"), MEETING_DICTATION_HIDE_MS);
     };
 
     const start = async () => {
@@ -118,14 +145,16 @@ export function createMeetingDictation(deps: {
 
 export function useMeetingDictation(deps: {
     overlay: OverlaySession;
+    queue?: DictationQueue;
     playErrorRef: { readonly current: (() => void) | null | undefined };
     setHeaderStatusRef: { readonly current: ((message: string, durationMs?: number, isProcessing?: boolean) => void) | null | undefined };
 }): MeetingDictationController {
     const ref = useRef<MeetingDictationController | null>(null);
     if (!ref.current) {
-        const { overlay, playErrorRef, setHeaderStatusRef } = deps;
+        const { overlay, queue, playErrorRef, setHeaderStatusRef } = deps;
         ref.current = createMeetingDictation({
             overlay,
+            queue,
             playError: () => playErrorRef.current?.(),
             setHeaderStatus: (msg, dur) => setHeaderStatusRef.current?.(msg, dur),
         });

@@ -50,6 +50,8 @@ export class OverlaySession {
     private terminalPhase = false;
     private hotkeyBatch = false;
     private hideTimer: ReturnType<typeof setTimeout> | null = null;
+    private feedbackHideTimer: ReturnType<typeof setTimeout> | null = null;
+    private idleClipWaiters: Array<() => void> = [];
     private chain: Promise<void> = Promise.resolve();
     private last: { phase: OverlayPhase; text?: string; ms?: number; words?: string[] } | null = null;
 
@@ -65,6 +67,7 @@ export class OverlaySession {
     armTerminal() { this.terminalPhase = true; }
 
     beginHotkeyBatch() {
+        this.clearPendingFeedbackHide();
         this.hotkeyBatch = this.activity.enableOverlayRef.current;
         this.sessionId += 1;
         this.terminalPhase = false;
@@ -74,6 +77,41 @@ export class OverlaySession {
         if (this.hideTimer !== null) {
             clearTimeout(this.hideTimer);
             this.hideTimer = null;
+        }
+    }
+
+    clearPendingFeedbackHide() {
+        if (this.feedbackHideTimer !== null) {
+            clearTimeout(this.feedbackHideTimer);
+            this.feedbackHideTimer = null;
+        }
+    }
+
+    private notifyIdleClips() {
+        if (this.counts.pending() > 0 || this.idleClipWaiters.length === 0) return;
+        const waiters = this.idleClipWaiters;
+        this.idleClipWaiters = [];
+        for (const resolve of waiters) resolve();
+    }
+
+    /** Waits until no counted dictation clip is pending (used by meeting dictation). */
+    async waitForPendingClips(): Promise<void> {
+        while (this.counts.pending() > 0) {
+            await new Promise<void>((resolve) => {
+                let settled = false;
+                const wake = () => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve();
+                };
+                const timer = setTimeout(() => {
+                    const idx = this.idleClipWaiters.indexOf(wake);
+                    if (idx >= 0) this.idleClipWaiters.splice(idx, 1);
+                    wake();
+                }, 60);
+                this.idleClipWaiters.push(wake);
+            });
         }
     }
 
@@ -98,6 +136,7 @@ export class OverlaySession {
     emit(phase: OverlayPhase, text?: string, ms?: number, words?: string[]): Promise<void> {
         const { hotkeySessionRef, enableOverlayRef, isRecordingRef, isPausedRef, activeEngineRef, activeProfileRef } = this.activity;
         if ((!hotkeySessionRef.current && !this.hotkeyBatch) || !enableOverlayRef.current) return Promise.resolve();
+        this.clearPendingFeedbackHide();
         // Completion belongs to the whole queue. An older clip must not turn
         // the newer capture or its unfinished processing into "Pasted".
         if (TERMINAL_OVERLAY_PHASES.has(phase) && this.busy()) {
@@ -125,6 +164,7 @@ export class OverlaySession {
 
     /** Re-sends the overlay's current state when the queue count changes. */
     refresh() {
+        this.notifyIdleClips();
         const last = this.last;
         const { hotkeySessionRef, enableOverlayRef, activeEngineRef, activeProfileRef } = this.activity;
         if (!last || (!hotkeySessionRef.current && !this.hotkeyBatch) || !enableOverlayRef.current) return;
@@ -161,15 +201,32 @@ export class OverlaySession {
     }
 
     /**
-     * Meeting-dictation phases. The meeting itself is still recording, so this
-     * does not use `hide` (that waits out a clip, a recording, or a start).
-     * A meeting dictation is not an overlay clip.
+     * Non-clip overlay feedback (meeting dictation, model_loading, no_model).
+     * Serialized on the same IPC chain as `emit`/`hide` so phases stay ordered,
+     * while not counting as an overlay clip or waiting on `busy()` to hide.
      */
-    feedback(phase: string) {
-        if (!this.activity.enableOverlayRef.current) return;
+    feedback(phase: string, autoHideMs?: number): Promise<void> {
+        if (!this.activity.enableOverlayRef.current) return Promise.resolve();
+        this.clearPendingFeedbackHide();
+        const sessionId = this.sessionId;
         const engine = this.activity.activeEngineRef.current;
-        if (phase !== "hidden") invoke("show_overlay").catch(() => {});
-        invoke("set_overlay_state", { phase, engine }).catch(() => {});
-        if (phase === "hidden") invoke("hide_overlay").catch(() => {});
+        if (autoHideMs !== undefined && phase !== "hidden") {
+            this.feedbackHideTimer = setTimeout(() => {
+                this.feedbackHideTimer = null;
+                if (sessionId !== this.sessionId) return;
+                void this.feedback("hidden");
+            }, autoHideMs);
+        }
+        return this.enqueue(sessionId, async () => {
+            if (phase === "hidden") {
+                await invoke("hide_overlay").catch(() => {});
+                if (sessionId !== this.sessionId) return;
+                await invoke("set_overlay_state", { phase: "hidden", engine }).catch(() => {});
+                return;
+            }
+            await invoke("set_overlay_state", { phase, engine }).catch(() => {});
+            if (sessionId !== this.sessionId) return;
+            await invoke("show_overlay").catch(() => {});
+        });
     }
 }

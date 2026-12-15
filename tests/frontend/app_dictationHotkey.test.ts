@@ -41,7 +41,6 @@ beforeEach(() => {
         isLoadingRef: { current: false },
         activeEngineRef: { current: "granite" },
         isFileTranscribingRef: { current: false },
-        isMeetingImportingRef: { current: false },
         enableOverlayRef: { current: false },
         asrModelCountsRef: { current: { whisper: 0, granite: 1, cohere2: 0 } },
         handleStartRecordingRef: { current: async () => { events.push("start"); } },

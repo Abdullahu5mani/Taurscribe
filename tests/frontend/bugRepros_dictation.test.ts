@@ -32,6 +32,7 @@ mock.module("@tauri-apps/api/core", () => ({
 }));
 const { useHotkeyListeners } = await import("../../src/hooks/useHotkeyListeners");
 const { useRecording } = await import("../../src/hooks/useRecording");
+const { useEngineSwitch } = await import("../../src/hooks/useEngineSwitch");
 
 let events: string[];
 let refs: any;
@@ -47,7 +48,6 @@ beforeEach(() => {
         isLoadingRef: { current: false },
         activeEngineRef: { current: "granite" },
         isFileTranscribingRef: { current: false },
-        isMeetingImportingRef: { current: false },
         enableOverlayRef: { current: true },
         asrModelCountsRef: { current: { whisper: 0, granite: 1, cohere2: 0 } },
         handleStartRecordingRef: { current: async () => { events.push("start"); } },
@@ -233,4 +233,42 @@ test("a meeting that ends while its dictation starts leaves no dictation running
     expect(commands()).toContain("cancel_meeting_dictation");
     const overlay = invoked.filter((c) => c.cmd === "set_overlay_state").map((c) => c.args.phase);
     expect(overlay).not.toContain("recording");
+});
+
+test("an engine switch times out and clears loading state if file transcription never clears", async () => {
+    const statuses: string[] = [];
+    const notices: any[] = [];
+    const noop = () => {};
+    const hook = renderHook(() => useEngineSwitch({
+        models: [{ id: "whisper-old" }, { id: "whisper-new" }],
+        graniteModels: [],
+        cohere2Models: [],
+        currentModel: "whisper-old",
+        currentGraniteModel: null,
+        currentCohere2Model: null,
+        setCurrentModel: noop,
+        setCurrentGraniteModel: noop,
+        setCurrentCohere2Model: noop,
+        setBackendInfo: noop,
+        setHeaderStatus: (msg: string) => statuses.push(msg),
+        setTrayState: async () => {},
+        storeRef: { current: null },
+        asrBackend: "gpu",
+        setAsrBackend: noop,
+        isRecordingRef: { current: false },
+        isFileTranscribingRef: { current: true },
+        fileWaitTimeoutMs: 30,
+        downloadProgressRef: { current: {} },
+        setSessionNotice: (n: any) => { if (n) notices.push(n); },
+    } as any));
+
+    await hook.handle.current.handleModelChange("whisper-new");
+    await hook.settle();
+
+    expect(hook.handle.current.isLoading).toBe(false);
+    expect(hook.handle.current.isLoadingRef.current).toBe(false);
+    expect(commands()).not.toContain("switch_model");
+    expect(statuses.at(-1)).toContain("Timed out waiting for file transcription to finish");
+    expect(notices.at(-1)?.level).toBe("error");
+    expect(notices.at(-1)?.message).toContain("Timed out waiting for file transcription to finish");
 });
