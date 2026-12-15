@@ -17,16 +17,33 @@ enum HotkeyAction {
 }
 
 /// Which combo keys are down, and what the combo already did.
-#[derive(Default)]
 struct BookmarkCombo {
     keys: std::collections::HashSet<Key>,
     fired: bool,
+    /// As `ComboState::is_down`.
+    is_down: fn(&str) -> Option<bool>,
+}
+impl Default for BookmarkCombo {
+    fn default() -> Self {
+        Self {
+            keys: Default::default(),
+            fired: false,
+            is_down: if cfg!(test) { |_| None } else { key_physically_down },
+        }
+    }
 }
 impl BookmarkCombo {
     fn on_event(&mut self, event: &EventType, suppressed: bool) -> bool {
         match event {
             EventType::KeyPress(key) if !suppressed => {
                 self.keys.insert(*key);
+                // A missed release would leave the key "held", and the combo's
+                // other keys alone would fire it: re-check the earlier keys.
+                let is_down = self.is_down;
+                self.keys.retain(|k| {
+                    let code = if *k == Key::KeyB { Some("KeyB") } else { key_to_code(k) };
+                    k == key || code.and_then(is_down) != Some(false)
+                });
             }
             EventType::KeyRelease(key) => {
                 self.keys.remove(key);
@@ -92,6 +109,7 @@ fn key_physically_down(code: &str) -> Option<bool> {
         "AltRight" => 0x3D,
         "Tab" => 0x30,
         "Escape" => 0x35,
+        "KeyB" => 0x0B,
         "F1" => 0x7A,
         "F2" => 0x78,
         "F3" => 0x63,
@@ -125,6 +143,7 @@ fn key_physically_down(code: &str) -> Option<bool> {
         "AltRight" => 0xA5,
         "Tab" => 0x09,
         "Escape" => 0x1B,
+        "KeyB" => 0x42,
         f if f.starts_with('F') => match f[1..].parse::<i32>() {
             Ok(n @ 1..=12) => 0x6F + n,
             _ => return None,
@@ -260,6 +279,7 @@ pub fn start_hotkey_listener(
         // prompting and deep-links to System Settings when needed.
         let accessibility_trusted = macos_accessibility_trusted(false);
         let input_monitoring_trusted = macos_input_monitoring_trusted();
+        crate::tray::mark_shortcut_blocked(!accessibility_trusted || !input_monitoring_trusted);
         if !accessibility_trusted || !input_monitoring_trusted {
             log::warn!(
                 "[WARN] Hotkey permissions missing — accessibility: {}, input monitoring: {}",
@@ -468,6 +488,18 @@ mod bookmark_tests {
         assert!(!c.on_event(&EventType::KeyPress(Key::ShiftRight), false));
         assert!(c.on_event(&EventType::KeyPress(Key::KeyB), false));
         assert!(!c.on_event(&EventType::KeyPress(Key::KeyB), false));
+    }
+
+    #[test]
+    fn a_missed_release_does_not_let_ctrl_alone_fire_a_bookmark() {
+        let mut c = BookmarkCombo {
+            is_down: |code| Some(code == "ControlLeft"),
+            ..Default::default()
+        };
+        // Shift and B went down; their releases were never seen.
+        c.on_event(&EventType::KeyPress(Key::ShiftLeft), false);
+        c.on_event(&EventType::KeyPress(Key::KeyB), false);
+        assert!(!c.on_event(&EventType::KeyPress(Key::ControlLeft), false));
     }
 }
 

@@ -6,15 +6,7 @@ use tauri::{AppHandle, Manager};
 
 /// Sets the tray to `state`, keeping the current call (if any).
 pub fn update_tray_icon(app: &AppHandle, state: AppState) -> Result<(), String> {
-    let meeting = super::status::current_meeting_full();
-    super::status::set(
-        app,
-        state,
-        meeting.as_ref().map(|m| m.0.as_str()),
-        meeting.as_ref().and_then(|m| m.1.as_deref()),
-        meeting.as_ref().and_then(|m| m.2),
-        None,
-    )
+    super::status::set_keeping_meeting(app, state)
 }
 
 /// Sets the tray to `state` for the given call (None = no call).
@@ -70,8 +62,11 @@ pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&st
         return;
     };
 
-    // What went wrong, while an error-like state is showing.
-    if let Some(line) = super::status::menu_status_line() {
+    // What went wrong, while an error-like state is showing; otherwise,
+    // when not recording, whether the shortcut can be used yet.
+    let status_line = super::status::menu_status_line()
+        .or_else(|| (!is_recording).then(|| super::status::menu_ready_line(app)));
+    if let Some(line) = status_line {
         if let Ok(item) = MenuItem::with_id(app, "status_line", line, false, None::<&str>) {
             let _ = menu.append(&item);
         }
@@ -226,16 +221,22 @@ fn copied_preview(text: &str) -> String {
 pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 
+    super::status::warm_up();
+    let starting = MenuItem::with_id(app, "status_line", "Starting… the shortcut isn't ready yet", false, None::<&str>)?;
     let show_item = MenuItem::with_id(app, "show", "Show Taurscribe", true, None::<&str>)?;
     let copy_item = MenuItem::with_id(app, COPY_LAST_ID, COPY_LAST_LABEL, true, None::<&str>)?;
     let unload_item = MenuItem::with_id(app, "unload", "Unload Model", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Exit", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show_item, &copy_item, &unload_item, &separator, &quit_item])?;
+    let top_separator = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(
+        app,
+        &[&starting, &top_separator, &show_item, &copy_item, &unload_item, &separator, &quit_item],
+    )?;
 
     let builder = TrayIconBuilder::with_id("main-tray")
-        .icon(tauri::include_image!("icons/tray/mac-ready.png"))
-        .tooltip("Taurscribe")
+        .icon(tauri::include_image!("icons/tray/mac-loading-model.png"))
+        .tooltip("Taurscribe — Starting… the shortcut isn't ready yet")
         .menu(&menu)
         .show_menu_on_left_click(false);
 

@@ -60,8 +60,10 @@ static UI_LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static UI_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 #[tauri::command]
-pub fn cli_ui_ready() {
+pub fn cli_ui_ready(app: tauri::AppHandle) {
     UI_LISTENING.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The same moment the shortcut starts working: the tray stops saying "Starting".
+    crate::tray::mark_shortcut_ready(&app);
 }
 
 #[tauri::command]
@@ -168,8 +170,15 @@ pub fn spawn_cli_server(app: AppHandle) {
         }
         log::info!("[CLI] Command-line endpoint on 127.0.0.1:{port}");
         loop {
-            let Ok((sock, _)) = listener.accept().await else {
-                continue;
+            let sock = match listener.accept().await {
+                Ok((sock, _)) => sock,
+                Err(e) => {
+                    // Usually out of file handles: retrying at once would
+                    // spin this worker at full CPU.
+                    log::debug!("[CLI] Accept failed: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    continue;
+                }
             };
             let app = app.clone();
             let token = token.clone();
@@ -177,7 +186,7 @@ pub fn spawn_cli_server(app: AppHandle) {
                 let (rd, mut wr) = sock.into_split();
                 let mut line = String::new();
                 let mut reader = BufReader::new(tokio::io::AsyncReadExt::take(rd, MAX_REQUEST_BYTES));
-                let reply = match reader.read_line(&mut line).await {
+                let reply = match read_request_line(&mut reader, &mut line, REQUEST_TIMEOUT).await {
                     Ok(0) | Err(_) => return,
                     Ok(_) => match serde_json::from_str::<CliRequest>(&line) {
                         Ok(req) if crate::control_server::constant_time_eq(req.token.as_bytes(), token.as_bytes()) => {
@@ -221,6 +230,21 @@ pub fn spawn_cli_server(app: AppHandle) {
             });
         }
     });
+}
+
+/// How long a client gets to send its request line; an idle connection is
+/// dropped instead of holding a task and a socket forever.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `read_line` that gives up with `TimedOut` after `timeout`.
+async fn read_request_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut String,
+    timeout: std::time::Duration,
+) -> std::io::Result<usize> {
+    tokio::time::timeout(timeout, reader.read_line(line))
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
 }
 
 /// Resolves when the CLI closes its end (it exited, e.g. on Ctrl-C).
@@ -449,5 +473,29 @@ async fn handle(app: &AppHandle, cmd: &str, args: &Value, job_id: &str) -> Resul
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown command: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod request_timeout_tests {
+    use super::read_request_line;
+    use std::time::Duration;
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn an_idle_client_times_out_and_a_prompt_one_is_read() {
+        let (_idle_client, server) = tokio::io::duplex(64);
+        let mut line = String::new();
+        let err = read_request_line(&mut BufReader::new(server), &mut line, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(b"{}\n").await.unwrap();
+        let n = read_request_line(&mut BufReader::new(server), &mut line, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!((n, line.as_str()), (3, "{}\n"));
     }
 }

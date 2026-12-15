@@ -69,6 +69,12 @@ pub async fn switch_model(
         ));
     }
 
+    // A dictation for this same model may start while it loads (see
+    // `AudioState::join_model_load`); it hears the outcome below.
+    let progress = _model_operation.announce_load(ASREngine::Whisper, Some(&model_id));
+    // The tray says "Loading…" until the load ends (`update_tray_model_item`).
+    crate::tray::refresh(&app);
+
     log::info!(
         "[INFO] Switching to Whisper model: {}{}",
         model_id,
@@ -85,15 +91,24 @@ pub async fn switch_model(
     let mid = model_id.clone();
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        // 3. Check what is currently loaded.
-        let whisper_current = whisper_arc.lock_or_recover().get_current_model().cloned();
+        // Resolve before locking: GPU detection can shell out.
+        let target_key = crate::gpu::Target::resolve(force_cpu).key();
+        // 3. Check what is currently loaded (each lock taken and released alone).
+        let active = *active_engine_arc.lock_or_recover();
         let gguf_loaded: Vec<_> = gguf_arcs
             .iter()
             .filter(|(_, m)| m.lock_or_recover().get_status().loaded)
             .collect();
-        let active = *active_engine_arc.lock_or_recover();
 
-        let same_device = whisper_arc.lock_or_recover().device_key() == crate::gpu::Target::resolve(force_cpu).key();
+        // Held from here through initialize(), like a load beside a recording:
+        // a dictation that joins queues behind it on this lock. Order: Whisper,
+        // then the GGUF engines (the same as spawn_background_model_load).
+        let mut whisper = whisper_arc.lock_or_recover();
+        let whisper_current = whisper.get_current_model().cloned();
+        let same_device = whisper.device_key() == target_key;
+        if let Some(progress) = &progress {
+            progress.holds_engine(&mid);
+        }
 
         // 4. Skip only if same model, same engine, and same device (a device change must reload).
         if whisper_current.as_deref() == Some(mid.as_str())
@@ -112,8 +127,8 @@ pub async fn switch_model(
         }
 
         // 6. Load the requested Whisper model.
-        let mut whisper = whisper_arc.lock_or_recover();
         let res = whisper.initialize(Some(&mid), force_cpu);
+        drop(whisper);
         if res.is_ok() {
             *active_engine_arc.lock_or_recover() = ASREngine::Whisper;
         }
@@ -122,8 +137,9 @@ pub async fn switch_model(
     .await
     .map_err(|e| format!("switch_model task failed: {}", e));
     state.engine_loading.store(false, Ordering::Relaxed);
+    let load_error = load_error(&result);
 
-    match result {
+    let response = match result {
         Ok(Ok(msg)) => {
             mark_asr_loaded(&state);
             tray::update_tray_model_item(&app, true);
@@ -148,7 +164,14 @@ pub async fn switch_model(
             crate::memory::log_process_memory("switch_model command join_error");
             Ok(CommandResult::err("model_load_failed", join_err))
         }
+    };
+    // Held until the outcome is recorded, so nothing unloads the model before
+    // it is marked loaded.
+    if _model_operation.finish_load() {
+        let model = state.whisper_snapshot().model.or(Some(model_id));
+        emit_joined_load_result(&app, model, load_error);
     }
+    response
 }
 
 #[tauri::command]
@@ -192,6 +215,23 @@ pub async fn init_cohere2(
     init_gguf(state, app, ASREngine::Cohere, model_id, use_gpu).await
 }
 
+/// Tells a dictation that started during this load how it went, the way a
+/// load beside a recording does (`recording-model-loading`).
+fn emit_joined_load_result(app: &tauri::AppHandle, model_id: Option<String>, error: Option<String>) {
+    use tauri::Emitter as _;
+    let _ = app.emit(
+        crate::events::RECORDING_MODEL_LOADING,
+        serde_json::json!({ "loading": false, "model_id": model_id, "error": error }),
+    );
+}
+
+fn load_error(result: &Result<Result<String, String>, String>) -> Option<String> {
+    match result {
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) | Err(error) => Some(error.clone()),
+    }
+}
+
 /// A speech model just finished loading: mark it loaded and restart the
 /// inactivity clock, so the auto-unload watchdog (lib.rs) counts from now
 /// instead of from an earlier engine's last use, or never (a cleared clock).
@@ -228,6 +268,12 @@ async fn init_gguf(
             "A model is already loading — please wait",
         ));
     }
+    // A dictation for this same model may start while it loads (see
+    // `AudioState::join_model_load`); it hears the outcome below.
+    let progress = _model_operation.announce_load(engine, model_id.as_deref());
+    // The tray says "Loading…" until the load ends (`update_tray_model_item`).
+    crate::tray::refresh(&app);
+    let requested_id = model_id.clone();
     let target = state.gguf_manager(engine).expect("GGUF engine");
     let others: Vec<_> = [ASREngine::Granite, ASREngine::Cohere]
         .into_iter()
@@ -238,31 +284,43 @@ async fn init_gguf(
     let active = state.active_engine.clone();
     let force_cpu = !use_gpu.unwrap_or(true);
     let result = tauri::async_runtime::spawn_blocking(move || {
-        {
-            let manager = target.lock().map_err(|e| e.to_string())?;
-            let status = manager.get_status();
-            let same_model = model_id.is_none() || status.model_id.as_deref() == model_id.as_deref();
-            let same_device = manager.device_key() == crate::gpu::Target::resolve(force_cpu).key();
-            drop(manager);
-            if status.loaded && same_model && same_device && *active.lock_or_recover() == engine {
-                return Ok("Already loaded".to_string());
+        // Resolve before locking: GPU detection can shell out. Read the
+        // active engine first too: never wait on it with an engine held.
+        let target_key = crate::gpu::Target::resolve(force_cpu).key();
+        let active_now = *active.lock_or_recover();
+        // Held from the check through initialize(), like a load beside a
+        // recording: a dictation that joins queues behind it on this lock.
+        // Order: target, then Whisper, then the other GGUF engine (the same
+        // as spawn_background_model_load).
+        let mut manager = target.lock_or_recover();
+        let status = manager.get_status();
+        let same_model = model_id.is_none() || status.model_id.as_deref() == model_id.as_deref();
+        let same_device = manager.device_key() == target_key;
+        if status.loaded && same_model && same_device && active_now == engine {
+            if let (Some(progress), Some(id)) = (&progress, status.model_id.as_deref()) {
+                progress.holds_engine(id);
             }
+            return Ok("Already loaded".to_string());
         }
-        whisper.lock().map_err(|e| e.to_string())?.unload();
+        // A model that isn't on disk must not cost the engine that works.
+        let resolved = manager.resolve_model(model_id.as_deref())?;
+        if let Some(progress) = &progress {
+            progress.holds_engine(resolved.0.id);
+        }
+        whisper.lock_or_recover().unload();
         for other in &others {
-            other.lock().map_err(|e| e.to_string())?.unload();
+            other.lock_or_recover().unload();
         }
-        let message = target
-            .lock()
-            .map_err(|e| e.to_string())?
-            .initialize(model_id.as_deref(), force_cpu)?;
-        *active.lock().map_err(|e| e.to_string())? = engine;
+        let message = manager.initialize(model_id.as_deref(), force_cpu)?;
+        drop(manager);
+        *active.lock_or_recover() = engine;
         Ok::<_, String>(message)
     })
     .await
     .map_err(|e| e.to_string());
     state.engine_loading.store(false, Ordering::Relaxed);
-    match result {
+    let load_error = load_error(&result);
+    let response = match result {
         Ok(Ok(message)) => {
             mark_asr_loaded(&state);
             tray::update_tray_model_item(&app, true);
@@ -283,7 +341,12 @@ async fn init_gguf(
             tray::reconcile_model_loaded_tray(&app, &state);
             Ok(CommandResult::err("model_load_failed", error))
         }
+    };
+    if _model_operation.finish_load() {
+        let model = state.gguf_snapshot(engine).and_then(|s| s.model_id).or(requested_id);
+        emit_joined_load_result(&app, model, load_error);
     }
+    response
 }
 
 #[cfg(test)]
@@ -336,13 +399,25 @@ mod model_switch_tests {
         assert!(check < unload, "the file is checked before other engines are unloaded");
     }
 
+    /// `init_gguf` resolves the target model on disk before it unloads the
+    /// other engines, so a missing model leaves the working one loaded.
+    #[test]
+    fn a_missing_gguf_model_is_reported_before_anything_is_unloaded() {
+        let src = include_str!("models.rs");
+        let from = src.find("async fn init_gguf(").unwrap();
+        let body = &src[from..from + src[from..].find("mod model_switch_tests").unwrap()];
+        let check = body.find("manager.resolve_model(").expect("model check in init_gguf");
+        let unload = body.find("whisper.lock_or_recover().unload()").expect("Whisper unload in init_gguf");
+        assert!(check < unload, "the model is resolved before other engines are unloaded");
+    }
+
     /// Every successful speech-model load restarts the auto-unload clock.
     #[test]
     fn a_finished_load_restarts_the_inactivity_clock() {
         let state = AudioState::new(
             WhisperManager::new(),
             crate::gguf_asr::GgufAsrManager::granite(),
-            crate::vad::VADManager::new().unwrap(),
+            crate::vad::VADManager::new(),
             crate::gguf_asr::GgufAsrManager::cohere(),
         );
         assert_eq!(state.last_activity_timestamp.load(Ordering::Relaxed), 0);

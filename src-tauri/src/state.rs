@@ -1,5 +1,6 @@
 use crate::audio::RecordingHandle;
 use crate::gguf_asr::{GgufAsrManager, COHERE_MODELS, GRANITE_MODELS};
+use crate::lock::Recover as _;
 use crate::types::{ASREngine, HotkeyBinding};
 use crate::vad::VADManager;
 use crate::whisper::WhisperManager;
@@ -12,12 +13,63 @@ use std::sync::{
 struct ModelActivity {
     active_operations: usize,
     exclusive: bool,
+    /// The model the exclusive holder is loading (`init_*` / `switch_model`).
+    load: Option<InFlightLoad>,
+}
+
+/// A load holding the exclusive gate. A dictation that wants this same model
+/// may share the gate (`join_model_load`) once the loader holds the engine's
+/// lock: its live transcriber then queues behind the load on that lock.
+struct InFlightLoad {
+    engine: ASREngine,
+    /// None until the loader resolves which model a load without an id picks.
+    model_id: Option<String>,
+    holds_engine: bool,
+    joined: bool,
 }
 
 /// Keeps model weights resident while a recording or transcription uses them.
 pub struct ModelOperationGuard {
     activity: Arc<Mutex<ModelActivity>>,
     exclusive: bool,
+    released: bool,
+}
+
+/// The loader's handle on its announced load (see `ModelOperationGuard::announce_load`).
+#[derive(Clone)]
+pub struct ModelLoadProgress(Arc<Mutex<ModelActivity>>);
+
+impl ModelLoadProgress {
+    /// Called with the target engine's lock held, and kept held until the
+    /// model is in memory: from now on a dictation for this model may join.
+    pub fn holds_engine(&self, model_id: &str) {
+        if let Some(load) = self.0.lock_or_recover().load.as_mut() {
+            load.model_id = Some(model_id.to_string());
+            load.holds_engine = true;
+        }
+    }
+}
+
+/// How a dictation got its model operation while a model may be loading.
+pub enum ModelLoadJoin {
+    /// Shares the in-flight load of the model it wants: don't load it again.
+    Joined(ModelOperationGuard),
+    /// No load was in flight by then: an ordinary shared operation.
+    Idle(ModelOperationGuard),
+}
+
+/// Whether a dictation for `engine`/`model_id` may share `load`: Some(true)
+/// now, Some(false) once the loader holds the engine (it is about to), None never.
+fn load_admits(load: &InFlightLoad, engine: ASREngine, model_id: &str) -> Option<bool> {
+    if load.engine != engine {
+        return None;
+    }
+    match load.model_id.as_deref() {
+        Some(id) if id != model_id => None,
+        Some(_) => Some(load.holds_engine),
+        // The model isn't resolved yet; it is once the loader holds the engine.
+        None => (!load.holds_engine).then_some(false),
+    }
 }
 
 /// Serializes recording setup and teardown, including the final transcription.
@@ -65,28 +117,101 @@ impl RecordingTransitionGuard {
 }
 
 impl ModelOperationGuard {
+    fn shared(activity: &Arc<Mutex<ModelActivity>>) -> Self {
+        Self {
+            activity: activity.clone(),
+            exclusive: false,
+            released: false,
+        }
+    }
+
     /// Loading needs exclusivity; inference can share residency with capture.
     pub fn into_shared(mut self) -> Self {
         if self.exclusive {
-            let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            let mut activity = self.activity.lock_or_recover();
             activity.exclusive = false;
+            activity.load = None;
             activity.active_operations += 1;
             self.exclusive = false;
         }
         self
     }
+
+    /// Says which model this exclusive operation is loading, so a dictation
+    /// for that model can start meanwhile (`AudioState::join_model_load`).
+    pub fn announce_load(&self, engine: ASREngine, model_id: Option<&str>) -> Option<ModelLoadProgress> {
+        if !self.exclusive {
+            return None;
+        }
+        self.activity.lock_or_recover().load = Some(InFlightLoad {
+            engine,
+            model_id: model_id.map(str::to_string),
+            holds_engine: false,
+            joined: false,
+        });
+        Some(ModelLoadProgress(self.activity.clone()))
+    }
+
+    /// Ends the load: the gate opens and the announcement goes in one step,
+    /// so a dictation either joined the load or starts as an ordinary one.
+    /// True when a dictation joined (it waits to hear how the load went).
+    pub fn finish_load(mut self) -> bool {
+        let mut activity = self.activity.lock_or_recover();
+        let joined = activity.load.take().is_some_and(|load| load.joined);
+        if self.exclusive {
+            activity.exclusive = false;
+        } else {
+            activity.active_operations = activity.active_operations.saturating_sub(1);
+        }
+        drop(activity);
+        self.released = true;
+        joined
+    }
 }
 
 impl Drop for ModelOperationGuard {
     fn drop(&mut self) {
-        if let Ok(mut activity) = self.activity.lock() {
-            if self.exclusive {
-                activity.exclusive = false;
-            } else {
-                activity.active_operations -= 1;
-            }
+        if self.released {
+            return;
+        }
+        let mut activity = self.activity.lock_or_recover();
+        if self.exclusive {
+            activity.exclusive = false;
+            activity.load = None;
+        } else {
+            activity.active_operations = activity.active_operations.saturating_sub(1);
         }
     }
+}
+
+/// Bumped whenever the models folder may have changed; cached answers from
+/// an older generation are ignored.
+static DOWNLOADED_GENERATION: AtomicU64 = AtomicU64::new(1);
+/// Per engine (Whisper, Granite, Cohere): `generation << 1 | has_model`, 0 = unknown.
+static DOWNLOADED_CACHE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Forget the cached "a model is downloaded" answers: after a download, a
+/// delete, a models-folder change or move.
+pub fn invalidate_downloaded_models() {
+    DOWNLOADED_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+fn downloaded_model_cached(engine: ASREngine, scan: impl FnOnce() -> bool) -> bool {
+    let slot = &DOWNLOADED_CACHE[match engine {
+        ASREngine::Whisper => 0,
+        ASREngine::Granite => 1,
+        ASREngine::Cohere => 2,
+    }];
+    // Read before scanning: an invalidation during the scan leaves its
+    // result stale, stored under the old generation.
+    let generation = DOWNLOADED_GENERATION.load(Ordering::Acquire);
+    let cached = slot.load(Ordering::Acquire);
+    if cached >> 1 == generation {
+        return cached & 1 == 1;
+    }
+    let found = scan();
+    slot.store(generation << 1 | found as u64, Ordering::Release);
+    found
 }
 
 /// The Global "Brain" of the application.
@@ -247,22 +372,79 @@ impl AudioState {
     }
 
     pub fn begin_model_operation(&self) -> Result<ModelOperationGuard, String> {
-        let mut activity = self.model_activity.lock().map_err(|e| e.to_string())?;
+        let mut activity = self.model_activity.lock_or_recover();
         if activity.exclusive {
             return Err("A model switch is in progress".into());
         }
         activity.active_operations += 1;
-        Ok(ModelOperationGuard {
-            activity: self.model_activity.clone(),
-            exclusive: false,
-        })
+        Ok(ModelOperationGuard::shared(&self.model_activity))
+    }
+
+    /// For stopping or cancelling a recording. During a load only a dictation
+    /// that joined it can be recording (`join_model_load`), and it must be
+    /// stoppable before the model is ready; the final pass waits on the lock.
+    pub fn begin_recording_end_operation(&self) -> Result<ModelOperationGuard, String> {
+        let mut activity = self.model_activity.lock_or_recover();
+        if activity.exclusive && !activity.load.as_ref().is_some_and(|load| load.joined) {
+            return Err("A model switch is in progress".into());
+        }
+        activity.active_operations += 1;
+        Ok(ModelOperationGuard::shared(&self.model_activity))
+    }
+
+    /// For a dictation that found the model gate held: shares an in-flight
+    /// load of the same engine and model instead of failing. A load that has
+    /// not taken its engine's lock yet is waited for (up to `wait`), so the
+    /// live transcriber can never reach the engine before the loader does.
+    /// Any other exclusive operation, or a load of another model, is refused.
+    pub fn join_model_load(
+        &self,
+        engine: ASREngine,
+        model_id: &str,
+        wait: std::time::Duration,
+    ) -> Result<ModelLoadJoin, String> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            {
+                let mut activity = self.model_activity.lock_or_recover();
+                if !activity.exclusive {
+                    activity.active_operations += 1;
+                    return Ok(ModelLoadJoin::Idle(ModelOperationGuard::shared(&self.model_activity)));
+                }
+                let Some(load) = activity.load.as_mut() else {
+                    return Err("A model switch is in progress".into());
+                };
+                match load_admits(load, engine, model_id) {
+                    Some(true) => {
+                        load.joined = true;
+                        activity.active_operations += 1;
+                        return Ok(ModelLoadJoin::Joined(ModelOperationGuard::shared(&self.model_activity)));
+                    }
+                    Some(false) => {}
+                    None => {
+                        let loading = match load.model_id.as_deref() {
+                            Some(id) => format!("{} ({id})", load.engine.label()),
+                            None => load.engine.label().to_string(),
+                        };
+                        return Err(format!(
+                            "{loading} is still loading. Wait for it to finish before recording with {} ({model_id}).",
+                            engine.label()
+                        ));
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("The speech model is still getting ready to load; try again in a moment".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     pub fn begin_exclusive_model_operation(&self) -> Result<ModelOperationGuard, String> {
-        let mut activity = self.model_activity.lock().map_err(|e| e.to_string())?;
+        let mut activity = self.model_activity.lock_or_recover();
         if activity.exclusive
             || activity.active_operations > 0
-            || self.recording_handle.lock().map_err(|e| e.to_string())?.is_some()
+            || self.recording_handle.lock_or_recover().is_some()
         {
             return Err("An audio or model operation is in progress".into());
         }
@@ -270,6 +452,7 @@ impl AudioState {
         Ok(ModelOperationGuard {
             activity: self.model_activity.clone(),
             exclusive: true,
+            released: false,
         })
     }
 
@@ -323,12 +506,15 @@ impl AudioState {
 
     /// True when at least one ASR bundle exists on disk for the currently selected engine.
     /// Used by the tray menu to distinguish "Load Model" from "No model found".
+    /// The answer is cached per engine (the tray asks on the main thread on
+    /// every state change, and the models folder can be on a slow drive) until
+    /// `invalidate_downloaded_models` runs.
     pub fn active_engine_has_downloaded_model(&self) -> bool {
         let engine = match self.active_engine.lock() {
             Ok(g) => *g,
             Err(_) => ASREngine::Whisper,
         };
-        match engine {
+        downloaded_model_cached(engine, || match engine {
             ASREngine::Whisper => crate::whisper::WhisperManager::list_available_models()
                 .map(|v| !v.is_empty())
                 .unwrap_or(false),
@@ -338,7 +524,7 @@ impl AudioState {
             ASREngine::Cohere => crate::gguf_asr::list_available(COHERE_MODELS)
                 .map(|v| !v.is_empty())
                 .unwrap_or(false),
-        }
+        })
     }
 
     /// The GGUF manager behind `engine` (Granite or Cohere); None for Whisper.
@@ -366,6 +552,11 @@ impl AudioState {
     }
 
     /// True when any ASR engine has a model loaded (from the snapshots).
+    /// The engine whose model is loading now, if a load is announced.
+    pub fn loading_engine(&self) -> Option<ASREngine> {
+        self.model_activity.lock_or_recover().load.as_ref().map(|load| load.engine)
+    }
+
     pub fn any_asr_loaded(&self) -> bool {
         self.whisper_snapshot().model.is_some()
             || [ASREngine::Granite, ASREngine::Cohere]
@@ -378,11 +569,11 @@ impl AudioState {
     pub fn unload_all_loaded_asr(&self) -> Result<Vec<&'static str>, String> {
         // Keep this gate locked through the entire unload. New operations cannot
         // start between the idle check and dropping the weights.
-        let activity = self.model_activity.lock().map_err(|e| e.to_string())?;
+        let activity = self.model_activity.lock_or_recover();
         if activity.active_operations > 0
             || activity.exclusive
             || self.recording_session_transition_active()
-            || self.recording_handle.lock().map_err(|e| e.to_string())?.is_some()
+            || self.recording_handle.lock_or_recover().is_some()
             || self.engine_loading.load(std::sync::atomic::Ordering::Acquire)
         {
             return Err("An audio or model operation is in progress".into());
@@ -393,8 +584,10 @@ impl AudioState {
     /// Non-blocking availability for manual unload controls. The unload itself
     /// rechecks the operation gate, so an out-of-date UI cannot interrupt work.
     pub fn manual_model_unload_available(&self) -> bool {
-        let Ok(activity) = self.model_activity.try_lock() else {
-            return false;
+        let activity = match self.model_activity.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
         };
         activity.active_operations == 0
             && !activity.exclusive
@@ -417,22 +610,24 @@ impl AudioState {
         crate::memory::with_platform_pool(crate::speaker_embedding::release_speaker_session_if_idle);
         let mut unloaded = Vec::new();
 
+        // A panic during an earlier transcription must not block unloading
+        // until restart: the manager is still usable.
         {
-            let mut w = self.whisper.lock().map_err(|e| e.to_string())?;
+            let mut w = self.whisper.lock_or_recover();
             if w.get_current_model().is_some() {
                 w.unload();
                 unloaded.push("whisper");
             }
         }
         {
-            let mut g = self.granite.lock().map_err(|e| e.to_string())?;
+            let mut g = self.granite.lock_or_recover();
             if g.get_status().loaded {
                 g.unload();
                 unloaded.push("granite");
             }
         }
         {
-            let mut c = self.cohere.lock().map_err(|e| e.to_string())?;
+            let mut c = self.cohere.lock_or_recover();
             if c.get_status().loaded {
                 c.unload();
                 unloaded.push("cohere2");
@@ -455,7 +650,7 @@ mod model_activity_tests {
         let state = AudioState::new(
             WhisperManager::new(),
             GgufAsrManager::granite(),
-            VADManager::new().unwrap(),
+            VADManager::new(),
             GgufAsrManager::cohere(),
         );
         let loading = state.begin_exclusive_model_operation().unwrap();
@@ -469,12 +664,127 @@ mod model_activity_tests {
         drop(capture);
         assert!(state.begin_exclusive_model_operation().is_ok());
     }
+    fn new_state() -> AudioState {
+        AudioState::new(
+            WhisperManager::new(),
+            GgufAsrManager::granite(),
+            VADManager::new(),
+            GgufAsrManager::cohere(),
+        )
+    }
+
+    const NO_WAIT: std::time::Duration = std::time::Duration::ZERO;
+
+    #[test]
+    fn a_dictation_shares_a_load_of_its_own_model_once_the_loader_holds_the_engine() {
+        let state = new_state();
+        let loading = state.begin_exclusive_model_operation().unwrap();
+        let progress = loading.announce_load(ASREngine::Granite, Some("granite-a")).unwrap();
+        // Announced but the engine isn't locked yet: the dictation waits (and here gives up).
+        assert!(state.join_model_load(ASREngine::Granite, "granite-a", NO_WAIT).is_err());
+        progress.holds_engine("granite-a");
+        let Ok(ModelLoadJoin::Joined(recording)) = state.join_model_load(ASREngine::Granite, "granite-a", NO_WAIT)
+        else {
+            panic!("the dictation joins the load of its own model");
+        };
+        // Everything else still waits for the load.
+        assert!(state.begin_model_operation().is_err());
+        assert!(state.begin_exclusive_model_operation().is_err());
+        assert!(state.unload_all_loaded_asr().is_err());
+        // The joined dictation can be stopped before the model is ready.
+        drop(state.begin_recording_end_operation().unwrap());
+        assert!(loading.finish_load(), "the loader reports to the dictation that joined");
+        // The load is over, the recording still holds the models.
+        assert!(state.begin_exclusive_model_operation().is_err());
+        assert!(state.unload_all_loaded_asr().is_err());
+        assert!(state.begin_model_operation().is_ok());
+        drop(recording);
+        assert!(state.begin_exclusive_model_operation().is_ok());
+    }
+
+    #[test]
+    fn a_dictation_for_another_model_or_engine_is_refused_during_a_load() {
+        let state = new_state();
+        let loading = state.begin_exclusive_model_operation().unwrap();
+        loading.announce_load(ASREngine::Whisper, Some("base.en")).unwrap().holds_engine("base.en");
+        let other_model = state.join_model_load(ASREngine::Whisper, "small.en", NO_WAIT);
+        assert!(other_model.is_err_and(|e| e.contains("Whisper (base.en) is still loading")));
+        assert!(state.join_model_load(ASREngine::Granite, "base.en", NO_WAIT).is_err());
+        // Nobody joined: stopping is refused as before, and the loader has no one to tell.
+        assert!(state.begin_recording_end_operation().is_err());
+        assert!(!loading.finish_load());
+        assert!(state.begin_exclusive_model_operation().is_ok());
+    }
+
+    #[test]
+    fn other_exclusive_operations_are_never_joined() {
+        let state = new_state();
+        let moving = state.begin_exclusive_model_operation().unwrap();
+        assert!(state.join_model_load(ASREngine::Whisper, "base.en", NO_WAIT).is_err());
+        assert!(state.begin_recording_end_operation().is_err());
+        drop(moving);
+        // A load that ended (or failed) clears its announcement with the gate.
+        let loading = state.begin_exclusive_model_operation().unwrap();
+        loading.announce_load(ASREngine::Cohere, Some("c")).unwrap().holds_engine("c");
+        drop(loading);
+        let moving = state.begin_exclusive_model_operation().unwrap();
+        assert!(state.join_model_load(ASREngine::Cohere, "c", NO_WAIT).is_err());
+        drop(moving);
+        assert!(matches!(
+            state.join_model_load(ASREngine::Cohere, "c", NO_WAIT),
+            Ok(ModelLoadJoin::Idle(_))
+        ));
+    }
+
+    #[test]
+    fn a_load_without_a_model_id_is_joined_once_it_resolves_the_same_model() {
+        let state = new_state();
+        let loading = state.begin_exclusive_model_operation().unwrap();
+        let progress = loading.announce_load(ASREngine::Granite, None).unwrap();
+        let joiner = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                state.join_model_load(ASREngine::Granite, "granite-a", std::time::Duration::from_secs(5))
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        progress.holds_engine("granite-a");
+        assert!(matches!(joiner.join().unwrap(), Ok(ModelLoadJoin::Joined(_))));
+        assert!(loading.finish_load());
+
+        let loading = state.begin_exclusive_model_operation().unwrap();
+        loading.announce_load(ASREngine::Granite, None).unwrap().holds_engine("granite-b");
+        assert!(state.join_model_load(ASREngine::Granite, "granite-a", NO_WAIT).is_err());
+        drop(loading);
+    }
+
+    #[test]
+    fn a_waiting_dictation_starts_normally_when_the_load_ends_first() {
+        let state = new_state();
+        let loading = state.begin_exclusive_model_operation().unwrap();
+        loading.announce_load(ASREngine::Whisper, Some("base.en")).unwrap();
+        let joiner = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                state.join_model_load(ASREngine::Whisper, "base.en", std::time::Duration::from_secs(5))
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // e.g. the model file was missing: the loader never took the engine.
+        assert!(!loading.finish_load());
+        let Ok(ModelLoadJoin::Idle(operation)) = joiner.join().unwrap() else {
+            panic!("an ordinary start once the gate is free");
+        };
+        assert!(state.begin_exclusive_model_operation().is_err());
+        drop(operation);
+    }
+
     #[test]
     fn enrollment_reserves_capture_and_models_until_the_worker_finishes() {
         let state = AudioState::new(
             WhisperManager::new(),
             GgufAsrManager::granite(),
-            VADManager::new().unwrap(),
+            VADManager::new(),
             GgufAsrManager::cohere(),
         );
         let guard = state.begin_voice_enrollment().unwrap();
@@ -504,7 +814,7 @@ mod model_activity_tests {
         let state = AudioState::new(
             WhisperManager::new(),
             GgufAsrManager::granite(),
-            VADManager::new().unwrap(),
+            VADManager::new(),
             GgufAsrManager::cohere(),
         );
         let busy = state.begin_model_operation().unwrap();
@@ -520,7 +830,7 @@ mod model_activity_tests {
         let state = AudioState::new(
             WhisperManager::new(),
             GgufAsrManager::granite(),
-            VADManager::new().unwrap(),
+            VADManager::new(),
             GgufAsrManager::cohere(),
         );
         let operation = state.begin_model_operation().unwrap();
@@ -544,7 +854,7 @@ mod model_activity_tests {
         let state = AudioState::new(
             WhisperManager::new(),
             GgufAsrManager::granite(),
-            VADManager::new().unwrap(),
+            VADManager::new(),
             GgufAsrManager::cohere(),
         );
         let operation = state.begin_model_operation().unwrap();
@@ -562,7 +872,7 @@ mod model_activity_tests {
         let state = AudioState::new(
             WhisperManager::new(),
             GgufAsrManager::granite(),
-            VADManager::new().unwrap(),
+            VADManager::new(),
             GgufAsrManager::cohere(),
         );
         assert!(state.manual_model_unload_available());
@@ -591,7 +901,7 @@ mod model_activity_tests {
         let state = AudioState::new(
             WhisperManager::new(),
             GgufAsrManager::granite(),
-            VADManager::new().unwrap(),
+            VADManager::new(),
             GgufAsrManager::cohere(),
         );
         let moving = state.begin_exclusive_model_operation().unwrap();
@@ -611,7 +921,7 @@ mod model_activity_tests {
         let state = AudioState::new(
             WhisperManager::new(),
             GgufAsrManager::granite(),
-            VADManager::new().unwrap(),
+            VADManager::new(),
             GgufAsrManager::cohere(),
         );
         let first = state.begin_recording_transition().unwrap();
@@ -626,7 +936,7 @@ mod model_activity_tests {
         let state = AudioState::new(
             WhisperManager::new(),
             GgufAsrManager::granite(),
-            VADManager::new().unwrap(),
+            VADManager::new(),
             GgufAsrManager::cohere(),
         );
         let stop = state.begin_recording_session_transition().unwrap();
@@ -647,7 +957,7 @@ mod model_activity_tests {
         let state = AudioState::new(
             WhisperManager::new(),
             GgufAsrManager::granite(),
-            VADManager::new().unwrap(),
+            VADManager::new(),
             GgufAsrManager::cohere(),
         );
         let held = state.begin_recording_transition().unwrap();
@@ -659,5 +969,76 @@ mod model_activity_tests {
         let allowed = std::thread::spawn(move || other.begin_recording_transition().is_ok());
         assert!(allowed.join().unwrap());
         assert!(state.begin_recording_transition().is_ok());
+    }
+
+    #[test]
+    fn guard_drop_and_model_gates_recover_after_poisoned_activity_lock() {
+        let state = AudioState::new(
+            WhisperManager::new(),
+            GgufAsrManager::granite(),
+            VADManager::new(),
+            GgufAsrManager::cohere(),
+        );
+        let exclusive = state.begin_exclusive_model_operation().unwrap();
+        let activity = state.model_activity.clone();
+        let _ = std::thread::spawn(move || {
+            let _lock = activity.lock().unwrap();
+            panic!("poison model_activity");
+        })
+        .join();
+        assert!(state.model_activity.is_poisoned());
+
+        drop(exclusive);
+        let shared = state.begin_model_operation().unwrap();
+        assert!(state.begin_exclusive_model_operation().is_err());
+        drop(shared);
+        assert!(state.begin_exclusive_model_operation().is_ok());
+        assert!(state.manual_model_unload_available());
+        assert!(state.unload_all_loaded_asr().is_ok());
+    }
+
+    #[test]
+    fn downloaded_model_answers_are_cached_until_invalidated() {
+        use std::cell::Cell;
+        let scans = Cell::new(0);
+        let scan = |answer: bool| {
+            let scans = &scans;
+            move || {
+                scans.set(scans.get() + 1);
+                answer
+            }
+        };
+        invalidate_downloaded_models();
+        assert!(downloaded_model_cached(ASREngine::Granite, scan(true)));
+        assert!(downloaded_model_cached(ASREngine::Granite, scan(false)));
+        assert_eq!(scans.get(), 1, "the second ask is answered from the cache");
+        invalidate_downloaded_models();
+        assert!(!downloaded_model_cached(ASREngine::Granite, scan(false)));
+        assert_eq!(scans.get(), 2);
+        // An invalidation during a scan keeps that scan's answer out of the cache.
+        invalidate_downloaded_models();
+        assert!(downloaded_model_cached(ASREngine::Granite, || {
+            invalidate_downloaded_models();
+            true
+        }));
+        assert!(!downloaded_model_cached(ASREngine::Granite, scan(false)));
+    }
+
+    #[test]
+    fn unload_recovers_a_poisoned_engine_lock() {
+        let state = AudioState::new(
+            WhisperManager::new(),
+            GgufAsrManager::granite(),
+            VADManager::new(),
+            GgufAsrManager::cohere(),
+        );
+        let granite = state.granite.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = granite.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(state.granite.is_poisoned());
+        assert_eq!(state.unload_all_loaded_asr(), Ok(Vec::new()));
     }
 }
