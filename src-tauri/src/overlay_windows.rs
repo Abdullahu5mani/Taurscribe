@@ -32,6 +32,9 @@ pub(super) mod webview {
     /// Bumped by every show, so a hide that is still waiting can tell it was overtaken.
     static SHOW_GEN: AtomicU64 = AtomicU64::new(0);
 
+    /// Creates the overlay here, not in tauri.windows.conf.json: a window from
+    /// the config got the default "Tauri App" title and could take focus, and
+    /// Windows then drew a title bar on it whenever it activated it.
     pub fn init(app: &AppHandle) {
         if app.get_webview_window("overlay").is_some() {
             return;
@@ -57,18 +60,20 @@ pub(super) mod webview {
     }
 
     pub fn show(app: &AppHandle) {
-        SHOW_GEN.fetch_add(1, Ordering::SeqCst);
+        let generation = SHOW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        log::info!("[OVERLAY] show #{generation}");
         if let Some(overlay) = app.get_webview_window("overlay") {
             let monitor = active_monitor(app).or_else(|| overlay.primary_monitor().ok().flatten());
 
             if let Some(m) = monitor {
-                let msize = m.size();
-                let mpos = m.position();
-                let osize = overlay.outer_size().unwrap_or(tauri::PhysicalSize::new(80, 80));
-                let x = mpos.x + ((msize.width as i32 - osize.width as i32) / 2);
-                let bottom_margin = (120.0 * m.scale_factor()) as i32;
-                let y = mpos.y + msize.height as i32 - osize.height as i32 - bottom_margin;
-                let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
+                if let Ok(osize) = overlay.outer_size() {
+                    let msize = m.size();
+                    let mpos = m.position();
+                    let x = mpos.x + ((msize.width as i32 - osize.width as i32) / 2);
+                    let bottom_margin = (120.0 * m.scale_factor()) as i32;
+                    let y = mpos.y + msize.height as i32 - osize.height as i32 - bottom_margin;
+                    let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
+                }
             }
             clip_to_pill(&overlay);
             let _ = overlay.set_always_on_top(true);
@@ -81,8 +86,8 @@ pub(super) mod webview {
     /// Tauri's `show()` uses `ShowWindow(SW_SHOW)`, which activates the window
     /// even though it was built unfocusable: typing went to the capsule and a
     /// full-screen game minimized. Tauri still counts the window as hidden,
-    /// which is harmless: its own `hide()` always hides, and nothing else
-    /// changes the overlay's window flags while it is up.
+    /// so its `hide()` would do nothing (it skips flags that haven't
+    /// changed); `hide_window` hides it the same raw way.
     fn show_without_focus(overlay: &tauri::WebviewWindow) {
         use std::ffi::c_void;
         #[link(name = "user32")]
@@ -115,6 +120,26 @@ pub(super) mod webview {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+        }
+    }
+
+    /// Hides the capsule with `ShowWindow`, the counterpart of
+    /// `show_without_focus`. Tauri's `hide()` did nothing here, as it believed
+    /// the window was already hidden: the blank capsule stayed on screen and a
+    /// click on its spot raised it as an empty box with a title bar.
+    fn hide_window(overlay: &tauri::WebviewWindow) {
+        use std::ffi::c_void;
+        #[link(name = "user32")]
+        extern "system" {
+            fn ShowWindow(window: *mut c_void, command: i32) -> i32;
+        }
+        const SW_HIDE: i32 = 0;
+        match overlay.hwnd() {
+            // SAFETY: a plain user32 call on our own window handle.
+            Ok(hwnd) => unsafe {
+                ShowWindow(hwnd.0 as *mut c_void, SW_HIDE);
+            },
+            Err(error) => log::warn!("[OVERLAY] Could not hide Windows overlay: {error}"),
         }
     }
 
@@ -176,16 +201,25 @@ pub(super) mod webview {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(60));
             // A dictation that started meanwhile keeps the overlay up.
-            if SHOW_GEN.load(Ordering::SeqCst) != shown {
+            let now = SHOW_GEN.load(Ordering::SeqCst);
+            if now != shown {
+                log::info!("[OVERLAY] hide after show #{shown} skipped: show #{now} came after it");
                 return;
             }
             if let Some(overlay) = app.get_webview_window("overlay") {
-                let _ = overlay.hide();
+                hide_window(&overlay);
+                log::info!("[OVERLAY] hidden after show #{shown}");
             }
         });
     }
 
     pub fn set_state(app: &AppHandle, payload: OverlayStatePayload) {
+        // "hidden" means nothing should be on screen, so make sure nothing is:
+        // a hide that a show overtook would otherwise leave a blank window up.
+        if payload.phase == "hidden" {
+            hide(app);
+            return;
+        }
         if let Some(overlay) = app.get_webview_window("overlay") {
             let _ = overlay.emit(crate::events::OVERLAY_STATE, payload);
         }
