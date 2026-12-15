@@ -500,6 +500,30 @@ return (current application's NSProcessInfo's processInfo()'s processIdentifier(
     }
 
     #[test]
+    fn a_browser_call_nothing_names_is_never_auto_recorded() {
+        // Dec 13 on the MacBook Air: a Chrome tab turned on the mic, and no
+        // address or title could be read.
+        for app in ["Google Chrome", "Google Chrome Helper (Aperitif)", "Safari"] {
+            let mut unnamed = meeting(50, app, "browser", 95);
+            unnamed.title.clear();
+            assert!(is_unidentified_browser_call(&unnamed), "{app}");
+        }
+        let mut titled = meeting(51, "Google Chrome", "browser", 95);
+        titled.title = "Weekly sync - Google Chrome".into();
+        assert!(!is_unidentified_browser_call(&titled), "a title names it");
+        let mut linked = meeting(52, "Google Chrome", "browser", 95);
+        linked.title.clear();
+        linked.url = "https://whereby.com/team".into();
+        assert!(!is_unidentified_browser_call(&linked), "an address names it");
+        let mut meet = meeting(53, "Google Chrome", "meet", 95);
+        meet.title.clear();
+        assert!(!is_unidentified_browser_call(&meet), "a known service");
+        let mut zoom_app = meeting(54, "zoom.us", "other", 95);
+        zoom_app.title.clear();
+        assert!(!is_unidentified_browser_call(&zoom_app), "not a browser");
+    }
+
+    #[test]
     fn discord_playing_sound_without_the_mic_is_no_call() {
         let mut discord = meeting(40, "Discord", "discord", 70);
         discord.is_using_mic = false;
@@ -756,20 +780,207 @@ return (current application's NSProcessInfo's processInfo()'s processIdentifier(
     }
 
     #[test]
+    fn failed_reconcile_tasks_skip_the_pass_instead_of_ending_live_calls() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut meet = meeting(20, "Google Chrome", "meet", 90);
+        meet.url = "https://meet.google.com/abc-defg-hij".into();
+        let cache = Mutex::new(vec![meet]);
+        let mut missed = std::collections::HashMap::new();
+
+        rt.block_on(async {
+            // A panicked scan task must not count as a miss or end the cached call.
+            for _ in 0..=REAPER_MISSES_BEFORE_END {
+                let mut mic_checked = false;
+                let res = reconcile_pass(
+                    &cache,
+                    tokio::task::spawn_blocking(|| -> Vec<MeetingInfo> { panic!("scan panic") }),
+                    |_| {
+                        mic_checked = true;
+                        async { Ok::<std::collections::HashSet<u32>, &str>(Default::default()) }
+                    },
+                    &mut missed,
+                    std::time::Instant::now(),
+                    None,
+                    || true,
+                )
+                .await;
+                assert!(res.is_none());
+                assert!(!mic_checked);
+                assert_eq!(cache.lock_or_recover().len(), 1);
+                assert!(missed.is_empty());
+            }
+
+            // A panicked mic-check task must not look like the browser dropped the mic.
+            for _ in 0..=REAPER_MISSES_BEFORE_END {
+                let res = reconcile_pass(
+                    &cache,
+                    async { Ok::<Vec<MeetingInfo>, &str>(Vec::new()) },
+                    |_| tokio::task::spawn_blocking(|| -> std::collections::HashSet<u32> { panic!("mic panic") }),
+                    &mut missed,
+                    std::time::Instant::now(),
+                    None,
+                    || true,
+                )
+                .await;
+                assert!(res.is_none());
+                assert_eq!(cache.lock_or_recover().len(), 1);
+                assert!(missed.is_empty());
+            }
+
+            // A genuine empty scan with no mic still closes the call after REAPER_MISSES_BEFORE_END misses.
+            for _ in 1..REAPER_MISSES_BEFORE_END {
+                let res = reconcile_pass(
+                    &cache,
+                    async { Ok::<Vec<MeetingInfo>, &str>(Vec::new()) },
+                    |_| async { Ok::<std::collections::HashSet<u32>, &str>(Default::default()) },
+                    &mut missed,
+                    std::time::Instant::now(),
+                    None,
+                    || true,
+                )
+                .await
+                .unwrap();
+                assert!(res.closed.is_empty());
+                assert_eq!(cache.lock_or_recover().len(), 1);
+            }
+            let res = reconcile_pass(
+                &cache,
+                async { Ok::<Vec<MeetingInfo>, &str>(Vec::new()) },
+                |_| async { Ok::<std::collections::HashSet<u32>, &str>(Default::default()) },
+                &mut missed,
+                std::time::Instant::now(),
+                None,
+                || true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.closed.iter().map(|m| m.pid).collect::<Vec<_>>(), vec![20]);
+            assert!(cache.lock_or_recover().is_empty());
+            assert!(missed.is_empty());
+        });
+    }
+
+    #[test]
     fn test_meeting_detector_scan() {
         let manager = MeetingDetectorManager::new();
         let status = manager.get_status();
         assert_eq!(status.supported, cfg!(any(target_os = "macos", target_os = "windows")));
 
-        // Calling scan should not crash and should return a valid slice
         let meetings = manager.scan();
-        println!("Scan returned {} active meetings:", meetings.len());
-        for (i, m) in meetings.iter().enumerate() {
-            println!(
-                "  [{}] app='{}', platform='{}', title='{}', url='{}', pid={}, confidence={}%, should_record={}, is_using_mic={}, is_playing_audio={}",
-                i + 1, m.app_name, m.platform, m.title, m.url, m.pid, m.confidence, m.should_record, m.is_using_mic, m.is_playing_audio
-            );
-        }
+        assert!(meetings.is_empty());
+    }
+
+    #[test]
+    fn a_new_call_in_the_same_process_starts_with_no_misses() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let none = std::collections::HashSet::new();
+        let mut missed = std::collections::HashMap::new();
+        let call = meeting(4_200_030, "Google Chrome", "meet", 95);
+        // A call the watcher ended before the next pass leaves no count behind.
+        let mut cache = vec![call.clone()];
+        reconcile(&mut cache, &[], &none, &mut missed);
+        cache.clear();
+        reconcile(&mut cache, &[], &none, &mut missed);
+        assert!(missed.is_empty());
+        // Ended and replaced by a new call in the same browser between passes.
+        let cache = Mutex::new(vec![call.clone()]);
+        let empty_pass = |missed: &mut std::collections::HashMap<u32, u32>, previous| {
+            rt.block_on(reconcile_pass(
+                &cache,
+                async { Ok::<Vec<MeetingInfo>, &str>(Vec::new()) },
+                |_| async { Ok::<std::collections::HashSet<u32>, &str>(Default::default()) },
+                missed,
+                std::time::Instant::now(),
+                previous,
+                || true,
+            ))
+            .unwrap()
+        };
+        let first = std::time::Instant::now();
+        empty_pass(&mut missed, None);
+        assert_eq!(missed.get(&call.pid), Some(&1));
+        assert_eq!(take_pid(&mut cache.lock_or_recover(), call.pid).len(), 1);
+        cache.lock_or_recover().push(call.clone());
+        let closed = empty_pass(&mut missed, Some(first)).closed;
+        assert!(closed.is_empty(), "one missed scan ended the new call");
+        assert_eq!(cache.lock_or_recover().len(), 1);
+    }
+
+    #[test]
+    fn a_pass_finishing_after_detection_stopped_adds_nothing() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let cache = Mutex::new(Vec::new());
+        let mut missed = std::collections::HashMap::new();
+        let res = rt.block_on(reconcile_pass(
+            &cache,
+            async { Ok::<Vec<MeetingInfo>, &str>(vec![meeting(31, "zoom.us", "zoom", 95)]) },
+            |_| async { Ok::<std::collections::HashSet<u32>, &str>(Default::default()) },
+            &mut missed,
+            std::time::Instant::now(),
+            None,
+            || false,
+        ));
+        assert!(res.is_none());
+        assert!(cache.lock_or_recover().is_empty());
+    }
+
+    #[test]
+    fn a_scan_begun_before_a_call_ended_does_not_bring_it_back() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let call = meeting(4_200_032, "zoom.us", "zoom", 95);
+        let cache = Mutex::new(vec![call.clone()]);
+        let mut missed = std::collections::HashMap::new();
+        let scan_started = std::time::Instant::now();
+        // The watcher ends the call while the scan is still running.
+        assert_eq!(take_pid(&mut cache.lock_or_recover(), call.pid).len(), 1);
+        let res = rt
+            .block_on(reconcile_pass(
+                &cache,
+                async { Ok::<Vec<MeetingInfo>, &str>(vec![call.clone()]) },
+                |_| async { Ok::<std::collections::HashSet<u32>, &str>(Default::default()) },
+                &mut missed,
+                scan_started,
+                None,
+                || true,
+            ))
+            .unwrap();
+        assert!(res.adopted.is_empty(), "a ghost of the ended call was adopted");
+        assert!(cache.lock_or_recover().is_empty());
+        // A scan begun after the ending can find a new call there.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let res = rt
+            .block_on(reconcile_pass(
+                &cache,
+                async { Ok::<Vec<MeetingInfo>, &str>(vec![call.clone()]) },
+                |_| async { Ok::<std::collections::HashSet<u32>, &str>(Default::default()) },
+                &mut missed,
+                std::time::Instant::now(),
+                None,
+                || true,
+            ))
+            .unwrap();
+        assert_eq!(res.adopted.len(), 1);
+    }
+
+    #[test]
+    fn a_scan_adds_calls_without_dropping_the_ones_it_missed() {
+        let mut cache = vec![meeting(33, "Google Chrome", "meet", 95)];
+        let (adopted, promoted) = adopt(&mut cache, &[meeting(34, "zoom.us", "zoom", 95), meeting(35, "Music", "other", 10)]);
+        assert_eq!(adopted.iter().map(|m| m.pid).collect::<Vec<_>>(), vec![34]);
+        assert!(promoted.is_empty());
+        assert_eq!(cache.iter().map(|m| m.pid).collect::<Vec<_>>(), vec![33, 34]);
+    }
+
+    #[test]
+    fn the_tray_redraws_only_for_a_different_call() {
+        let a = meeting(36, "zoom.us", "zoom", 95);
+        let mut offered = a.clone();
+        offered.should_record = false;
+        assert!(same_call(None, None));
+        assert!(same_call(Some(&a), Some(&a.clone())));
+        assert!(!same_call(Some(&a), None));
+        assert!(!same_call(Some(&a), Some(&offered)));
+        assert!(!same_call(Some(&a), Some(&meeting(37, "zoom.us", "zoom", 95))));
     }
 
 mod lifecycle_tests {

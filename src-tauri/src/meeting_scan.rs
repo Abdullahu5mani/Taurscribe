@@ -92,8 +92,16 @@ pub(super) mod platform_impl {
     /// the Apple Event waits on that prompt. A detector waiting with it froze
     /// the whole app (2026-12-07), so callers give up after `SCRIPT_WAIT` and,
     /// while one script is stuck, new ones are skipped rather than queued.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", test))]
     pub(in crate::meeting_detector) fn run_applescript(source: &str) -> Option<String> {
+        run_applescript_answered(source).flatten()
+    }
+
+    /// `None` when the script was skipped (another is stuck) or didn't answer
+    /// in time; `Some(None)` when it answered with an error. Only an answer is
+    /// worth caching: a skip says nothing about the browser.
+    #[cfg(target_os = "macos")]
+    fn run_applescript_answered(source: &str) -> Option<Option<String>> {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
         const SCRIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -116,10 +124,10 @@ pub(super) mod platform_impl {
         let sent = RUNNER.lock().ok().and_then(|runner| runner.as_ref()?.send((source.to_string(), reply)).ok());
         if sent.is_none() {
             BUSY.store(false, Ordering::SeqCst);
-            return None;
+            return Some(None);
         }
         match result.recv_timeout(SCRIPT_WAIT) {
-            Ok(text) => text,
+            Ok(text) => Some(text),
             Err(_) => {
                 log::warn!("[MEETING] A browser script hasn't answered in {}s; skipping it (is a permission prompt open?)", SCRIPT_WAIT.as_secs());
                 None
@@ -172,7 +180,9 @@ pub(super) mod platform_impl {
                 return listing.clone();
             }
         }
-        let listing = run_applescript(script);
+        // Skipped or unanswered (a stuck script, a pending permission prompt):
+        // not cached, so the next scan asks again instead of missing a call for 20 s.
+        let listing = run_applescript_answered(script)?;
         if let Ok(mut cache) = TAB_LISTINGS.lock() {
             cache.insert(browser.to_string(), (std::time::Instant::now(), listing.clone()));
         }
@@ -258,6 +268,9 @@ pub(super) mod platform_impl {
             }
         }
         let lobby = apply_browser_call_state(&mut info, state);
+        if is_unidentified_browser_call(&info) {
+            info.should_record = false;
+        }
         let idle = is_idle_chat_audio(&info);
         let weak = !info.should_record && info.confidence < 70 && !info.is_using_mic && !info.is_playing_audio;
         Admission {

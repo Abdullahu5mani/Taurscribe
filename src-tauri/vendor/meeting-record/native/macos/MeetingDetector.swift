@@ -147,19 +147,33 @@ enum MeetingDetector {
 
     /// The user-visible process for a group of audio processes. `NSWorkspace` lists
     /// only real applications, which filters out helpers.
+    ///
+    /// Some helpers are listed too: Chrome's camera service ("Google Chrome
+    /// Helper (Aperitif)", com.google.Chrome.helper) registers as an accessory
+    /// app. It has no windows, so its tab's address and title can't be read.
+    /// An app with a Dock icon (regular policy) wins over a helper.
     private static func ownerPID(for processes: [AudioProcess]) -> pid_t? {
         let apps = NSWorkspace.shared.runningApplications
-        let appPIDs = Set(apps.map(\.processIdentifier))
-        if let direct = processes.first(where: { appPIDs.contains($0.pid) }) {
+        let regular = apps.filter { $0.activationPolicy == .regular }
+        let regularPIDs = Set(regular.map(\.processIdentifier))
+        if let direct = processes.first(where: { regularPIDs.contains($0.pid) }) {
             return direct.pid
         }
-        // Otherwise match the helper's bundle id prefix against a real app.
-        guard let bundleID = processes.first?.bundleID.lowercased(),
-              !bundleID.isEmpty else { return nil }
-        return apps.first { app in
-            guard let id = app.bundleIdentifier?.lowercased() else { return false }
-            return bundleID.hasPrefix(id) || id.hasPrefix(bundleID)
-        }?.processIdentifier
+        // Match the helper's bundle id prefix against a real app: the shortest
+        // matching id is the app itself (com.google.Chrome, not .helper).
+        if let bundleID = processes.first?.bundleID.lowercased(), !bundleID.isEmpty {
+            let matches = regular.filter { app in
+                guard let id = app.bundleIdentifier?.lowercased() else { return false }
+                return bundleID.hasPrefix(id) || id.hasPrefix(bundleID)
+            }
+            if let app = matches.min(by: {
+                ($0.bundleIdentifier?.count ?? .max) < ($1.bundleIdentifier?.count ?? .max)
+            }) {
+                return app.processIdentifier
+            }
+        }
+        let appPIDs = Set(apps.map(\.processIdentifier))
+        return processes.first(where: { appPIDs.contains($0.pid) })?.pid
     }
 
     /// Executable name as reported by the kernel.

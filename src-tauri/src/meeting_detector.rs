@@ -97,6 +97,16 @@ fn apply_browser_call_state(info: &mut MeetingInfo, call: BrowserCall) -> bool {
     is_prejoin_window_title(&info.title)
 }
 
+/// A browser call nothing names: no page address and no title could be read.
+/// Any site that turns on the microphone looks like this (voice search, a
+/// camera test, a voice note), so it is offered, never auto-recorded.
+fn is_unidentified_browser_call(info: &MeetingInfo) -> bool {
+    is_browser(&info.app_name)
+        && matches!(info.platform.as_str(), "browser" | "other" | "unknown" | "")
+        && info.url.trim().is_empty()
+        && info.title.trim().is_empty()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingInfo {
     pub pid: u32,
@@ -248,8 +258,18 @@ fn publish(app: &AppHandle, cache: &Mutex<Vec<MeetingInfo>>, news: Vec<CallNews>
     if news.is_empty() {
         return;
     }
-    let top = top_meeting(&cache.lock_or_recover());
-    sync_detector_tray(app, top.as_ref());
+    // The watcher and the reaper can publish at once, each drawing the call it
+    // read: after drawing, check the cache still has that call on top, so the
+    // last drawing is never an older one.
+    let mut shown = top_meeting(&cache.lock_or_recover());
+    for _ in 0..3 {
+        sync_detector_tray(app, shown.as_ref());
+        let now = top_meeting(&cache.lock_or_recover());
+        if same_call(now.as_ref(), shown.as_ref()) {
+            break;
+        }
+        shown = now;
+    }
     for item in news {
         match item {
             CallNews::Detected(m) => {
@@ -266,8 +286,19 @@ fn publish(app: &AppHandle, cache: &Mutex<Vec<MeetingInfo>>, news: Vec<CallNews>
     }
 }
 
+/// Whether the tray would draw `a` and `b` the same.
+fn same_call(a: Option<&MeetingInfo>, b: Option<&MeetingInfo>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.pid == b.pid && a.platform == b.platform && a.app_name == b.app_name && a.should_record == b.should_record
+        }
+        _ => false,
+    }
+}
+
 /// Removes and returns the cached calls of a process: empty when it had none,
-/// so a call is only reported ended once.
+/// so a call is only reported ended once. Called with the cache locked.
 fn take_pid(cache: &mut Vec<MeetingInfo>, pid: u32) -> Vec<MeetingInfo> {
     let mut removed = Vec::new();
     cache.retain(|m| {
@@ -278,7 +309,39 @@ fn take_pid(cache: &mut Vec<MeetingInfo>, pid: u32) -> Vec<MeetingInfo> {
             true
         }
     });
+    if !removed.is_empty() {
+        note_ended(pid, std::time::Instant::now());
+    }
     removed
+}
+
+/// Processes whose call ended lately, and when. A scan that began before a
+/// call ended can still list it; it must not bring the call back.
+static RECENTLY_ENDED: Mutex<Vec<(u32, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// How long an ending is remembered: far longer than one scan takes.
+const ENDED_MEMORY: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn note_ended(pid: u32, at: std::time::Instant) {
+    let mut ended = RECENTLY_ENDED.lock_or_recover();
+    ended.retain(|(p, t)| *p != pid && at.saturating_duration_since(*t) < ENDED_MEMORY);
+    ended.push((pid, at));
+}
+
+/// The processes whose call ended at or after `since`.
+fn ended_since(since: std::time::Instant) -> std::collections::HashSet<u32> {
+    RECENTLY_ENDED
+        .lock_or_recover()
+        .iter()
+        .filter(|(_, t)| *t >= since)
+        .map(|(p, _)| *p)
+        .collect()
+}
+
+/// Drops from a scan the calls that ended after it began (`ended`), unless the
+/// cache has the process again (the watcher saw a new call start).
+fn drop_ended_during_scan(scanned: &mut Vec<MeetingInfo>, cache: &[MeetingInfo], ended: &std::collections::HashSet<u32>) {
+    scanned.retain(|s| !ended.contains(&s.pid) || cache.iter().any(|c| c.pid == s.pid));
 }
 
 pub fn sync_detector_tray(app: &AppHandle, meeting: Option<&MeetingInfo>) {
@@ -288,18 +351,24 @@ pub fn sync_detector_tray(app: &AppHandle, meeting: Option<&MeetingInfo>) {
         let paused = state.recording_paused.load(Ordering::Relaxed);
         let app_state = if is_recording && paused {
             crate::types::AppState::Paused
-        } else if is_recording {
-            crate::types::AppState::Recording
         } else {
-            crate::types::AppState::Ready
+            crate::types::AppState::Recording
         };
 
         crate::meeting_ignore::set_tray_call(meeting);
         let plat = meeting.map(|m| m.platform.as_str());
         let pid = meeting.map(|m| m.pid);
         let proc = meeting.map(|m| m.app_name.as_str());
+        // Off the main thread (the watcher's or the reaper's).
+        crate::tray::warm_meeting_icon(proc, pid);
 
-        let _ = crate::tray::update_tray_icon_with_meeting(app, app_state, plat, proc, pid);
+        if is_recording {
+            let _ = crate::tray::update_tray_icon_with_meeting(app, app_state, plat, proc, pid);
+        } else {
+            // Only the call changes: processing, a download or a model load
+            // the tray shows keeps showing.
+            let _ = crate::tray::set_status_meeting(app, plat, proc, pid);
+        }
         let meeting_info = plat.zip(pid);
         crate::tray::update_tray_menu(app, loaded, meeting_info, is_recording);
     }
@@ -331,6 +400,9 @@ fn reconcile(
     mic_held: &std::collections::HashSet<u32>,
     missed_scans: &mut std::collections::HashMap<u32, u32>,
 ) -> Reconciled {
+    // Counts of calls the watcher ended meanwhile: a new call in the same
+    // process must start from zero misses.
+    missed_scans.retain(|pid, _| cache.iter().any(|c| c.pid == *pid));
     let mut closed = Vec::new();
     cache.retain(|cached| {
         if still_scanned(scanned, cached) || mic_held.contains(&cached.pid) || is_test_fixture(cached) {
@@ -346,6 +418,17 @@ fn reconcile(
         closed.push(cached.clone());
         false
     });
+    let (adopted, promoted) = adopt(cache, scanned);
+    Reconciled {
+        closed,
+        adopted,
+        promoted,
+    }
+}
+
+/// Adds the live calls of a scan the cache lacks, and promotes an offered call
+/// whose page now shows in-call controls. Returns (adopted, promoted).
+fn adopt(cache: &mut Vec<MeetingInfo>, scanned: &[MeetingInfo]) -> (Vec<MeetingInfo>, Vec<MeetingInfo>) {
     let mut adopted = Vec::new();
     let mut promoted = Vec::new();
     for s in scanned {
@@ -369,11 +452,7 @@ fn reconcile(
             None => {}
         }
     }
-    Reconciled {
-        closed,
-        adopted,
-        promoted,
-    }
+    (adopted, promoted)
 }
 
 /// What one reconciliation changed in the cache of calls.
@@ -381,6 +460,71 @@ struct Reconciled {
     closed: Vec<MeetingInfo>,
     adopted: Vec<MeetingInfo>,
     promoted: Vec<MeetingInfo>,
+}
+
+/// Runs one reconciliation pass from its blocking scan and mic-check tasks.
+/// A task failure (panic or cancellation) is logged and skipped so it is never
+/// mistaken for an empty desktop or a browser dropping the microphone.
+/// `scan_started` is when the scan began, `previous_scan_started` when the
+/// last pass's did; `live` says detection is still on (a pass finishing after
+/// it was turned off changes nothing).
+async fn reconcile_pass<E1, E2, FScan, FMic>(
+    cache: &Mutex<Vec<MeetingInfo>>,
+    scan_fut: FScan,
+    mic_fut: impl FnOnce(Vec<u32>) -> FMic,
+    missed_scans: &mut std::collections::HashMap<u32, u32>,
+    scan_started: std::time::Instant,
+    previous_scan_started: Option<std::time::Instant>,
+    live: impl Fn() -> bool,
+) -> Option<Reconciled>
+where
+    E1: std::fmt::Display,
+    E2: std::fmt::Display,
+    FScan: std::future::Future<Output = Result<Vec<MeetingInfo>, E1>>,
+    FMic: std::future::Future<Output = Result<std::collections::HashSet<u32>, E2>>,
+{
+    let mut scanned = match scan_fut.await {
+        Ok(scanned) => scanned,
+        Err(error) => {
+            log::warn!("[MEETING REAPER] Reconciliation scan failed; skipping pass: {error}");
+            return None;
+        }
+    };
+    scanned.retain(|m| !crate::meeting_ignore::is_ignored(m));
+    // Web calls the scan lost sight of: kept while their browser still
+    // has the mic (see web_call_outlives_scan).
+    let unseen_web_calls: Vec<u32> = cache
+        .lock_or_recover()
+        .iter()
+        .filter(|cached| !still_scanned(&scanned, cached) && web_call_outlives_scan(cached))
+        .map(|cached| cached.pid)
+        .collect();
+    let mic_held = if unseen_web_calls.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        match mic_fut(unseen_web_calls).await {
+            Ok(held) => held,
+            Err(error) => {
+                log::warn!("[MEETING REAPER] Microphone check failed; skipping pass: {error}");
+                return None;
+            }
+        }
+    };
+    let mut cache = cache.lock_or_recover();
+    // Checked under the cache's lock: stopping empties the cache after
+    // turning detection off, so nothing added here can outlive a stop.
+    if !live() {
+        return None;
+    }
+    drop_ended_during_scan(&mut scanned, &cache, &ended_since(scan_started));
+    // A call the watcher ended since the last pass leaves no misses behind:
+    // a new call in the same process (same browser) starts from zero.
+    if let Some(previous) = previous_scan_started {
+        for pid in ended_since(previous) {
+            missed_scans.remove(&pid);
+        }
+    }
+    Some(reconcile(&mut cache, &scanned, &mic_held, missed_scans))
 }
 
 /// Removes the cached calls on sites the user ignores and returns them.
@@ -420,6 +564,12 @@ fn prioritize_meetings(meetings: &mut [MeetingInfo]) {
     meetings.sort_by_key(meeting_priority);
 }
 
+/// On quit: turn off the browser accessibility flags detection turned on.
+pub(crate) fn restore_browser_accessibility() {
+    #[cfg(target_os = "macos")]
+    browser_activity::restore_all();
+}
+
 pub struct MeetingDetectorManager {
     explicit_scan_count: Arc<std::sync::atomic::AtomicU64>,
     active_meetings: Arc<Mutex<Vec<MeetingInfo>>>,
@@ -428,6 +578,11 @@ pub struct MeetingDetectorManager {
     /// Bumped by every start and stop; a reaper loop runs only while it holds
     /// the latest value (see `ReaperTicket`).
     reaper_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Held through a whole start or stop, so a stop can't land while a start
+    /// is still setting up its watcher (which would then run on, unowned).
+    lifecycle: Mutex<()>,
+    /// For telling the tray and windows about calls an explicit scan finds.
+    app: Mutex<Option<AppHandle>>,
 }
 
 /// A reconciliation loop's claim to keep running. It lapses when detection
@@ -459,12 +614,18 @@ impl Default for MeetingDetectorManager {
 
 impl MeetingDetectorManager {
     pub fn new() -> Self {
+        // Owns the page-accessibility flags turned on in browsers: restores
+        // what a crashed run left on, then serves meeting-record's requests.
+        #[cfg(all(target_os = "macos", not(test)))]
+        browser_activity::install();
         Self {
             explicit_scan_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_meetings: Arc::new(Mutex::new(Vec::new())),
             watcher_handle: Arc::new(Mutex::new(None)),
             is_watching: Arc::new(AtomicBool::new(false)),
             reaper_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            lifecycle: Mutex::new(()),
+            app: Mutex::new(None),
         }
     }
 
@@ -479,18 +640,33 @@ impl MeetingDetectorManager {
             prioritize_meetings(&mut cache);
             return cache;
         }
+        let started = std::time::Instant::now();
         let mut detected = scan::platform_impl::scan_meetings_probing(&cached_call_apps(&self.active_meetings));
         detected.retain(|m| !crate::meeting_ignore::is_ignored(m));
-        let mut cache = self.active_meetings.lock_or_recover();
-        let test_meetings: Vec<_> = cache.iter().filter(|m| is_test_fixture(m)).cloned().collect();
-        *cache = detected.clone();
-        for tm in test_meetings {
-            if !cache.iter().any(|m| m.pid == tm.pid) {
-                cache.push(tm.clone());
+        // Merged into the cache, not replacing it: a call this one scan
+        // misses (its tab hidden for a moment) is ended by the watcher or the
+        // reaper's repeated misses, with an event, never silently here.
+        let (adopted, promoted, mut result) = {
+            let mut cache = self.active_meetings.lock_or_recover();
+            if self.is_watching.load(Ordering::SeqCst) {
+                drop_ended_during_scan(&mut detected, &cache, &ended_since(started));
+                let (adopted, promoted) = adopt(&mut cache, &detected);
+                (adopted, promoted, cache.clone())
+            } else {
+                (Vec::new(), Vec::new(), cache.clone())
             }
+        };
+        let news: Vec<CallNews> = promoted
+            .into_iter()
+            .map(CallNews::Changed)
+            .chain(adopted.into_iter().map(CallNews::Detected))
+            .collect();
+        let app = self.app.lock_or_recover().clone();
+        if let Some(app) = app {
+            publish(&app, &self.active_meetings, news);
         }
-        prioritize_meetings(&mut cache);
-        cache.clone()
+        prioritize_meetings(&mut result);
+        result
     }
 
     fn reaper_ticket(&self) -> ReaperTicket {
@@ -504,10 +680,11 @@ impl MeetingDetectorManager {
 
     /// Start the background watcher to emit meeting events to the frontend.
     pub fn start_watching(&self, app_handle: AppHandle) -> Result<(), String> {
-        // Claimed up front so two concurrent starts can't both go ahead.
+        let _lifecycle = self.lifecycle.lock_or_recover();
         if self.is_watching.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        *self.app.lock_or_recover() = Some(app_handle.clone());
 
         let handle = match scan::platform_impl::start_watcher(app_handle.clone(), self.active_meetings.clone()) {
             Ok(handle) => handle,
@@ -533,6 +710,7 @@ impl MeetingDetectorManager {
             // from. A single scan can come back empty while windows change focus
             // (e.g. another browser window opening), so one miss is not an ending.
             let mut missed_scans: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+            let mut previous_scan_started = None;
             while ticket.live() {
                 tokio::time::sleep(RECONCILE_INTERVAL).await;
                 if !ticket.live() {
@@ -584,38 +762,31 @@ impl MeetingDetectorManager {
                 // browser's accessibility tree and run osascript, so it runs on a
                 // blocking thread rather than an async-runtime worker.
                 let probe = cached_call_apps(&active_cache_reaper);
-                let mut scanned =
-                    tauri::async_runtime::spawn_blocking(move || scan::platform_impl::scan_meetings_probing(&probe))
-                        .await
-                        .unwrap_or_default();
-                scanned.retain(|m| !crate::meeting_ignore::is_ignored(m));
-                // Web calls the scan lost sight of: kept while their browser still
-                // has the mic (see web_call_outlives_scan).
-                let unseen_web_calls: Vec<u32> = active_cache_reaper
-                    .lock_or_recover()
-                    .iter()
-                    .filter(|cached| !still_scanned(&scanned, cached) && web_call_outlives_scan(cached))
-                    .map(|cached| cached.pid)
-                    .collect();
-                let mic_held: std::collections::HashSet<u32> = if unseen_web_calls.is_empty() {
-                    Default::default()
-                } else {
-                    tauri::async_runtime::spawn_blocking(move || {
-                        unseen_web_calls
-                            .into_iter()
-                            .filter(|pid| scan::platform_impl::app_holds_mic(*pid))
-                            .collect()
-                    })
-                    .await
-                    .unwrap_or_default()
-                };
-                let Reconciled {
+                let scan_started = std::time::Instant::now();
+                let previous = previous_scan_started.replace(scan_started);
+                let Some(Reconciled {
                     closed: closed_meetings,
                     adopted: adopted_meetings,
                     promoted: promoted_meetings,
-                } = {
-                    let mut cache = active_cache_reaper.lock_or_recover();
-                    reconcile(&mut cache, &scanned, &mic_held, &mut missed_scans)
+                }) = reconcile_pass(
+                    &active_cache_reaper,
+                    tauri::async_runtime::spawn_blocking(move || scan::platform_impl::scan_meetings_probing(&probe)),
+                    |unseen_web_calls| {
+                        tauri::async_runtime::spawn_blocking(move || {
+                            unseen_web_calls
+                                .into_iter()
+                                .filter(|pid| scan::platform_impl::app_holds_mic(*pid))
+                                .collect::<std::collections::HashSet<u32>>()
+                        })
+                    },
+                    &mut missed_scans,
+                    scan_started,
+                    previous,
+                    || ticket.live(),
+                )
+                .await
+                else {
+                    continue;
                 };
 
                 let mut news = Vec::new();
@@ -648,6 +819,9 @@ impl MeetingDetectorManager {
                     );
                     news.push(CallNews::Ended(closed));
                 }
+                if !ticket.live() {
+                    break;
+                }
                 publish(&app_handle_reaper, &active_cache_reaper, news);
             }
         });
@@ -675,6 +849,7 @@ impl MeetingDetectorManager {
     /// the cache: with nothing left to notice them ending, they would
     /// otherwise stay on the banner and the tray for good. Test fixtures stay.
     fn stop(&self) -> Vec<MeetingInfo> {
+        let _lifecycle = self.lifecycle.lock_or_recover();
         *self.watcher_handle.lock_or_recover() = None;
         self.is_watching.store(false, Ordering::SeqCst);
         self.reaper_generation.fetch_add(1, Ordering::SeqCst);
