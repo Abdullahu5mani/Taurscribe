@@ -46,11 +46,17 @@ export function useMacPermissions(isMac: boolean) {
   }, [refresh]);
 
   const anyMissing = missing.accessibility || missing.input_monitoring;
+  // Only while the banner can be seen: dismissed or with the window hidden it
+  // asked macOS every 2 s for the rest of the launch (audit F26). Focus checks
+  // again, and the tray's own "needs permission" comes from the hotkey listener.
   useEffect(() => {
-    if (!isMac || !anyMissing) return;
-    const timer = setInterval(() => { void refresh(); }, 2000);
+    if (!isMac || !anyMissing || dismissed) return;
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refresh();
+    }, 2000);
     return () => clearInterval(timer);
-  }, [isMac, anyMissing, refresh]);
+  }, [isMac, anyMissing, dismissed, refresh]);
 
   const allow = useCallback(async (kind: MacPermission) => {
     setBusy(kind);

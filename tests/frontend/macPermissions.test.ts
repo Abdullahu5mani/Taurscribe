@@ -49,3 +49,13 @@ test("dismissing stays dismissed when the window regains focus", async () => {
   const again = renderHook(() => useMacPermissions(true)); await again.settle();
   expect(again.handle.current.visible).toBe(false);
 });
+
+// Audit F26: the 2 s check kept running for the whole launch once dismissed.
+test("dismissed, it stops asking macOS every 2 seconds", async () => {
+  const v = renderHook(() => useMacPermissions(true)); await v.settle();
+  v.handle.current.dismiss(); await v.settle();
+  const before = calls.filter(c => c.cmd.startsWith("check_")).length;
+  await new Promise(r => setTimeout(r, 2300)); await v.settle();
+  expect(calls.filter(c => c.cmd.startsWith("check_")).length).toBe(before);
+  v.unmount();
+});
