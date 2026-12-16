@@ -12,15 +12,18 @@ struct Activity {
     background: bool,
     /// "Pause all" in Files: no file starts its next chunk until resumed.
     user_paused: bool,
+    /// A recording meeting has the computer at its limit (meeting_load.rs):
+    /// files and earlier meetings' processing wait until it eases.
+    pressure: bool,
 }
 
 impl Activity {
     fn file_must_wait(&self) -> bool {
-        self.foreground > 0 || self.background || self.user_paused
+        self.foreground > 0 || self.background || self.user_paused || self.pressure
     }
     /// A meeting's transcription is not a file: "Pause all" in Files leaves it running.
     fn meeting_must_wait(&self) -> bool {
-        self.dictations > 0 || self.background
+        self.dictations > 0 || self.background || self.pressure
     }
 }
 #[derive(Default)]
@@ -96,6 +99,16 @@ impl Priority {
         self.changed.notify_all();
     }
 
+    /// Holds (or releases) background transcription while a meeting strains the computer.
+    pub(crate) fn set_pressure(&self, on: bool) {
+        let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        if activity.pressure != on {
+            activity.pressure = on;
+            drop(activity);
+            self.changed.notify_all();
+        }
+    }
+
     pub(crate) fn user_paused(&self) -> bool {
         self.activity.lock().unwrap_or_else(|e| e.into_inner()).user_paused
     }
@@ -119,6 +132,27 @@ impl Foreground {
         while activity.background {
             activity = self.priority.changed.wait(activity).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Like `wait_for_file_chunk`, for at most `timeout`. True when no chunk
+    /// is running. A recording's start uses this: a 3-minute chunk on a slow
+    /// CPU kept the microphone from opening at all (audit F6).
+    pub(crate) fn wait_for_file_chunk_for(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut activity = self.priority.activity.lock().unwrap_or_else(|e| e.into_inner());
+        while activity.background {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            activity = self
+                .priority
+                .changed
+                .wait_timeout(activity, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
     }
 }
 impl Drop for Foreground {
@@ -145,6 +179,36 @@ impl Drop for Background {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_start_waits_only_so_long_for_a_running_chunk() {
+        let priority = Arc::new(Priority::default());
+        let chunk = priority.background(|| Ok(())).unwrap();
+        let capture = priority.foreground();
+        let began = std::time::Instant::now();
+        assert!(!capture.wait_for_file_chunk_for(Duration::from_millis(80)));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        drop(chunk);
+        assert!(capture.wait_for_file_chunk_for(Duration::from_millis(80)));
+    }
+
+    #[test]
+    fn a_strained_meeting_holds_files_and_earlier_meetings() {
+        let priority = Arc::new(Priority::default());
+        priority.set_pressure(true);
+        assert_eq!(
+            priority.background(|| Err("held".into())).err().unwrap(),
+            "held",
+            "a file chunk waits"
+        );
+        assert_eq!(
+            priority.meeting_chunk(|| Err("held".into())).err().unwrap(),
+            "held",
+            "an earlier meeting's processing waits"
+        );
+        priority.set_pressure(false);
+        assert!(priority.meeting_chunk(|| panic!("should run")).is_ok());
+    }
+
     #[test]
     fn recording_waits_for_chunk_then_keeps_file_paused_through_final_pass() {
         let priority = Arc::new(Priority::default());

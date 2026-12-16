@@ -89,3 +89,29 @@ test("a pause the backend refuses shows why and leaves the transcript as it was"
     expect(screen.getByTestId("live-transcript-state").textContent).toBe("Live");
     expect((screen.getByTestId("live-transcript-pause") as HTMLButtonElement).disabled).toBe(false);
 });
+
+// Dec 16 on the MacBook Air: the live transcript fell behind for half a call
+// and nothing said why. The load watcher (meeting_load.rs) now says so.
+test("the live transcript says when the load watcher has paused it, and why", async () => {
+    render(<LiveMeetingTranscript variant="pane" />);
+    await waitFor(() => expect(lines()).toHaveLength(10));
+    expect(screen.queryByTestId("live-transcript-load")).toBeNull();
+
+    await act(async () => { backend.emit("meeting-live-status", { ...status, pieces: [], load: "strained", load_reason: "behind" }); });
+    expect(screen.getByTestId("live-transcript-load").textContent).toContain("background work is on hold");
+
+    await act(async () => { backend.emit("meeting-live-status", { ...status, pieces: [], paused: true, auto_paused: true, load: "paused", load_reason: "hot" }); });
+    expect(screen.getByTestId("live-transcript-state").textContent).toContain("Paused to ease the load");
+    expect(screen.getByTestId("live-transcript-load").textContent).toContain("running hot");
+    expect(screen.getByTestId("live-transcript-load").textContent).toContain("full transcript is made after the call");
+
+    await act(async () => { backend.emit("meeting-live-status", { ...status, pieces: [], load: "normal", load_reason: null }); });
+    expect(screen.queryByTestId("live-transcript-load")).toBeNull();
+});
+
+test("a pause you chose yourself gets no load note", async () => {
+    status = { ...status, paused: true, auto_paused: false, load: "normal" };
+    render(<LiveMeetingTranscript variant="pane" />);
+    await waitFor(() => expect(screen.getByTestId("live-transcript-state").textContent).toBe("Paused"));
+    expect(screen.queryByTestId("live-transcript-load")).toBeNull();
+});

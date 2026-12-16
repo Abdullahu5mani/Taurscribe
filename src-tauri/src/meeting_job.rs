@@ -6,14 +6,22 @@ use std::sync::{
 pub const STOPPED: &str = "Meeting processing stopped";
 static PROCESSING_BUSY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: Mutex<Option<(String, Arc<AtomicBool>)>> = Mutex::new(None);
+/// Signalled when a job ends, leaves the queue or is cancelled, so a queued
+/// meeting wakes then instead of checking 50 times a second (audit F27).
+static TURN: std::sync::Condvar = std::sync::Condvar::new();
+/// A queued meeting still looks again this often, in case a signal raced its wait.
+const TURN_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
 pub struct MeetingJob {
     pub id: String,
     pub cancel: Arc<AtomicBool>,
 }
 impl MeetingJob {
     pub fn begin(id: Option<String>) -> Result<Self, String> {
+        // Recorded meetings already waiting keep their turn: an import or trim
+        // may not jump ahead of them. Lock order: queue, then active.
+        let queued = RECORDED_QUEUE.lock().map_err(|e| e.to_string())?;
         let mut active = ACTIVE.lock().map_err(|e| e.to_string())?;
-        if active.is_some() || PROCESSING_BUSY.load(Ordering::Acquire) {
+        if !queued.is_empty() || active.is_some() || PROCESSING_BUSY.load(Ordering::Acquire) {
             return Err("Another meeting is still processing".into());
         }
         let job = Self {
@@ -53,19 +61,17 @@ impl QueuedMeetingJob {
                 .map_err(|e| e.to_string())?
                 .front()
                 .is_some_and(|(id, _)| id == &self.id);
-            if first {
-                let mut active = ACTIVE.lock().map_err(|e| e.to_string())?;
-                if active.is_none() && !PROCESSING_BUSY.load(Ordering::Acquire) {
-                    let job = MeetingJob {
-                        id: self.id.clone(),
-                        cancel: self.cancel.clone(),
-                    };
-                    PROCESSING_BUSY.store(true, Ordering::Release);
-                    *active = Some((job.id.clone(), job.cancel.clone()));
-                    return Ok(job);
-                }
+            let mut active = ACTIVE.lock().map_err(|e| e.to_string())?;
+            if first && active.is_none() && !PROCESSING_BUSY.load(Ordering::Acquire) {
+                let job = MeetingJob {
+                    id: self.id.clone(),
+                    cancel: self.cancel.clone(),
+                };
+                PROCESSING_BUSY.store(true, Ordering::Release);
+                *active = Some((job.id.clone(), job.cancel.clone()));
+                return Ok(job);
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(TURN.wait_timeout(active, TURN_RECHECK).map_err(|e| e.to_string())?);
         }
     }
 }
@@ -75,6 +81,7 @@ impl Drop for QueuedMeetingJob {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(id, _)| id != &self.id);
+        TURN.notify_all();
     }
 }
 impl Drop for MeetingJob {
@@ -88,6 +95,7 @@ impl Drop for MeetingJob {
         crate::memory::trim_process_memory();
         crate::memory::request_idle_reclaim();
         PROCESSING_BUSY.store(false, Ordering::Release);
+        TURN.notify_all();
     }
 }
 fn cancel_owner(active: &Option<(String, Arc<AtomicBool>)>, id: Option<&str>) -> bool {
@@ -99,18 +107,31 @@ fn cancel_owner(active: &Option<(String, Arc<AtomicBool>)>, id: Option<&str>) ->
     }
     false
 }
+/// Cancel one job by id, or with `None` every job: the active one and all
+/// recorded meetings still waiting in the queue (app exit, "stop all").
 pub fn cancel(id: Option<&str>) -> Result<bool, String> {
     let active = ACTIVE.lock().map_err(|e| e.to_string())?;
-    if cancel_owner(&active, id) {
+    let cancelled_active = cancel_owner(&active, id);
+    if cancelled_active && id.is_some() {
         return Ok(true);
     }
     drop(active);
     let queued = RECORDED_QUEUE.lock().map_err(|e| e.to_string())?;
-    if let Some((_, flag)) = queued.iter().find(|(owner, _)| id == Some(owner.as_str())) {
-        flag.store(true, Ordering::Relaxed);
-        return Ok(true);
+    let mut cancelled_queued = false;
+    for (owner, flag) in queued.iter() {
+        if id.is_none_or(|id| id == owner) {
+            flag.store(true, Ordering::Relaxed);
+            cancelled_queued = true;
+            if id.is_some() {
+                break;
+            }
+        }
     }
-    Ok(false)
+    drop(queued);
+    if cancelled_queued {
+        TURN.notify_all();
+    }
+    Ok(cancelled_active || cancelled_queued)
 }
 /// Atomically close the cancellation window before committing saved results.
 pub fn finish(flag: &Arc<AtomicBool>) -> Result<(), String> {
@@ -208,8 +229,11 @@ mod tests {
         finish(&first.cancel).unwrap();
         // Saving and completion events still belong to the first worker.
         assert!(started_rx.recv_timeout(std::time::Duration::from_millis(40)).is_err());
+        let ended = std::time::Instant::now();
         drop(first);
         started_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        // Woken by the job ending, not by its next look (audit F27).
+        assert!(ended.elapsed() < TURN_RECHECK, "{:?}", ended.elapsed());
         assert!(cancel(Some(&third_id)).unwrap());
         assert!(third_worker.join().unwrap().is_err());
         assert!(check_current().is_ok());

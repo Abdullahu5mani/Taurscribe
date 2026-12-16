@@ -43,6 +43,7 @@ pub mod call_alert;
 pub mod meeting_dictation;
 pub mod meeting_job;
 pub mod meeting_live;
+pub mod meeting_load;
 pub mod meeting_summary;
 pub mod meeting_sync;
 pub mod meeting_transcript;
@@ -359,6 +360,7 @@ pub fn run() {
             backup::backup_inspect,
             backup::backup_restore,
             meeting_live::get_meeting_live_transcript,
+            meeting_live::get_meeting_live_draft,
             meeting_live::set_meeting_live_paused,
             meeting_live::set_meeting_live_default,
             meeting_dictation::start_meeting_dictation,

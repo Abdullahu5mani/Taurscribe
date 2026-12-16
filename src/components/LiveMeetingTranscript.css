@@ -34,3 +34,7 @@
 @media (min-width: 761px) { .live-transcript--redundant { display: none; } }
 .live-transcript--hidden { display: none; }
 .live-transcript-progress--idle { visibility: hidden; }
+
+/* The load watcher's note (meeting_load.rs): why the live transcript paused or
+   background work is waiting. */
+.live-transcript-load { margin: 0; font-size: 12px; color: var(--text-muted); }

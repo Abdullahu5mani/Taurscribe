@@ -38,6 +38,11 @@ pub struct LiveStatus {
     pub catch_up_done_ms: Option<u64>,
     pub catch_up_total_ms: Option<u64>,
     pub pieces: Vec<LivePiece>,
+    /// Paused by the load watcher (meeting_load.rs), not by the user.
+    pub auto_paused: bool,
+    /// The load watcher's level and why: "normal", "strained" or "paused".
+    pub load: crate::meeting_load::Level,
+    pub load_reason: Option<crate::meeting_load::Reason>,
 }
 
 #[derive(Default)]
@@ -52,6 +57,26 @@ struct State {
     /// for it, so a pause and resume during one never starts a second.
     catching_up: bool,
     pending: std::collections::VecDeque<(u64, u64)>,
+    /// The processing job this recording's transcript will come from.
+    job_id: Option<String>,
+    /// Live transcripts of stopped meetings still being processed, by job.
+    drafts: std::collections::VecDeque<(String, Vec<LivePiece>)>,
+}
+
+/// Stopped meetings whose live transcript is kept while they wait or process.
+const MAX_DRAFTS: usize = 4;
+
+/// Keeps the stopped recording's lines for its processing job.
+fn keep_draft(s: &mut State) {
+    let Some(id) = s.job_id.take() else { return };
+    s.drafts.retain(|(job, _)| *job != id);
+    if s.status.pieces.is_empty() {
+        return;
+    }
+    s.drafts.push_back((id, s.status.pieces.clone()));
+    while s.drafts.len() > MAX_DRAFTS {
+        s.drafts.pop_front();
+    }
 }
 
 /// Queues the skipped stretch `[from, to)`. True when no catch-up is running,
@@ -101,11 +126,13 @@ pub fn snapshot() -> LiveStatus {
 
 /// A meeting recording started, writing to `wav`.
 pub fn begin(app: &AppHandle, wav: PathBuf) {
+    crate::meeting_load::begin();
     let paused = !LIVE_BY_DEFAULT.load(Ordering::Relaxed);
     with(|s| {
         s.generation += 1;
         s.catching_up = false;
         s.pending.clear();
+        s.job_id = None;
         s.wav = Some(wav);
         s.skipped_from_ms = paused.then_some(0);
         s.status = LiveStatus {
@@ -129,9 +156,27 @@ pub fn end(app: &AppHandle) {
         s.status.paused = false;
         s.status.catch_up_done_ms = None;
         s.status.catch_up_total_ms = None;
+        s.status.auto_paused = false;
         s.skipped_from_ms = None;
+        keep_draft(s);
     });
     emit_status(app);
+    crate::meeting_load::end(app);
+}
+
+/// The recording that's stopping will be processed as `job_id`; its live
+/// transcript stays readable until that finishes (`get_meeting_live_draft`).
+pub fn assign_job(job_id: &str) {
+    with(|s| {
+        if s.status.active {
+            s.job_id = Some(job_id.to_owned());
+        }
+    });
+}
+
+/// The job's final transcript is saved; its live draft is no longer needed.
+pub fn forget_draft(job_id: &str) {
+    with(|s| s.drafts.retain(|(job, _)| job != job_id));
 }
 
 /// Whether the live transcriber should skip audio now.
@@ -153,19 +198,34 @@ pub fn set_position(ms: u64) {
     with(|s| s.status.position_ms = ms);
 }
 
-/// A transcribed piece; kept in time order.
+/// A transcribed piece; kept in time order. Once the meeting has ended it
+/// is dropped, and not sent to the window either.
 pub fn add_piece(app: &AppHandle, piece: LivePiece) {
-    if piece.text.trim().is_empty() {
-        return;
+    let added = with(|s| insert_piece(s, &piece, None));
+    if added {
+        let _ = app.emit(crate::events::MEETING_LIVE_PIECE, piece);
     }
-    with(|s| {
-        if !s.status.active {
-            return;
-        }
-        let at = s.status.pieces.partition_point(|p| p.start_ms <= piece.start_ms);
-        s.status.pieces.insert(at, piece.clone());
-    });
-    let _ = app.emit(crate::events::MEETING_LIVE_PIECE, piece);
+}
+
+/// A catch-up's piece belongs to the recording that started the catch-up:
+/// if that meeting ended, or the next one began, while it was transcribed,
+/// it is dropped instead of landing in the wrong meeting.
+fn add_piece_for_generation(app: &AppHandle, generation: u64, piece: LivePiece) {
+    let added = with(|s| insert_piece(s, &piece, Some(generation)));
+    if added {
+        let _ = app.emit(crate::events::MEETING_LIVE_PIECE, piece);
+    }
+}
+
+/// Inserts `piece` in time order while its meeting (`generation`, when given)
+/// is the one recording. True when it was added, so it should be sent.
+fn insert_piece(s: &mut State, piece: &LivePiece, generation: Option<u64>) -> bool {
+    if piece.text.trim().is_empty() || !s.status.active || generation.is_some_and(|g| g != s.generation) {
+        return false;
+    }
+    let at = s.status.pieces.partition_point(|p| p.start_ms <= piece.start_ms);
+    s.status.pieces.insert(at, piece.clone());
+    true
 }
 
 fn set_progress(app: &AppHandle, generation: u64, done: Option<(u64, u64)>) {
@@ -225,13 +285,13 @@ fn read_mono(wav: &std::path::Path, from_ms: u64, to_ms: u64) -> Result<(Vec<f32
 /// after another (see `queue_catch_up`).
 fn catch_up(app: AppHandle, generation: u64, wav: PathBuf) {
     std::thread::spawn(move || {
+        crate::platform_tuning::keep_background_inference_at_speed();
         let state = app.state::<crate::state::AudioState>();
-        let engine = *state.active_engine.lock_or_recover();
-        let gguf = state.gguf_manager(engine);
-        let Some(mut transcribe) =
-            crate::commands::recording::meeting_turn_transcriber(engine, &state.whisper, gguf.as_ref())
-        else {
-            // Nothing can transcribe: drop the queue (and the progress).
+        // Keeps the engine loaded while catching up: no unload or model
+        // switch takes it away mid-piece.
+        let Ok(_model_operation) = state.begin_model_operation() else {
+            // A model switch is under way: drop the queue (and the progress);
+            // the full transcript after the call covers the gap.
             with(|s| {
                 if s.generation == generation {
                     s.pending.clear();
@@ -241,6 +301,17 @@ fn catch_up(app: AppHandle, generation: u64, wav: PathBuf) {
             emit_status(&app);
             return;
         };
+        let engine = *state.active_engine.lock_or_recover();
+        let gguf = state.gguf_manager(engine);
+        // Stopped by this recording ending or pausing, not by the processing
+        // job of an earlier meeting (`meeting_job::current_cancel`).
+        let live = move || with(|s| s.generation == generation && s.status.active && !s.status.paused);
+        let mut transcribe = crate::commands::recording::capture_plan::live_catch_up_transcriber(
+            engine,
+            &state.whisper,
+            gguf.as_ref(),
+            live,
+        );
         while let Some((from_ms, to_ms)) = with(|s| next_catch_up(s, generation)) {
             let total = to_ms.saturating_sub(from_ms);
             set_progress(&app, generation, Some((0, total)));
@@ -257,25 +328,30 @@ fn catch_up(app: AppHandle, generation: u64, wav: PathBuf) {
                 }
                 let mut offset = 0usize;
                 while offset < audio.len() {
-                    if with(|s| s.generation != generation || !s.status.active) {
+                    let start_ms = at + offset as u64 * 1000 / rate as u64;
+                    if with(|s| catch_up_should_stop(s, generation, (start_ms, to_ms))) {
+                        emit_status(&app);
                         return;
                     }
                     let rest = &audio[offset..];
                     // Cut at a pause like the live transcriber; the span's end closes the last piece.
                     let len = crate::live_chunks::piece_end(rest, rate).unwrap_or(rest.len()).max(1);
                     let piece = &rest[..len.min(rest.len())];
-                    let start_ms = at + offset as u64 * 1000 / rate as u64;
                     let end_ms = start_ms + piece.len() as u64 * 1000 / rate as u64;
-                    if let Ok(text) = transcribe(piece, rate) {
-                        add_piece(
+                    match transcribe(piece, rate) {
+                        Ok(text) => add_piece_for_generation(
                             &app,
+                            generation,
                             LivePiece {
                                 start_ms,
                                 end_ms,
                                 text: text.trim().to_string(),
                                 catch_up: true,
                             },
-                        );
+                        ),
+                        // Stopped while waiting its turn: the check above keeps this piece.
+                        Err(_) if !live() => continue,
+                        Err(_) => {}
                     }
                     offset += piece.len();
                     set_progress(&app, generation, Some((end_ms - from_ms, total)));
@@ -287,13 +363,37 @@ fn catch_up(app: AppHandle, generation: u64, wav: PathBuf) {
     });
 }
 
+/// Whether the catch-up of `generation` stops before the piece `rest` starts:
+/// its recording changed or ended, or the live transcript was paused. A pause
+/// keeps `rest` (to the stretch's end) queued first, for the catch-up the
+/// next resume starts.
+fn catch_up_should_stop(s: &mut State, generation: u64, rest: (u64, u64)) -> bool {
+    if s.generation != generation || !s.status.active {
+        return true;
+    }
+    if !s.status.paused {
+        return false;
+    }
+    if rest.1 > rest.0 {
+        s.pending.push_front(rest);
+    }
+    s.catching_up = false;
+    s.status.catch_up_done_ms = None;
+    s.status.catch_up_total_ms = None;
+    true
+}
+
 /// Pause or resume the live transcript. Resuming catches up on what was skipped.
 pub fn set_paused(app: &AppHandle, paused: bool) -> Result<LiveStatus, String> {
+    let mut overrode_watcher = false;
     let start = with(|s| {
         if !s.status.active {
             return Err("No meeting is recording.".to_string());
         }
         let was = s.status.paused;
+        // The user's choice from here on, even over an automatic pause.
+        overrode_watcher = s.status.auto_paused && !paused;
+        s.status.auto_paused = false;
         s.status.paused = paused;
         if paused || !was {
             return Ok(None);
@@ -303,8 +403,58 @@ pub fn set_paused(app: &AppHandle, paused: bool) -> Result<LiveStatus, String> {
     if let Some((generation, wav)) = start {
         catch_up(app.clone(), generation, wav);
     }
+    if overrode_watcher {
+        crate::meeting_load::user_resumed(app);
+    }
     emit_status(app);
     Ok(snapshot())
+}
+
+/// The load watcher pauses the live transcript. A pause the user already
+/// chose stays theirs (and the watcher won't resume it).
+pub fn auto_pause(app: &AppHandle) {
+    let changed = with(auto_pause_state);
+    if changed {
+        emit_status(app);
+    }
+}
+
+/// The load watcher resumes what it paused. The skipped stretch is not caught
+/// up: that would load the computer again right away, and the full
+/// transcript after the call covers it. The user's "Transcribe now" still can.
+pub fn auto_resume(app: &AppHandle) {
+    let changed = with(auto_resume_state);
+    if changed {
+        emit_status(app);
+    }
+}
+
+fn auto_pause_state(s: &mut State) -> bool {
+    if !s.status.active || s.status.paused {
+        return false;
+    }
+    s.status.paused = true;
+    s.status.auto_paused = true;
+    true
+}
+
+fn auto_resume_state(s: &mut State) -> bool {
+    if !s.status.active || !s.status.auto_paused {
+        return false;
+    }
+    s.status.paused = false;
+    s.status.auto_paused = false;
+    s.skipped_from_ms = None;
+    true
+}
+
+/// The load watcher's level, shown with the live transcript.
+pub fn set_load(app: &AppHandle, level: crate::meeting_load::Level, reason: Option<crate::meeting_load::Reason>) {
+    with(|s| {
+        s.status.load = level;
+        s.status.load_reason = reason;
+    });
+    emit_status(app);
 }
 
 /// Transcribes the stretch the live preview skipped while another
@@ -335,6 +485,19 @@ fn skipped_stretch(s: &mut State) -> Option<(u64, PathBuf)> {
 #[tauri::command]
 pub fn get_meeting_live_transcript() -> LiveStatus {
     snapshot()
+}
+
+/// What was transcribed live during a stopped meeting that's still being
+/// processed: rough, without speakers, but there to read right away.
+#[tauri::command]
+pub fn get_meeting_live_draft(job_id: String) -> Vec<LivePiece> {
+    with(|s| {
+        s.drafts
+            .iter()
+            .find(|(job, _)| *job == job_id)
+            .map(|(_, pieces)| pieces.clone())
+            .unwrap_or_default()
+    })
 }
 
 #[tauri::command]
@@ -381,6 +544,65 @@ mod tests {
     }
 
     #[test]
+    fn the_load_watcher_pauses_only_what_the_user_left_running() {
+        let mut s = State::default();
+        s.status.active = true;
+        // The user's own pause stays theirs: the watcher neither takes it over nor ends it.
+        s.status.paused = true;
+        assert!(!auto_pause_state(&mut s));
+        assert!(!auto_resume_state(&mut s));
+        assert!(s.status.paused && !s.status.auto_paused);
+        // Running: the watcher pauses it, and its resume skips the catch-up.
+        s.status.paused = false;
+        assert!(auto_pause_state(&mut s));
+        assert!(s.status.paused && s.status.auto_paused);
+        s.skipped_from_ms = Some(12_000);
+        assert!(auto_resume_state(&mut s));
+        assert!(!s.status.paused && !s.status.auto_paused);
+        assert_eq!(
+            s.skipped_from_ms, None,
+            "the full transcript after the call covers the gap"
+        );
+        // Nothing to do once the meeting has stopped.
+        s.status.active = false;
+        assert!(!auto_pause_state(&mut s));
+    }
+
+    #[test]
+    fn a_stopped_meetings_lines_stay_readable_until_its_job_finishes() {
+        let piece = |start_ms, text: &str| LivePiece {
+            start_ms,
+            end_ms: start_ms + 1000,
+            text: text.into(),
+            catch_up: false,
+        };
+        let mut s = State::default();
+        s.status.active = true;
+        s.status.pieces = vec![piece(0, "hello"), piece(2000, "there")];
+        s.job_id = Some("job-1".into());
+        keep_draft(&mut s);
+        assert_eq!(s.job_id, None);
+        assert_eq!(s.drafts.len(), 1);
+        assert_eq!(s.drafts[0].0, "job-1");
+        assert_eq!(s.drafts[0].1.len(), 2);
+        // Without a job (a discarded or dictation recording) nothing is kept.
+        keep_draft(&mut s);
+        assert_eq!(s.drafts.len(), 1);
+        // Only the newest few are kept.
+        for n in 2..=6 {
+            s.job_id = Some(format!("job-{n}"));
+            keep_draft(&mut s);
+        }
+        assert_eq!(s.drafts.len(), MAX_DRAFTS);
+        assert_eq!(s.drafts.front().unwrap().0, "job-3");
+        // Nothing said: no empty draft.
+        s.status.pieces.clear();
+        s.job_id = Some("job-7".into());
+        keep_draft(&mut s);
+        assert!(s.drafts.iter().all(|(job, _)| job != "job-7"));
+    }
+
+    #[test]
     fn a_resume_during_a_catch_up_queues_behind_it() {
         let mut s = State {
             generation: 3,
@@ -401,6 +623,78 @@ mod tests {
         assert_eq!(next_catch_up(&mut s, 2), None);
         assert!(s.catching_up);
         assert_eq!(s.pending.len(), 1);
+    }
+
+    /// E-03: a piece from a catch-up of an earlier recording, or one that
+    /// finishes after the meeting ended, is neither kept nor sent.
+    #[test]
+    fn stale_or_late_pieces_are_dropped_not_sent() {
+        let piece = |start_ms, text: &str| LivePiece {
+            start_ms,
+            end_ms: start_ms + 500,
+            text: text.into(),
+            catch_up: true,
+        };
+        let mut s = State {
+            generation: 7,
+            ..Default::default()
+        };
+        // No meeting recording: nothing is added (so add_piece emits nothing).
+        assert!(!insert_piece(&mut s, &piece(0, "early"), None));
+        s.status.active = true;
+        assert!(insert_piece(&mut s, &piece(2000, "live"), None));
+        assert!(insert_piece(&mut s, &piece(1000, "caught up"), Some(7)));
+        // Meeting 1 stopped and meeting 2 began mid-transcription.
+        assert!(!insert_piece(&mut s, &piece(500, "meeting one"), Some(6)));
+        assert!(
+            !insert_piece(&mut s, &piece(600, "   "), Some(7)),
+            "blank pieces are skipped"
+        );
+        let texts: Vec<_> = s.status.pieces.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, ["caught up", "live"]);
+        // After end(): even the current generation's late piece is dropped.
+        s.status.active = false;
+        assert!(!insert_piece(&mut s, &piece(3000, "late"), Some(7)));
+        assert!(!insert_piece(&mut s, &piece(3000, "late"), None));
+        assert_eq!(s.status.pieces.len(), 2);
+    }
+
+    /// E-03: a catch-up stops when the user pauses and keeps the rest queued
+    /// for the next resume; it stops for good when its recording changes.
+    #[test]
+    fn a_pause_stops_the_catch_up_and_keeps_the_rest_for_the_next_resume() {
+        let mut s = State {
+            generation: 4,
+            ..Default::default()
+        };
+        s.status.active = true;
+        assert!(queue_catch_up(&mut s, 0, 60_000));
+        assert!(!queue_catch_up(&mut s, 70_000, 80_000));
+        assert_eq!(next_catch_up(&mut s, 4), Some((0, 60_000)));
+        s.status.catch_up_done_ms = Some(20_000);
+        s.status.catch_up_total_ms = Some(60_000);
+        assert!(!catch_up_should_stop(&mut s, 4, (20_000, 60_000)), "running: carry on");
+        s.status.paused = true;
+        assert!(catch_up_should_stop(&mut s, 4, (20_000, 60_000)));
+        assert!(!s.catching_up, "the next resume starts a catch-up again");
+        assert_eq!((s.status.catch_up_done_ms, s.status.catch_up_total_ms), (None, None));
+        assert_eq!(
+            s.pending.iter().copied().collect::<Vec<_>>(),
+            [(20_000, 60_000), (70_000, 80_000)]
+        );
+        // The resume queues its own stretch behind what was left.
+        s.status.paused = false;
+        assert!(queue_catch_up(&mut s, 90_000, 95_000));
+        assert_eq!(next_catch_up(&mut s, 4), Some((20_000, 60_000)));
+        // A later recording (or the meeting ending) stops it without requeuing.
+        s.generation = 5;
+        let pending = s.pending.len();
+        assert!(catch_up_should_stop(&mut s, 4, (30_000, 60_000)));
+        assert_eq!(s.pending.len(), pending);
+        s.generation = 4;
+        s.status.active = false;
+        assert!(catch_up_should_stop(&mut s, 4, (30_000, 60_000)));
+        assert_eq!(s.pending.len(), pending);
     }
 
     #[test]
