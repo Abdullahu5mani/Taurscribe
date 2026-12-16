@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type { MeetingInfo } from "../components/MeetingHeaderPill";
 import type { DownloadableModel, DownloadProgress } from "../components/settings/types";
 import type { SessionNotice } from "../types/session";
@@ -29,15 +29,26 @@ export function useTraySync({
   // Sync active meeting state with system tray & menu bar
   // While a stopped recording is processing, useRecording owns the tray (it shows
   // what is being processed); this sync resumes when processing ends.
+  // Declared first: the meeting sync below reads what downloads and files show.
+  const trayDownloadRef = useRef<string | null>(null);
+  const fileTrayActiveRef = useRef(false);
+  // With nothing recording: a file being transcribed, else a download, else Ready.
+  const showIdleTray = useCallback((m: MeetingInfo | null) => {
+    if (isFileTranscribing) void setTrayState("processing_file");
+    else if (trayDownloadRef.current !== null) void setTrayState("downloading", m, trayDownloadRef.current);
+    else void setTrayState("ready", m);
+  }, [isFileTranscribing]);
   useEffect(() => {
     setTrayMeeting(meeting);
     if (isProcessingTranscript) return;
     if (!isRecording) {
-      void setTrayState("ready", meeting);
+      // A detector tick used to put the tray back to Ready in the middle of a
+      // download or a file's transcription (audit F26).
+      showIdleTray(meeting);
     } else {
       void setTrayState(isPaused ? "paused" : "recording", meeting, callEnded ? "Call no longer detected — still recording" : undefined);
     }
-  }, [meeting, callEnded, isRecording, isPaused, isProcessingTranscript]);
+  }, [meeting, callEnded, isRecording, isPaused, isProcessingTranscript, showIdleTray]);
 
   // Errors reach the tray from the notice the app shows for them.
   const lastTrayNoticeRef = useRef<unknown>(null);
@@ -52,13 +63,12 @@ export function useTraySync({
   }, [notice]);
 
   // Model downloads: show progress in the tray (updated per whole percent).
-  const trayDownloadRef = useRef<string | null>(null);
   useEffect(() => {
     const active = Object.entries(downloadProgress).filter(([, p]) => p.total > 0 && p.bytes < p.total && !p.error);
     if (active.length === 0) {
       if (trayDownloadRef.current !== null) {
         trayDownloadRef.current = null;
-        if (!isRecording && !isProcessingTranscript) void setTrayState("ready", activeMeeting);
+        if (!isRecording && !isProcessingTranscript) showIdleTray(activeMeeting);
       }
       return;
     }
@@ -67,12 +77,11 @@ export function useTraySync({
     const label = `${name} · ${Math.floor((p.bytes / p.total) * 100)}%` + (active.length > 1 ? ` (+${active.length - 1} more)` : "");
     if (label === trayDownloadRef.current) return;
     trayDownloadRef.current = label;
-    if (!isRecording && !isProcessingTranscript) void setTrayState("downloading", activeMeeting, label);
+    if (!isRecording && !isProcessingTranscript && !isFileTranscribing) void setTrayState("downloading", activeMeeting, label);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- updates the tray label only as download progress changes
   }, [downloadProgress]);
 
   // Foreground capture/cleanup takes priority over background file status.
-  const fileTrayActiveRef = useRef(false);
   useEffect(() => {
     if (isRecording || isProcessingTranscript) return;
     if (isFileTranscribing) {
@@ -80,7 +89,7 @@ export function useTraySync({
       void setTrayState("processing_file");
     } else if (fileTrayActiveRef.current) {
       fileTrayActiveRef.current = false;
-      void setTrayState("ready", activeMeeting);
+      showIdleTray(activeMeeting);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- switches the tray only when file transcription starts or ends
   }, [isFileTranscribing, isRecording, isProcessingTranscript]);
