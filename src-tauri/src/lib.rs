@@ -49,6 +49,8 @@ pub mod meeting_sync;
 pub mod meeting_transcript;
 pub mod meeting_wait;
 pub mod memory;
+mod mic_rescue;
+mod mic_transport;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod nemotron_diar_mlx;
 pub mod neural_diarizer;
