@@ -573,6 +573,13 @@ jobs:
             echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
             echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
           } >> "$GITHUB_ENV"
+          # Only an unsigned build needs to load libraries without a Team ID. Here
+          # the app and its libraries share one, so macOS may check them.
+          entitlements="$RUNNER_TEMP/Entitlements.release.plist"
+          cp src-tauri/Entitlements.plist "$entitlements"
+          /usr/libexec/PlistBuddy -c "Delete :com.apple.security.cs.disable-library-validation" "$entitlements"
+          printf '{"bundle":{"macOS":{"entitlements":"%s"}}}' "$entitlements" > "$RUNNER_TEMP/tauri.macos-signing.json"
+          echo "MACOS_SIGNING_CONFIG=$RUNNER_TEMP/tauri.macos-signing.json" >> "$GITHUB_ENV"
           if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
             {
               echo "APPLE_ID=$APPLE_ID"
@@ -622,7 +629,7 @@ jobs:
           if [ "${{ contains(matrix.platform, 'ubuntu') }}" = "true" ]; then unset CCACHE_DISABLE; fi
           if [ "${{ matrix.os_name }}" = "Windows" ]; then
             # Use build-windows.ts which handles DLL bundling
-            bun scripts/build-windows.ts --target ${{ matrix.target }} --bundles nsis \
+            bun scripts/build-windows.ts --target ${{ matrix.target }} --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":true}}' \
               ${{ matrix.features && format('--features {0}', matrix.features) || '' }} \
               ${WINDOWS_SIGNING_CONFIG:+--config "$WINDOWS_SIGNING_CONFIG"}
           elif [ "${{ matrix.os_name }}" = "Linux" ]; then
@@ -644,10 +651,12 @@ jobs:
             # bundle_dmg.sh drives hdiutil, which intermittently fails on hosted
             # runners even with CI=true. The .app is already built by this point,
             # so a single retry costs seconds and clears the flake.
-            bun run tauri build --target ${{ matrix.target }} || {
+            bun run tauri build --target ${{ matrix.target }} --config '{"bundle":{"createUpdaterArtifacts":true}}' \
+              ${MACOS_SIGNING_CONFIG:+--config "$MACOS_SIGNING_CONFIG"} || {
               echo "::warning::DMG bundling failed, retrying once (hdiutil flake)"
               sleep 15
-              bun run tauri build --target ${{ matrix.target }}
+              bun run tauri build --target ${{ matrix.target }} --config '{"bundle":{"createUpdaterArtifacts":true}}' \
+                ${MACOS_SIGNING_CONFIG:+--config "$MACOS_SIGNING_CONFIG"}
             }
           fi
           # The smoke test's benchmark tool, built with the same flavor and env.
@@ -656,6 +665,10 @@ jobs:
         shell: bash
         env:
           CI: "true"                    # Tauri expects CI=true (not CI=1) for non-interactive DMG on macOS
+          # Signs the update packages (see src-tauri/src/updater.rs). The public
+          # half is plugins.updater.pubkey in tauri.conf.json.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CCACHE_DISABLE: "1"
           CMAKE_C_COMPILER_LAUNCHER: ${{ contains(matrix.platform, 'ubuntu') && 'ccache' || '' }}
@@ -741,7 +754,14 @@ jobs:
             for dir in "C:/bld" "src-tauri/target"; do
               for f in "$dir/${{ matrix.target }}/release/bundle/nsis/"*.exe; do
                 if [ -f "$f" ]; then
-                  cp "$f" "release-assets/taurscribe-${TAG}-windows-${ARCH}${SUFFIX}-setup.exe"
+                  SETUP="taurscribe-${TAG}-windows-${ARCH}${SUFFIX}-setup.exe"
+                  cp "$f" "release-assets/$SETUP"
+                  # The updater runs this same installer, checked against its signature.
+                  if [ -f "$f.sig" ]; then
+                    WARCH=$([ "${{ matrix.arch }}" = "ARM64" ] && echo "aarch64" || echo "x86_64")
+                    python3 scripts/update-manifest.py fragment "windows-${WARCH}${SUFFIX}" "$SETUP" "$f.sig" \
+                      > "release-assets/update-fragment-windows-${WARCH}${SUFFIX}.json"
+                  fi
                   break 2
                 fi
               done
@@ -758,6 +778,15 @@ jobs:
           # macOS DMG (Apple Silicon & Intel x86_64)
           if [ "${{ matrix.os_name }}" = "macOS" ]; then
             ARCH_NAME=$([ "${{ matrix.arch }}" = "ARM64" ] && echo "arm64" || echo "x64")
+            # The updater's package: the .app as a .tar.gz, with its signature.
+            APPTGZ=$(ls src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz 2>/dev/null | head -1)
+            if [ -n "$APPTGZ" ] && [ -f "$APPTGZ.sig" ]; then
+              MARCH=$([ "${{ matrix.arch }}" = "ARM64" ] && echo "aarch64" || echo "x86_64")
+              PKG="taurscribe-${TAG}-macos-${ARCH_NAME}.app.tar.gz"
+              cp "$APPTGZ" "release-assets/$PKG"
+              python3 scripts/update-manifest.py fragment "darwin-${MARCH}" "$PKG" "$APPTGZ.sig" \
+                > "release-assets/update-fragment-darwin-${MARCH}.json"
+            fi
             for f in src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg; do
               if [ -f "$f" ]; then
                 cp "$f" "release-assets/taurscribe-${TAG}-macos-${ARCH_NAME}.dmg"
@@ -941,12 +970,25 @@ jobs:
       contents: write
     
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/update-manifest.py
+          sparse-checkout-cone-mode: false
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: all-assets
           pattern: release-*
           merge-multiple: true
+
+      - name: Write the updater's latest.json
+        run: |
+          python3 scripts/update-manifest.py merge "${{ github.ref_name }}" \
+            "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}" \
+            all-assets/update-fragment-*.json > all-assets/latest.json
+          rm all-assets/update-fragment-*.json
+          cat all-assets/latest.json
 
       - name: List all assets
         run: |

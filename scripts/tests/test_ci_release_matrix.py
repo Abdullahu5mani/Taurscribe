@@ -192,7 +192,8 @@ class TestReleaseWorkflowSteps(unittest.TestCase):
             self.raw_release,
         )
         self.assertIn("./scripts/verify-windows-artifacts.ps1", self.raw_release)
-        self.assertIn("release-assets/taurscribe-${TAG}-windows-${ARCH}${SUFFIX}-setup.exe", self.raw_release)
+        self.assertIn('SETUP="taurscribe-${TAG}-windows-${ARCH}${SUFFIX}-setup.exe"', self.raw_release)
+        self.assertIn('cp "$f" "release-assets/$SETUP"', self.raw_release)
         self.assertIn("release-assets/taurscribe-${TAG}-windows-${ARCH}${SUFFIX}-portable.zip", self.raw_release)
 
     def test_linux_cuda_stubs_linker_flags_and_deb_packaging(self):

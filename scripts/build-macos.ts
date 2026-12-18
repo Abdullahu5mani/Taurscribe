@@ -43,8 +43,17 @@ if (targetTriple) {
   tauriArgs.push("--target", targetTriple);
 }
 
+// `--config <json>` merges into tauri.conf.json, e.g. to build the updater's
+// package: --config '{"bundle":{"createUpdaterArtifacts":true}}' (needs
+// TAURI_SIGNING_PRIVATE_KEY). Given to Cargo as TAURI_CONFIG too, so the
+// binary it builds already has it and `tauri build` doesn't rebuild.
+const configIdx = rawArgs.indexOf("--config");
+const extraConfig = configIdx !== -1 ? rawArgs[configIdx + 1] : undefined;
+if (extraConfig) tauriArgs.push("--config", extraConfig);
+
 const buildEnv = {
   ...process.env,
+  ...(extraConfig ? { TAURI_CONFIG: extraConfig } : {}),
   ...ggmlStackEnv(null, targetTriple || null),
   CI: "true",
   ...(targetTriple ? { TAURI_BUILD_TARGET: targetTriple } : {}),
