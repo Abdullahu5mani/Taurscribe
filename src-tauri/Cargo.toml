@@ -159,6 +159,7 @@ transcribe-cpp = { git = "https://github.com/handy-computer/transcribe.cpp", rev
 tauri-plugin-autostart = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-window-state = "2"
+tauri-plugin-updater = "2"
 
 
 # 2. macOS Configuration

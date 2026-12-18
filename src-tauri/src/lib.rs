@@ -74,6 +74,7 @@ pub mod transcript_import;
 mod tray;
 pub mod types;
 pub mod ui_sounds;
+pub mod updater;
 pub mod utils;
 pub mod vad;
 pub mod voice_separation;
@@ -158,7 +159,7 @@ pub(crate) fn release_outside_resources() {
     meeting_detector::restore_browser_accessibility();
 }
 
-fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
+pub(crate) fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
     // Explicitly drop ggml/Metal resources BEFORE exit() runs C++ static
     // destructors. Without this, ggml_metal_device's unique_ptr destructor
     // races with a background dispatch queue that may still be initializing
@@ -303,11 +304,15 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_store::Builder::default().build())
         .manage(AudioState::new(whisper, granite, vad, cohere))
         .setup(setup_app)
         .on_window_event(handle_window_event)
         .invoke_handler(tauri::generate_handler![
+            updater::get_update_status,
+            updater::check_for_update,
+            updater::install_update,
             commands::align::get_align_status,
             commands::align::set_align_enabled,
             commands::align::cancel_align_word_timing,
@@ -549,6 +554,9 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // that was interrupted by a crash or force-quit.
     commands::downloader::scan_and_clean_stale_downloads();
     startup_step("models folder scanned");
+
+    // Background update checks (release builds; see updater.rs).
+    updater::start(app.handle());
 
     // If the app crashed mid-recording while it had system audio muted,
     // restore it now. Audio the user muted themselves is left alone.

@@ -11,6 +11,8 @@ pub const AUDIO_LEVEL: &str = "audio-level";
 pub const AUTO_RECORD_MEETINGS_CHANGED: &str = "auto-record-meetings-changed";
 pub const COMPUTE_BENCHMARK_PROGRESS: &str = "compute-benchmark-progress";
 /// One model of "Test the models on this computer": `{ model_id, stage, index, total, error }`.
+/// The updater's state, `crate::updater::UpdateStatus`.
+pub const UPDATE_STATUS: &str = "update-status";
 pub const SPEECH_BENCHMARK_PROGRESS: &str = "speech-benchmark-progress";
 pub const DOWNLOAD_PROGRESS: &str = "download-progress";
 pub const DUAL_AUDIO_LEVELS: &str = "dual-audio-levels";
