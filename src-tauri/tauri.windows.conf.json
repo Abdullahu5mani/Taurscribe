@@ -10,7 +10,6 @@
         "minHeight": 620,
         "decorations": false,
         "visible": false,
-        "devtools": true,
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-gpu --renderer-process-limit=1"
       }
     ]
