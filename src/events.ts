@@ -9,6 +9,7 @@ export const EVENTS = {
   audioLevel: "audio-level",
   autoRecordMeetingsChanged: "auto-record-meetings-changed",
   computeBenchmarkProgress: "compute-benchmark-progress",
+  updateStatus: "update-status",
   speechBenchmarkProgress: "speech-benchmark-progress",
   downloadProgress: "download-progress",
   dualAudioLevels: "dual-audio-levels",

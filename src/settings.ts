@@ -10,7 +10,7 @@ export const SETTINGS_FILE = "settings.json";
  * literal key that is not listed.
  */
 export const SETTING_KEYS = [
-    "active_engine", "app_profiles", "asr_backend", "auto_unload_timeout_secs", "close_behavior",
+    "active_engine", "app_profiles", "asr_backend", "auto_update", "auto_unload_timeout_secs", "close_behavior",
     "cohere2_model", "compute_device", "context_bias_enabled", "custom_dictionary", "custom_vocabulary", "enable_denoise",
     "enable_grammar_lm", "enable_overlay", "granite_model", "hotkey_binding", "input_device",
     "keep_gpu_ready", "llm_backend", "llm_compute_device", "load_model_on_launch", "mcp_enabled",
