@@ -107,12 +107,15 @@ test("the Appearance radios apply and remember the choice", async () => {
     expect(localStorage.getItem(theme.APPEARANCE_KEY)).toBeNull();
 });
 
-// index.html sets the theme before React loads, so the window never flashes.
+// index.html loads public/theme-init.js before React, so the window never
+// flashes. A file, not an inline script, so the content security policy
+// can forbid inline scripts.
 const inlineScript = (() => {
-    const html = readFileSync(join(import.meta.dir, "..", "..", "index.html"), "utf8");
-    const match = html.match(/<script>([\s\S]*?)<\/script>/);
-    if (!match) throw new Error("index.html has no inline theme script");
-    return match[1];
+    const root = join(import.meta.dir, "..", "..");
+    const html = readFileSync(join(root, "index.html"), "utf8");
+    if (!html.includes('<script src="/theme-init.js"></script>')) throw new Error("index.html doesn't load theme-init.js");
+    if (/<script>/.test(html)) throw new Error("index.html has an inline script; the CSP blocks it");
+    return readFileSync(join(root, "public", "theme-init.js"), "utf8");
 })();
 const runInline = () => new Function(inlineScript)();
 

@@ -170,7 +170,8 @@ fn create_80_mel_filterbank() -> Array2<f32> {
 
 /// Extract 80-bin log-mel filterbanks with Cepstral Mean Subtraction (CMS)
 pub fn extract_80_fbank(audio: &[f32], sample_rate: u32) -> Array2<f32> {
-    if audio.is_empty() {
+    // A zero rate would make the resampled length infinite.
+    if audio.is_empty() || sample_rate == 0 {
         return Array2::<f32>::zeros((0, SPEAKER_N_MELS));
     }
 
