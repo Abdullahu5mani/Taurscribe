@@ -93,7 +93,7 @@ rdev = { git = "https://github.com/rustdesk-org/rdev.git" }
 regex = "1.12.2"
 tauri-plugin-store = "2.4.2"
 enigo = "0.6.1"
-arboard = { version = "3", features = ["image-data"] }
+arboard = { version = "3", features = ["image-data", "wayland-data-control"] }
 sysinfo = "0.40"
 libc = "0.2"
 sonora = "0.3"                                                               # WebRTC AEC3 (pure Rust) for meeting echo cancellation

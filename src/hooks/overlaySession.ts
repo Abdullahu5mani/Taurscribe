@@ -194,10 +194,29 @@ export class OverlaySession {
         this.clearPendingHide();
         if (this.busy()) return;
         const sessionId = this.sessionId;
-        this.hideTimer = setTimeout(() => {
+        // A remote desktop paste holds the transcript on the clipboard for a
+        // few seconds: stay up until the user's clipboard is back, so the
+        // pill can say so (at most 4 s more).
+        let waited = 0;
+        const fire = () => {
             this.hideTimer = null;
-            void this.hide(sessionId);
-        }, delay);
+            void invoke<boolean>("clipboard_restore_pending").catch(() => false).then(pending => {
+                if (sessionId !== this.sessionId || this.hideTimer) return;
+                if (pending && waited < 4000) {
+                    waited += 250;
+                    this.hideTimer = setTimeout(fire, 250);
+                    return;
+                }
+                if (waited > 0) {
+                    // Long enough to read "Clipboard restored".
+                    this.hideTimer = setTimeout(() => { this.hideTimer = null; void this.hide(sessionId); }, 900);
+                    waited = 0;
+                    return;
+                }
+                void this.hide(sessionId);
+            });
+        };
+        this.hideTimer = setTimeout(fire, delay);
     }
 
     /**

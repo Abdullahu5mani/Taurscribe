@@ -37,6 +37,31 @@ impl PasteTiming {
         modifier_chord: true,
         remote_client: true,
     };
+    /// Jump Desktop's Mac viewer copies the clipboard to the remote computer
+    /// whole, before the keystroke arrives (measured Air to Mac mini: on the
+    /// remote 0.78 s after the write, the restored text 0.14 s after the
+    /// restore). The paste on the remote reads its own copy, so only the
+    /// keystroke's trip needs covering; 2.5 s left the transcript pasting
+    /// again and again on the remote for about 3 s.
+    pub(super) const JUMP_MAC: Self = Self {
+        restore_ms: 600,
+        ..Self::REMOTE
+    };
+}
+
+/// Whether a paste is waiting to put the user's clipboard back, and whether
+/// the last one did. The overlay says "Clipboard restored" once it has.
+static RESTORE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RESTORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A paste has written the transcript and still owes the user's clipboard.
+pub(crate) fn restore_pending() -> bool {
+    RESTORE_PENDING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether the last paste put the user's clipboard back; reading clears it.
+pub(crate) fn take_restored() -> bool {
+    RESTORED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
 fn clipboard_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -142,10 +167,14 @@ pub(super) fn paste_clipboard(
     // From here every return, the `?` on the paste keystroke included, puts
     // the previous clipboard back (unless something newer was copied). The
     // arboard handle stays open until then: on X11 it serves the transcript.
+    RESTORED.store(false, std::sync::atomic::Ordering::SeqCst);
+    RESTORE_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
     #[allow(unused_mut)]
     let mut clipboard = RestoreOnDrop::new(clipboard, |_: &mut arboard::Clipboard| {
         let _guard = clipboard_lock();
-        snapshot::restore_pending();
+        let restored = snapshot::restore_pending();
+        RESTORED.store(restored, std::sync::atomic::Ordering::SeqCst);
+        RESTORE_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
     });
     drop(writing);
 
@@ -178,14 +207,19 @@ pub(super) fn paste_clipboard(
     };
     #[cfg(target_os = "windows")]
     if !still_ours {
-        log::warn!("[INSERT] The clipboard changed before Ctrl+V (another app, or the remote session's clipboard sync)");
+        log::warn!(
+            "[INSERT] The clipboard changed before Ctrl+V (another app, or the remote session's clipboard sync)"
+        );
         snapshot::forget_pending();
         clipboard.keep();
+        RESTORE_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         return Err(
             "Another application changed the clipboard before paste. Your transcript is kept in Taurscribe.".into(),
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let target = PasteTarget::in_front();
     keystroke()?;
 
     if let Some(on_pasted) = on_pasted {
@@ -194,6 +228,12 @@ pub(super) fn paste_clipboard(
     // 150 ms was too short for heavy apps (Word, LibreOffice) that process
     // paste asynchronously through their own undo/format pipeline.
     std::thread::sleep(std::time::Duration::from_millis(timing.restore_ms));
+    // A frozen app has not read the clipboard yet: restoring now would paste
+    // the user's old text there instead of the transcript.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if target.was_frozen() {
+        std::thread::sleep(std::time::Duration::from_millis(timing.restore_ms));
+    }
     // Jump clipboard sync or a user's new Copy takes precedence over restoring stale data.
     clipboard.finish();
     Ok(())
@@ -204,10 +244,20 @@ pub(super) fn paste_clipboard(
 pub(crate) fn restore_pending_clipboard() {
     let _guard = clipboard_lock();
     snapshot::restore_pending();
+    RESTORE_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Linux: drop the app's clipboard handle so arboard hands what we serve
+    // to a running clipboard manager before the process goes.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    super::release_persistent_clipboard();
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn paste_macos(app: &AppHandle, text: &str, timing: PasteTiming, on_pasted: &dyn Fn()) -> Result<(), String> {
+pub(super) fn paste_macos(
+    app: &AppHandle,
+    text: &str,
+    timing: PasteTiming,
+    on_pasted: &dyn Fn(),
+) -> Result<(), String> {
     let paste_key = crate::context::on_main_thread(app, command_v_key_code).unwrap_or(ANSI_V_KEY_CODE);
     let keystroke = move || {
         if timing.modifier_chord {
@@ -217,6 +267,103 @@ pub(super) fn paste_macos(app: &AppHandle, text: &str, timing: PasteTiming, on_p
         }
     };
     paste_clipboard(text, timing, false, Some(on_pasted), &keystroke)
+}
+
+/// The app a paste goes to: a process on macOS, a window on Windows.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct PasteTarget(isize);
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl PasteTarget {
+    /// How long a frozen app may keep the user's own clipboard waiting.
+    const LIMIT_SECS: u32 = 10;
+
+    /// Waits until the app handles events again. Returns whether it had to
+    /// wait: the paste keystroke is then still in the app's queue.
+    fn was_frozen(&self) -> bool {
+        let asked = std::time::Instant::now();
+        self.wait_for_answer();
+        let waited = asked.elapsed();
+        let frozen = waited >= std::time::Duration::from_millis(50);
+        if frozen {
+            log::info!("[INSERT] The app in front took {} ms to respond", waited.as_millis());
+        }
+        frozen
+    }
+
+    #[cfg(target_os = "macos")]
+    fn in_front() -> Self {
+        Self(super::frontmost_pid().unwrap_or(0) as isize)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait_for_answer(&self) {
+        use accessibility_sys::{
+            AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementSetMessagingTimeout,
+        };
+        use core_foundation::{
+            base::{CFRelease, CFTypeRef, TCFType},
+            string::CFString,
+        };
+        if self.0 <= 0 {
+            return;
+        }
+        let role = CFString::new("AXRole");
+        // Apps answer accessibility questions on their main thread.
+        unsafe {
+            let app = AXUIElementCreateApplication(self.0 as i32);
+            if app.is_null() {
+                return;
+            }
+            AXUIElementSetMessagingTimeout(app, Self::LIMIT_SECS as f32);
+            let mut value: CFTypeRef = std::ptr::null();
+            AXUIElementCopyAttributeValue(app, role.as_CFTypeRef() as *const _, &mut value);
+            if !value.is_null() {
+                CFRelease(value);
+            }
+            CFRelease(app as CFTypeRef);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn in_front() -> Self {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetForegroundWindow() -> *mut std::ffi::c_void;
+        }
+        Self(unsafe { GetForegroundWindow() } as isize)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn wait_for_answer(&self) {
+        use std::ffi::c_void;
+        #[link(name = "user32")]
+        extern "system" {
+            fn SendMessageTimeoutW(
+                window: *mut c_void,
+                msg: u32,
+                wparam: usize,
+                lparam: isize,
+                flags: u32,
+                timeout: u32,
+                result: *mut usize,
+            ) -> isize;
+        }
+        const WM_NULL: u32 = 0;
+        const SMTO_NORMAL: u32 = 0;
+        let mut result = 0;
+        unsafe {
+            SendMessageTimeoutW(
+                self.0 as _,
+                WM_NULL,
+                0,
+                0,
+                SMTO_NORMAL,
+                Self::LIMIT_SECS * 1000,
+                &mut result,
+            )
+        };
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -250,7 +397,6 @@ pub(crate) fn foreground_executable() -> Option<String> {
         (ok != 0).then(|| String::from_utf16_lossy(&name[..length as usize]))
     }
 }
-
 
 /// Makes Jump's viewer send the clipboard to the remote computer by telling its
 /// focused window it lost and regained keyboard focus, as when the user clicks
@@ -583,6 +729,9 @@ fn get_foreground_window_issue() -> Option<String> {
         if hwnd.is_null() {
             return None;
         }
+        if super::elevation::refuses_our_keys(hwnd) {
+            return Some("elevated".to_string());
+        }
 
         let mut class_buf = [0u16; 256];
         let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), 256);
@@ -649,7 +798,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod restore_on_drop_tests {
     use super::RestoreOnDrop;
@@ -684,7 +832,11 @@ mod restore_on_drop_tests {
     fn finish_restores_once_and_keep_leaves_newer_content() {
         let log = Rc::new(RefCell::new(Vec::new()));
         guard(&log).finish();
-        assert_eq!(*log.borrow(), ["previous"], "finish restores; the drop after it doesn't again");
+        assert_eq!(
+            *log.borrow(),
+            ["previous"],
+            "finish restores; the drop after it doesn't again"
+        );
         guard(&log).keep();
         assert_eq!(*log.borrow(), ["previous"], "keep never restores");
     }

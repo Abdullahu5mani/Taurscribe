@@ -46,6 +46,10 @@ pub const MEETINGS_SYNCED: &str = "meetings-synced";
 /// A backup being made or restored: `{ done, total }` bytes (backup.rs).
 pub const BACKUP_PROGRESS: &str = "backup-progress";
 pub const MODELS_CHANGED: &str = "models-changed";
+/// The microphone is open but no sound has come from it yet (bool).
+pub const MIC_WAITING: &str = "mic-waiting";
+/// A silent microphone was swapped for one that hears the user ({from, to}).
+pub const MIC_SWITCHED: &str = "mic-switched";
 pub const MODEL_AUTO_UNLOADED: &str = "model-auto-unloaded";
 pub const MODEL_UNLOADED: &str = "model-unloaded";
 pub const MY_VOICE_PROGRESS: &str = "my-voice-progress";

@@ -7,6 +7,10 @@
 #[path = "text_injection_clipboard.rs"]
 mod clipboard;
 
+#[cfg(target_os = "windows")]
+#[path = "text_injection_elevation.rs"]
+mod elevation;
+
 #[path = "text_injection_linux.rs"]
 mod linux;
 
@@ -19,11 +23,14 @@ pub enum TextInjectionBackend {
     Enigo,
 }
 
+#[cfg(test)]
+pub(crate) use linux::uinput_abi_sizes;
 pub use linux::{is_wayland_session, select_text_injection_backend};
 
 #[cfg(target_os = "windows")]
 pub(crate) use clipboard::foreground_executable;
 pub(crate) use clipboard::restore_pending_clipboard;
+pub(crate) use clipboard::{restore_pending as clipboard_restore_pending, take_restored as take_clipboard_restored};
 
 pub static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -34,14 +41,70 @@ pub async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         // Don't write in the middle of a paste's save/set/restore.
         let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("The clipboard isn't available: {e}"))?;
-        clipboard
-            .set_text(text)
-            .map_err(|e| format!("Couldn't put the text on the clipboard: {e}"))
+        // Linux keeps one handle open: dropping it would stop serving the copy.
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let copied = with_persistent_clipboard(|clipboard| clipboard.set_text(text)).map_err(|e| match e {
+            Init(e) => format!("The clipboard isn't available: {e}"),
+            Op(e) => format!("Couldn't put the text on the clipboard: {e}"),
+        });
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let copied = arboard::Clipboard::new()
+            .map_err(|e| format!("The clipboard isn't available: {e}"))
+            .and_then(|mut clipboard| {
+                clipboard
+                    .set_text(text)
+                    .map_err(|e| format!("Couldn't put the text on the clipboard: {e}"))
+            });
+        copied
     })
     .await
     .map_err(|e| e.to_string())?
 }
+
+/// Why a [`with_persistent_clipboard`] call failed: opening the handle, or the
+/// operation itself.
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PersistentClipboardError<E> {
+    Init(E),
+    Op(E),
+}
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+use PersistentClipboardError::{Init, Op};
+
+/// Returns the value in `slot`, creating it with `init` the first time. A
+/// failed `init` leaves `slot` empty so the next call tries again.
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+pub(crate) fn reuse_or_init<T, E>(slot: &mut Option<T>, init: impl FnOnce() -> Result<T, E>) -> Result<&mut T, E> {
+    match slot {
+        Some(value) => Ok(value),
+        None => Ok(slot.insert(init()?)),
+    }
+}
+
+/// Linux: one arboard handle for the life of the app. On X11 (and Wayland)
+/// the clipboard is served by the app that set it, and arboard stops serving
+/// it when its last handle is dropped. A handle per write made the transcript
+/// vanish before Ctrl+V, and the restored clipboard right after the restore,
+/// whenever no clipboard manager was running. Call with `CLIPBOARD_LOCK` held.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn with_persistent_clipboard<R>(
+    f: impl FnOnce(&mut arboard::Clipboard) -> Result<R, arboard::Error>,
+) -> Result<R, PersistentClipboardError<arboard::Error>> {
+    let mut slot = PERSISTENT_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    let clipboard = reuse_or_init(&mut slot, arboard::Clipboard::new).map_err(Init)?;
+    f(clipboard).map_err(Op)
+}
+
+/// Exit: drops the persistent handle (arboard then offers its content to a
+/// clipboard manager). Call with `CLIPBOARD_LOCK` held.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn release_persistent_clipboard() {
+    PERSISTENT_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+static PERSISTENT_CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PastePlan {
@@ -54,80 +117,363 @@ enum PastePlan {
 struct AppPaste {
     prefix: &'static str,
     plan: PastePlan,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     nudge_clipboard: bool,
 }
 
 /// `PasteAndWait` rows are listed before `Paste` rows. The first match wins.
 const APP_PASTE: &[AppPaste] = &[
-    AppPaste { prefix: "com.p5sys.jump.", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.microsoft.rdc.", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.apple.screensharing", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.edovia.screens", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.realvnc.vncviewer", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.2x.client.mac", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.lemonmojo.royaltsx", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.citrix.receiver", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.vmware.horizon", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.teamviewer.teamviewer", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.philandro.anydesk", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.carriez.rustdesk", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "tv.parsec.www", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.splashtop.", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "jumpdesktop.exe", plan: PastePlan::PasteAndWait, nudge_clipboard: true },
-    AppPaste { prefix: "jumpclient.exe", plan: PastePlan::PasteAndWait, nudge_clipboard: true },
-    AppPaste { prefix: "jumpdesktopviewer.exe", plan: PastePlan::PasteAndWait, nudge_clipboard: true },
-    AppPaste { prefix: "mstsc.exe", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "msrdc.exe", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "windowsapp.exe", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "rustdesk.exe", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "anydesk.exe", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "teamviewer.exe", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "vncviewer.exe", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "parsecd.exe", plan: PastePlan::PasteAndWait, nudge_clipboard: false },
-    AppPaste { prefix: "com.google.chrome", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "org.mozilla.firefox", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.apple.safari", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "company.thebrowser.browser", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.brave.browser", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.operasoftware.opera", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.vivaldi.vivaldi", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.microsoft.edgemac", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "org.chromium.chromium", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "app.zen-browser", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.kagi.kagimacos", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.naver.whale", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.apple.terminal", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.googlecode.iterm2", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.github.wez.wezterm", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "org.alacritty", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "net.kovidgoyal.kitty", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.microsoft.vscode", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.tinyspeck.slackmacgap", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.hnc.discord", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "notion.id", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "md.obsidian", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "net.whatsapp.whatsapp", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.evernote.evernote", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "abnerworks.typora", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.todesktop", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.github.atom", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "org.zotero.zotero", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.superhuman", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.goodnotesapp", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.sublimetext", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.apple.mail", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.apple.mobilesms", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "us.zoom.xos", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.raycast.macos", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "net.shinyfrog.bear", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.ulyssesapp.mac", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.apple.notes", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.apple.iwork.pages", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.microsoft.word", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.microsoft.excel", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.microsoft.outlook", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.ideasoncanvas", plan: PastePlan::Paste, nudge_clipboard: false },
-    AppPaste { prefix: "com.adobe.indesign", plan: PastePlan::Paste, nudge_clipboard: false },
+    AppPaste {
+        prefix: "com.p5sys.jump.",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.microsoft.rdc.",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.apple.screensharing",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.edovia.screens",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.realvnc.vncviewer",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.2x.client.mac",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.lemonmojo.royaltsx",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.citrix.receiver",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.vmware.horizon",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.teamviewer.teamviewer",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.philandro.anydesk",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.carriez.rustdesk",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "tv.parsec.www",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.splashtop.",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "jumpdesktop.exe",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: true,
+    },
+    AppPaste {
+        prefix: "jumpclient.exe",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: true,
+    },
+    AppPaste {
+        prefix: "jumpdesktopviewer.exe",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: true,
+    },
+    AppPaste {
+        prefix: "mstsc.exe",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "msrdc.exe",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "windowsapp.exe",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "rustdesk.exe",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "anydesk.exe",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "teamviewer.exe",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "vncviewer.exe",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "parsecd.exe",
+        plan: PastePlan::PasteAndWait,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.google.chrome",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "org.mozilla.firefox",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.apple.safari",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "company.thebrowser.browser",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.brave.browser",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.operasoftware.opera",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.vivaldi.vivaldi",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.microsoft.edgemac",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "org.chromium.chromium",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "app.zen-browser",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.kagi.kagimacos",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.naver.whale",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.apple.terminal",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.googlecode.iterm2",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.github.wez.wezterm",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "org.alacritty",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "net.kovidgoyal.kitty",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.microsoft.vscode",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.tinyspeck.slackmacgap",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.hnc.discord",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "notion.id",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "md.obsidian",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "net.whatsapp.whatsapp",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.evernote.evernote",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "abnerworks.typora",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.todesktop",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.github.atom",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "org.zotero.zotero",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.superhuman",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.goodnotesapp",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.sublimetext",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.apple.mail",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.apple.mobilesms",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "us.zoom.xos",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.raycast.macos",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "net.shinyfrog.bear",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.ulyssesapp.mac",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.apple.notes",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.apple.iwork.pages",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.microsoft.word",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.microsoft.excel",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.microsoft.outlook",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    // Taurscribe itself: its web view accepts an Accessibility insert and shows nothing.
+    AppPaste {
+        prefix: "taurscribe",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.ideasoncanvas",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
+    AppPaste {
+        prefix: "com.adobe.indesign",
+        plan: PastePlan::Paste,
+        nudge_clipboard: false,
+    },
 ];
 
 fn macos_row(bundle_id: &str) -> AppPaste {
@@ -143,6 +489,7 @@ fn macos_row(bundle_id: &str) -> AppPaste {
         })
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn windows_row(path: &str) -> AppPaste {
     let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
     APP_PASTE
@@ -156,10 +503,19 @@ fn windows_row(path: &str) -> AppPaste {
         })
 }
 
+#[cfg(test)]
 fn should_prefer_clipboard_paste(bid: &str) -> bool {
     macos_row(bid).plan == PastePlan::Paste
 }
 
+/// Jump Desktop's Mac viewer, measured to need a far shorter clipboard hold
+/// than other remote desktop clients (see `PasteTiming::JUMP_MAC`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_jump_viewer(bid: &str) -> bool {
+    bid.to_lowercase().starts_with("com.p5sys.jump.")
+}
+
+#[cfg(test)]
 fn is_remote_desktop_client(bid: &str) -> bool {
     macos_row(bid).plan == PastePlan::PasteAndWait
 }
@@ -203,7 +559,12 @@ fn insert_macos(app: &AppHandle, text: &str, on_pasted: &dyn Fn()) -> Result<(),
     match row.plan {
         PastePlan::PasteAndWait => {
             log::info!("[INSERT] Remote desktop client detected — pasting through the remote session");
-            clipboard::paste_macos(app, text, clipboard::PasteTiming::REMOTE, on_pasted)
+            let timing = if front.as_deref().is_some_and(is_jump_viewer) {
+                clipboard::PasteTiming::JUMP_MAC
+            } else {
+                clipboard::PasteTiming::REMOTE
+            };
+            clipboard::paste_macos(app, text, timing, on_pasted)
         }
         PastePlan::Paste => {
             log::info!("[INSERT] Browser/web app detected — using clipboard+Cmd+V directly");
@@ -253,38 +614,34 @@ fn insert_windows(text: &str, on_pasted: &dyn Fn()) -> Result<(), String> {
     )
 }
 
+/// The frontmost app's bundle id. Runs on Tokio blocking workers, which have
+/// no autorelease pool of their own: the NSRunningApplication and NSString it
+/// gets back are drained here instead of piling up on the worker.
 #[cfg(target_os = "macos")]
-fn frontmost_bundle_id() -> Option<String> {
-    use std::ffi::{c_void, CStr};
-    #[link(name = "objc")]
-    extern "C" {
-        fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
-        fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
-        fn objc_msgSend(receiver: *mut c_void, sel: *mut c_void) -> *mut c_void;
-    }
-    unsafe {
-        let ws_cls = objc_getClass(c"NSWorkspace".as_ptr());
-        if ws_cls.is_null() {
-            return None;
-        }
-        let ws = objc_msgSend(ws_cls, sel_registerName(c"sharedWorkspace".as_ptr()));
-        if ws.is_null() {
-            return None;
-        }
-        let app = objc_msgSend(ws, sel_registerName(c"frontmostApplication".as_ptr()));
-        if app.is_null() {
-            return None;
-        }
-        let bundle_id = objc_msgSend(app, sel_registerName(c"bundleIdentifier".as_ptr()));
-        if bundle_id.is_null() {
-            return None;
-        }
-        let cstr_ptr = objc_msgSend(bundle_id, sel_registerName(c"UTF8String".as_ptr())) as *const std::ffi::c_char;
-        if cstr_ptr.is_null() {
-            return None;
-        }
-        Some(CStr::from_ptr(cstr_ptr).to_string_lossy().into_owned())
-    }
+pub(crate) fn frontmost_bundle_id() -> Option<String> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use std::ffi::CStr;
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let workspace: *mut AnyObject = msg_send![AnyClass::get(c"NSWorkspace")?, sharedWorkspace];
+        let app: *mut AnyObject = msg_send![workspace.as_ref()?, frontmostApplication];
+        let bundle_id: *mut AnyObject = msg_send![app.as_ref()?, bundleIdentifier];
+        let utf8: *const std::ffi::c_char = msg_send![bundle_id.as_ref()?, UTF8String];
+        // The bytes belong to the pool: copy them out before it drains.
+        (!utf8.is_null()).then(|| CStr::from_ptr(utf8).to_string_lossy().into_owned())
+    })
+}
+
+/// The frontmost app's process id (see `frontmost_bundle_id` for the pool).
+#[cfg(target_os = "macos")]
+fn frontmost_pid() -> Option<i32> {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let workspace: *mut AnyObject = msg_send![AnyClass::get(c"NSWorkspace")?, sharedWorkspace];
+        let app: *mut AnyObject = msg_send![workspace.as_ref()?, frontmostApplication];
+        Some(msg_send![app.as_ref()?, processIdentifier])
+    })
 }
 
 /// macOS only: Insert text at the cursor via the Accessibility API.
@@ -319,6 +676,12 @@ fn ax_insert(text: &str) -> bool {
         if err != kAXErrorSuccess || focused.is_null() {
             return false;
         }
+        // An app can answer AXFocusedUIElement with any CF type; treating a
+        // non-element as an AXUIElementRef would read the wrong object.
+        if !is_ax_element(focused) {
+            CFRelease(focused);
+            return false;
+        }
 
         let focused_el = focused as *mut std::ffi::c_void as accessibility_sys::AXUIElementRef;
         AXUIElementSetMessagingTimeout(focused_el, AX_MESSAGING_TIMEOUT_SECS);
@@ -337,65 +700,43 @@ fn ax_insert(text: &str) -> bool {
     }
 }
 
-/// macOS: Returns true when any process has activated Secure Input — an IOKit
-/// flag set when a password field (or Terminal "Secure Keyboard Entry") has
+/// True when `value` is a non-null AXUIElement.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_ax_element(value: core_foundation::base::CFTypeRef) -> bool {
+    use accessibility_sys::AXUIElementGetTypeID;
+    use core_foundation::base::CFGetTypeID;
+    !value.is_null() && unsafe { CFGetTypeID(value) == AXUIElementGetTypeID() }
+}
+
+/// macOS: Returns true when any process has activated Secure Input, which a
+/// password field (or Terminal "Secure Keyboard Entry") does while it has
 /// focus. While active, CGEventPost keyboard injection is silently blocked
 /// system-wide by the OS kernel; there is no way to paste into any app.
 /// We check before attempting so we can return a real error code rather than
-/// silently succeeding with no text inserted.
+/// silently succeeding with no text inserted. Asks the system itself: the
+/// IOHIDSystem "HIDSecureEventInputIsActive" property read here before is no
+/// longer published, so a password field was never noticed.
 #[cfg(target_os = "macos")]
 fn is_secure_input_active() -> bool {
-    use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
-    use core_foundation::string::CFString;
-    use std::ffi::c_void;
-
-    type IOService = u32;
-
-    #[link(name = "IOKit", kind = "framework")]
+    #[link(name = "Carbon", kind = "framework")]
     extern "C" {
-        fn IOServiceMatching(name: *const std::ffi::c_char) -> *mut c_void;
-        // IOServiceGetMatchingService takes ownership of (and releases) `matching`.
-        fn IOServiceGetMatchingService(masterPort: u32, matching: *mut c_void) -> IOService;
-        fn IORegistryEntryCreateCFProperty(
-            entry: IOService,
-            key: CFTypeRef,
-            allocator: *const c_void,
-            options: u32,
-        ) -> CFTypeRef;
-        fn IOObjectRelease(object: IOService) -> i32;
+        fn IsSecureEventInputEnabled() -> u8;
     }
-
-    extern "C" {
-        fn CFGetTypeID(cf: CFTypeRef) -> usize;
-        fn CFBooleanGetTypeID() -> usize;
-        fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
-    }
-
-    unsafe {
-        let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
-        if matching.is_null() {
-            return false;
-        }
-        // kIOMasterPortDefault = 0; matching ref is consumed by this call.
-        let service = IOServiceGetMatchingService(0, matching);
-        if service == 0 {
-            return false;
-        }
-        let key = CFString::new("HIDSecureEventInputIsActive");
-        let prop = IORegistryEntryCreateCFProperty(service, key.as_CFTypeRef(), std::ptr::null(), 0);
-        IOObjectRelease(service);
-        if prop.is_null() {
-            return false;
-        }
-        let result = CFGetTypeID(prop) == CFBooleanGetTypeID() && CFBooleanGetValue(prop);
-        CFRelease(prop);
-        result
-    }
+    unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
 #[cfg(test)]
 mod paste_plan_tests {
     use super::{is_remote_desktop_client, should_prefer_clipboard_paste, windows_row, PastePlan};
+
+    /// Our own window is a web view: it answers "inserted" to Accessibility and
+    /// shows nothing, so a dictation into it (setup's last page) was lost.
+    #[test]
+    fn dictating_into_taurscribes_own_window_pastes() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let own = config["identifier"].as_str().unwrap();
+        assert!(should_prefer_clipboard_paste(own), "{own}");
+    }
 
     #[test]
     fn remote_desktop_clients_are_recognised_by_bundle_id() {
@@ -424,7 +765,12 @@ mod paste_plan_tests {
 
     #[test]
     fn browsers_and_terminals_paste_through_the_clipboard_but_native_text_views_do_not() {
-        for bid in ["com.google.Chrome", "com.apple.Terminal", "com.microsoft.VSCode", "com.apple.mail"] {
+        for bid in [
+            "com.google.Chrome",
+            "com.apple.Terminal",
+            "com.microsoft.VSCode",
+            "com.apple.mail",
+        ] {
             assert!(should_prefer_clipboard_paste(bid), "{bid}");
         }
         for bid in ["com.apple.TextEdit", "com.apple.finder", "com.p5sys.jump.mac.viewer"] {
@@ -467,6 +813,24 @@ mod paste_plan_tests {
     }
 
     #[test]
+    fn jump_on_the_mac_restores_the_clipboard_sooner_than_other_remote_clients() {
+        let jump = super::clipboard::PasteTiming::JUMP_MAC;
+        let remote = super::clipboard::PasteTiming::REMOTE;
+        assert_eq!(jump.restore_ms, 600);
+        assert_eq!(jump.settle_ms, remote.settle_ms);
+        assert!(jump.modifier_chord && jump.remote_client);
+        assert!(super::is_jump_viewer("com.p5sys.jump.mac.viewer.web"));
+        assert!(super::is_jump_viewer("com.p5sys.jump.mac.viewer"));
+        for other in [
+            "com.microsoft.rdc.macos",
+            "com.apple.ScreenSharing",
+            "com.p5sys.jumpconnect",
+        ] {
+            assert!(!super::is_jump_viewer(other), "{other}");
+        }
+    }
+
+    #[test]
     fn jump_viewer_uses_remote_timing_but_connect_host_and_local_apps_do_not() {
         for name in [
             r"C:\Program Files\Jump Desktop\JumpDesktop.exe",
@@ -505,5 +869,25 @@ mod paste_plan_tests {
         for name in ["JumpConnect.exe", "mstsc.exe", "msrdc.exe", "notepad.exe"] {
             assert!(!windows_row(name).nudge_clipboard, "{name}");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod secure_input_tests {
+    #[link(name = "Carbon", kind = "framework")]
+    extern "C" {
+        fn EnableSecureEventInput() -> i32;
+        fn DisableSecureEventInput() -> i32;
+    }
+
+    #[test]
+    #[ignore = "Turns on this Mac's Secure Input for a moment, as a password field does."]
+    fn a_password_field_is_noticed() {
+        assert!(!super::is_secure_input_active(), "something else has Secure Input on");
+        unsafe { EnableSecureEventInput() };
+        let noticed = super::is_secure_input_active();
+        unsafe { DisableSecureEventInput() };
+        assert!(noticed);
+        assert!(!super::is_secure_input_active());
     }
 }

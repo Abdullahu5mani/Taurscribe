@@ -7,15 +7,18 @@
 /// Windows → Tauri WebView window "overlay" + emitted "overlay-state" events.
 /// Linux    → no overlay window.
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 #[cfg(target_os = "macos")]
 #[path = "overlay_macos.rs"]
 mod mac;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use mac::next_generation;
 
 #[path = "overlay_windows.rs"]
 mod windows;
 
+#[cfg(target_os = "windows")]
 pub use windows::WEBVIEW2_BROWSER_ARGS;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +38,23 @@ pub struct OverlayStatePayload {
     /// The user's replacements and vocabulary terms a pasted dictation used.
     #[serde(default)]
     pub words: Option<Vec<String>>,
+    /// The paste has put the user's previous clipboard back.
+    #[serde(default)]
+    pub clipboard_restored: Option<bool>,
+}
+
+/// The last paste put the user's clipboard back. Kept until the next
+/// dictation starts, so a "done" that arrives after the restore shows it too.
+static CLIPBOARD_RESTORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called once a paste has put the user's previous clipboard back: the
+/// "Pasted" overlay changes to "Clipboard restored".
+pub fn clipboard_restored(app: &AppHandle) {
+    CLIPBOARD_RESTORED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let done = current_state().filter(|state| state.phase == "done");
+    if let Some(state) = done {
+        set_state(app, state);
+    }
 }
 
 // Events can precede WebView readiness; the listener hydrates this snapshot after registering.
@@ -68,29 +88,6 @@ fn destination_screen(
     }
     selected
 }
-
-#[cfg(test)]
-mod monitor_tests {
-    #[test]
-    fn focused_paste_window_wins_over_a_pointer_on_another_monitor() {
-        let screens = [(0.0, 0.0, 2560.0, 1600.0), (-1920.0, 0.0, 1920.0, 1080.0)];
-        assert_eq!(
-            super::destination_screen(&screens, Some((0.0, 0.0, 2560.0, 1600.0)), (-500.0, 500.0)),
-            0
-        );
-        assert_eq!(
-            super::destination_screen(&screens, Some((-1800.0, 100.0, 1600.0, 900.0)), (500.0, 500.0)),
-            1
-        );
-        assert_eq!(super::destination_screen(&screens, None, (-500.0, 500.0)), 1);
-        let vertical = [(0.0, 0.0, 2560.0, 1600.0), (0.0, 1600.0, 1920.0, 1080.0)];
-        assert_eq!(
-            super::destination_screen(&vertical, Some((100.0, 1700.0, 1500.0, 800.0)), (100.0, 100.0)),
-            1
-        );
-    }
-}
-
 
 /// Initialise the native overlay. Call once from `setup` on every platform.
 /// Windows creates its non-activating WebView; Linux has no overlay.
@@ -130,7 +127,16 @@ pub fn hide(app: &AppHandle) {
 /// macOS   → updates NSTextField and egui context directly.
 /// Windows → emits "overlay-state" to the "overlay" WebView window.
 /// Linux   → no-op.
-pub fn set_state(app: &AppHandle, payload: OverlayStatePayload) {
+pub fn set_state(app: &AppHandle, mut payload: OverlayStatePayload) {
+    use std::sync::atomic::Ordering;
+    match payload.phase.as_str() {
+        "done" => payload.clipboard_restored = Some(CLIPBOARD_RESTORED.load(Ordering::SeqCst)),
+        "recording" | "paused" | "transcribing" | "correcting" => {
+            CLIPBOARD_RESTORED.store(false, Ordering::SeqCst);
+            payload.clipboard_restored = None;
+        }
+        _ => {}
+    }
     if let Ok(mut current) = LAST_STATE.lock() {
         *current = Some(payload.clone());
     }
@@ -140,6 +146,24 @@ pub fn set_state(app: &AppHandle, payload: OverlayStatePayload) {
     windows::webview::set_state(app, payload);
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let _ = (app, payload);
+}
+
+/// Says "Connecting mic…" in place of the waveform while the microphone is
+/// open but silent (a Bluetooth headset switching into call mode).
+pub fn set_mic_waiting(app: &AppHandle, waiting: bool) {
+    let _ = app.emit(crate::events::MIC_WAITING, waiting);
+    #[cfg(target_os = "macos")]
+    mac::set_mic_waiting(app, waiting);
+}
+
+/// Says that the recording moved from a silent microphone to `to`.
+pub fn mic_switched(app: &AppHandle, from: &str, to: &str) {
+    let _ = app.emit(
+        crate::events::MIC_SWITCHED,
+        serde_json::json!({ "from": from, "to": to }),
+    );
+    #[cfg(target_os = "macos")]
+    mac::mic_switched(app);
 }
 
 /// Feed a microphone level (0..1) to the overlay waveform. The Windows WebView
@@ -174,6 +198,7 @@ pub fn debug_demo(app: &AppHandle) {
                     queued: (phase == "recording").then_some(1),
                     waiting: None,
                     words: None,
+                    clipboard_restored: None,
                 },
             );
             show(&app);
@@ -199,3 +224,24 @@ pub fn debug_demo(app: &AppHandle) {
     });
 }
 
+#[cfg(test)]
+mod monitor_tests {
+    #[test]
+    fn focused_paste_window_wins_over_a_pointer_on_another_monitor() {
+        let screens = [(0.0, 0.0, 2560.0, 1600.0), (-1920.0, 0.0, 1920.0, 1080.0)];
+        assert_eq!(
+            super::destination_screen(&screens, Some((0.0, 0.0, 2560.0, 1600.0)), (-500.0, 500.0)),
+            0
+        );
+        assert_eq!(
+            super::destination_screen(&screens, Some((-1800.0, 100.0, 1600.0, 900.0)), (500.0, 500.0)),
+            1
+        );
+        assert_eq!(super::destination_screen(&screens, None, (-500.0, 500.0)), 1);
+        let vertical = [(0.0, 0.0, 2560.0, 1600.0), (0.0, 1600.0, 1920.0, 1080.0)];
+        assert_eq!(
+            super::destination_screen(&vertical, Some((100.0, 1700.0, 1500.0, 800.0)), (100.0, 100.0)),
+            1
+        );
+    }
+}

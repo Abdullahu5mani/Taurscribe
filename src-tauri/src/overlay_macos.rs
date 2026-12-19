@@ -71,11 +71,16 @@ fn panel() -> Option<&'static AnyObject> {
 }
 /// Bumped on every show/hide so a delayed orderOut can't hide a newer session.
 static SHOW_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Raises `counter` and returns the value this call set: every caller gets
+/// its own generation, however many race.
+pub(crate) fn next_generation(counter: &AtomicU64) -> u64 {
+    counter.fetch_add(1, Ordering::SeqCst) + 1
+}
 static LAST_TIME_SECS: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 struct State {
     phase: String,
-    done_ms: Option<u64>,
     profile: Option<String>,
     queued: u32,
     waiting: u32,
@@ -83,6 +88,12 @@ struct State {
     paused_total: Duration,
     pause_started: Option<Instant>,
     levels: [f32; BAR_COUNT],
+    /// The microphone is open but has sent no sound yet.
+    mic_waiting: bool,
+    /// The recording just moved to another microphone: say so until then.
+    mic_switched_until: Option<Instant>,
+    /// The paste put the user's previous clipboard back.
+    clipboard_restored: bool,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -90,7 +101,6 @@ fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| {
         Mutex::new(State {
             phase: String::new(),
-            done_ms: None,
             profile: None,
             queued: 0,
             waiting: 0,
@@ -98,10 +108,12 @@ fn state() -> &'static Mutex<State> {
             paused_total: Duration::ZERO,
             pause_started: None,
             levels: [0.0; BAR_COUNT],
+            mic_waiting: false,
+            mic_switched_until: None,
+            clipboard_restored: false,
         })
     })
 }
-
 
 pub fn init(app: &AppHandle) {
     let _ = app.run_on_main_thread(create_panel);
@@ -111,8 +123,9 @@ pub fn show(app: &AppHandle) {
     // Counted here, not when the main thread gets to it: a hide waiting
     // to order the panel out must see this show even while the main
     // thread is busy starting the recording.
-    SHOW_GEN.fetch_add(1, Ordering::SeqCst);
-    let gen = SHOW_GEN.load(Ordering::SeqCst);
+    // One atomic step: a separate load could pick up a concurrent hide's
+    // generation, and the check below would then re-show a hidden panel.
+    let gen = next_generation(&SHOW_GEN);
     let _ = app.run_on_main_thread(show_panel);
     // Checked shortly after: should it still land on a Space you aren't
     // looking at, it gets one more new window. Then what macOS made of it
@@ -141,7 +154,7 @@ pub fn show(app: &AppHandle) {
 }
 
 pub fn hide(app: &AppHandle) {
-    let gen = SHOW_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let gen = next_generation(&SHOW_GEN);
     let _ = app.run_on_main_thread(fade_out);
     // Order the panel out once the fade has finished, unless it was shown
     // again. Checked again on the main thread, where a show queued
@@ -279,12 +292,34 @@ pub fn set_state(app: &AppHandle, payload: OverlayStatePayload) {
             _ => {}
         }
         st.phase = payload.phase.clone();
-        st.done_ms = payload.ms;
         st.profile = payload.profile;
         st.queued = payload.queued.unwrap_or(0);
         st.waiting = payload.waiting.unwrap_or(0);
+        st.clipboard_restored = payload.clipboard_restored.unwrap_or(false);
     }
     let _ = app.run_on_main_thread(apply_phase);
+}
+
+pub fn set_mic_waiting(app: &AppHandle, waiting: bool) {
+    {
+        let mut st = state().lock_or_recover();
+        if st.mic_waiting == waiting {
+            return;
+        }
+        st.mic_waiting = waiting;
+    }
+    let _ = app.run_on_main_thread(apply_phase);
+}
+
+/// Says "Switched mic" in place of the waveform for a moment.
+pub fn mic_switched(app: &AppHandle) {
+    state().lock_or_recover().mic_switched_until = Some(Instant::now() + MIC_SWITCHED_FOR);
+    let _ = app.run_on_main_thread(apply_phase);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(MIC_SWITCHED_FOR);
+        let _ = app.run_on_main_thread(apply_phase);
+    });
 }
 
 /// Feed one microphone level (0..1, about 20 per second) into the waveform.
@@ -313,7 +348,6 @@ pub fn push_level(app: &AppHandle, level: f32) {
     }
     let _ = app.run_on_main_thread(refresh_live);
 }
-
 
 unsafe fn class(name: &str) -> &'static AnyClass {
     let c = std::ffi::CString::new(name).unwrap();
@@ -384,7 +418,6 @@ unsafe fn set_symbol(ptr: usize, name: &str, color: *mut AnyObject) {
     let _: () = msg_send![obj(ptr), setContentTintColor: color];
 }
 
-
 fn create_panel() {
     if UI.get().is_some() {
         return;
@@ -448,9 +481,9 @@ fn create_panel() {
             *slot = bar as usize;
         }
 
-        let body_font: *mut AnyObject = msg_send![class("NSFont"), systemFontOfSize: 13.0_f64, weight: 0.23_f64];
+        let body_font: *mut AnyObject = msg_send![class("NSFont"), systemFontOfSize: BODY_FONT_SIZE, weight: 0.23_f64];
         let label = new_label(
-            rect(BODY_X - 2.0, (H - 18.0) / 2.0, W - BODY_X - 14.0, 18.0),
+            rect(BODY_X - 2.0, (H - 18.0) / 2.0, BODY_LABEL_W, 18.0),
             body_font,
             rgba(1.0, 1.0, 1.0, 0.92),
             0, // left
@@ -509,7 +542,6 @@ fn create_panel() {
         replace_panel();
     }
 }
-
 
 // NSScreen.mainScreen can belong to Taurscribe rather than the paste target.
 // AX uses Quartz coordinates, while AppKit uses a bottom-left origin.
@@ -612,7 +644,6 @@ fn order_out() {
     }
 }
 
-
 fn elapsed(st: &State) -> Duration {
     let pause = st.pause_started.map(|p| p.elapsed()).unwrap_or_default();
     st.started.elapsed().saturating_sub(st.paused_total + pause)
@@ -623,11 +654,21 @@ fn format_elapsed(d: Duration) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-fn format_latency(ms: u64) -> String {
-    if ms >= 1000 {
-        format!("{:.1}s", ms as f64 / 1000.0)
+/// The paste-failed wording (as the web overlay, OverlayApp.tsx) is too
+/// wide for the body label at 13 pt: that phase uses 12 pt and the room
+/// the hidden timer leaves (fits with a few points to spare, measured).
+const BODY_FONT_SIZE: f64 = 13.0;
+const COMPACT_FONT_SIZE: f64 = 12.0;
+const BODY_LABEL_W: f64 = W - BODY_X - 14.0;
+const WIDE_LABEL_W: f64 = W - BODY_X - 4.0;
+const PASTE_FAILED_LABEL: &str = "Not pasted · see Taurscribe";
+
+/// Font size and width of the body label for `phase`.
+fn label_fit(phase: &str) -> (f64, f64) {
+    if phase == "paste_failed" {
+        (COMPACT_FONT_SIZE, WIDE_LABEL_W)
     } else {
-        format!("{ms}ms")
+        (BODY_FONT_SIZE, BODY_LABEL_W)
     }
 }
 
@@ -636,6 +677,12 @@ type Rgb = (f64, f64, f64);
 type PhaseLook = (&'static str, Option<(&'static str, Rgb)>);
 
 /// Label, leading glyph (SF Symbol name and colour) for non-live phases.
+const MIC_WAITING_LABEL: &str = "Connecting mic…";
+const MIC_SWITCHED_LABEL: &str = "Switched mic";
+const MIC_SWITCHED_FOR: Duration = Duration::from_millis(1500);
+/// Replaces "Pasted" once the paste has put the user's clipboard back.
+const CLIPBOARD_RESTORED_LABEL: &str = "Clipboard restored";
+
 fn phase_look(phase: &str) -> Option<PhaseLook> {
     const GREEN: (f64, f64, f64) = (0.25, 0.83, 0.55);
     const AMBER: (f64, f64, f64) = (1.0, 0.72, 0.3);
@@ -648,27 +695,38 @@ fn phase_look(phase: &str) -> Option<PhaseLook> {
         "cancelled" => ("Discarded", Some(("xmark.circle.fill", GREY))),
         "too_short" => ("Too short", Some(("exclamationmark.circle.fill", AMBER))),
         "nothing_heard" => ("Nothing heard", Some(("waveform.slash", AMBER))),
-        "paste_failed" => ("Couldn't paste", Some(("exclamationmark.circle.fill", AMBER))),
+        "paste_failed" => (PASTE_FAILED_LABEL, Some(("exclamationmark.circle.fill", AMBER))),
         "no_model" => ("No model loaded", Some(("exclamationmark.circle.fill", AMBER))),
+        "start_failed" => ("Couldn't start", Some(("exclamationmark.circle.fill", AMBER))),
         _ => return None,
     })
 }
 
 fn apply_phase() {
     let Some(ui) = UI.get() else { return };
-    let (phase, done_ms, profile, queued, waiting) = {
+    let (phase, profile, queued, waiting, mic_waiting, mic_switched, clipboard_restored) = {
         let st = state().lock_or_recover();
-        (st.phase.clone(), st.done_ms, st.profile.clone(), st.queued, st.waiting)
+        (
+            st.phase.clone(),
+            st.profile.clone(),
+            st.queued,
+            st.waiting,
+            st.mic_waiting,
+            st.mic_switched_until.is_some_and(|until| Instant::now() < until),
+            st.clipboard_restored,
+        )
     };
     if phase.is_empty() || phase == "hidden" {
         return;
     }
     let live = phase == "recording" || phase == "paused";
+    // The spinner takes the dot's place while the mic connects.
+    let connecting = phase == "recording" && mic_waiting && !mic_switched;
     unsafe {
         let dot = obj(ui.dot);
         let _: () = msg_send![class("CATransaction"), begin];
         let _: () = msg_send![class("CATransaction"), setDisableActions: true];
-        let _: () = msg_send![dot, setHidden: phase != "recording"];
+        let _: () = msg_send![dot, setHidden: phase != "recording" || connecting];
         let _: () = msg_send![class("CATransaction"), commit];
         let key = NSString::from_str("pulse");
         if phase == "recording" {
@@ -691,8 +749,17 @@ fn apply_phase() {
 
         set_text(ui.profile, profile.as_deref().unwrap_or(""));
         set_hidden(ui.profile, profile.is_none());
-        set_hidden(ui.bar_box, !live);
-        set_hidden(ui.time, !(live || phase == "done"));
+        set_hidden(
+            ui.bar_box,
+            !live || connecting || (phase == "recording" && mic_switched),
+        );
+        // The timer shows only while recording: "Pasted" carries no latency.
+        set_hidden(ui.time, !live);
+        let (size, width) = label_fit(&phase);
+        let font: *mut AnyObject = msg_send![class("NSFont"), systemFontOfSize: size, weight: 0.23_f64];
+        let label = obj(ui.label);
+        let _: () = msg_send![label, setFont: font];
+        let _: () = msg_send![label, setFrame: rect(BODY_X - 2.0, (H - 18.0) / 2.0, width, 18.0)];
 
         // While the next clip records, earlier ones show their count, with
         // a spinner while any is still transcribing (the rest only wait to
@@ -707,7 +774,7 @@ fn apply_phase() {
             let _: () = msg_send![queue_spinner, stopAnimation: std::ptr::null::<AnyObject>()];
         }
 
-        let processing = matches!(phase.as_str(), "transcribing" | "correcting" | "model_loading");
+        let processing = connecting || matches!(phase.as_str(), "transcribing" | "correcting" | "model_loading");
         let spinner = obj(ui.spinner);
         if processing {
             let _: () = msg_send![spinner, startAnimation: std::ptr::null::<AnyObject>()];
@@ -719,12 +786,22 @@ fn apply_phase() {
             set_symbol(ui.icon, "pause.fill", rgba(1.0, 0.72, 0.3, 1.0));
             set_hidden(ui.icon, false);
             set_hidden(ui.label, true);
+        } else if connecting {
+            set_hidden(ui.icon, true);
+            set_text(ui.label, MIC_WAITING_LABEL);
+            set_hidden(ui.label, false);
+        } else if phase == "recording" && mic_switched {
+            set_hidden(ui.icon, true);
+            set_text(ui.label, MIC_SWITCHED_LABEL);
+            set_hidden(ui.label, false);
         } else if live {
             set_hidden(ui.icon, true);
             set_hidden(ui.label, true);
         } else if let Some((text, glyph)) = phase_look(&phase) {
             if phase == "transcribing" && queued > 0 {
                 set_text(ui.label, &format!("Transcribing {} clips…", queued + 1));
+            } else if phase == "done" && clipboard_restored {
+                set_text(ui.label, CLIPBOARD_RESTORED_LABEL);
             } else {
                 set_text(ui.label, text);
             }
@@ -735,9 +812,6 @@ fn apply_phase() {
                     set_hidden(ui.icon, false);
                 }
                 None => set_hidden(ui.icon, true),
-            }
-            if phase == "done" {
-                set_text(ui.time, &done_ms.map(format_latency).unwrap_or_default());
             }
         }
     }
@@ -778,7 +852,7 @@ fn refresh_live() {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_elapsed, format_latency, phase_look, H, W};
+    use super::{format_elapsed, label_fit, phase_look, H, W};
     use std::time::Duration;
 
     #[test]
@@ -787,19 +861,52 @@ mod tests {
     }
 
     #[test]
-    fn the_timer_and_paste_latency_keep_their_formats() {
+    fn the_timer_keeps_its_format() {
+        // The paste latency is no longer shown ("Pasted" only, as the web overlay).
         assert_eq!(format_elapsed(Duration::from_secs(0)), "0:00");
         assert_eq!(format_elapsed(Duration::from_secs(65)), "1:05");
-        assert_eq!(format_latency(820), "820ms");
-        assert_eq!(format_latency(1_000), "1.0s");
-        assert_eq!(format_latency(1_500), "1.5s");
+    }
+
+    /// Every finished phase's label fits its label at the font it is drawn
+    /// in, measured with AppKit (NSTextField adds about 2 pt a side).
+    #[test]
+    fn finished_labels_fit_the_capsule() {
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::{NSSize, NSString};
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let attribute = NSString::from_str("NSFont");
+            for phase in [
+                "done",
+                "cancelled",
+                "too_short",
+                "nothing_heard",
+                "paste_failed",
+                "no_model",
+                "start_failed",
+            ] {
+                let text = phase_look(phase).unwrap().0;
+                let (size, width) = label_fit(phase);
+                let font: *mut AnyObject = msg_send![super::class("NSFont"), systemFontOfSize: size, weight: 0.23_f64];
+                let attrs: *mut AnyObject =
+                    msg_send![super::class("NSDictionary"), dictionaryWithObject: font, forKey: &*attribute];
+                let string = NSString::from_str(text);
+                let measured: NSSize = msg_send![&*string, sizeWithAttributes: attrs];
+                assert!(
+                    measured.width + 4.0 <= width,
+                    "{phase}: '{text}' is {:.1} pt in a {width} pt label",
+                    measured.width
+                );
+            }
+        });
     }
 
     #[test]
     fn finished_phases_name_paste_miss_and_failure() {
         assert_eq!(phase_look("done").unwrap().0, "Pasted");
         assert_eq!(phase_look("nothing_heard").unwrap().0, "Nothing heard");
-        assert_eq!(phase_look("paste_failed").unwrap().0, "Couldn't paste");
+        assert_eq!(phase_look("paste_failed").unwrap().0, "Not pasted · see Taurscribe");
+        assert_eq!(phase_look("start_failed").unwrap().0, "Couldn't start");
         assert_eq!(phase_look("cancelled").unwrap().0, "Discarded");
         assert!(phase_look("recording").is_none());
         assert!(phase_look("paused").is_none());

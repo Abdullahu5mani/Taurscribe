@@ -78,7 +78,12 @@ pub(super) mod webview {
             clip_to_pill(&overlay);
             let _ = overlay.set_always_on_top(true);
             let _ = overlay.set_ignore_cursor_events(false);
-            show_without_focus(&overlay);
+            // On the UI thread, like the hide below: the two ShowWindow calls
+            // then run in the order they were asked for.
+            let window = overlay.clone();
+            if let Err(error) = app.run_on_main_thread(move || show_without_focus(&window)) {
+                log::warn!("[OVERLAY] Could not show Windows overlay: {error}");
+            }
         }
     }
 
@@ -93,7 +98,15 @@ pub(super) mod webview {
         #[link(name = "user32")]
         extern "system" {
             fn ShowWindow(window: *mut c_void, command: i32) -> i32;
-            fn SetWindowPos(window: *mut c_void, after: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+            fn SetWindowPos(
+                window: *mut c_void,
+                after: *mut c_void,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                flags: u32,
+            ) -> i32;
         }
         const SW_SHOWNOACTIVATE: i32 = 4;
         const HWND_TOPMOST: isize = -1;
@@ -194,21 +207,31 @@ pub(super) mod webview {
             queued: None,
             waiting: None,
             words: None,
+            clipboard_restored: None,
         };
         let _ = overlay.emit(crate::events::OVERLAY_STATE, blank);
         let shown = SHOW_GEN.load(Ordering::SeqCst);
         let app = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(60));
-            // A dictation that started meanwhile keeps the overlay up.
-            let now = SHOW_GEN.load(Ordering::SeqCst);
-            if now != shown {
-                log::info!("[OVERLAY] hide after show #{shown} skipped: show #{now} came after it");
-                return;
-            }
-            if let Some(overlay) = app.get_webview_window("overlay") {
-                hide_window(&overlay);
-                log::info!("[OVERLAY] hidden after show #{shown}");
+            // The check and the hide run together on the UI thread, where
+            // show's ShowWindow runs too: a show that bumps SHOW_GEN after the
+            // check can no longer be undone by this stale hide.
+            let ui = app.clone();
+            let queued = app.run_on_main_thread(move || {
+                // A dictation that started meanwhile keeps the overlay up.
+                let now = SHOW_GEN.load(Ordering::SeqCst);
+                if now != shown {
+                    log::info!("[OVERLAY] hide after show #{shown} skipped: show #{now} came after it");
+                    return;
+                }
+                if let Some(overlay) = ui.get_webview_window("overlay") {
+                    hide_window(&overlay);
+                    log::info!("[OVERLAY] hidden after show #{shown}");
+                }
+            });
+            if let Err(error) = queued {
+                log::warn!("[OVERLAY] Could not hide Windows overlay: {error}");
             }
         });
     }
