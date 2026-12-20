@@ -72,7 +72,7 @@ cc = "1"
 [dependencies]
 log = "0.4"
 flate2 = "1"
-tauri = { version = "2", features = ["tray-icon", "image-png", "devtools", "protocol-asset"] }
+tauri = { version = "2", features = ["tray-icon", "image-png", "protocol-asset"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"                                           # Prevent multiple instances

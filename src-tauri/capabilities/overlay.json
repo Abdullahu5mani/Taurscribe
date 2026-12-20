@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "Capability for the recording overlay (Windows webview): it only listens to overlay-state, mic-waiting and audio-level events. Its one command, get_overlay_state, is an app command, which Tauri allows for local windows without an app ACL manifest.",
+  "windows": [
+    "overlay"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}
