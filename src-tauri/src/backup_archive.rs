@@ -1,20 +1,22 @@
 //! Archive I/O for backups: estimating size, snapshotting SQLite, creating
 //! and inspecting `.taurscribe` zip archives, and staging/publishing recordings.
 use super::{
-    count, db_path, recordings_dir, scratch_dir, settings_path, table_exists, Estimate, Manifest, DB_ENTRY,
+    count, db_path, merge_db, recordings_dir, scratch_dir, settings_path, table_exists, Estimate, Manifest, DB_ENTRY,
     EXTENSION, FORMAT, MANIFEST, RECORDINGS, SETTINGS_ENTRY, VOICE_TABLES,
 };
 use crate::error::{AppError, AppResult};
 use rusqlite::Connection;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Every file in the meetings folder worth keeping, with its path inside it
 /// (`/`-separated). Unfinished recordings waiting to be continued are left out.
-fn recording_files(root: &Path) -> Vec<(String, PathBuf, u64)> {
-    fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf, u64)>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
+/// A folder that can't be read is an error, never "no recordings".
+fn recording_files(root: &Path) -> std::io::Result<Vec<(String, PathBuf, u64)>> {
+    fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf, u64)>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') || (rel.is_empty() && name == "continuation") {
                 continue;
@@ -22,7 +24,7 @@ fn recording_files(root: &Path) -> Vec<(String, PathBuf, u64)> {
             let path = entry.path();
             let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
             match entry.file_type() {
-                Ok(t) if t.is_dir() => walk(&path, &child, out),
+                Ok(t) if t.is_dir() => walk(&path, &child, out)?,
                 Ok(t) if t.is_file() => {
                     let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     out.push((child, path, size));
@@ -30,17 +32,86 @@ fn recording_files(root: &Path) -> Vec<(String, PathBuf, u64)> {
                 _ => {}
             }
         }
+        Ok(())
     }
     let mut out = Vec::new();
-    walk(root, "", &mut out);
+    walk(root, "", &mut out)?;
     out.sort();
-    out
+    Ok(out)
+}
+
+/// Each recording's name in the backup, where it is, and its size.
+type FilesToPack = Vec<(String, PathBuf, u64)>;
+
+/// The recordings a backup of `conn`'s meetings packs from `root`, and how many
+/// meetings' recordings aren't among them. When the folder can't be read (its
+/// drive is unplugged) this fails: a backup that says "with recordings" but
+/// holds none would only be noticed when it was needed.
+pub(super) fn recordings_to_pack(conn: &Connection, root: &Path, custom_folder: bool) -> AppResult<(FilesToPack, u64)> {
+    let referenced: Vec<PathBuf> = conn
+        .prepare("SELECT audio_path FROM meetings WHERE audio_path IS NOT NULL AND audio_path<>''")?
+        .query_map([], |r| Ok(PathBuf::from(r.get::<_, String>(0)?)))?
+        .collect::<Result<_, _>>()?;
+    let files = match recording_files(root) {
+        Ok(files) => files,
+        // The default folder is only made with the first recording.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !custom_folder && referenced.is_empty() => Vec::new(),
+        Err(e) => {
+            return Err(format!(
+                "The recordings folder {} can't be opened ({e}). Connect its drive, or turn off Include recordings to back up without them.",
+                root.display()
+            )
+            .into())
+        }
+    };
+    let packed: std::collections::HashSet<&Path> = files.iter().map(|f| f.1.as_path()).collect();
+    let missing = referenced
+        .iter()
+        .filter(|path| !packed.contains(path.as_path()))
+        .count() as u64;
+    Ok((files, missing))
+}
+
+/// Files to pack from outside `root` (an earlier recordings folder). The
+/// snapshot's paths are changed to where the backup holds them, inside
+/// `root`, so a restore finds them like the rest.
+fn pack_from_elsewhere(snap: &Path, root: &Path) -> AppResult<FilesToPack> {
+    let conn = Connection::open(snap)?;
+    let outside = crate::recordings_elsewhere::recordings_outside(&conn, root)?;
+    if outside.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Stands in for `root` meanwhile: an earlier folder may contain it.
+    let stand_in = Path::new("/taurscribe-recordings");
+    merge_db::rehome_all(&conn, &root.to_string_lossy(), stand_in)?;
+    let mut folders: Vec<&Path> = outside.iter().filter_map(|file| file.parent()).collect();
+    // The deepest first: a folder's path also starts with its parent's.
+    folders.sort_by_key(|dir| (std::cmp::Reverse(dir.components().count()), dir.to_path_buf()));
+    folders.dedup();
+    let mut files = Vec::new();
+    for (i, dir) in folders.into_iter().enumerate() {
+        let name = format!("earlier-folder-{}", i + 1);
+        merge_db::rehome_all(&conn, &dir.to_string_lossy(), &stand_in.join(&name))?;
+        for file in outside.iter().filter(|file| file.parent() == Some(dir)) {
+            let Some(file_name) = file.file_name() else { continue };
+            let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+            files.push((format!("{name}/{}", file_name.to_string_lossy()), file.clone(), size));
+        }
+    }
+    merge_db::rehome_all(&conn, &stand_in.to_string_lossy(), root)?;
+    Ok(files)
 }
 
 /// What a backup made now would hold.
 pub fn estimate() -> AppResult<Estimate> {
     let conn = crate::commands::meetings::open_connection()?;
-    let files = recording_files(&recordings_dir()?);
+    // Only a size to show; making the backup reports a folder it can't read.
+    let root = recordings_dir()?;
+    let mut files = recording_files(&root).unwrap_or_default();
+    for file in crate::recordings_elsewhere::recordings_outside(&conn, &root)? {
+        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        files.push((String::new(), file, size));
+    }
     let db = db_path()?;
     let data_bytes = ["", "-wal"]
         .iter()
@@ -101,9 +172,51 @@ pub(super) fn snapshot(dst: &Path, include_voices: bool) -> AppResult<Manifest> 
     Ok(manifest)
 }
 
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Held while a backup is made. One at a time: they read the same library and
+/// could be aimed at the same file.
+pub(super) struct Claim(());
+
+impl Claim {
+    pub(super) fn take() -> AppResult<Self> {
+        if RUNNING.swap(true, Ordering::AcqRel) {
+            return Err("A backup is already being made. Wait for it to finish, then try again.".into());
+        }
+        Ok(Self(()))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// Removes what a backup to `path` that was cut off by a quit left beside it.
+fn remove_leftover_partials(path: &Path) {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) else {
+        return;
+    };
+    let suffix = format!(".{EXTENSION}.partial");
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let leftover = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(stem)?.strip_suffix(&suffix))
+            .is_some_and(|tag| {
+                tag.strip_prefix('.')
+                    .is_some_and(|tag| tag.len() == 8 && tag.chars().all(|c| c.is_ascii_hexdigit()))
+            });
+        if leftover {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Packages a prepared database snapshot, optional settings file, and recording
-/// files into `path`, writing via a `.partial` sibling so failures never leave
-/// a half-written backup under the target name.
+/// files into `path`, writing via a `.partial` sibling of its own so failures
+/// never leave a half-written backup under the target name.
 pub(super) fn create_from_parts(
     path: &Path,
     snap: &Path,
@@ -112,7 +225,7 @@ pub(super) fn create_from_parts(
     files: &[(String, PathBuf, u64)],
     progress: &dyn Fn(u64, u64),
 ) -> AppResult<Manifest> {
-    let partial = path.with_extension(format!("{EXTENSION}.partial"));
+    let partial = path.with_extension(format!("{:08x}.{EXTENSION}.partial", rand::random::<u32>()));
     let result = (|| -> AppResult<Manifest> {
         let db_bytes = std::fs::metadata(snap)?.len();
         let estimated_audio: u64 = files.iter().map(|f| f.2).sum();
@@ -136,12 +249,17 @@ pub(super) fn create_from_parts(
             // never produces a 0-byte audio entry in the archive.
             let mut f = match std::fs::File::open(file) {
                 Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    manifest.audio_missing += 1;
+                    continue;
+                }
                 Err(e) => return Err(e.into()),
             };
             let meta = f.metadata()?;
             if !meta.is_file() {
-                return Err(std::io::Error::other(format!("Recording is not a regular file: {}", file.display())).into());
+                return Err(
+                    std::io::Error::other(format!("Recording is not a regular file: {}", file.display())).into(),
+                );
             }
             let actual_size = meta.len();
             // Audio is compressed already; storing it is as small and much faster.
@@ -177,12 +295,35 @@ pub fn create(
     include_voices: bool,
     progress: &dyn Fn(u64, u64),
 ) -> AppResult<Manifest> {
+    create_claimed(&Claim::take()?, path, include_audio, include_voices, progress)
+}
+
+/// [`create`], for a caller that already holds the claim.
+pub(super) fn create_claimed(
+    _claim: &Claim,
+    path: &Path,
+    include_audio: bool,
+    include_voices: bool,
+    progress: &dyn Fn(u64, u64),
+) -> AppResult<Manifest> {
+    remove_leftover_partials(path);
     let work = scratch_dir("backup")?;
     let result = (|| -> AppResult<Manifest> {
         let snap = work.join("transcript_history.db");
         let mut manifest = snapshot(&snap, include_voices)?;
         let files = if include_audio {
-            recording_files(&recordings_dir()?)
+            let (root, custom_folder) = crate::storage::configured_dir(crate::storage::Area::Recordings)?;
+            let conn = crate::commands::meetings::open_connection()?;
+            let (mut files, missing) = recordings_to_pack(&conn, &root, custom_folder)?;
+            let elsewhere = pack_from_elsewhere(&snap, &root)?;
+            let meetings: std::collections::HashSet<PathBuf> = conn
+                .prepare("SELECT audio_path FROM meetings WHERE audio_path IS NOT NULL")?
+                .query_map([], |r| Ok(PathBuf::from(r.get::<_, String>(0)?)))?
+                .collect::<Result<_, _>>()?;
+            let found = elsewhere.iter().filter(|f| meetings.contains(&f.1)).count() as u64;
+            manifest.audio_missing = missing.saturating_sub(found);
+            files.extend(elsewhere);
+            files
         } else {
             Vec::new()
         };
@@ -195,14 +336,72 @@ pub fn create(
     result
 }
 
+/// The largest manifest.json and settings.json a backup may hold. Both are a
+/// few KB; a bigger one is damaged or built to exhaust memory.
+pub(super) const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
+/// Deflate can't expand data more than about 1032 times.
+const MAX_EXPANSION: u64 = 1100;
+
+/// A reader that fails once more than `left` bytes come out of it, so an
+/// archive entry can't unpack into more than it may.
+pub(super) struct Capped<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Capped<R> {
+    pub(super) fn new(inner: R, limit: u64) -> Self {
+        Self { inner, left: limit }
+    }
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // One byte past the limit is enough to tell it's too long.
+        let want = usize::try_from(self.left.saturating_add(1))
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = self.inner.read(&mut buf[..want])?;
+        if n as u64 > self.left {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "A file in that backup is larger than it should be.",
+            ));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+/// An archive entry, reading no more than its header says it holds, and only
+/// when that is something its compressed bytes could hold (a zip bomb says otherwise).
+pub(super) fn capped_entry<R: Read>(
+    entry: zip::read::ZipFile<'_, R>,
+    max: u64,
+) -> AppResult<Capped<zip::read::ZipFile<'_, R>>> {
+    let declared = entry.size();
+    let possible = entry
+        .compressed_size()
+        .saturating_mul(MAX_EXPANSION)
+        .saturating_add(64 * 1024);
+    if declared > possible {
+        return Err("That backup is damaged: a file in it is larger than it could be.".into());
+    }
+    Ok(Capped::new(entry, declared.min(max)))
+}
+
 /// What's in a backup, without opening the rest of it.
 pub fn inspect(path: &Path) -> AppResult<Manifest> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)
         .map_err(|_| AppError::from("That file isn't a Taurscribe backup."))?;
     let mut text = String::new();
-    zip.by_name(MANIFEST)
-        .map_err(|_| AppError::from("That file isn't a Taurscribe backup."))?
-        .read_to_string(&mut text)?;
+    let entry = zip
+        .by_name(MANIFEST)
+        .map_err(|_| AppError::from("That file isn't a Taurscribe backup."))?;
+    Capped::new(entry, MAX_MANIFEST_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|_| AppError::from("That backup's description is damaged."))?;
     let manifest: Manifest =
         serde_json::from_str(&text).map_err(|_| AppError::from("That backup's description is damaged."))?;
     if manifest.format > FORMAT {
@@ -259,24 +458,28 @@ pub(super) fn stage_recordings(
     live: &Path,
     progress: &dyn Fn(u64, u64),
 ) -> AppResult<u64> {
-    let names: Vec<(usize, String, u64)> = (0..zip.len())
+    // Paths that would land outside the folder are dropped before their
+    // (untrusted) sizes count toward anything.
+    let names: Vec<(usize, PathBuf, u64)> = (0..zip.len())
         .filter_map(|i| {
             let f = zip.by_index(i).ok()?;
-            let rel = f.name().ok()?.strip_prefix(RECORDINGS)?.to_string();
+            let rel = safe_relative(f.name().ok()?.strip_prefix(RECORDINGS)?)?;
             (!f.is_dir()).then_some((i, rel, f.size()))
         })
         .collect();
-    let total: u64 = names.iter().map(|n| n.2).sum();
-    let mut done = 0;
+    let total = names
+        .iter()
+        .try_fold(0u64, |sum, n| sum.checked_add(n.2))
+        .ok_or("That backup is damaged: its recordings add up to more than any disk holds.")?;
+    let mut done = 0u64;
     let mut copied = 0;
     for (i, rel, size) in names {
-        done += size;
-        let Some(rel) = safe_relative(&rel) else { continue };
+        done = done.saturating_add(size);
         if live.join(&rel).exists() {
             continue;
         }
         let target = dest.join(&rel);
-        copy_to_file_atomic(&mut zip.by_index(i)?, &target)?;
+        copy_to_file_atomic(&mut capped_entry(zip.by_index(i)?, u64::MAX)?, &target)?;
         copied += 1;
         progress(done, total);
     }

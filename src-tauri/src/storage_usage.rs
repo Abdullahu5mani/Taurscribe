@@ -45,11 +45,49 @@ pub(crate) fn app_dir_bytes(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Linux program files have no extension to go by. An AppImage is one file; a
+/// package puts the program in `bin` and its libraries in folders of its own
+/// beside that; a plain build folder keeps them next to the program.
+pub(crate) fn linux_app_bytes(exe: &Path, appimage: Option<&Path>) -> u64 {
+    let file_size = |path: &Path| std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
+    if let Some(size) = appimage.and_then(file_size) {
+        return size;
+    }
+    let Some(dir) = exe.parent() else { return 0 };
+    let mut total = file_size(exe).unwrap_or(0);
+    // In a `bin` folder the neighbours are other programs'.
+    if dir.file_name().is_none_or(|name| name != "bin") {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".so") || name.contains(".so.") {
+                total += file_size(&entry.path()).unwrap_or(0);
+            }
+        }
+    }
+    let mut counted: Vec<PathBuf> = Vec::new();
+    for own in ["lib/Taurscribe", "lib/taurscribe", "share/taurscribe"] {
+        let Some(path) = dir.parent().map(|prefix| prefix.join(own)) else {
+            break;
+        };
+        if path.is_dir() && !counted.iter().any(|seen| super::same_place(seen, &path)) {
+            total += super::dir_size(&path);
+            counted.push(path);
+        }
+    }
+    total
+}
+
 /// The program's own files. On Windows the installer puts them in the same
 /// folder as the app's data (`%LOCALAPPDATA%\Taurscribe`), so only the
 /// top-level program files there count, not its subfolders.
 fn app_bytes() -> u64 {
     let Ok(exe) = std::env::current_exe() else { return 0 };
+    if cfg!(target_os = "linux") {
+        // Only an AppImage of our own: another one's variables can be inherited.
+        let mounted = std::env::var_os("APPDIR").is_some_and(|dir| exe.starts_with(dir));
+        let appimage = std::env::var_os("APPIMAGE").filter(|_| mounted).map(PathBuf::from);
+        return linux_app_bytes(&exe, appimage.as_deref());
+    }
     if let Some(bundle) = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")) {
         return super::dir_size(bundle);
     }
@@ -120,7 +158,9 @@ pub async fn get_storage_breakdown() -> Result<StorageBreakdown, String> {
         let (models, models_custom) = super::configured_dir(super::Area::Models)?;
         let (recordings, recordings_custom) = super::configured_dir(super::Area::Recordings)?;
         let root = crate::storage::app_data_root()?;
-        let program_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+        let program_dir = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf));
         Ok(breakdown_for(
             &root,
             (&models, models_custom),

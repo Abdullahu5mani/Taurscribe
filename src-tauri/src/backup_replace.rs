@@ -67,7 +67,8 @@ pub(super) fn stage_replace(
         "VACUUM INTO ?1",
         [staged.join("transcript_history.db").to_string_lossy()],
     )?;
-    if let Ok(mut f) = zip.by_name(SETTINGS_ENTRY) {
+    if let Ok(f) = zip.by_name(SETTINGS_ENTRY) {
+        let mut f = archive::capped_entry(f, archive::MAX_SETTINGS_BYTES)?;
         let mut out = std::fs::File::create(staged.join("settings.json"))?;
         std::io::copy(&mut f, &mut out)?;
         out.sync_all()?;
@@ -146,17 +147,32 @@ pub(super) fn finish_restore_with(
                 remove_restore_file(&db_sidecar(&journal.live_db, suffix))?;
             }
         } else {
+            // The database and its -wal/-shm move together: if one can't, the
+            // ones already moved go back, so the app never starts without its data.
+            let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
             for suffix in ["", "-wal", "-shm"] {
                 let from = db_sidecar(&journal.live_db, suffix);
                 if from.exists() {
-                    std::fs::rename(&from, journal.aside.join(format!("transcript_history.db{suffix}")))?;
+                    let to = journal.aside.join(format!("transcript_history.db{suffix}"));
+                    if let Err(e) = std::fs::rename(&from, &to) {
+                        for (from, to) in moved.iter().rev() {
+                            if let Err(rb) = std::fs::rename(to, from) {
+                                log::error!("[BACKUP] Could not put {} back: {rb}", from.display());
+                            }
+                        }
+                        return Err(e.into());
+                    }
+                    moved.push((from, to));
                 }
             }
         }
         if let Err(e) = rename_db(&journal.staged_db, &journal.live_db) {
             if aside_db.is_file() {
-                if let Err(rb) = restore_db_from_aside(journal) {
-                    log::error!("[BACKUP] Could not roll back live database after swap failure: {rb}");
+                match restore_db_from_aside(journal) {
+                    // Rolled back: this restore must not run again at the next
+                    // start, over whatever is recorded meanwhile.
+                    Ok(()) => abandon_restore(journal, journal_path),
+                    Err(rb) => log::error!("[BACKUP] Could not roll back live database after swap failure: {rb}"),
                 }
             }
             return Err(e.into());
@@ -195,6 +211,28 @@ pub(super) fn finish_restore_with(
 
 pub(super) fn finish_restore(journal: &RestoreJournal, journal_path: &Path) -> AppResult<()> {
     finish_restore_with(journal, journal_path, fs_rename, move_file_or_copy)
+}
+
+/// Drops a restore that failed and was rolled back, so the next start doesn't
+/// replay it over whatever is recorded meanwhile. The staged copy stays (no
+/// longer marked ready) until the next restore replaces it; the failure is logged.
+fn abandon_restore(journal: &RestoreJournal, journal_path: &Path) {
+    log::error!("[BACKUP] Restoring the backup failed; this computer's data was put back and the restore was dropped");
+    if let Err(e) = remove_restore_file(&journal.pending.join(READY_MARKER)) {
+        log::error!("[BACKUP] Could not unmark the failed restore: {e}");
+    }
+    // Still marked (its folder can't be changed): move it out of the way.
+    if is_pending_ready(&journal.pending) {
+        let parked = journal
+            .pending
+            .with_file_name(format!("restore-failed-{:016x}", rand::random::<u64>()));
+        if let Err(e) = std::fs::rename(&journal.pending, &parked) {
+            log::error!("[BACKUP] Could not set the failed restore aside: {e}");
+        }
+    }
+    if let Err(e) = remove_restore_file(journal_path) {
+        log::error!("[BACKUP] Could not remove the failed restore's journal: {e}");
+    }
 }
 
 fn clear_restore_staging(journal: &RestoreJournal, journal_path: &Path) -> AppResult<()> {

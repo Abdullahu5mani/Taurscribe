@@ -34,7 +34,7 @@ pub use archive::{create, estimate, inspect};
 pub use replace_restore::apply_pending_restore;
 
 #[cfg(test)]
-use archive::{create_from_parts, safe_relative, snapshot};
+use archive::{create_from_parts, recordings_to_pack, safe_relative, snapshot};
 #[cfg(test)]
 use merge_db::{merge, rehome_value};
 #[cfg(test)]
@@ -69,6 +69,9 @@ pub struct Manifest {
     pub speakers: u64,
     pub audio_files: u64,
     pub audio_bytes: u64,
+    /// Recordings that belong in it but weren't in the folder when it was made.
+    #[serde(default)]
+    pub audio_missing: u64,
     #[serde(default)]
     pub oldest: Option<String>,
     #[serde(default)]
@@ -110,7 +113,7 @@ struct Progress {
 
 /// Columns holding files in the meetings folder: plain paths, JSON lists of
 /// them, or speaker-merge undo records (turns with their clips).
-const PATH_COLUMNS: [(&str, &str); 9] = [
+const PATH_COLUMNS: [(&str, &str); 10] = [
     ("meetings", "audio_path"),
     ("meeting_turns", "snippet_path"),
     ("meeting_turns", "candidate_snippets"),
@@ -120,6 +123,7 @@ const PATH_COLUMNS: [(&str, &str); 9] = [
     ("speaker_voiceprints", "clip_path"),
     ("transcriptions", "review_audio_path"),
     ("meeting_speaker_merges", "turns_json"),
+    ("voice_file_prints", "path"),
 ];
 
 /// Speaker profiles and voiceprints: left out unless asked for.
@@ -189,6 +193,20 @@ fn columns(conn: &Connection, table: &str) -> AppResult<Vec<String>> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Whether the database at `path` can no longer be read as one.
+fn is_damaged(path: &Path) -> bool {
+    use rusqlite::{ErrorCode, OpenFlags};
+    let check = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|conn| conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)));
+    match check {
+        Ok(result) => result != "ok",
+        Err(e) => matches!(
+            e.sqlite_error_code(),
+            Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+        ),
+    }
+}
+
 /// Restores `path`: "add" (keep everything here, add what's missing) or
 /// "replace" (this computer's data and settings become the backup's, after
 /// the app restarts).
@@ -198,7 +216,10 @@ pub fn restore(path: &Path, replace: bool, progress: &dyn Fn(u64, u64)) -> AppRe
     let result = (|| -> AppResult<RestoreReport> {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
         let incoming = work.join("transcript_history.db");
-        std::io::copy(&mut zip.by_name(DB_ENTRY)?, &mut std::fs::File::create(&incoming)?)?;
+        std::io::copy(
+            &mut archive::capped_entry(zip.by_name(DB_ENTRY)?, u64::MAX)?,
+            &mut std::fs::File::create(&incoming)?,
+        )?;
         let root = crate::storage::resolve_dir(crate::storage::Area::Recordings)?;
         let mut report = RestoreReport::default();
         let staged_audio = work.join("recordings");
@@ -209,8 +230,18 @@ pub fn restore(path: &Path, replace: bool, progress: &dyn Fn(u64, u64)) -> AppRe
             let safety = safety_dir()?;
             std::fs::create_dir_all(&safety)?;
             let saved = safety.join(format!("Before restoring {}.{EXTENSION}", stamp()));
-            create(&saved, false, true, &|_, _| {})?;
-            report.safety_backup = Some(saved.to_string_lossy().into_owned());
+            // Claimed out here: "a backup is already running" must stop the
+            // restore, not read as a damaged library below.
+            let claim = archive::Claim::take()?;
+            match archive::create_claimed(&claim, &saved, false, true, &|_, _| {}) {
+                Ok(_) => report.safety_backup = Some(saved.to_string_lossy().into_owned()),
+                // A damaged library is when a backup is needed most. Nothing can
+                // be read from it to back up; the restore keeps the file itself.
+                Err(e) if is_damaged(&db_path()?) => {
+                    log::error!("[BACKUP] This library is damaged ({e}); restoring without a safety backup");
+                }
+                Err(e) => return Err(e),
+            }
         }
         // Brings an older backup's tables up to this version.
         let src = crate::db::open_app_db(&incoming)?;

@@ -9,12 +9,24 @@ use std::path::Path;
 /// A path inside the backup's meetings folder, moved under this computer's.
 /// Paths elsewhere (a file you transcribed, say) are left as they are.
 fn rehome(value: &str, old_root: &str, new_root: &Path) -> Option<String> {
+    // `E:\` or `/Volumes/Audio/`: a trailing separator ends the root, it
+    // isn't part of it. A bare "/" stays as it is.
+    let trimmed = old_root.trim_end_matches(['/', '\\']);
+    let old_root = if trimmed.is_empty() { old_root } else { trimmed };
     let rest = value.strip_prefix(old_root)?;
     if !(rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\')) {
         return None;
     }
     let mut out = new_root.to_path_buf();
-    for part in rest.split(['/', '\\']).filter(|p| !p.is_empty()) {
+    for part in rest.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".") {
+        // A backup is a file someone may have edited: `..` would climb out
+        // of the meetings folder, and a drive ("C:") or other prefix would
+        // replace it, so such a path is left as it was.
+        let mut parts = Path::new(part).components();
+        let plain = matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none();
+        if !plain || part.contains(':') {
+            return None;
+        }
         out.push(part);
     }
     Some(out.to_string_lossy().into_owned())
@@ -47,6 +59,17 @@ pub(super) fn rehome_value(value: &str, old_root: &str, new_root: &Path) -> AppR
         };
     }
     Ok(rehome(value, old_root, new_root))
+}
+
+/// A speaker-merge undo record (`turns_json`) with each `turn_id` changed to
+/// the id that turn got here; None when one isn't in `turn_map` or it's unreadable.
+fn remap_merge_turn_ids(json: &str, turn_map: &HashMap<i64, i64>) -> Option<String> {
+    let mut turns = serde_json::from_str::<Vec<serde_json::Value>>(json).ok()?;
+    for turn in &mut turns {
+        let old = turn.get("turn_id")?.as_i64()?;
+        turn["turn_id"] = (*turn_map.get(&old)?).into();
+    }
+    serde_json::to_string(&turns).ok()
 }
 
 /// A speaker-merge undo record: turns whose `snippet_path` is a path and whose
@@ -121,13 +144,7 @@ struct TableCopier {
 }
 
 impl TableCopier {
-    fn new(
-        src: &Connection,
-        dst: &Connection,
-        table: &str,
-        skip: &[&str],
-        extra_set_cols: &[&str],
-    ) -> AppResult<Self> {
+    fn new(src: &Connection, dst: &Connection, table: &str, skip: &[&str], extra_set_cols: &[&str]) -> AppResult<Self> {
         let dst_cols: HashSet<String> = columns(dst, table)?.into_iter().collect();
         if dst_cols.is_empty() || !table_exists(src, table)? {
             return Ok(Self {
@@ -290,6 +307,7 @@ pub(super) fn merge(src: &Connection, dst: &Connection, old_root: &str, new_root
         report.meetings_added += 1;
         let m = Value::Integer(new);
         let old_param = [Value::Integer(old)];
+        let mut turn_map: HashMap<i64, i64> = HashMap::new();
         for (old_turn, new_turn) in turns_copier.copy_where(
             src,
             dst,
@@ -306,6 +324,7 @@ pub(super) fn merge(src: &Connection, dst: &Connection, old_root: &str, new_root
                 &[("turn_id", Value::Integer(new_turn))],
                 re,
             )?;
+            turn_map.insert(old_turn, new_turn);
         }
         bookmarks_copier.copy_where(
             src,
@@ -323,12 +342,33 @@ pub(super) fn merge(src: &Connection, dst: &Connection, old_root: &str, new_root
             &[("meeting_id", m.clone())],
             re,
         )?;
-        merges_copier.copy_where(src, dst, Some("meeting_id=?1"), &old_param, &[("meeting_id", m)], re)?;
+        // Undo records name turns by id, and the turns just got new ids here.
+        let merge_meeting_col = merges_copier.col_index("meeting_id");
+        let merge_turns_col = merges_copier.col_index("turns_json");
+        merges_copier.copy_where_mapped(src, dst, Some("meeting_id=?1"), &old_param, re, |values| {
+            if let Some(i) = merge_meeting_col {
+                values[i] = m.clone();
+            }
+            let Some(i) = merge_turns_col else { return true };
+            let Value::Text(json) = &values[i] else { return true };
+            match remap_merge_turn_ids(json, &turn_map) {
+                Some(remapped) => {
+                    values[i] = Value::Text(remapped);
+                    true
+                }
+                // A turn it names isn't in the backup: the undo can't be done right, so it's left out.
+                None => false,
+            }
+        })?;
     }
 
     // Speakers, by name: someone already here keeps their own voiceprints.
     if table_exists(src, "speaker_vault")? {
-        let names: HashSet<String> = texts(dst, "SELECT lower(trim(name)) FROM speaker_vault")?;
+        // Lower-cased here: SQLite's `lower` only knows A to Z.
+        let names: HashSet<String> = texts(dst, "SELECT name FROM speaker_vault")?
+            .iter()
+            .map(|name| name.trim().to_lowercase())
+            .collect();
         let people: Vec<(String, String)> = src
             .prepare("SELECT id, name FROM speaker_vault")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -354,9 +394,7 @@ pub(super) fn merge(src: &Connection, dst: &Connection, old_root: &str, new_root
             voiceprints_copier.copy_where_mapped(src, dst, Some("person_id=?1"), &id_param, re, |values| {
                 if let Some(col) = vp_meeting_col {
                     values[col] = match values[col] {
-                        Value::Integer(m) => meeting_map
-                            .get(&m)
-                            .map_or(Value::Null, |&new_m| Value::Integer(new_m)),
+                        Value::Integer(m) => meeting_map.get(&m).map_or(Value::Null, |&new_m| Value::Integer(new_m)),
                         _ => Value::Null,
                     };
                 }
@@ -406,9 +444,16 @@ pub(super) fn merge(src: &Connection, dst: &Connection, old_root: &str, new_root
         let dup = sync_id.as_ref().is_some_and(|s| sync_ids.contains(s))
             || job_id.as_ref().is_some_and(|j| job_ids.contains(j))
             || same.contains(&(at, text));
+        // A sync id names a file in the sync folder: one this app didn't make
+        // is dropped, and the entry gets a fresh one when it next syncs.
+        let bad_sync_id: &[(&str, Value)] = if sync_id.as_deref().is_some_and(|s| !crate::meeting_sync::is_sync_id(s)) {
+            &[("sync_id", Value::Null)]
+        } else {
+            &[]
+        };
         if dup
             || trans_copier
-                .copy_where(src, dst, Some("id=?1"), &[Value::Integer(id)], &[], re)?
+                .copy_where(src, dst, Some("id=?1"), &[Value::Integer(id)], bad_sync_id, re)?
                 .is_empty()
         {
             report.dictations_skipped += 1;
