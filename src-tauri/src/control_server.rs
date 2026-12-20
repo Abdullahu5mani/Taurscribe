@@ -181,8 +181,11 @@ async fn status_handler(State(state): State<ServerState>) -> impl IntoResponse {
 }
 
 async fn scan_handler(State(state): State<ServerState>) -> impl IntoResponse {
-    let audio_state = state.app_handle.state::<AudioState>();
-    let scanned = audio_state.meeting_detector.scan();
+    // A scan walks processes and browser windows: off the async workers.
+    let app = state.app_handle.clone();
+    let scanned = tauri::async_runtime::spawn_blocking(move || app.state::<AudioState>().meeting_detector.scan())
+        .await
+        .unwrap_or_default();
     Json(serde_json::json!({
         "scanned_meetings": scanned,
     }))
@@ -354,23 +357,25 @@ async fn capture_cancel_handler(State(state): State<ServerState>) -> impl IntoRe
 // Test-mode routes exercise the actual native pause/resume contract, including
 // the unsupported dual-channel case, without adding a production UI feature.
 async fn capture_pause_handler(headers: HeaderMap, State(state): State<ServerState>) -> impl IntoResponse {
-    capture_pause_or_resume(headers, state, false)
+    capture_pause_or_resume(headers, state, false).await
 }
 
 async fn capture_resume_handler(headers: HeaderMap, State(state): State<ServerState>) -> impl IntoResponse {
-    capture_pause_or_resume(headers, state, true)
+    capture_pause_or_resume(headers, state, true).await
 }
 
-fn capture_pause_or_resume(headers: HeaderMap, state: ServerState, resume: bool) -> impl IntoResponse {
+async fn capture_pause_or_resume(headers: HeaderMap, state: ServerState, resume: bool) -> impl IntoResponse {
     if let Some((status, msg)) = authorize_control(&headers) {
         return error_response(status, msg);
     }
-    let audio_state = state.app_handle.state::<AudioState>();
-    let result = if resume {
-        crate::commands::recording::resume_recording(audio_state)
-    } else {
-        crate::commands::recording::pause_recording(audio_state)
-    };
+    let audio_state = (*state.app_handle.state::<AudioState>()).clone();
+    // The stream call blocks (E-14); same path as the pause/resume commands.
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::recording::set_recording_paused(&audio_state, !resume)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|result| result);
     command_response(result, if resume { "Capture resumed" } else { "Capture paused" })
 }
 
@@ -437,7 +442,20 @@ async fn feed_meeting_handler(
     if let Some((status, msg)) = authorize_control(&headers) {
         return error_response(status, msg);
     }
+    // Copy, diarization, Opus encoding and the database write all block:
+    // run them where they can't starve the health/status handlers.
+    let app = state.app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || feed_meeting(&app, body))
+        .await
+        .unwrap_or_else(|e| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Meeting processing failed: {e}"),
+            )
+        })
+}
 
+fn feed_meeting(app: &AppHandle, body: FeedMeetingBody) -> (StatusCode, Json<ActionResponse>) {
     let src_path = std::path::Path::new(&body.wav_path);
     if !src_path.exists() {
         return error_response(
@@ -520,7 +538,7 @@ async fn feed_meeting_handler(
     ) {
         Ok(id) => {
             use tauri::Emitter;
-            let _ = state.app_handle.emit(
+            let _ = app.emit(
                 crate::events::MEETING_PROCESSING_COMPLETE,
                 serde_json::json!({
                     "meeting_id": id,

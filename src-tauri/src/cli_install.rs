@@ -1,6 +1,9 @@
 //! Putting the `taurscribe` command on PATH.
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 // ── install ─────────────────────────────────────────────────────────────────
 
@@ -23,6 +26,37 @@ fn link_path() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".local/bin/taurscribe"))
 }
 
+/// Whether the command can go at `link`: nothing there, or a symlink (ours or
+/// a stale one, replaced). A real file or folder someone put there is never
+/// overwritten, and a symlink to a folder is replaced, not written into.
+#[cfg(unix)]
+pub(crate) fn check_link_slot(link: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(link) {
+        Ok(meta) if meta.file_type().is_symlink() => Ok(()),
+        Ok(meta) if meta.is_dir() => Err(format!(
+            "{} is a folder; move it away to install the taurscribe command",
+            link.display()
+        )),
+        Ok(_) => Err(format!(
+            "{} already exists and isn't a link to Taurscribe; move it away to install the command",
+            link.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not check {}: {e}", link.display())),
+    }
+}
+
+/// Refuses a path with control characters (a newline would end the
+/// AppleScript string and the shell command run with admin rights).
+#[cfg(unix)]
+pub(crate) fn refuse_control_chars(path: &str) -> Result<(), String> {
+    if path.chars().any(|c| c.is_control()) {
+        Err("The Taurscribe app's path contains a control character; move the app and try again".into())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 fn points_to_us(link: &Path) -> bool {
     match (std::fs::canonicalize(link), super::app_exe()) {
@@ -35,8 +69,16 @@ pub fn install_status() -> InstallStatus {
     #[cfg(target_os = "macos")]
     {
         let installed = points_to_us(Path::new(LINK));
-        let note = (!installed && Path::new(LINK).exists())
-            .then(|| format!("{LINK} already exists and points somewhere else; installing replaces it"));
+        let note = if installed {
+            None
+        } else {
+            match check_link_slot(Path::new(LINK)) {
+                Err(why) => Some(why),
+                Ok(()) => Path::new(LINK)
+                    .exists()
+                    .then(|| format!("{LINK} already exists and points somewhere else; installing replaces it")),
+            }
+        };
         InstallStatus {
             installed,
             location: LINK.into(),
@@ -68,14 +110,16 @@ pub fn install_status() -> InstallStatus {
     }
     #[cfg(windows)]
     {
-        let dir = super::app_exe()
+        let bin = super::app_exe()
             .ok()
-            .and_then(|e| e.parent().map(Path::to_path_buf))
+            .and_then(|e| e.parent().map(|dir| dir.join(SHIM_DIR)))
             .unwrap_or_default();
-        let installed = windows_user_path().is_ok_and(|p| p.split(';').any(|d| same_dir(d, &dir)));
+        let bin_entry = bin.to_string_lossy();
+        let installed = bin.join(SHIM_NAME).is_file()
+            && windows_user_path().is_ok_and(|p| p.split(';').any(|d| same_dir(d, &bin_entry)));
         InstallStatus {
             installed,
-            location: dir.display().to_string(),
+            location: bin.display().to_string(),
             note: installed.then(|| "open a new terminal to pick up the PATH change".into()),
             managed: false,
         }
@@ -95,14 +139,18 @@ pub fn install() -> Result<String, String> {
     {
         let link = Path::new(LINK);
         let dir = link.parent().unwrap();
+        check_link_slot(link)?;
+        refuse_control_chars(&exe.to_string_lossy())?;
         // Homebrew on Intel Macs makes /usr/local/bin user-writable; otherwise ask for admin rights.
         let direct = std::fs::create_dir_all(dir).is_ok() && {
             let _ = std::fs::remove_file(link);
             std::os::unix::fs::symlink(&exe, link).is_ok()
         };
         if !direct {
+            // Full paths, and -n so a link to a folder is replaced rather than
+            // a new link made inside that folder.
             let sh = format!(
-                "mkdir -p {} && ln -sf {} {}",
+                "/bin/mkdir -p {} && /bin/ln -sfn {} {}",
                 sh_quote(&dir.to_string_lossy()),
                 sh_quote(&exe.to_string_lossy()),
                 sh_quote(LINK)
@@ -111,7 +159,7 @@ pub fn install() -> Result<String, String> {
                 "do shell script \"{}\" with prompt \"Taurscribe wants to install the taurscribe command.\" with administrator privileges",
                 sh.replace('\\', "\\\\").replace('"', "\\\"")
             );
-            let out = std::process::Command::new("osascript")
+            let out = std::process::Command::new("/usr/bin/osascript")
                 .arg("-e")
                 .arg(script)
                 .output()
@@ -136,6 +184,7 @@ pub fn install() -> Result<String, String> {
             return Ok("Already on your PATH (installed by the package).".into());
         }
         let link = link_path().ok_or("no home directory")?;
+        check_link_slot(&link)?;
         std::fs::create_dir_all(link.parent().unwrap()).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&exe, &link).map_err(|e| format!("could not create {}: {e}", link.display()))?;
@@ -147,20 +196,35 @@ pub fn install() -> Result<String, String> {
     }
     #[cfg(windows)]
     {
+        // PATH gets a folder holding only a taurscribe.cmd shim, never the
+        // app folder itself: that holds uninstall.exe and the app's DLLs
+        // (llama, ggml, onnxruntime, CUDA), which other programs would then
+        // find on PATH.
         let dir = exe.parent().ok_or("no install folder")?.to_path_buf();
+        let exe_name = exe
+            .file_name()
+            .ok_or("no executable name")?
+            .to_string_lossy()
+            .to_string();
+        let bin = dir.join(SHIM_DIR);
+        let bin_entry = bin.to_string_lossy().to_string();
+        check_path_entry(&bin_entry)?;
+        check_path_entry(&exe_name)?;
         // An unreadable PATH must stop the install: treating it as empty would
         // write back a PATH holding only our folder.
         let current = windows_user_path()?;
-        if current.split(';').any(|d| same_dir(d, &dir)) {
+        std::fs::create_dir_all(&bin).map_err(|e| format!("could not create {}: {e}", bin.display()))?;
+        std::fs::write(bin.join(SHIM_NAME), windows_shim_text(&exe_name))
+            .map_err(|e| format!("could not write {}: {e}", bin.join(SHIM_NAME).display()))?;
+        // Earlier versions put the app folder itself on PATH: take it off.
+        let legacy = dir.to_string_lossy().to_string();
+        let Some(updated) = updated_path(&current, Some(&bin_entry), &[&legacy]) else {
             return Ok("Already on your PATH. Open a new terminal and run `taurscribe help`.".into());
-        }
-        let mut parts: Vec<&str> = current.split(';').filter(|s| !s.is_empty()).collect();
-        let d = dir.to_string_lossy().to_string();
-        parts.push(&d);
-        set_windows_user_path(&parts.join(";"))?;
+        };
+        set_windows_user_path(&updated)?;
         Ok(format!(
             "Added {} to your PATH. Open a new terminal and run `taurscribe help`.",
-            dir.display()
+            bin.display()
         ))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -179,10 +243,10 @@ pub fn uninstall() -> Result<String, String> {
         }
         if std::fs::remove_file(link).is_err() {
             let script = format!(
-                "do shell script \"rm -f {}\" with prompt \"Taurscribe wants to remove the taurscribe command.\" with administrator privileges",
+                "do shell script \"/bin/rm -f {}\" with prompt \"Taurscribe wants to remove the taurscribe command.\" with administrator privileges",
                 sh_quote(LINK).replace('\\', "\\\\").replace('"', "\\\"")
             );
-            let out = std::process::Command::new("osascript")
+            let out = std::process::Command::new("/usr/bin/osascript")
                 .arg("-e")
                 .arg(script)
                 .output()
@@ -211,23 +275,24 @@ pub fn uninstall() -> Result<String, String> {
     #[cfg(windows)]
     {
         let dir = super::app_exe()?.parent().ok_or("no install folder")?.to_path_buf();
+        let bin = dir.join(SHIM_DIR);
         let current = windows_user_path()?;
-        let kept: Vec<&str> = current
-            .split(';')
-            .filter(|d| !d.is_empty() && !same_dir(d, &dir))
-            .collect();
-        if kept.len() == current.split(';').filter(|d| !d.is_empty()).count() {
+        let _ = std::fs::remove_file(bin.join(SHIM_NAME));
+        let _ = std::fs::remove_dir(&bin);
+        // The shim folder, and the app folder an earlier version added.
+        let (bin_entry, legacy) = (bin.to_string_lossy().to_string(), dir.to_string_lossy().to_string());
+        let Some(updated) = updated_path(&current, None, &[&bin_entry, &legacy]) else {
             return Ok("Nothing to remove.".into());
-        }
-        set_windows_user_path(&kept.join(";"))?;
-        Ok(format!("Removed {} from your PATH.", dir.display()))
+        };
+        set_windows_user_path(&updated)?;
+        Ok(format!("Removed {} from your PATH.", bin.display()))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     Err("not supported on this platform".into())
 }
 
-#[cfg(target_os = "macos")]
-fn sh_quote(s: &str) -> String {
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -236,12 +301,60 @@ fn dir_on_path(dir: &Path) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == dir))
 }
 
-#[cfg(windows)]
-fn same_dir(entry: &str, dir: &Path) -> bool {
-    entry
-        .trim()
-        .trim_end_matches('\\')
-        .eq_ignore_ascii_case(dir.to_string_lossy().trim_end_matches('\\'))
+/// The folder under the app folder that goes on PATH, and the shim in it.
+#[cfg(any(windows, test))]
+pub(crate) const SHIM_DIR: &str = "bin";
+#[cfg(any(windows, test))]
+pub(crate) const SHIM_NAME: &str = "taurscribe.cmd";
+
+/// `bin\taurscribe.cmd`: runs the app one folder up with every argument.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_shim_text(exe_name: &str) -> String {
+    format!("@\"%~dp0..\\{exe_name}\" %*\r\n")
+}
+
+/// Refuses what can't go into PATH (or the shim) as is: ';' splits PATH
+/// entries, '%' is expanded in a REG_EXPAND_SZ value, '"' and control
+/// characters break the entry or the .cmd line.
+#[cfg(any(windows, test))]
+pub(crate) fn check_path_entry(entry: &str) -> Result<(), String> {
+    if entry
+        .chars()
+        .any(|c| c == ';' || c == '%' || c == '"' || c.is_control())
+    {
+        Err(format!(
+            "Taurscribe's folder ({entry}) has a ';', '%' or '\"' in its path, which PATH can't hold; move it and try again"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether PATH `entry` names `dir`: case-insensitive, ignoring quotes,
+/// surrounding spaces and trailing slashes.
+#[cfg(any(windows, test))]
+pub(crate) fn same_dir(entry: &str, dir: &str) -> bool {
+    let tidy = |s: &str| s.trim().trim_matches('"').trim_end_matches(['\\', '/']).to_string();
+    tidy(entry).eq_ignore_ascii_case(&tidy(dir))
+}
+
+/// `current` with every entry naming a folder in `remove` dropped and `add`
+/// appended unless already there. None when that changes nothing. Other
+/// entries (and %VARIABLES% in them) are kept exactly.
+#[cfg(any(windows, test))]
+pub(crate) fn updated_path(current: &str, add: Option<&str>, remove: &[&str]) -> Option<String> {
+    let entries: Vec<&str> = current.split(';').filter(|e| !e.trim().is_empty()).collect();
+    let mut kept: Vec<&str> = entries
+        .iter()
+        .copied()
+        .filter(|e| !remove.iter().any(|r| same_dir(e, r)))
+        .collect();
+    if let Some(add) = add {
+        if !kept.iter().any(|e| same_dir(e, add)) {
+            kept.push(add);
+        }
+    }
+    (kept != entries).then(|| kept.join(";"))
 }
 
 /// The user's own PATH (not the merged system + user value), read from

@@ -336,12 +336,29 @@ fn app_exe() -> Result<PathBuf, String> {
     Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
+/// Windows hands a new process every inheritable handle, whatever its own
+/// output is set to. The app would keep the pipe a script reads this command
+/// through, and the script would wait until the app quits.
+#[cfg(windows)]
+fn keep_our_output_from_children() {
+    use windows::Win32::Foundation::{SetHandleInformation, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
+    use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            if let Ok(handle) = GetStdHandle(which) {
+                let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+            }
+        }
+    }
+}
+
 fn launch_app() -> Result<(), String> {
     let exe = app_exe()?;
     // macOS: go through LaunchServices so the app gets its normal bundle context.
     #[cfg(target_os = "macos")]
     if let Some(bundle) = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")) {
-        let ok = std::process::Command::new("open")
+        // By full path: a writable directory early in PATH can't swap it.
+        let ok = std::process::Command::new("/usr/bin/open")
             .arg("-a")
             .arg(bundle)
             .status()
@@ -369,6 +386,7 @@ fn launch_app() -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         cmd.creation_flags(DETACHED_PROCESS);
+        keep_our_output_from_children();
     }
     cmd.spawn()
         .map(|_| ())
@@ -545,14 +563,22 @@ fn wait_for_recording(want: bool) -> Result<(), Fail> {
     }))
 }
 
-fn meeting_files(inputs: &[String]) -> Result<Vec<PathBuf>, String> {
+/// The recordings named by `inputs`, in the order given: a file argument
+/// stays where it was typed (`--combine` joins them in that order), a folder
+/// contributes its recordings sorted by name. Each file appears once.
+pub(crate) fn meeting_files(inputs: &[String]) -> Result<Vec<PathBuf>, String> {
     fn visit(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
         if path.is_dir() {
+            let mut entries = Vec::new();
             for entry in std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
                 let entry = entry.map_err(|e| e.to_string())?;
                 if !entry.file_type().map_err(|e| e.to_string())?.is_symlink() {
-                    visit(&entry.path(), files)?;
+                    entries.push(entry.path());
                 }
+            }
+            entries.sort();
+            for entry in entries {
+                visit(&entry, files)?;
             }
         } else if path.is_file() {
             let ext = path
@@ -568,12 +594,12 @@ fn meeting_files(inputs: &[String]) -> Result<Vec<PathBuf>, String> {
         }
         Ok(())
     }
-    let mut files = Vec::new();
+    let mut found = Vec::new();
     for input in inputs {
-        visit(Path::new(input), &mut files)?;
+        visit(Path::new(input), &mut found)?;
     }
-    files.sort();
-    files.dedup();
+    let mut seen = std::collections::HashSet::new();
+    let files: Vec<PathBuf> = found.into_iter().filter(|f| seen.insert(f.clone())).collect();
     if files.is_empty() {
         return Err("No supported meeting recordings found".into());
     }
@@ -829,7 +855,7 @@ fn cmd_show(tool: &str, o: &Opts) -> Result<(), Fail> {
 }
 
 #[path = "cli_install.rs"]
-mod cli_install;
+pub(crate) mod cli_install;
 pub use cli_install::{install, install_status, uninstall, InstallStatus};
 
 /// Release builds on Windows are GUI-subsystem programs with no console, so
@@ -844,6 +870,21 @@ fn attach_console() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn an_app_started_from_a_script_does_not_hold_its_output_open() {
+        use windows::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+        super::keep_our_output_from_children();
+        let mut flags = 0u32;
+        unsafe {
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE).unwrap();
+            if GetHandleInformation(handle, &mut flags).is_ok() {
+                assert_eq!(flags & HANDLE_FLAG_INHERIT.0, 0);
+            }
+        }
+    }
+
     #[test]
     fn import_progress_lines_show_stage_and_rounded_percent() {
         use serde_json::json;

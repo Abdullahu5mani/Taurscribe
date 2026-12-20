@@ -76,7 +76,20 @@ pub fn cli_ui_busy(busy: bool) {
 /// frontend reporting that it is processing the transcript.
 fn ui_ready(state: &AudioState) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    UI_LISTENING.load(Relaxed) && !UI_BUSY.load(Relaxed) && !state.recording_session_transition_active()
+    dictate_allowed(
+        false,
+        UI_LISTENING.load(Relaxed),
+        UI_BUSY.load(Relaxed),
+        state.recording_session_transition_active(),
+    )
+}
+
+/// Whether `taurscribe dictate` may send its event. Ending the current
+/// recording only needs the UI listening (and no start/stop half done): the
+/// UI is "busy" while it finishes the previous dictation, and a second one
+/// recording meanwhile must still be stoppable, as with the hotkey.
+pub(crate) fn dictate_allowed(ends_recording: bool, listening: bool, busy: bool, transition: bool) -> bool {
+    listening && !transition && (ends_recording || !busy)
 }
 
 #[tauri::command]
@@ -281,7 +294,12 @@ async fn abandon(
                 .await;
     }
     let _ = work.await;
-    crate::commands::file_transcription::maybe_unload_after_file_batch(app, &app.state::<AudioState>());
+    // Unloading takes the engine locks and frees GBs: not on an async worker.
+    let app = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::file_transcription::maybe_unload_after_file_batch(&app, &app.state::<AudioState>());
+    })
+    .await;
 }
 
 fn engine_name(e: &ASREngine) -> &'static str {
@@ -360,7 +378,12 @@ async fn handle(app: &AppHandle, cmd: &str, args: &Value, job_id: &str) -> Resul
         "status" => Ok(status(app)),
         // What the meeting being recorded has said so far (`taurscribe mcp`).
         "live-meeting" => {
-            let meeting = app.state::<AudioState>().recording_meeting.lock().ok().and_then(|m| m.clone());
+            let meeting = app
+                .state::<AudioState>()
+                .recording_meeting
+                .lock()
+                .ok()
+                .and_then(|m| m.clone());
             Ok(json!({
                 "live": crate::meeting_live::snapshot(),
                 "app": meeting.as_ref().map(|m| m.app_name.clone()),
@@ -427,11 +450,23 @@ async fn handle(app: &AppHandle, cmd: &str, args: &Value, job_id: &str) -> Resul
             }
         }
         "dictate" => {
-            if !ui_ready(&app.state::<AudioState>()) {
-                return Err("Taurscribe is busy (starting, loading a model, or finishing the last dictation); try again in a moment".into());
-            }
             let action = args.get("action").and_then(Value::as_str).unwrap_or("toggle");
             let recording = is_recording(&app.state::<AudioState>());
+            let ends_recording = recording && matches!(action, "stop" | "toggle");
+            let ready = if ends_recording {
+                use std::sync::atomic::Ordering::Relaxed;
+                dictate_allowed(
+                    true,
+                    UI_LISTENING.load(Relaxed),
+                    UI_BUSY.load(Relaxed),
+                    app.state::<AudioState>().recording_session_transition_active(),
+                )
+            } else {
+                ui_ready(&app.state::<AudioState>())
+            };
+            if !ready {
+                return Err("Taurscribe is busy (starting, loading a model, or finishing the last dictation); try again in a moment".into());
+            }
             let event = match action {
                 "start" if recording => return Err("already recording".into()),
                 "stop" if !recording => return Err("not recording".into()),

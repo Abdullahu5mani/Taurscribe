@@ -22,17 +22,79 @@ const MAX_LIMIT: i64 = 100;
 /// settings.json key the Settings toggle writes.
 pub const ENABLED_KEY: &str = "mcp_enabled";
 
+/// Longest JSON-RPC message read from stdin. Tool calls are tiny; a longer
+/// line is skipped instead of growing memory without limit.
+pub(crate) const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LineRead {
+    Eof,
+    /// `buf` holds the line, without its newline.
+    Line,
+    /// The line was longer than the limit; it was read past and dropped.
+    TooLong,
+}
+
+/// Reads one `\n`-terminated line into `buf`, keeping at most `max` bytes.
+pub(crate) fn read_bounded_line(input: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> std::io::Result<LineRead> {
+    buf.clear();
+    let mut too_long = false;
+    let mut any = false;
+    loop {
+        let chunk = input.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(if !any {
+                LineRead::Eof
+            } else if too_long {
+                LineRead::TooLong
+            } else {
+                LineRead::Line
+            });
+        }
+        any = true;
+        let (part, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(at) => (&chunk[..at], Some(at + 1)),
+            None => (chunk, None),
+        };
+        if !too_long {
+            if buf.len() + part.len() > max {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(part);
+            }
+        }
+        let used = done.unwrap_or(chunk.len());
+        input.consume(used);
+        if done.is_some() {
+            return Ok(if too_long { LineRead::TooLong } else { LineRead::Line });
+        }
+    }
+}
+
 /// Runs the server until stdin closes.
 pub fn run() {
     let stdin = std::io::stdin();
+    let mut input = stdin.lock();
     let mut out = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut buf = Vec::new();
+    loop {
+        match read_bounded_line(&mut input, &mut buf, MAX_LINE_BYTES) {
+            Ok(LineRead::Eof) | Err(_) => break,
+            Ok(LineRead::TooLong) => {
+                let reply = error(Value::Null, -32700, "message too large");
+                let _ = writeln!(out, "{reply}");
+                let _ = out.flush();
+                continue;
+            }
+            Ok(LineRead::Line) => {}
+        }
+        let line = String::from_utf8_lossy(&buf);
         if line.trim().is_empty() {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&msg),
+            Ok(msg) => handle(&msg, enabled),
             Err(e) => Some(error(Value::Null, -32700, &format!("parse error: {e}"))),
         };
         if let Some(r) = reply {
@@ -42,7 +104,8 @@ pub fn run() {
     }
 }
 
-fn handle(msg: &Value) -> Option<Value> {
+/// `enabled` reads Settings → LLM access; nothing is read while it is off.
+fn handle(msg: &Value, enabled: impl Fn() -> bool) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -80,6 +143,9 @@ fn handle(msg: &Value) -> Option<Value> {
                      Taurscribe, then try again."
                         .to_string(),
                 )
+            } else if name == "get_live_meeting" {
+                // Asks the running app; needs no database (there may be none yet).
+                live_meeting_tool(&args)
             } else {
                 open_db().and_then(|db| call_tool(&db, name, &args))
             };
@@ -105,8 +171,7 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 
 #[path = "settings_file.rs"]
 mod settings_file;
-pub use settings_file::{parse_settings, read_settings, settings_path, strip_settings_bom};
-pub(super) use settings_file::strip_bom;
+pub use settings_file::{parse_settings, protect_settings, read_settings, settings_path, strip_settings_bom};
 
 fn enabled() -> bool {
     read_settings()
@@ -127,13 +192,29 @@ fn open_db() -> Result<Connection, String> {
     // Wait for the app's writes rather than failing with "database is locked".
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| format!("could not open the Taurscribe database: {e}"))?;
+    crate::db::fold_case_in_search(&conn)?;
     Ok(conn)
 }
 
 /// Runs one tool for the `taurscribe` CLI. The CLI is the user's own terminal,
 /// so it isn't gated on the "Let LLM apps read my transcripts" setting.
 pub fn run_tool(name: &str, args: &Value) -> Result<String, String> {
+    if name == "get_live_meeting" {
+        return live_meeting_tool(args);
+    }
     call_tool(&open_db()?, name, args)
+}
+
+/// `get_live_meeting`: what the running app has transcribed so far.
+fn live_meeting_tool(args: &Value) -> Result<String, String> {
+    let since_ms = args
+        .get("since_seconds")
+        .and_then(Value::as_f64)
+        .map(|s| (s.max(0.0) * 1000.0) as u64);
+    Ok(match crate::cli::live_meeting()? {
+        None => "Taurscribe isn't running, so there is no live meeting.".into(),
+        Some(v) => format_live_meeting(&v, since_ms),
+    })
 }
 
 /// The newest dictation as (id, text), for `taurscribe stop --print`. File
@@ -259,13 +340,7 @@ fn call_tool(db: &Connection, name: &str, args: &Value) -> Result<String, String
         "list_transcripts" => list_transcripts(db, s("kind").as_deref(), s("from"), s("to"), limit),
         "get_transcript" => get_transcript(db, id()?),
         "list_people" => list_people(db),
-        "get_live_meeting" => {
-            let since_ms = args.get("since_seconds").and_then(Value::as_f64).map(|s| (s.max(0.0) * 1000.0) as u64);
-            Ok(match crate::cli::live_meeting()? {
-                None => "Taurscribe isn't running, so there is no live meeting.".into(),
-                Some(v) => format_live_meeting(&v, since_ms),
-            })
-        }
+        "get_live_meeting" => live_meeting_tool(args),
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -282,16 +357,26 @@ fn format_live_meeting(v: &Value, since_ms: Option<u64>) -> String {
         (Some(app), None) => format!(" ({app})"),
         _ => String::new(),
     };
-    let mut out = format!("Meeting in progress{what}, {} recorded.", clock(live["position_ms"].as_u64().unwrap_or(0)));
+    let mut out = format!(
+        "Meeting in progress{what}, {} recorded.",
+        clock(live["position_ms"].as_u64().unwrap_or(0))
+    );
     if live["paused"].as_bool() == Some(true) {
         out += " Live transcription is paused, so recent speech is not here yet; the full transcript is made when the call ends.";
     }
     if let (Some(done), Some(total)) = (live["catch_up_done_ms"].as_u64(), live["catch_up_total_ms"].as_u64()) {
-        out += &format!(" Catching up on {} of skipped audio ({} done).", clock(total), clock(done));
+        out += &format!(
+            " Catching up on {} of skipped audio ({} done).",
+            clock(total),
+            clock(done)
+        );
     }
     let mut lines = 0;
     for piece in live["pieces"].as_array().into_iter().flatten() {
-        let (start, end) = (piece["start_ms"].as_u64().unwrap_or(0), piece["end_ms"].as_u64().unwrap_or(0));
+        let (start, end) = (
+            piece["start_ms"].as_u64().unwrap_or(0),
+            piece["end_ms"].as_u64().unwrap_or(0),
+        );
         let text = piece["text"].as_str().unwrap_or("").trim();
         if text.is_empty() || since_ms.is_some_and(|since| end <= since) {
             continue;
@@ -300,7 +385,11 @@ fn format_live_meeting(v: &Value, since_ms: Option<u64>) -> String {
         lines += 1;
     }
     if lines == 0 {
-        out += if since_ms.is_some() { "\nNothing new since then." } else { "\nNothing transcribed yet." };
+        out += if since_ms.is_some() {
+            "\nNothing new since then."
+        } else {
+            "\nNothing transcribed yet."
+        };
     }
     out
 }
@@ -328,14 +417,30 @@ fn like_all(column: &str, words: usize) -> String {
 }
 
 fn like_arg(word: &str) -> String {
-    format!(
-        "%{}%",
-        word.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-    )
+    format!("%{}%", like_literal(word))
+}
+
+fn like_literal(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// The first `n` characters of `s` (all of it when shorter). Timestamps are
+/// cut by character, not byte: a row with a non-ASCII date must not panic.
+pub(crate) fn prefix_chars(s: &str, n: usize) -> &str {
+    s.char_indices().nth(n).map_or(s, |(at, _)| &s[..at])
 }
 
 /// ~160 characters around the first match.
-fn snippet(text: &str, word: &str) -> String {
+pub(crate) fn snippet(text: &str, word: &str) -> String {
+    // Listing rows: just the start, without copying the whole text three ways.
+    if word.is_empty() {
+        let mut chars = text.chars();
+        let mut s: String = chars.by_ref().take(100).collect();
+        if chars.next().is_some() {
+            s.push('…');
+        }
+        return s.replace('\n', " ");
+    }
     let chars: Vec<char> = text.chars().collect();
     // Lowercasing can change the length ("İ" becomes two chars), so remember
     // which original character each lowercased character came from.
@@ -407,8 +512,8 @@ fn search(
                 String::new()
             };
             let line = format!(
-                "- {k} #{id} · {}{from_file}\n  {}",
-                &at[..16.min(at.len())],
+                "- {k} #{id} · {} UTC{from_file}\n  {}",
+                prefix_chars(&at, 16),
                 snippet(&text, words[0])
             );
             out.push((at, line));
@@ -439,8 +544,8 @@ fn search(
             .map_err(|e| e.to_string())?;
         for (id, at, title, platform, text) in rows.filter_map(Result::ok) {
             let line = format!(
-                "- meeting #{id} · {} · {title} ({platform})\n  {}",
-                &at[..16.min(at.len())],
+                "- meeting #{id} · {} UTC · {title} ({platform})\n  {}",
+                prefix_chars(&at, 16),
                 snippet(&text, words[0])
             );
             out.push((at, line));
@@ -467,7 +572,8 @@ fn list_meetings(
 ) -> Result<String, String> {
     let (lo, hi) = date_bounds(&from, &to);
     let person_sql = if person.is_some() {
-        "AND id IN (SELECT meeting_id FROM meeting_turns WHERE lower(speaker_name) = lower(?))"
+        // LIKE without wildcards: equal, capitals aside in every alphabet.
+        "AND id IN (SELECT meeting_id FROM meeting_turns WHERE speaker_name LIKE ? ESCAPE '\\')"
     } else {
         ""
     };
@@ -477,7 +583,7 @@ fn list_meetings(
     );
     let mut args: Vec<rusqlite::types::Value> = vec![lo.into(), hi.into()];
     if let Some(p) = &person {
-        args.push(p.clone().into());
+        args.push(like_literal(p).into());
     }
     args.push(limit.into());
     let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
@@ -494,8 +600,8 @@ fn list_meetings(
     let mut out = vec![format!("{} meeting(s):", rows.len())];
     for (id, at, title, platform, app, ms) in rows {
         out.push(format!(
-            "- #{id} · {} · {title} · {platform} in {app} · {} · speakers: {}",
-            &at[..16.min(at.len())],
+            "- #{id} · {} UTC · {title} · {platform} in {app} · {} · speakers: {}",
+            prefix_chars(&at, 16),
             clock(ms),
             speakers(db, id).join(", ")
         ));
@@ -505,7 +611,8 @@ fn list_meetings(
 
 fn speakers(db: &Connection, meeting_id: i64) -> Vec<String> {
     db.prepare(
-        "SELECT speaker_name FROM meeting_turns WHERE meeting_id = ? GROUP BY speaker_name ORDER BY MIN(start_ms)",
+        "SELECT speaker_name FROM meeting_turns WHERE meeting_id = ? AND speaker_id != 'background' \
+         GROUP BY speaker_name ORDER BY MIN(start_ms)",
     )
     .and_then(|mut s| {
         s.query_map([meeting_id], |r| r.get::<_, String>(0))
@@ -535,7 +642,7 @@ fn get_meeting(db: &Connection, id: i64) -> Result<String, String> {
         format!("# {title}"),
         format!(
             "Meeting #{id} · {} UTC · {platform} in {app} · {}",
-            &at[..16.min(at.len())],
+            prefix_chars(&at, 16),
             clock(ms)
         ),
     ];
@@ -559,7 +666,8 @@ fn get_meeting(db: &Connection, id: i64) -> Result<String, String> {
                 .filter(|w| !w.is_empty())
                 .map(|w| format!(" ({w})"))
                 .unwrap_or_default();
-            out.push(format!("- {task}{who}"));
+            let done = a.get("status").and_then(Value::as_str) == Some("done");
+            out.push(format!("- [{}] {task}{who}", if done { "x" } else { " " }));
         }
     }
     out.push("\n## Transcript".into());
@@ -623,8 +731,8 @@ fn list_transcripts(
             String::new()
         };
         out.push(format!(
-            "- {k} #{id} · {}{file} · {engine}\n  {}",
-            &at[..16.min(at.len())],
+            "- {k} #{id} · {} UTC{file} · {engine}\n  {}",
+            prefix_chars(&at, 16),
             snippet(&text, "")
         ));
     }
@@ -647,7 +755,7 @@ fn get_transcript(db: &Connection, id: i64) -> Result<String, String> {
     let length = ms.map(|m| format!(" · {}", clock(m))).unwrap_or_default();
     Ok(format!(
         "Transcript #{id} · {} UTC · {source}{length} · {engine}{}\n\n{}",
-        &at[..16.min(at.len())],
+        prefix_chars(&at, 16),
         model.map(|m| format!(" ({m})")).unwrap_or_default(),
         text.trim()
     ))
@@ -681,7 +789,7 @@ fn list_people(db: &Connection) -> Result<String, String> {
             .unwrap_or_default();
         out.push(format!(
             "- {name} · {count} meeting(s) · last seen {}{}",
-            &seen[..10.min(seen.len())],
+            prefix_chars(&seen, 10),
             if recent.is_empty() {
                 String::new()
             } else {
@@ -708,6 +816,7 @@ mod tests {
         assert!(!strip_bom(&dir.join("missing.json")).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    use super::settings_file::strip_bom;
     use super::*;
 
     fn db() -> Connection {
@@ -726,6 +835,32 @@ mod tests {
         )
         .unwrap();
         c
+    }
+
+    #[test]
+    fn finished_action_items_are_shown_as_done() {
+        let d = db();
+        d.execute(
+            "UPDATE meetings SET action_items=?1 WHERE id=7",
+            [r#"[{"id":"a","task":"Send budget","assignee":"You","status":"done"},{"id":"b","task":"Book room","assignee":"","status":"todo"}]"#],
+        )
+        .unwrap();
+        let text = get_meeting(&d, 7).unwrap();
+        assert!(text.contains("- [x] Send budget (You)"), "{text}");
+        assert!(text.contains("- [ ] Book room"), "{text}");
+    }
+
+    #[test]
+    fn listed_times_say_they_are_utc() {
+        let d = db();
+        for text in [
+            list_transcripts(&d, None, None, None, 20).unwrap(),
+            list_meetings(&d, None, None, None, 20).unwrap(),
+            search(&d, "budget", None, None, None, 20).unwrap(),
+        ] {
+            assert!(text.contains("2026-09-2"), "{text}");
+            assert!(text.contains("UTC"), "{text}");
+        }
     }
 
     #[test]
@@ -793,6 +928,35 @@ mod tests {
             .unwrap()
             .contains("#7"));
         assert!(list_people(&d).unwrap().contains("Sarah · 0 meeting(s)"));
+    }
+
+    #[test]
+    fn background_noise_is_not_listed_as_a_speaker() {
+        let d = db();
+        d.execute(
+            "INSERT INTO meeting_turns (meeting_id, speaker_id, speaker_name, start_ms, end_ms, channel, text)
+               VALUES (7,'background','Background',7000,8000,1,'(keyboard)')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(speakers(&d, 7), ["You", "Sarah"]);
+        // Its line stays in the transcript.
+        assert!(get_meeting(&d, 7).unwrap().contains("(keyboard)"));
+    }
+
+    #[test]
+    fn a_person_filter_ignores_capitals_in_every_alphabet() {
+        let d = db();
+        crate::db::fold_case_in_search(&d).unwrap();
+        d.execute(
+            "UPDATE meeting_turns SET speaker_name='Émile' WHERE speaker_id='person_1'",
+            [],
+        )
+        .unwrap();
+        let found = list_meetings(&d, None, None, Some("émile".into()), 20).unwrap();
+        assert!(found.contains("#7"), "{found}");
+        let none = list_meetings(&d, None, None, Some("émil".into()), 20).unwrap();
+        assert_eq!(none, "No meetings found.");
     }
 
     #[test]
@@ -973,12 +1137,25 @@ mod tests {
 
     #[test]
     fn protocol_basics() {
-        let init =
-            handle(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}))
-                .unwrap();
+        let init = handle(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+            || false,
+        )
+        .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-        assert!(handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
-        let tools = handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        assert!(handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}), || false).is_none());
+        let tools = handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), || false).unwrap();
         assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn nothing_is_read_while_llm_access_is_off() {
+        for tool in ["search", "list_meetings", "get_meeting", "get_live_meeting"] {
+            let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":tool,"arguments":{"query":"budget","id":7}}});
+            let reply = handle(&call, || false).unwrap();
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("turned off"), "{text}");
+        }
     }
 }
