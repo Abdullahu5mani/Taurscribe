@@ -134,16 +134,7 @@ impl VADManager {
             }
         }
 
-        let mut merged: Vec<(f32, f32)> = Vec::new();
-        for seg in segments {
-            if let Some(last) = merged.last_mut() {
-                if seg.0 <= last.1 {
-                    last.1 = seg.1.max(last.1);
-                    continue;
-                }
-            }
-            merged.push(seg);
-        }
+        let merged = merge_segments(segments);
 
         log::info!(
             "[VAD] Found {} speech segment(s) (onset={}, offset={}, max_prob={:.3}, frames={})",
@@ -156,12 +147,47 @@ impl VADManager {
 
         Ok(merged)
     }
+
+    /// The stretches (seconds) a dictation's final pass reads: what the gate
+    /// above finds, and whatever stands above the recording's own background.
+    /// The gate's thresholds are fixed, so on its own it cut a sentence said
+    /// much more quietly than the rest.
+    pub fn get_dictation_speech_timestamps(
+        &mut self,
+        audio: &[f32],
+        padding_ms: usize,
+        onset: f32,
+        offset: f32,
+    ) -> Result<Vec<(f32, f32)>, String> {
+        let mut found = self.get_speech_timestamps_hysteresis(audio, padding_ms, onset, offset)?;
+        found.extend(
+            speech_ranges(audio, None)?
+                .into_iter()
+                .map(|(start, end)| (start as f32 / 16000.0, end as f32 / 16000.0)),
+        );
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok(merge_segments(found))
+    }
 }
 
-/// Run **energy-based** VAD on the full audio, collect speech-only segments, and concatenate
-/// them into a single buffer for the ASR. Silent sections are omitted.
-pub fn assemble_speech_audio(mono: &[f32], cancel: Option<&Arc<AtomicBool>>) -> Result<Vec<f32>, String> {
-    const SAMPLE_RATE: f32 = 16000.0;
+/// Joins stretches that touch or overlap. `segments` are sorted by start.
+fn merge_segments(segments: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    let mut merged: Vec<(f32, f32)> = Vec::new();
+    for seg in segments {
+        if let Some(last) = merged.last_mut() {
+            if seg.0 <= last.1 {
+                last.1 = seg.1.max(last.1);
+                continue;
+            }
+        }
+        merged.push(seg);
+    }
+    merged
+}
+
+/// Sample ranges of `mono` (16 kHz) that stand above its own background, each
+/// with a little padding.
+fn speech_ranges(mono: &[f32], cancel: Option<&Arc<AtomicBool>>) -> Result<Vec<(usize, usize)>, String> {
     const ENERGY_FRAME_SAMPLES: usize = 800; // 50ms at 16kHz
     const MIN_SILENCE_FRAMES: usize = 16; // 800ms hangover
     const PAD_FRAMES: usize = 2; // 100ms padding each side
@@ -202,7 +228,7 @@ pub fn assemble_speech_audio(mono: &[f32], cancel: Option<&Arc<AtomicBool>>) -> 
     let energy_threshold = (p10 * 4.0).min(p95 * 0.1).max(p10 * 2.0).max(0.0003);
 
     log::info!(
-        "[FILE_TRANSCRIBE] Energy VAD: frames={}, p10={:.5} p25={:.5} p50={:.5} p75={:.5} threshold={:.5}",
+        "[VAD] Energy VAD: frames={}, p10={:.5} p25={:.5} p50={:.5} p75={:.5} threshold={:.5}",
         frames.len(),
         p10,
         p25,
@@ -242,6 +268,23 @@ pub fn assemble_speech_audio(mono: &[f32], cancel: Option<&Arc<AtomicBool>>) -> 
         segments.push((start, frames.len()));
     }
 
+    Ok(segments
+        .into_iter()
+        .map(|(start, end)| {
+            (
+                start.saturating_sub(PAD_FRAMES) * ENERGY_FRAME_SAMPLES,
+                ((end + PAD_FRAMES) * ENERGY_FRAME_SAMPLES).min(mono.len()),
+            )
+        })
+        .collect())
+}
+
+/// Run **energy-based** VAD on the full audio, collect speech-only segments, and concatenate
+/// them into a single buffer for the ASR. Silent sections are omitted.
+pub fn assemble_speech_audio(mono: &[f32], cancel: Option<&Arc<AtomicBool>>) -> Result<Vec<f32>, String> {
+    const SAMPLE_RATE: f32 = 16000.0;
+
+    let segments = speech_ranges(mono, cancel)?;
     if segments.is_empty() {
         log::info!("[FILE_TRANSCRIBE] Energy VAD found no active speech — not sending silence to ASR");
         return Ok(Vec::new());
@@ -252,7 +295,7 @@ pub fn assemble_speech_audio(mono: &[f32], cancel: Option<&Arc<AtomicBool>>) -> 
     let mut assembled = Vec::new();
     let nseg = segments.len();
     const LOG_EACH: usize = 8;
-    for (i, (fs, fe)) in segments.iter().enumerate() {
+    for (i, &(sample_start, sample_end)) in segments.iter().enumerate() {
         if i % 32 == 0 {
             if let Some(c) = cancel {
                 if c.load(Ordering::Relaxed) {
@@ -260,8 +303,6 @@ pub fn assemble_speech_audio(mono: &[f32], cancel: Option<&Arc<AtomicBool>>) -> 
                 }
             }
         }
-        let sample_start = fs.saturating_sub(PAD_FRAMES) * ENERGY_FRAME_SAMPLES;
-        let sample_end = ((fe + PAD_FRAMES) * ENERGY_FRAME_SAMPLES).min(mono.len());
         let log_line = nseg <= LOG_EACH || i < LOG_EACH / 2 || i >= nseg.saturating_sub(LOG_EACH / 2);
         if log_line {
             log::info!(

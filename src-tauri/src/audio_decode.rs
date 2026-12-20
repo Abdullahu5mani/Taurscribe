@@ -139,17 +139,19 @@ pub fn write_audio_excerpt(source: &Path, destination: &Path, start_ms: u64, end
         if spec_seen.is_some_and(|previous| previous != spec) {
             return Err("Audio format changed during excerpt".into());
         }
+        // Checked before the file exists, so a bad range never leaves one behind.
+        let start = start_ms.checked_mul(rate as u64).ok_or("Excerpt time overflow")? / 1000;
+        let end = end_ms.checked_mul(rate as u64).ok_or("Excerpt time overflow")? / 1000;
         if writer.is_none() {
             let file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(destination)
                 .map_err(|e| e.to_string())?;
-            writer = Some(hound::WavWriter::new(std::io::BufWriter::new(file), spec).map_err(|e| e.to_string())?);
+            // Set first: a header write failure must still remove the file.
             spec_seen = Some(spec);
+            writer = Some(hound::WavWriter::new(std::io::BufWriter::new(file), spec).map_err(|e| e.to_string())?);
         }
-        let start = start_ms.checked_mul(rate as u64).ok_or("Excerpt time overflow")? / 1000;
-        let end = end_ms.checked_mul(rate as u64).ok_or("Excerpt time overflow")? / 1000;
         wanted = end - start;
         let packet_start = decoded - (samples.len() / channels) as u64;
         let a = start.max(packet_start);
@@ -170,19 +172,33 @@ pub fn write_audio_excerpt(source: &Path, destination: &Path, start_ms: u64, end
         }
         Ok(())
     });
-    if !complete {
-        result?;
+    let created = spec_seen.is_some();
+    let finished = (|| -> Result<(), String> {
+        if !complete {
+            result?;
+        }
+        if written == 0 || written != wanted {
+            return Err("Selected excerpt extends beyond available audio".to_string());
+        }
+        writer
+            .take()
+            .ok_or("No audio decoded")?
+            .finalize()
+            .map_err(|e| e.to_string())
+    })();
+    if finished.is_err() && created {
+        // Never leave a partial WAV behind (a retry would also hit AlreadyExists).
+        drop(writer);
+        let _ = std::fs::remove_file(destination);
     }
-    if written == 0 || written != wanted {
-        return Err("Selected excerpt extends beyond available audio".into());
-    }
-    writer.ok_or("No audio decoded")?.finalize().map_err(|e| e.to_string())
+    finished
 }
 
-fn decode_audio_packets<F>(path: &Path, strict: bool, mut on_packet: F) -> Result<(u64, u32, u32), String>
-where
-    F: FnMut(&[f32], usize, u32, u64, Option<u64>) -> Result<(), String>,
-{
+const UNREADABLE: &str = "This file is damaged, or isn't an audio or video file";
+const NO_SOUND: &str = "This file has no sound in it";
+
+/// Opens a file's container, saying plainly what is wrong with one that can't be.
+fn open_container(path: &Path) -> Result<Box<dyn symphonia::core::formats::FormatReader>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Cannot open file: {}", e))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -191,17 +207,41 @@ where
         hint.with_extension(ext);
     }
 
-    let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|e| format!("Cannot probe audio format: {}", e))?;
+    // Symphonia panics on some impossible headers (a WAV with a sample rate of
+    // 0 makes a zero time base): a damaged file is an error, not a crash.
+    let probed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+    }))
+    .map_err(|_| "its header is invalid".to_string())
+    .and_then(|probed| probed.map_err(|e| e.to_string()))
+    .map_err(|e| {
+        log::warn!("[WARN] Could not read {}: {e}", path.display());
+        UNREADABLE.to_string()
+    })?;
+    Ok(probed.format)
+}
 
-    let mut format = probed.format;
-
-    let track = format
+fn sound_track(
+    format: &dyn symphonia::core::formats::FormatReader,
+) -> Result<&symphonia::core::formats::Track, String> {
+    format
         .tracks()
         .iter()
         .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)
-        .ok_or("No audio track found in file")?;
+        .ok_or_else(|| NO_SOUND.to_string())
+}
+
+/// Whether a file can be read as sound, without decoding it.
+pub fn check_readable(path: &Path) -> Result<(), String> {
+    sound_track(&*open_container(path)?).map(|_| ())
+}
+
+fn decode_audio_packets<F>(path: &Path, strict: bool, mut on_packet: F) -> Result<(u64, u32, u32), String>
+where
+    F: FnMut(&[f32], usize, u32, u64, Option<u64>) -> Result<(), String>,
+{
+    let mut format = open_container(path)?;
+    let track = sound_track(&*format)?;
 
     if track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS {
         // Symphonia demuxes Ogg Opus but has no Opus decoder. Reuse the
@@ -212,9 +252,17 @@ where
 
     let track_id = track.id;
     let sample_rate = track.codec_params.sample_rate.ok_or("File has unknown sample rate")?;
+    if sample_rate == 0 {
+        return Err("File has a sample rate of 0".into());
+    }
     let hint_channels = track.codec_params.channels.map(|c| c.count() as u32).unwrap_or(0);
     let declared_frames = track.codec_params.n_frames;
     let is_mp3 = track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_MP3;
+    // PCM (WAV, AIFF, CAF…) declares its exact length, whatever the file is
+    // named: a shorter decode means the file was cut off.
+    let exact_length = symphonia::default::get_codecs()
+        .get_codec(track.codec_params.codec)
+        .is_some_and(|d| d.short_name.starts_with("pcm_") || d.short_name.starts_with("adpcm_"));
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
@@ -246,6 +294,9 @@ where
         match decoder.decode(&packet) {
             Ok(decoded) => {
                 let spec = *decoded.spec();
+                if spec.rate == 0 {
+                    return Err("Audio has a sample rate of 0".into());
+                }
                 let rate = *decoded_rate.get_or_insert(spec.rate);
                 if spec.rate != rate {
                     return Err(format!("Audio sample rate changed while decoding {}", path.display()));
@@ -282,12 +333,7 @@ where
             declared_frames.unwrap_or(0)
         ));
     }
-    if path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-        && declared_frames.is_some_and(|expected| total_frames < expected)
-    {
+    if exact_length && declared_frames.is_some_and(|expected| total_frames < expected) {
         if strict {
             return Err(format!(
                 "WAV ended early: decoded {total_frames} of {} frames",
@@ -645,5 +691,18 @@ mod mp3_integrity_tests {
         let error = decode_audio_mono_stream_strict(&path, |_, _, _, _| Ok(())).unwrap_err();
         assert!(error.contains("MP3 ended early"), "{error}");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_is_described_in_plain_words() {
+        let dir = std::env::temp_dir().join(format!("taurscribe-damaged-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = dir.join("broken.wav");
+        std::fs::write(&broken, vec![0x5a; 20_000]).unwrap();
+        assert_eq!(check_readable(&broken).unwrap_err(), UNREADABLE);
+        assert_eq!(decode_audio_mono_f32(&broken).unwrap_err(), UNREADABLE);
+        let good = Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav");
+        assert_eq!(check_readable(&good), Ok(()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

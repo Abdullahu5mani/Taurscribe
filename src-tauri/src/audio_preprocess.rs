@@ -1,5 +1,5 @@
 //! Universal ASR preprocessing (plan: mono → 16 kHz → optional edge trim (files) →
-//! optional RNNoise @ 48 kHz (live) → resample → DC removal → conditional high-pass →
+//! optional RNNoise @ 48 kHz (live) → resample → DC removal → high-pass →
 //! conditional level assist → clamp). All three engines consume 16 kHz mono f32.
 //!
 //! RNNoise (`nnnoiseless`) only accepts **48 kHz** frames. Live path denoises at native
@@ -18,10 +18,6 @@ pub const FRAME_MS_16K: usize = 20;
 pub const EDGE_MIN_SILENCE_MS: usize = 400;
 /// Frame RMS must exceed `noise_floor * this` to count as non-silence for edge trim.
 pub const EDGE_RMS_GATE_FACTOR: f32 = 2.8;
-/// If low-frequency proxy energy / total RMS exceeds this, apply a gentle high-pass.
-pub const LF_EXCESS_RATIO: f32 = 0.38;
-/// Moving-average length for LF proxy (~50 ms at 16 kHz).
-pub const LF_MA_SAMPLES: usize = 800;
 /// Peak frame RMS / (noise_floor + eps) below this ⇒ treat as noisy (apply denoise when enabled).
 pub const SNR_PEAK_TO_FLOOR_MIN: f32 = 12.0;
 /// Apply level assist only when global RMS is below this (linear, ~-29 dBFS).
@@ -278,31 +274,6 @@ fn peak_to_floor_snr(samples: &[f32], sample_rate: u32) -> f32 {
     peak / floor.max(1e-8)
 }
 
-/// Low-frequency excess: RMS of short-time |x| average / RMS(x). High ⇒ rumble / drift.
-fn lf_excess_ratio(samples: &[f32]) -> f32 {
-    if samples.len() < LF_MA_SAMPLES {
-        return 0.0;
-    }
-    let w = LF_MA_SAMPLES;
-    let mut sum_abs = 0.0_f32;
-    let mut ma_energy = 0.0_f32;
-    let mut n_ma = 0usize;
-    for i in 0..samples.len() {
-        sum_abs += samples[i].abs();
-        if i >= w {
-            sum_abs -= samples[i - w].abs();
-        }
-        if i + 1 >= w {
-            let ma = sum_abs / w as f32;
-            ma_energy += ma * ma;
-            n_ma += 1;
-        }
-    }
-    let rms_ma = (ma_energy / n_ma.max(1) as f32).sqrt();
-    let rms_x = global_rms(samples).max(1e-8);
-    (rms_ma / rms_x).min(2.0)
-}
-
 pub fn remove_dc(samples: &mut [f32]) {
     if samples.is_empty() {
         return;
@@ -436,11 +407,8 @@ fn preprocess_16k_in_place(samples: &mut Vec<f32>, allow_file_denoise: bool) {
         return;
     }
     remove_dc(samples);
-
-    if lf_excess_ratio(samples) >= LF_EXCESS_RATIO {
-        highpass_80hz_16k(samples);
-        remove_dc(samples);
-    }
+    highpass_80hz_16k(samples);
+    remove_dc(samples);
 
     if allow_file_denoise && should_apply_denoise(samples, 16000) {
         let d = denoise_16k_with_rnnoise(samples);

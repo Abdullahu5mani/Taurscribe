@@ -25,8 +25,10 @@ pub struct RecordingSource {
     pub timestamp_source: Option<String>,
     pub file_created_at: Option<String>,
     pub file_modified_at: Option<String>,
+    /// Where the file starts on the meeting's timeline. Negative when the
+    /// meeting's start was trimmed past it.
     #[serde(default)]
-    pub offset_ms: u64,
+    pub offset_ms: i64,
 }
 
 fn system_date(time: std::io::Result<std::time::SystemTime>) -> Option<String> {
@@ -201,14 +203,18 @@ fn inspect_header(path: &Path) -> Result<RecordingSource, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut hint = Hint::new();
     hint.with_extension(&ext);
-    let mut probe = symphonia::default::get_probe()
-        .format(
+    // A crafted header (a zero time base, say) can panic inside Symphonia:
+    // that's an unreadable file, not a crash.
+    let mut probe = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        symphonia::default::get_probe().format(
             &hint,
             MediaSourceStream::new(Box::new(file), Default::default()),
             &FormatOptions::default(),
             &MetadataOptions::default(),
         )
-        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    }))
+    .map_err(|_| format!("Cannot read {}: its header is invalid", path.display()))?
+    .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let track = probe
         .format
         .tracks()
@@ -219,9 +225,14 @@ fn inspect_header(path: &Path) -> Result<RecordingSource, String> {
     let duration_ms = params
         .n_frames
         .zip(params.time_base)
+        // A zero time base can't be converted (calc_time would panic).
+        .filter(|(_, base)| base.numer > 0 && base.denom > 0)
         .map(|(frames, base)| {
             let time = base.calc_time(frames);
-            time.seconds * 1000 + (time.frac * 1000.0) as u64
+            // A crafted length can be absurd: saturate rather than overflow.
+            time.seconds
+                .saturating_mul(1000)
+                .saturating_add((time.frac * 1000.0) as u64)
         })
         .unwrap_or(0);
     let tag_start = probe
@@ -273,9 +284,7 @@ pub fn inspect(path: &Path) -> Result<RecordingSource, String> {
             .as_deref()
             .and_then(parse_date)
             .and_then(|date| {
-                date.checked_add_signed(chrono::Duration::milliseconds(
-                    i64::try_from(source.duration_ms).ok()?,
-                ))
+                date.checked_add_signed(chrono::Duration::milliseconds(i64::try_from(source.duration_ms).ok()?))
             })
             .map(|d| d.to_rfc3339());
     }
@@ -340,7 +349,7 @@ pub fn join_cancellable(
             if let Some(mut resampler) = resampler {
                 write(&resampler.finish()?)?;
             }
-            source.offset_ms = start * 1000 / 48_000;
+            source.offset_ms = i64::try_from(start * 1000 / 48_000).unwrap_or(i64::MAX);
             source.duration_ms = (total_frames - start) * 1000 / 48_000;
             if total_frames == start {
                 return Err(format!("No audio decoded from {}", source.name));
@@ -618,10 +627,7 @@ mod tests {
         let dest = dir.join("joined.wav");
         let checks = std::cell::Cell::new(0);
         let result = join_cancellable(
-            &[
-                a.to_string_lossy().into_owned(),
-                b.to_string_lossy().into_owned(),
-            ],
+            &[a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()],
             &dest,
             || {
                 let n = checks.get() + 1;
