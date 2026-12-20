@@ -146,7 +146,13 @@ pub fn release_free_heap() {
 /// Whether the watchdog should hand free heap back now: the window is hidden,
 /// nothing has happened for a minute, and nothing new has happened since the
 /// last release (`released_at` holds the activity stamp it was done for).
-pub(crate) fn should_release_hidden_heap(hidden: bool, busy: bool, last_activity: u64, now: u64, released_at: Option<u64>) -> bool {
+pub(crate) fn should_release_hidden_heap(
+    hidden: bool,
+    busy: bool,
+    last_activity: u64,
+    now: u64,
+    released_at: Option<u64>,
+) -> bool {
     hidden && !busy && now.saturating_sub(last_activity) >= 60 && released_at != Some(last_activity)
 }
 
@@ -349,7 +355,10 @@ pub(crate) fn spawn_inference_worker<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(move || {
         let worker = std::thread::Builder::new()
             .name("inference".into())
-            .spawn(move || with_platform_pool(work))
+            .spawn(move || {
+                crate::platform_tuning::keep_background_inference_at_speed();
+                with_platform_pool(work)
+            })
             .expect("create inference worker");
         match worker.join() {
             Ok(value) => value,
@@ -415,7 +424,10 @@ mod hidden_heap_tests {
         assert!(!release(true, true, 0, 1_000, None), "recording or loading");
         assert!(!release(true, false, 990, 1_000, None), "used in the last minute");
         assert!(release(true, false, 900, 1_000, None));
-        assert!(!release(true, false, 900, 2_000, Some(900)), "already done for this spell");
+        assert!(
+            !release(true, false, 900, 2_000, Some(900)),
+            "already done for this spell"
+        );
         assert!(release(true, false, 1_500, 2_000, Some(900)), "a dictation since");
     }
 }

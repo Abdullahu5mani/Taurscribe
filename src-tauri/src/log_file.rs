@@ -185,7 +185,12 @@ fn redirect(file: std::fs::File) -> bool {
     let fd = file.into_raw_fd();
     // Both point at the same open file; native libraries' output comes too.
     let ok = unsafe { libc::dup2(fd, libc::STDOUT_FILENO) >= 0 && libc::dup2(fd, libc::STDERR_FILENO) >= 0 };
-    unsafe { libc::close(fd) };
+    // Started with fd 1 or 2 closed, the log file itself got that number:
+    // closing it would close stdout/stderr again, and the next file or socket
+    // opened would receive native libraries' prints.
+    if fd != libc::STDOUT_FILENO && fd != libc::STDERR_FILENO {
+        unsafe { libc::close(fd) };
+    }
     ok
 }
 

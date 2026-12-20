@@ -232,13 +232,23 @@ impl LoadTrace {
                     std::thread::sleep(SAMPLE_EVERY);
                     if let Some(process) = sample_process() {
                         let free = crate::low_memory::read().map(|m| m.available);
-                        ticks.push(Tick { at: started.elapsed(), process, free });
+                        ticks.push(Tick {
+                            at: started.elapsed(),
+                            process,
+                            free,
+                        });
                     }
                 }
                 ticks
             })
             .ok();
-        Self { label: label.to_string(), started, first, stop, sampler }
+        Self {
+            label: label.to_string(),
+            started,
+            first,
+            stop,
+            sampler,
+        }
     }
 
     /// Ends the trace: a summary always, every sample when the load was slow.
@@ -254,7 +264,11 @@ impl LoadTrace {
         let mut ticks = sampler.join().unwrap_or_default();
         if let Some(process) = sample_process() {
             let free = crate::low_memory::read().map(|m| m.available);
-            ticks.push(Tick { at: wall, process, free });
+            ticks.push(Tick {
+                at: wall,
+                process,
+                free,
+            });
         }
         let last = ticks.last().map(|t| t.process).unwrap_or(self.first);
         let frees: Vec<u64> = ticks.iter().filter_map(|t| t.free).collect();
@@ -271,7 +285,10 @@ impl LoadTrace {
         if let (Some(a), Some(b)) = (self.first.read_bytes, last.read_bytes) {
             summary.push_str(&format!(", read {}", mb(b.saturating_sub(a))));
         }
-        summary.push_str(&format!(", {} page faults", last.page_faults.saturating_sub(self.first.page_faults)));
+        summary.push_str(&format!(
+            ", {} page faults",
+            last.page_faults.saturating_sub(self.first.page_faults)
+        ));
         if let (Some(lo), Some(hi)) = (min_free, max_free) {
             summary.push_str(&format!(", free RAM {}–{}", gb(lo), gb(hi)));
         }
@@ -311,7 +328,9 @@ pub fn warm_file_cache(path: &std::path::Path) {
     }
     use std::io::Read;
     let started = Instant::now();
-    let Ok(mut file) = std::fs::File::open(path) else { return };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return;
+    };
     let mut buf = vec![0u8; 8 << 20];
     let mut total = 0u64;
     loop {
@@ -358,7 +377,13 @@ mod tests {
     use super::*;
 
     fn s(user: f64, kernel: f64, faults: u64) -> ProcessSample {
-        ProcessSample { user_s: user, kernel_s: kernel, read_bytes: Some(0), page_faults: faults, working_set: 0 }
+        ProcessSample {
+            user_s: user,
+            kernel_s: kernel,
+            read_bytes: Some(0),
+            page_faults: faults,
+            working_set: 0,
+        }
     }
 
     #[test]
@@ -373,11 +398,18 @@ mod tests {
     #[test]
     fn native_info_shows_only_during_a_load() {
         *ACTIVE.lock().unwrap() = None;
-        assert_eq!(native_line(log::Level::Info, "ggml_cuda_init: found 1 CUDA devices"), None);
-        assert!(native_line(log::Level::Warn, "low VRAM").unwrap().starts_with("[NATIVE] "));
+        assert_eq!(
+            native_line(log::Level::Info, "ggml_cuda_init: found 1 CUDA devices"),
+            None
+        );
+        assert!(native_line(log::Level::Warn, "low VRAM")
+            .unwrap()
+            .starts_with("[NATIVE] "));
         *ACTIVE.lock().unwrap() = Some(Instant::now());
         NATIVE_LINES.store(0, Ordering::Relaxed);
-        assert!(native_line(log::Level::Info, "using accel backend: CUDA0").unwrap().starts_with("[NATIVE +"));
+        assert!(native_line(log::Level::Info, "using accel backend: CUDA0")
+            .unwrap()
+            .starts_with("[NATIVE +"));
         *ACTIVE.lock().unwrap() = None;
     }
 
@@ -391,7 +423,14 @@ mod tests {
         std::hint::black_box(x);
         let b = sample_process().expect("sample");
         assert!(b.user_s + b.kernel_s >= a.user_s + a.kernel_s);
-        assert!(tick_line(&a, &Tick { at: Duration::from_millis(500), process: b, free: Some(1 << 30) })
-            .starts_with("+0.5s cpu +"));
+        assert!(tick_line(
+            &a,
+            &Tick {
+                at: Duration::from_millis(500),
+                process: b,
+                free: Some(1 << 30)
+            }
+        )
+        .starts_with("+0.5s cpu +"));
     }
 }
