@@ -15,18 +15,22 @@ export function useSyncArrivals<T>(items: T[], idOf: (item: T) => number, origin
     const seen = useRef<Set<number> | null>(null);
     const marks = useRef(new Map<number, ArrivalKind>());
     const markedFor = useRef<number | null>(null);
+    // A list that has only ever been empty has seen nothing; a pass that came in
+    // after it mounted still marks what it brought (a freshly set-up computer).
+    const mountedAt = useRef(Date.now());
 
     if (!arrival) {
         marks.current.clear();
         markedFor.current = null;
-    } else if (seen.current) {
+    } else if (seen.current || arrival.at >= mountedAt.current) {
+        const known = seen.current ?? new Set<number>();
         if (markedFor.current !== arrival.at) { marks.current.clear(); markedFor.current = arrival.at; }
         for (const item of items) {
             const id = idOf(item);
             if (marks.current.has(id)) continue;
             const origin = originOf(item);
             const fromElsewhere = !!origin && origin !== myId;
-            if (!seen.current.has(id)) {
+            if (!known.has(id)) {
                 if (fromElsewhere && (kind === "dictations" ? arrival.dictations : arrival.meetingIds.has(id))) marks.current.set(id, "new");
             } else if (kind === "meetings" && arrival.meetingIds.has(id)) {
                 marks.current.set(id, "updated");
