@@ -1,4 +1,5 @@
 import { formatModelDisplay } from "../../utils/modelDisplay";
+import { MODELS } from "../settings/types";
 import type { FileHistoryRecord } from "../../types/fileHistory";
 import type { LibraryHit } from "../LibrarySearch";
 import type { FileItem } from "./fileTypes";
@@ -56,7 +57,14 @@ export function formatDuration(ms: number) {
     return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
 }
 
+/** The model's plain name: "Granite Speech 5", "Cohere Transcribe 2 Nano", "Whisper Small". */
 export function engineLabel(engine: string, modelId?: string | null) {
+    const listed = modelId ? MODELS.find(model => model.id === modelId)?.name : undefined;
+    if (listed) {
+        // Size, precision and licence notes in brackets are for Settings, not here.
+        const plain = listed.replace(/\s*\([^)]*\)\s*$/, "").trim();
+        return modelId!.startsWith("whisper-") && !/^whisper\b/i.test(plain) ? `Whisper ${plain}` : plain;
+    }
     const base = engine === "granite" ? "Granite"
         : engine === "cohere2" ? "Cohere Transcribe"
         // Retired engines, still named by older history.
@@ -65,6 +73,15 @@ export function engineLabel(engine: string, modelId?: string | null) {
         : "Whisper";
     const variant = formatModelDisplay(modelId ?? null);
     return variant ? `${base} · ${variant}` : base;
+}
+
+/** "transcribed 20× faster than real time" (null when either time is missing). */
+export function speedPhrase(audioDurationMs: number, processingTimeMs: number) {
+    if (!Number.isFinite(audioDurationMs) || !Number.isFinite(processingTimeMs) || audioDurationMs <= 0 || processingTimeMs <= 0) return null;
+    const ratio = audioDurationMs / processingTimeMs;
+    if (ratio >= 1.05) return `transcribed ${ratio >= 10 ? Math.round(ratio) : Number(ratio.toFixed(1))}× faster than real time`;
+    if (ratio > 0.95) return "transcribed in about real time";
+    return `transcribed at ${ratio < 0.1 ? "under 0.1" : ratio.toFixed(1)}× real time`;
 }
 
 export function formatRealtime(audioDurationMs: number, processingTimeMs: number) {

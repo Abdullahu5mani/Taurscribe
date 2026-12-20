@@ -78,7 +78,6 @@ export function LlmAccessSection() {
             <div className="setting-card">
                 <div className="setting-card-header">
                     <div className="setting-card-label">
-                        <span className="status-dot" style={{ background: enabled ? 'var(--success)' : 'var(--text-muted)' }} />
                         <span>Let LLM apps read my transcripts</span>
                         <span className="setting-card-meta">MCP · read-only</span>
                     </div>

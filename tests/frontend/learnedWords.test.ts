@@ -50,6 +50,9 @@ test("the overlay names the words a pasted dictation used, and only when pasted"
     expect(byId(done, "overlay-time-label").props["aria-label"]).toContain("Used your words: Janesh, TMU");
     const plain = OverlayPill({ phase: "done", elapsedMs: 0, latencyMs: 420, levels: [] });
     expect(byId(plain, "overlay-words")).toBeUndefined();
+    // Done shows just "Pasted": no latency on the pill, only in the accessible status.
+    expect(byId(plain, "overlay-time-label").props.children).toBe("");
+    expect(byId(plain, "overlay-time-label").props["aria-label"]).toContain("Transcription finished in 420ms");
     const busy = OverlayPill({ phase: "transcribing", elapsedMs: 0, latencyMs: null, levels: [], words: ["Janesh"] });
     expect(byId(busy, "overlay-words")).toBeUndefined();
 });

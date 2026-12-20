@@ -89,7 +89,6 @@ export function AppTab({
         <div className="setting-card">
             <div className="setting-card-header">
                 <div className="setting-card-label">
-                    <span className="status-dot" style={{ background: checked ? 'var(--success)' : 'var(--text-muted)' }} />
                     <span>{label}</span>
                 </div>
                 <label className="switch" htmlFor={id}>
@@ -120,14 +119,14 @@ export function AppTab({
                     <label className="setting-card-label" htmlFor="app-your-name">Your name</label>
                 </div>
                 <p className="setting-card-desc">Shown instead of “You” for your side of calls, your voice in in-person meetings, and action items for you.</p>
-                <input id="app-your-name" data-testid="app-your-name" className="setting-text-input" type="text" maxLength={60} placeholder="You"
+                <input id="app-your-name" data-testid="app-your-name" className="setting-text-input setting-text-input--name" type="text" maxLength={60} placeholder="You"
                     value={nameDraft ?? savedName} onChange={e => setNameDraft(e.target.value)}
                     onBlur={() => { if (nameDraft !== null) { void setMyName(nameDraft); setNameDraft(null); } }}
                     onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
             </div>
 
             {/* ── Startup ─────────────────────────────────────────── */}
-            <h3 className="settings-section-title" style={{ marginTop: '36px' }}>Startup</h3>
+            <h3 className="settings-section-title">Startup</h3>
 
             {switchRow('app-launch-at-login-toggle', 'Launch at login',
                 '',
@@ -143,20 +142,18 @@ export function AppTab({
             {startupError && <p id="app-startup-error" data-testid="app-startup-error" className="storage-warning storage-warning--error" role="alert">{startupError}</p>}
 
             {/* ── Window ──────────────────────────────────────────── */}
-            <h3 className="settings-section-title" style={{ marginTop: '36px' }}>Window</h3>
+            <h3 className="settings-section-title">Window</h3>
 
             <div className="setting-card">
                 <div className="setting-card-header">
                     <span className="setting-card-label">Appearance</span>
                 </div>
-                <div id="appearance-options" data-testid="appearance-options" className="close-behavior-options" role="radiogroup" aria-label="Appearance">
+                <div id="appearance-options" data-testid="appearance-options" className="settings-segmented" role="radiogroup" aria-label="Appearance">
                     {([['system', 'Match system'], ['light', 'Light'], ['dark', 'Dark']] as const).map(([value, label]) => (
-                        <label key={value} className={`close-behavior-option${appearance === value ? ' close-behavior-option--active' : ''}`} htmlFor={`appearance-${value}`}>
+                        <label key={value} className={`settings-segmented-option${appearance === value ? ' settings-segmented-option--active' : ''}`} htmlFor={`appearance-${value}`}>
                             <input type="radio" id={`appearance-${value}`} data-testid={`appearance-${value}`} name="appearance" value={value}
                                 checked={appearance === value} onChange={() => chooseAppearance(value)} />
-                            <div className="close-behavior-option-content">
-                                <span className="close-behavior-option-title">{label}</span>
-                            </div>
+                            <span>{label}</span>
                         </label>
                     ))}
                 </div>
@@ -169,11 +166,11 @@ export function AppTab({
                 <div
                     id="close-behavior-options"
                     data-testid="close-behavior-options"
-                    className="close-behavior-options"
+                    className="settings-segmented"
                     role="radiogroup"
                     aria-label="Close button behavior"
                 >
-                    <label className={`close-behavior-option${closeBehavior === 'tray' ? ' close-behavior-option--active' : ''}`} htmlFor="close-behavior-tray">
+                    <label className={`settings-segmented-option${closeBehavior === 'tray' ? ' settings-segmented-option--active' : ''}`} htmlFor="close-behavior-tray">
                         <input
                             type="radio"
                             id="close-behavior-tray"
@@ -184,11 +181,9 @@ export function AppTab({
                             checked={closeBehavior === 'tray'}
                             onChange={() => handleCloseBehavior('tray')}
                         />
-                        <div className="close-behavior-option-content">
-                            <span className="close-behavior-option-title">Minimise to tray</span>
-                        </div>
+                        <span>Minimise to tray</span>
                     </label>
-                    <label className={`close-behavior-option${closeBehavior === 'quit' ? ' close-behavior-option--active' : ''}`} htmlFor="close-behavior-quit">
+                    <label className={`settings-segmented-option${closeBehavior === 'quit' ? ' settings-segmented-option--active' : ''}`} htmlFor="close-behavior-quit">
                         <input
                             type="radio"
                             id="close-behavior-quit"
@@ -199,15 +194,13 @@ export function AppTab({
                             checked={closeBehavior === 'quit'}
                             onChange={() => handleCloseBehavior('quit')}
                         />
-                        <div className="close-behavior-option-content">
-                            <span className="close-behavior-option-title">Quit app</span>
-                        </div>
+                        <span>Quit app</span>
                     </label>
                 </div>
             </div>
 
             {/* ── Sounds ──────────────────────────────────────────── */}
-            <h3 className="settings-section-title" style={{ marginTop: '36px' }}>Sound effects</h3>
+            <h3 className="settings-section-title">Sound effects</h3>
 
             <div className="setting-card">
                 <div className="setting-card-header">

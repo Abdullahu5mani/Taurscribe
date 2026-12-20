@@ -16,6 +16,6 @@ export function SpeechModelUnloadButton({ loaded, available, busy, unloading, on
     className="speech-model-unload-btn" disabled={disabled} title={title}
     aria-label="Unload speech models" aria-busy={unloading}
     onClick={() => { if (!disabled) onUnload(); }}>
-    <IconEject size={12} aria-hidden="true" />{unloading ? 'Unloading…' : 'Unload'}
+    <IconEject size={12} aria-hidden="true" />{unloading ? 'Freeing memory…' : 'Free memory'}
   </button>;
 }

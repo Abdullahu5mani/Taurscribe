@@ -5,7 +5,7 @@ import type { FileHistoryRecord, FileImportMethod } from "../../types/fileHistor
 import { FileLibraryTitle } from "../FileLibraryTitle";
 import { IconCopy, IconDownloadFile } from "../Icons";
 import { FileActionsMenu } from "./FileActionsMenu";
-import { engineLabel, formatDuration, formatRealtime, highlight, stripExt } from "./fileText";
+import { engineLabel, formatDuration, formatRealtime, highlight, speedPhrase, stripExt } from "./fileText";
 
 export function FileHistoryDetail({
     record, titles, renaming, setRenaming, rememberTitle, setFetched, refreshHistory, query, menuAnchorRef, menuOpen, setMenuOpen,
@@ -61,8 +61,8 @@ export function FileHistoryDetail({
                         <span>{new Date(record.created_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</span>
                         {record.duration_ms != null && <span>{formatDuration(record.duration_ms)}</span>}
                         {record.engine && <span title={record.model_id ?? undefined}>{engineLabel(record.engine, record.model_id)}</span>}
-                        {record.duration_ms != null && record.processing_time_ms != null && formatRealtime(record.duration_ms, record.processing_time_ms) && (
-                            <span>{formatRealtime(record.duration_ms, record.processing_time_ms)} overall speed</span>
+                        {record.duration_ms != null && record.processing_time_ms != null && speedPhrase(record.duration_ms, record.processing_time_ms) && (
+                            <span title={`${formatRealtime(record.duration_ms, record.processing_time_ms)} overall speed: file length divided by total processing time`}>{speedPhrase(record.duration_ms, record.processing_time_ms)}</span>
                         )}
                     </p>
                 </div>

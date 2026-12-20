@@ -142,7 +142,7 @@ test("live speed uses measured chunks, survives stale events, and resets between
     flushFrames(); await h.settle();
     expect(text(detail(h.handle.current))).toContain("10.0× realtime");
     jobs[0].resolve(result()); await h.settle();
-    expect(text(detail(h.handle.current))).toMatch(/40\.0×\s+overall speed/);
+    expect(text(detail(h.handle.current))).toContain("transcribed 40× faster than real time");
     await select(h, 1);
     expect(text(detail(h.handle.current))).toContain("Measuring speech speed");
     expect(text(detail(h.handle.current))).not.toContain("10.0×");
