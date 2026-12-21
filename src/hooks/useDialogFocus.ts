@@ -1,17 +1,22 @@
 import { useEffect, useRef } from "react";
 
-export function useDialogFocus(onClose: () => void) {
+// Dialogs open now. One can open while another is still fading out, so the
+// page behind comes back only when the last one is gone, whatever the order.
+let openDialogs = 0;
+
+/** Moves the keyboard into a dialog, keeps it there, and gives it back on close.
+ *  `active` is for a dialog whose component stays mounted while it is closed. */
+export function useDialogFocus(onClose: () => void, active = true) {
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
   useEffect(() => {
-    if (typeof document === "undefined") return;
+    if (!active || typeof document === "undefined" || typeof document.getElementById !== "function") return;
     const previous = document.activeElement as HTMLElement | null;
     const root = ref.current;
     const background = document.getElementById("root");
-    const wasInert = background?.inert;
-    if (background && root && !background.contains(root))
-      background.inert = true;
+    const covers = !!background && !!root && !background.contains(root);
+    if (covers && ++openDialogs === 1) background.inert = true;
     (
       root?.querySelector<HTMLElement>("[data-autofocus]") ??
       root?.querySelector<HTMLElement>("input, textarea, button")
@@ -19,7 +24,7 @@ export function useDialogFocus(onClose: () => void) {
     const keys = (event: KeyboardEvent) => {
       const dialogs = Array.from(
         document.querySelectorAll<HTMLElement>(
-          '[role="dialog"][aria-modal="true"]',
+          '[role="dialog"][aria-modal="true"],[role="alertdialog"][aria-modal="true"]',
         ),
       );
       if (dialogs.length && dialogs[dialogs.length - 1] !== root) return;
@@ -55,9 +60,9 @@ export function useDialogFocus(onClose: () => void) {
     document.addEventListener("keydown", keys);
     return () => {
       document.removeEventListener("keydown", keys);
-      if (background && wasInert !== undefined) background.inert = wasInert;
+      if (covers && --openDialogs === 0) background.inert = false;
       previous?.focus();
     };
-  }, []);
+  }, [active]);
   return ref;
 }

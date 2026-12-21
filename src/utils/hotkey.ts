@@ -24,6 +24,15 @@ export const DEFAULT_BINDING: HotkeyBinding = {
     mode: 'hold',
 };
 
+/** While a hotkey is being chosen, keys that still work the page: Tab and
+ *  Shift+Tab move, Enter and Space press, Escape cancels. With another key held
+ *  (Ctrl+Tab, Ctrl+Esc) Tab and Escape are part of the hotkey. */
+export function isPageKey(e: { code: string }, held: string[]): boolean {
+    if (['Enter', 'NumpadEnter', 'Space'].includes(e.code)) return true;
+    if (e.code === 'Tab') return held.every(key => key.startsWith('Shift'));
+    return e.code === 'Escape' && held.length === 0;
+}
+
 /** Dispatched on `window` after Settings saves a new hotkey or mode. */
 export const HOTKEY_CHANGED_EVENT = 'taurscribe:hotkey-changed';
 

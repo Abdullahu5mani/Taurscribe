@@ -3,6 +3,8 @@ import { useLayoutEffect, useState, type RefObject } from "react";
 export interface IndicatorBox {
     left: number;
     width: number;
+    /** Its lower edge, for a bar under items that can wrap onto several rows. */
+    bottom: number;
     /** False until the first measurement, so the bar doesn't slide in from 0. */
     ready: boolean;
 }
@@ -20,10 +22,11 @@ export function useSlidingIndicator(
     activeSelector: string,
     activeKey: unknown,
 ): IndicatorBox {
-    const [box, setBox] = useState<IndicatorBox>({ left: 0, width: 0, ready: false });
+    const [box, setBox] = useState<IndicatorBox>({ left: 0, width: 0, bottom: 0, ready: false });
     const [group, setGroup] = useState<HTMLElement | null>(null);
 
     // A ref changing doesn't re-render, so check after every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- settles at once: it only sets a group that changed
     useLayoutEffect(() => {
         if (groupRef.current !== group) setGroup(groupRef.current);
     });
@@ -34,8 +37,8 @@ export function useSlidingIndicator(
             const active = group.querySelector<HTMLElement>(activeSelector);
             if (!active) return;
             setBox((prev) => {
-                const next = { left: active.offsetLeft, width: active.offsetWidth, ready: true };
-                return prev.left === next.left && prev.width === next.width && prev.ready ? prev : next;
+                const next = { left: active.offsetLeft, width: active.offsetWidth, bottom: active.offsetTop + active.offsetHeight, ready: true };
+                return prev.left === next.left && prev.width === next.width && prev.bottom === next.bottom && prev.ready ? prev : next;
             });
         };
         measure();

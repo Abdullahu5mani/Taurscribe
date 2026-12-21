@@ -33,6 +33,10 @@ test("type, speaker and dates reach the search; Clear filters resets them all bu
     fireEvent.change(screen.getByTestId("library-query"), { target: { value: "budget" } });
     fireEvent.click(screen.getByTestId("library-kind-meeting"));
     fireEvent.change(screen.getByTestId("library-speaker"), { target: { value: "Priya" } });
+    // Dates: the "Any time" menu's "Custom range…" shows the two date fields.
+    expect(screen.queryByTestId("library-from")).toBeNull();
+    fireEvent.click(screen.getByTestId("library-date-btn"));
+    fireEvent.click(await waitFor(() => screen.getByTestId("library-date-custom")));
     fireEvent.change(screen.getByTestId("library-from"), { target: { value: "2026-10-01" } });
     fireEvent.change(screen.getByTestId("library-to"), { target: { value: "2026-10-31" } });
     await waitFor(() => expect(lastQuery()).toEqual({ text: "budget", kind: "meeting", from: "2026-10-01", to: "2026-10-31", speaker: "Priya" }));
@@ -44,6 +48,21 @@ test("type, speaker and dates reach the search; Clear filters resets them all bu
     fireEvent.click(screen.getByTestId("library-clear-filters"));
     await waitFor(() => expect(lastQuery()).toEqual({ text: "budget", kind: "all", from: null, to: null, speaker: null }));
     expect(screen.queryByTestId("library-clear-filters")).toBeNull();
+    expect(screen.queryByTestId("library-from")).toBeNull();
+    expect(screen.getByTestId("library-date-btn").textContent).toContain("Any time");
+});
+
+test("date presets set the same from filter, open-ended through today", async () => {
+    renderSearch();
+    await waitFor(() => expect(queries().length).toBe(1));
+    fireEvent.click(screen.getByTestId("library-date-btn"));
+    fireEvent.click(await waitFor(() => screen.getByTestId("library-date-week")));
+    const { presetStart } = await import("../../src/components/LibrarySearch");
+    await waitFor(() => expect(lastQuery()).toMatchObject({ from: presetStart("week"), to: null }));
+    expect(screen.getByTestId("library-date-btn").textContent).toContain("Past 7 days");
+    fireEvent.click(screen.getByTestId("library-date-btn"));
+    fireEvent.click(await waitFor(() => screen.getByTestId("library-date-any")));
+    await waitFor(() => expect(lastQuery()).toMatchObject({ from: null, to: null }));
 });
 
 test("Enter in the query opens the top hit; with no hits it does nothing", async () => {
@@ -56,6 +75,26 @@ test("Enter in the query opens the top hit; with no hits it does nothing", async
     await waitFor(() => expect(screen.getByTestId("library-hit-0")).toBeDefined());
     fireEvent.keyDown(box, { key: "Enter" });
     expect(opened).toEqual(["meeting:1@4000"]);
+});
+
+test("Enter pressed before the results arrive opens the top hit for what was typed", async () => {
+    // Opening the search lists the newest items.
+    backend.handlers.set("search_library", ({ query }) => query.text === "budget" ? [hit(99, "dictation", "budget")] : query.text ? [] : [hit(1, "dictation", "newest thing")]);
+    renderSearch();
+    await waitFor(() => expect(!!document.getElementById("library-hit-0")).toBe(true));
+    const query = screen.getByTestId("library-query");
+    fireEvent.change(query, { target: { value: "budget" } });
+    fireEvent.keyDown(query, { key: "Enter" });
+    expect(opened).toEqual([]);
+    await waitFor(() => expect(opened).toEqual(["transcript:99"]));
+    // Typing on takes the Enter back.
+    opened = [];
+    fireEvent.change(query, { target: { value: "budge" } });
+    fireEvent.keyDown(query, { key: "Enter" });
+    fireEvent.change(query, { target: { value: "budget" } });
+    await waitFor(() => expect(lastQuery().text).toBe("budget"));
+    await new Promise(r => setTimeout(r, 250));
+    expect(opened).toEqual([]);
 });
 
 test("arrow keys walk from the query through the hits and back up", async () => {

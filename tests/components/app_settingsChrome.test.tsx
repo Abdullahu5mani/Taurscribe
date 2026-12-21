@@ -40,15 +40,17 @@ test("Quick settings closes on Escape and on a press outside it", () => {
     let closed = 0;
     const { container } = render(<QuickSettings {...quickProps({ open: true, onClose: () => closed++ })} />);
     const panel = container.querySelector("#quick-settings")!;
-    expect(panel.getAttribute("aria-hidden")).toBe("false");
+    expect(panel.getAttribute("aria-hidden")).toBeNull();
+    expect(panel.getAttribute("role")).toBe("dialog");
+    expect(panel.contains(document.activeElement)).toBe(true);
     // A press inside does not close it.
     fireEvent.click(panel);
     expect(closed).toBe(0);
-    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
     expect(closed).toBe(1);
     fireEvent.click(container.querySelector(".quick-settings-scrim")!);
     expect(closed).toBe(2);
-    fireEvent.keyDown(window, { key: "Enter" });
+    fireEvent.keyDown(document.body, { key: "Enter" });
     expect(closed).toBe(2);
 });
 

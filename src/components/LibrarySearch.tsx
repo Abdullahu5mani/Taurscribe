@@ -1,8 +1,10 @@
 import { createPortal } from "react-dom";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useDialogFocus } from "../hooks/useDialogFocus";
-import { IconCalendar, IconPlay, IconSearch, IconUser } from "./Icons";
+import { IconCalendar, IconChevronDown, IconPlay, IconSearch, IconUser } from "./Icons";
+import { Menu } from "./Menu";
+import { stripExt } from "./files/fileText";
 import "./LibraryTools.css";
 import { leavingClass, useLeaving } from "./Presence";
 export type MeetingFocus = {
@@ -40,6 +42,39 @@ const KIND_LABEL: Record<LibraryHit["kind"], string> = {
   dictation: "Dictation",
   file: "File",
 };
+/** "Any time ▾": presets set the same from/to filter the date fields do. */
+type DatePreset = "any" | "today" | "week" | "month" | "year" | "custom";
+const DATE_PRESETS: [Exclude<DatePreset, "custom">, string][] = [
+  ["any", "Any time"],
+  ["today", "Today"],
+  ["week", "Past 7 days"],
+  ["month", "Past 30 days"],
+  ["year", "This year"],
+];
+/** `yyyy-mm-dd` in local time (the search reads dates in the local timezone). */
+function localDay(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+/** The first day a preset covers; it runs through today. */
+export function presetStart(preset: Exclude<DatePreset, "any" | "custom">, now = new Date()): string {
+  const day = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (preset === "week") day.setDate(day.getDate() - 6);
+  if (preset === "month") day.setDate(day.getDate() - 29);
+  if (preset === "year") day.setMonth(0, 1);
+  return localDay(day);
+}
+function shortDay(value: string): string {
+  const [y, m, d] = value.split("-").map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+/** The button's label for a custom range: "Oct 1 – Oct 31", "From Oct 1", "Through Oct 31". */
+function rangeLabel(from: string, to: string): string {
+  if (from && to) return `${shortDay(from)} – ${shortDay(to)}`;
+  if (from) return `From ${shortDay(from)}`;
+  if (to) return `Through ${shortDay(to)}`;
+  return "Custom range";
+}
 /** Wraps every case-insensitive occurrence of `query` in <mark>. */
 function highlight(text: string, query: string): React.ReactNode {
   const needle = query.trim().toLocaleLowerCase();
@@ -73,13 +108,31 @@ export function LibrarySearch({
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [speaker, setSpeaker] = useState("");
+  const [datePreset, setDatePreset] = useState<DatePreset>("any");
+  const [dateMenuOpen, setDateMenuOpen] = useState(false);
+  const dateAnchor = useRef<HTMLButtonElement>(null);
+  const closeDateMenu = useCallback(() => setDateMenuOpen(false), []);
+  const chooseDatePreset = (preset: DatePreset) => {
+    setDateMenuOpen(false);
+    setDatePreset(preset);
+    if (preset === "custom") return;
+    setFrom(preset === "any" ? "" : presetStart(preset));
+    setTo("");
+  };
+  const dateLabel = datePreset === "custom"
+    ? rangeLabel(from, to)
+    : DATE_PRESETS.find(([value]) => value === datePreset)?.[1] ?? "Any time";
   const [hits, setHits] = useState<LibraryHit[]>([]);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const generation = useRef(0);
+  // Enter was pressed before the results for what was typed arrived.
+  const openWhenReady = useRef(false);
+  const openHit = useRef<(hit: LibraryHit) => void>(() => {});
   const dialog = useDialogFocus(onClose);
   useEffect(() => {
     const current = ++generation.current;
+    openWhenReady.current = false;
     setBusy(true);
     setError("");
     const timer = setTimeout(() => {
@@ -93,7 +146,10 @@ export function LibrarySearch({
         },
       })
         .then((value) => {
-          if (current === generation.current) setHits(value);
+          if (current !== generation.current) return;
+          setHits(value);
+          if (openWhenReady.current && value[0]) openHit.current(value[0]);
+          openWhenReady.current = false;
         })
         .catch((e) => {
           if (current === generation.current) {
@@ -117,6 +173,7 @@ export function LibrarySearch({
     setSpeaker("");
     setFrom("");
     setTo("");
+    setDatePreset("any");
   };
   // Arrow keys walk the result list; Enter in the query opens the top hit.
   const moveFocus = (event: React.KeyboardEvent, from: number) => {
@@ -141,6 +198,7 @@ export function LibrarySearch({
       : hit.kind === "file" && onOpenFile
         ? onOpenFile(hit.id)
         : onOpenTranscript(hit.id);
+  openHit.current = open;
   const content = (
     <div
       className={`library-backdrop library-backdrop--top${leavingClass(leaving)}`}
@@ -167,7 +225,6 @@ export function LibrarySearch({
           </label>
           <input
             data-autofocus
-            autoFocus
             aria-label="Search words or meeting title"
             aria-controls="library-search-results"
             id="library-query"
@@ -176,9 +233,11 @@ export function LibrarySearch({
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && hits[0]) {
+              if (e.key === "Enter" && (busy || hits[0])) {
                 e.preventDefault();
-                open(hits[0]);
+                // The list may still be for the text before this one.
+                if (busy) openWhenReady.current = true;
+                else open(hits[0]);
               } else moveFocus(e, -1);
             }}
             placeholder="Search dictations, files and meetings…"
@@ -233,13 +292,64 @@ export function LibrarySearch({
               maxLength={60}
             />
           </label>
-          <div className="library-filter-field library-filter-dates">
+          <button
+            ref={dateAnchor}
+            type="button"
+            id="library-date-btn"
+            data-testid="library-date-btn"
+            className="library-filter-field library-date-btn"
+            aria-haspopup="menu"
+            aria-expanded={dateMenuOpen}
+            aria-label={`Date: ${dateLabel}`}
+            onClick={() => setDateMenuOpen((open) => !open)}
+          >
             <IconCalendar size={12} aria-hidden="true" />
+            <span>{dateLabel}</span>
+            <IconChevronDown size={11} className="library-date-caret" aria-hidden="true" />
+          </button>
+          <Menu
+            anchorRef={dateAnchor}
+            open={dateMenuOpen}
+            onClose={closeDateMenu}
+            label="Date"
+            id="library-date-menu"
+            testId="library-date-menu"
+            className="library-date-menu"
+          >
+            {DATE_PRESETS.map(([value, name]) => (
+              <button
+                key={value}
+                type="button"
+                role="menuitemradio"
+                aria-checked={datePreset === value}
+                id={`library-date-${value}`}
+                data-testid={`library-date-${value}`}
+                onClick={() => chooseDatePreset(value)}
+              >
+                <span>{name}</span>
+                {datePreset === value && <span className="app-menu-hint" aria-hidden="true">✓</span>}
+              </button>
+            ))}
+            <div className="app-menu-separator" role="separator" />
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={datePreset === "custom"}
+              id="library-date-custom"
+              data-testid="library-date-custom"
+              onClick={() => chooseDatePreset("custom")}
+            >
+              <span>Custom range…</span>
+              {datePreset === "custom" && <span className="app-menu-hint" aria-hidden="true">✓</span>}
+            </button>
+          </Menu>
+          {datePreset === "custom" && <div className="library-filter-field library-filter-dates">
             <input
               aria-label="From date"
               id="library-from"
               data-testid="library-from"
               type="date"
+              autoFocus
               value={from}
               max={to || undefined}
               onChange={(e) => setFrom(e.target.value)}
@@ -254,7 +364,7 @@ export function LibrarySearch({
               min={from || undefined}
               onChange={(e) => setTo(e.target.value)}
             />
-          </div>
+          </div>}
           {filtersActive && (
             <button
               type="button"
@@ -281,7 +391,7 @@ export function LibrarySearch({
           <p
             id="library-search-status"
             data-testid="library-search-status"
-            className="library-status"
+            className={`library-status${!busy && !error && hits.length === 0 ? " library-sr-only" : ""}`}
             role="status"
           >
             {busy
@@ -303,6 +413,20 @@ export function LibrarySearch({
                     ? "Try fewer or different words."
                     : "Dictations, files and meetings you record show up here."}
               </span>
+              {text.trim() && (
+                <button
+                  type="button"
+                  id="library-clear-search"
+                  data-testid="library-clear-search"
+                  className="library-link-btn"
+                  onClick={() => {
+                    setText("");
+                    document.getElementById("library-query")?.focus();
+                  }}
+                >
+                  Clear search
+                </button>
+              )}
             </div>
           )}
           <div
@@ -326,7 +450,8 @@ export function LibrarySearch({
                   <strong>
                     {(() => {
                       const name = hit.title.split(/[\\/]/).pop() ?? "";
-                      return name.toLowerCase() === hit.kind ? "" : name;
+                      if (name.toLowerCase() === hit.kind) return "";
+                      return hit.kind === "file" ? stripExt(name) : name;
                     })()}
                   </strong>
                   <time dateTime={hit.created_at}>
