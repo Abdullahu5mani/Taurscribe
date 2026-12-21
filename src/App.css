@@ -132,7 +132,7 @@
   --ink-15: rgba(var(--ink-rgb), 0.15);
   --ink-20: rgba(var(--ink-rgb), 0.2);
   --ink-30: rgba(var(--ink-rgb), 0.3);
-  --ink-45: rgba(var(--ink-rgb), 0.45);
+  --ink-45: rgba(var(--ink-rgb), 0.62);
   --ink-60: rgba(var(--ink-rgb), 0.6);
   --ink-70: rgba(var(--ink-rgb), 0.7);
 
@@ -221,6 +221,12 @@
   --z-setup:           10000;
   --z-tooltip:         999999;
   -moz-osx-font-smoothing: grayscale;
+}
+
+/* Dark: tertiary ink (titlebar title, inactive tabs, Search, ⌘K) at the lowest
+   alpha that clears WCAG AA 4.5:1 on every chrome surface (#151412 to #242320). */
+:root:not([data-theme="light"]) {
+  --ink-45: rgba(var(--ink-rgb), 0.53);
 }
 
 /* ── Paper theme (light) ─────────────────────────────────────────────────
@@ -330,6 +336,9 @@ select optgroup {
   scrollbar-color: rgba(var(--ink-rgb), 0.08) transparent;
 }
 
+/* Browsers give form controls their own font. :where() keeps this below any rule that sets one. */
+:where(button, input, select, textarea) { font-family: inherit; }
+
 body {
   margin: 0;
   min-height: 100dvh;
@@ -424,10 +433,10 @@ body {
   opacity: 0;
   transform: translateY(-2px);
   transition:
-    opacity 0.18s ease,
-    transform 0.18s var(--ease-smooth),
-    min-height 0.18s var(--ease-smooth),
-    margin 0.18s var(--ease-smooth);
+    opacity var(--motion-in) ease,
+    transform var(--motion-in) var(--motion-ease),
+    min-height var(--motion-in) var(--motion-ease),
+    margin var(--motion-in) var(--motion-ease);
 }
 
 .app-status-rail--visible {
@@ -444,7 +453,7 @@ body {
   text-overflow: ellipsis;
   max-width: 100%;
   line-height: 1.35;
-  animation: header-message-fade-in 0.4s ease-out;
+  animation: header-message-fade-in var(--motion-in) var(--motion-ease);
 }
 
 .record-btn:active:not(:disabled) {
@@ -502,7 +511,7 @@ body {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  transition: border-color 0.15s, color 0.15s;
+  transition: border-color var(--motion-quick), color var(--motion-quick);
 }
 
 .mic-selector-dropdown:hover {
@@ -523,7 +532,7 @@ body {
   font-size: var(--font-sm);
   padding: 4px;
   opacity: 0.6;
-  transition: opacity 0.15s;
+  transition: opacity var(--motion-quick);
   flex-shrink: 0;
 }
 
@@ -542,7 +551,7 @@ body {
   border: 1px solid rgba(220, 38, 38, 0.3);
   color: var(--error-light);
   font-size: var(--font-sm);
-  animation: banner-fade-in 0.25s ease-out;
+  animation: banner-fade-in var(--motion-in) var(--motion-ease);
 }
 
 @keyframes banner-fade-in {
@@ -559,7 +568,7 @@ body {
   font-size: var(--font-sm);
   padding: 4px;
   opacity: 0.6;
-  transition: opacity 0.15s;
+  transition: opacity var(--motion-quick);
   flex-shrink: 0;
 }
 
@@ -590,7 +599,7 @@ body {
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.8);
   z-index: var(--z-tooltip);
   pointer-events: none;
-  animation: tooltip-pop 0.12s cubic-bezier(0.23, 1, 0.32, 1);
+  animation: tooltip-pop var(--motion-quick) var(--motion-ease);
   box-sizing: border-box;
 }
 
@@ -642,10 +651,9 @@ body {
 }
 
 .mic-selector-dropdown option {
-  /* rgba backgrounds are unsupported on <option> in most browsers — they fall
-   * back to the OS default (white), making near-white text invisible. Use a
-   * solid opaque dark colour instead. */
-  background: var(--black);
+  /* Windows ignores see-through backgrounds here and draws white: use a
+   * solid colour of the current theme. */
+  background: var(--bg-elevated);
   color: var(--text-primary);
 }
 
@@ -811,8 +819,8 @@ body {
   border: 1px solid var(--border-color);
   background: var(--bg-card);
   transition:
-    border-color 0.15s ease,
-    background 0.15s ease,
+    border-color var(--motion-quick) ease,
+    background var(--motion-quick) ease,
     padding 0.22s var(--ease-smooth);
 }
 
@@ -924,7 +932,7 @@ body {
   font-size: var(--font-xs);
   letter-spacing: 0.05em;
   cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+  transition: border-color var(--motion-quick) ease, color var(--motion-quick) ease, background var(--motion-quick) ease;
 }
 
 .engine-chip:hover {
@@ -1012,7 +1020,7 @@ body {
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: color 0.15s ease, background 0.15s ease;
+  transition: color var(--motion-quick) ease, background var(--motion-quick) ease;
 }
 .speech-model-unload-btn svg { opacity: 0.75; }
 .speech-model-unload-btn:not(:disabled):hover { color: var(--text-primary); background: rgba(var(--ink-rgb), 0.04); }
@@ -1042,7 +1050,7 @@ button.load-eject-btn {
   cursor: pointer;
   outline: none;
   box-shadow: none;
-  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+  transition: border-color var(--motion-quick) ease, color var(--motion-quick) ease, background var(--motion-quick) ease;
 }
 
 button.load-eject-btn:hover {
@@ -1100,7 +1108,7 @@ button.auto-unload-timer-btn {
   font-family: inherit;
   cursor: pointer;
   outline: none;
-  transition: all 0.15s ease;
+  transition: all var(--motion-quick) ease;
   user-select: none;
 }
 
@@ -1142,7 +1150,7 @@ button.auto-unload-timer-btn--active {
   gap: 4px;
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
-  animation: autoUnloadMenuIn 0.12s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: autoUnloadMenuIn var(--motion-in) var(--motion-ease);
 }
 
 @keyframes autoUnloadMenuIn {
@@ -1180,7 +1188,7 @@ button.auto-unload-timer-btn--active {
   font-family: inherit;
   cursor: pointer;
   outline: none;
-  transition: all 0.12s ease;
+  transition: all var(--motion-quick) ease;
   margin-top: 4px;
 }
 
@@ -1219,7 +1227,7 @@ button.auto-unload-timer-btn--active {
   text-align: left;
   cursor: pointer;
   outline: none;
-  transition: all 0.1s ease;
+  transition: all var(--motion-quick) ease;
 }
 
 .auto-unload-menu-item:hover {
@@ -1420,7 +1428,7 @@ button.auto-unload-timer-btn--active {
 @keyframes fadeInUp {
   from {
     opacity: 0;
-    transform: translateY(12px);
+    transform: translateY(4px);
   }
 
   to {
@@ -1430,19 +1438,10 @@ button.auto-unload-timer-btn--active {
 }
 
 .container--booting>* {
-  animation: fadeInUp 0.5s ease-out forwards;
+  /* Everything settles together in --motion-in; no stagger to wait through. */
+  animation: fadeInUp var(--motion-in) var(--motion-ease) both;
 }
 
-.container--booting>*:nth-child(1) { animation-delay: 0ms; }
-.container--booting>*:nth-child(2) { animation-delay: 80ms; }
-.container--booting>*:nth-child(3) { animation-delay: 160ms; }
-.container--booting>*:nth-child(4) { animation-delay: 240ms; }
-.container--booting>*:nth-child(5) { animation-delay: 320ms; }
-.container--booting>*:nth-child(6) { animation-delay: 400ms; }
-.container--booting>*:nth-child(7) { animation-delay: 480ms; }
-.container--booting>*:nth-child(8) { animation-delay: 560ms; }
-.container--booting>*:nth-child(9) { animation-delay: 640ms; }
-.container--booting>*:nth-child(10) { animation-delay: 720ms; }
 
 /* ---- Transcript Feed ---- */
 .transcript-feed {
@@ -1479,7 +1478,7 @@ button.auto-unload-timer-btn--active {
   /* required for grid-row trick */
   padding: 12px 20px;
   transition:
-    background 0.15s ease,
+    background var(--motion-quick) ease,
     padding 0.22s var(--ease-smooth);
   position: relative;
 }
@@ -1562,7 +1561,7 @@ button.auto-unload-timer-btn--active {
   font-size: var(--font-sm);
   line-height: 1;
   flex-shrink: 0;
-  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+  transition: color var(--motion-quick) ease, border-color var(--motion-quick) ease, background var(--motion-quick) ease;
 }
 
 .feed-copy-btn:hover {
@@ -1577,6 +1576,16 @@ button.auto-unload-timer-btn--active {
 }
 
 .feed-delete-btn:hover {
+  color: var(--error);
+  border-color: rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.07);
+}
+
+.feed-icon-btn.feed-delete-btn--confirm {
+  width: auto;
+  padding: 0 7px;
+  font-size: var(--font-xs);
+  font-weight: 500;
   color: var(--error);
   border-color: rgba(220, 38, 38, 0.45);
   background: rgba(220, 38, 38, 0.07);
@@ -2010,15 +2019,16 @@ button.auto-unload-timer-btn--active {
   width: 32px;
   height: 18px;
   border-radius: 999px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
-  transition: background 0.2s, border-color 0.2s;
+  background: rgba(var(--ink-rgb), 0.08);
+  border: 1px solid rgba(var(--ink-rgb), 0.5);
+  transition: background var(--motion-quick) ease, border-color var(--motion-quick) ease;
 }
 
 .qs-toggle-track--on {
-  background: rgba(var(--accent-primary-rgb), 0.25);
-  border-color: var(--accent-primary);
+  background: var(--text-primary);
+  border-color: var(--text-primary);
 }
+.qs-toggle-track--on .qs-toggle-thumb { background: var(--bg-primary); }
 
 .qs-toggle-thumb {
   position: absolute;
@@ -2028,18 +2038,14 @@ button.auto-unload-timer-btn--active {
   height: 12px;
   border-radius: 50%;
   background: var(--text-muted);
-  transition: transform 0.2s cubic-bezier(0.34, 1.3, 0.64, 1), background 0.2s;
+  transition: transform var(--motion-quick) var(--motion-ease), background var(--motion-quick) ease;
 }
 
+/* Slides across when flipped; no bounce, and nothing plays when the panel
+   mounts with a toggle already on. */
 .qs-toggle-track--on .qs-toggle-thumb {
   transform: translateX(14px);
   background: var(--accent-primary);
-  animation: thumbClick 0.25s cubic-bezier(0.34, 1.56, 0.64, 1) both;
-}
-
-@keyframes thumbClick {
-  0%   { transform: translateX(14px) scale(0.75); }
-  100% { transform: translateX(14px) scale(1); }
 }
 
 /* ── Style pills ── */
@@ -2059,7 +2065,7 @@ button.auto-unload-timer-btn--active {
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  transition: color 0.15s, border-color 0.15s, background 0.15s;
+  transition: color var(--motion-quick), border-color var(--motion-quick), background var(--motion-quick);
 }
 
 .qs-style-pill:hover:not(:disabled) {
@@ -2106,7 +2112,7 @@ button.auto-unload-timer-btn--active {
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  transition: color 0.15s, border-color 0.15s, background 0.15s;
+  transition: color var(--motion-quick), border-color var(--motion-quick), background var(--motion-quick);
 }
 
 .qs-backend-btn:hover {
@@ -2140,7 +2146,7 @@ button.auto-unload-timer-btn--active {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 9px center;
-  transition: border-color 0.15s;
+  transition: border-color var(--motion-quick);
 }
 
 .qs-select:hover {
@@ -2174,7 +2180,7 @@ button.auto-unload-timer-btn--active {
   padding: 4px;
   flex-shrink: 0;
   opacity: 0.75;
-  transition: opacity 0.15s;
+  transition: opacity var(--motion-quick);
 }
 
 .qs-mute-btn:hover {
@@ -2198,7 +2204,7 @@ button.auto-unload-timer-btn--active {
   border-radius: 50%;
   background: var(--accent-primary);
   cursor: pointer;
-  transition: transform 0.15s;
+  transition: transform var(--motion-quick);
 }
 
 .qs-volume-slider::-webkit-slider-thumb:hover {
@@ -2263,7 +2269,7 @@ button#top-settings-btn {
   border-radius: 5px;
   border: 1px solid transparent;
   color: var(--ink-45);
-  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+  transition: color var(--motion-quick) ease, background var(--motion-quick) ease, border-color var(--motion-quick) ease;
 }
 
 .top-settings-btn svg {
@@ -2300,7 +2306,7 @@ button#top-settings-btn:hover {
   text-transform: none;
   color: var(--ink-45);
   cursor: pointer;
-  transition: color 0.18s ease, transform 0.12s ease;
+  transition: color 0.18s ease, transform var(--motion-quick) ease;
 }
 
 .mode-toggle-btn svg {
@@ -2345,10 +2351,11 @@ button#top-settings-btn:hover {
     0 1px 2px rgba(0, 0, 0, 0.5),
     0 6px 16px -6px rgba(0, 0, 0, 0.7);
   pointer-events: none;
+  /* Same settle as the meeting tabs' underline (motion.css): no overshoot. */
   transition:
-    transform 0.34s cubic-bezier(0.3, 1.25, 0.5, 1),
-    width 0.34s cubic-bezier(0.3, 1.25, 0.5, 1),
-    opacity 0.2s ease;
+    transform 200ms var(--motion-ease),
+    width 200ms var(--motion-ease),
+    opacity var(--motion-quick) ease;
   will-change: transform, width;
 }
 
@@ -2367,7 +2374,7 @@ button#top-settings-btn:hover {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .mode-toggle-indicator { transition: opacity 0.2s ease; }
+  .mode-toggle-indicator { transition: opacity var(--motion-quick) ease; }
   .mode-toggle-meeting-dot { animation: none; }
   .top-settings-btn:hover svg { transform: none; }
 }
@@ -2416,7 +2423,7 @@ button#top-settings-btn:hover {
   padding: 2px 10px;
   background: transparent;
   cursor: pointer;
-  transition: background 0.15s;
+  transition: background var(--motion-quick);
 }
 
 .file-queue-cancel-all:hover {
@@ -2433,7 +2440,7 @@ button#top-settings-btn:hover {
   padding: 2px 10px;
   background: transparent;
   cursor: pointer;
-  transition: background 0.15s, color 0.15s;
+  transition: background var(--motion-quick), color var(--motion-quick);
 }
 .file-queue-pause:hover { background: rgba(var(--ink-rgb), 0.06); color: var(--text-primary); }
 .file-queue-pause--paused { color: var(--amber); border-color: rgba(251, 191, 36, 0.4); }
@@ -2494,7 +2501,7 @@ button#top-settings-btn:hover {
   border: 1px solid rgba(var(--ink-rgb), 0.09);
   border-left-width: 3px;
   border-radius: 7px;
-  background: rgba(12, 14, 18, 0.88);
+  background: var(--bg-elevated);
 }
 
 .session-notice-card--warning {
@@ -2731,7 +2738,7 @@ button.top-settings-btn:focus-visible {
 .setup-row-text span { font-size: 12px; color: var(--text-secondary, var(--text-dim)); }
 .setup-row--done .setup-row-text strong { color: var(--text-secondary, var(--text-dim)); }
 .setup-row-actions { display: flex; align-items: center; gap: 10px; }
-.setup-row-btn { height: 26px; padding: 0 12px; border: 0; border-radius: 4px; background: var(--brand); color: var(--brand-ink); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; transition: background .15s; }
+.setup-row-btn { height: 26px; padding: 0 12px; border: 0; border-radius: 4px; background: var(--brand); color: var(--brand-ink); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; transition: background var(--motion-quick); }
 .setup-row-btn:hover:not(:disabled) { background: var(--brand-hover); }
 .setup-row-btn:disabled { opacity: .5; cursor: default; }
 .setup-row-link { padding: 0; border: 0; background: none; color: var(--text-secondary, var(--text-faint)); font: inherit; font-size: 12px; cursor: pointer; }
@@ -2751,3 +2758,28 @@ button.top-settings-btn:focus-visible {
 .detail-meta-item.device-chip { max-width: none; }
 /* The detail pane has room: show the whole name, wrapping if it must. */
 .detail-meta-item.device-chip .device-chip-name { white-space: normal; overflow-wrap: anywhere; }
+
+/* ── Engine chip: "Model Granite · GPU · Ready" ─────────── */
+.eng-chip-label { flex: none; color: var(--text-muted); }
+.eng-chip-state { flex: none; color: var(--text-muted); white-space: nowrap; }
+.eng-chip-state--ready { color: var(--success-text); }
+.eng-chip-state--loading, .eng-chip-state--processing { color: var(--warning, var(--text-secondary)); }
+/* Files bottom bar: chips sized to their content, never stretched across the bar. */
+.bottom-bar--files .bottom-left { gap: 8px; }
+.bottom-bar--files .engine-chip { flex: 0 1 auto; max-width: min(28rem, 100%); }
+.bottom-bar--files .eng-chip-text { flex: 0 1 auto; color: var(--text-primary); }
+.bottom-bar--files .eng-chip-backend {
+  padding: 0; border: 0; border-radius: 0; background: transparent;
+  font-family: inherit; font-size: inherit; font-weight: inherit; letter-spacing: inherit; line-height: inherit;
+}
+html .bottom-bar--files .eng-chip-backend { font-family: inherit; font-size: inherit; background: transparent; border: 0; }
+.bottom-bar--files .speech-model-unload-btn {
+  height: 28px; padding: 4px 10px; border: 1px solid var(--border-color); border-radius: 6px; background: rgba(var(--ink-rgb), 0.03);
+}
+.bottom-bar--files .auto-unload-pill-icon { flex: none; opacity: 0.7; }
+/* Readable chip text (AA), and carets that read as carets, not stray dots. */
+.bottom-bar--files #engine-chip-button,
+.bottom-bar--files .eng-chip-label { color: var(--text-secondary); }
+.bottom-bar--files #engine-chip-button:hover { color: var(--text-primary); }
+.bottom-bar--files .eng-chip-caret,
+.bottom-bar--files .auto-unload-pill-caret { font-size: 11px; opacity: 0.72; margin-left: 3px; line-height: 1; color: var(--text-secondary); }

@@ -38,7 +38,7 @@
   padding: 9px 12px;
   outline: none;
   font-family: var(--font-display);
-  transition: border-color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+  transition: border-color var(--motion-quick) var(--motion-ease);
   width: 100%;
   box-sizing: border-box;
 }
@@ -85,7 +85,7 @@
   background: rgba(var(--ink-rgb), 0.02);
   border: 1px solid rgba(var(--ink-rgb), 0.05);
   border-radius: 4px;
-  transition: border-color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+  transition: border-color var(--motion-quick) var(--motion-ease);
 }
 
 .dict-entry:hover {
@@ -99,9 +99,9 @@
   border-radius: 6px;
   padding: 6px;
   cursor: pointer;
-  transition: background 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-              border-color 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-              color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+  transition: background var(--motion-quick) var(--motion-ease),
+              border-color var(--motion-quick) var(--motion-ease),
+              color var(--motion-quick) var(--motion-ease);
   display: flex;
   align-items: center;
   justify-content: center;

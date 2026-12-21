@@ -11,7 +11,7 @@ export const prefersReducedMotion = () =>
  * Keeps something mounted for `exitMs` after `show` turns false, so it can
  * animate out instead of vanishing. `leaving` is true during that time.
  */
-export function usePresence(show: boolean, exitMs = 200) {
+export function usePresence(show: boolean, exitMs = EXIT_MS) {
   const [mounted, setMounted] = useState(show);
   const wait = prefersReducedMotion() ? 0 : exitMs;
   useEffect(() => {

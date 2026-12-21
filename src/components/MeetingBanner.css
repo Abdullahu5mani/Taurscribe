@@ -137,7 +137,7 @@
     border: 1px solid rgba(var(--recording-rgb), 0.4);
     border-radius: 6px;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: all var(--motion-quick) ease;
     box-shadow: 0 2px 8px rgba(var(--recording-rgb), 0.3);
 }
 
@@ -160,7 +160,7 @@
     max-width: 180px;
     overflow: hidden;
     text-overflow: ellipsis;
-    transition: all 0.15s ease;
+    transition: all var(--motion-quick) ease;
 }
 
 .meeting-banner-btn-ignore:hover {
@@ -180,7 +180,7 @@
     border: 1px solid rgba(var(--ink-rgb), 0.2);
     color: var(--text-secondary);
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: all var(--motion-quick) ease;
 }
 
 .meeting-banner-btn-dismiss:hover {

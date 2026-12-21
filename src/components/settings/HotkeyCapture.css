@@ -19,7 +19,7 @@
   font: inherit;
   font-size: var(--font-sm);
   font-family: var(--font-display);
-  transition: background 0.15s cubic-bezier(0.25, 1, 0.5, 1), color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+  transition: background var(--motion-quick) var(--motion-ease), color var(--motion-quick) var(--motion-ease);
 }
 
 .recording-mode-seg button:first-child {

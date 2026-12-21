@@ -40,7 +40,7 @@
   color: var(--ink-45);
   font-size: 12px;
   cursor: pointer;
-  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+  transition: color var(--motion-quick) ease, background var(--motion-quick) ease, border-color var(--motion-quick) ease;
 }
 
 .library-search-trigger:hover {
@@ -80,7 +80,7 @@
   padding: 24px;
   background: var(--modal-backdrop);
   backdrop-filter: blur(6px);
-  animation: library-fade 0.14s ease-out;
+  animation: library-fade var(--motion-in) var(--motion-ease);
 }
 
 /* Command-palette anchoring: the dialog grows downward instead of jumping
@@ -103,7 +103,7 @@
   border-radius: var(--radius-xl);
   box-shadow: var(--modal-shadow);
   font-size: 13px;
-  animation: library-rise 0.18s var(--ease-pop, ease-out);
+  animation: library-rise var(--motion-in) var(--motion-ease);
 }
 
 .library-backdrop--top .library-dialog {
@@ -173,11 +173,12 @@
   background: rgba(var(--ink-rgb), 0.04);
   font-size: 10px;
   text-align: center;
-  color: var(--ink-60);
+  color: var(--text-secondary);
 }
 
 .library-footer-note { margin-left: auto; }
 .library-footer-spacer { flex: 1; }
+.library-footer-question { font-size: 12px; color: var(--text-primary); }
 .library-footer--actions { gap: 8px; padding: 12px 20px; }
 
 /* ── Buttons, inputs, messages ─────────────────────────────────────────── */
@@ -197,7 +198,7 @@
   font-size: 12px;
   line-height: 1.2;
   cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition: background var(--motion-quick) ease, border-color var(--motion-quick) ease, color var(--motion-quick) ease;
 }
 
 .library-dialog button:hover:not(:disabled),
@@ -230,7 +231,7 @@
 .excerpt-toolbar .excerpt-export {
   background: var(--text-primary);
   border: 1px solid var(--text-primary);
-  color: var(--black);
+  color: var(--bg-primary);
   font-weight: 600;
   padding: 7px 14px;
   border-radius: 4px;
@@ -241,8 +242,10 @@
 .library-dialog .library-btn-primary:hover:not(:disabled),
 .profile-section .library-btn-primary:hover:not(:disabled),
 .excerpt-toolbar .excerpt-export:hover:not(:disabled) {
-  background: var(--white);
-  border-color: var(--white);
+  background: var(--text-primary);
+  border-color: var(--text-primary);
+  color: var(--bg-primary);
+  opacity: 0.9;
 }
 
 .library-dialog .library-icon-btn {
@@ -252,7 +255,7 @@
   flex-shrink: 0;
   background: transparent;
   border-color: transparent;
-  color: var(--ink-45);
+  color: var(--text-muted);
 }
 
 .library-dialog .library-icon-btn:hover:not(:disabled) {
@@ -270,7 +273,7 @@
   padding: 4px 6px;
   border: 0;
   background: none;
-  color: var(--ink-45);
+  color: var(--text-muted);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -291,7 +294,7 @@
   padding: 8px 10px;
   font: inherit;
   outline: none;
-  transition: border-color 0.15s ease;
+  transition: border-color var(--motion-quick) ease;
 }
 
 .library-dialog input:focus,
@@ -310,7 +313,7 @@
   color: var(--text-muted);
 }
 
-.library-dialog input[type="date"] { color-scheme: dark; }
+.library-dialog input[type="date"] { color-scheme: inherit; }
 .library-dialog input[type="checkbox"] { width: auto; }
 
 .library-muted {
@@ -369,7 +372,7 @@
   border: 1px solid transparent;
   border-radius: 4px;
   background: transparent;
-  color: var(--ink-45);
+  color: var(--text-muted);
   font-size: 12px;
 }
 
@@ -421,7 +424,7 @@
   flex-shrink: 0;
 }
 
-.library-search-icon { color: var(--ink-45); flex-shrink: 0; }
+.library-search-icon { color: var(--text-muted); flex-shrink: 0; }
 
 .library-dialog .library-search-input {
   flex: 1;
@@ -460,11 +463,12 @@
   border-radius: 4px;
   border: 1px solid var(--ink-08);
   background: rgba(var(--ink-rgb), 0.02);
-  color: var(--ink-45);
+  color: var(--text-muted);
   box-sizing: border-box;
 }
 
 .library-filter-field:focus-within { border-color: var(--ink-30); }
+.library-filter-dates:focus-within { border-color: var(--ink-20); }
 
 .library-dialog .library-filter-field input {
   height: 28px;
@@ -476,8 +480,20 @@
 }
 
 .library-filter-field input:not([type="date"]) { width: 76px; }
+/* "Any time ▾": the date filter is a menu button; a custom range adds the two date fields. */
+.library-dialog .library-date-btn { font: inherit; font-size: 12px; color: var(--text-primary); cursor: pointer; }
+.library-dialog .library-date-btn:hover { border-color: var(--ink-15); background: rgba(var(--ink-rgb), 0.04); }
+.library-dialog .library-date-btn[aria-expanded="true"] { border-color: var(--ink-30); }
+.library-dialog .library-date-btn:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
+.library-date-btn .library-date-caret { color: var(--text-muted); }
+/* Above the search dialog's backdrop (.library-backdrop--top). */
+.app-menu.library-date-menu { min-width: 170px; z-index: calc(var(--z-library) + 1); }
 .library-dialog .library-filter-dates input { width: 104px; }
-.library-filter-dates span { color: var(--ink-30); }
+.library-filter-dates span { color: var(--text-muted); }
+/* "Custom range…": the two date fields drop in instead of popping. */
+@media (prefers-reduced-motion: no-preference) {
+  .library-filter-dates { animation: ts-drop-in var(--motion-in) var(--motion-ease) both; }
+}
 
 .library-status {
   margin: 0 0 8px;
@@ -490,7 +506,7 @@
 .library-search-results {
   display: grid;
   gap: 4px;
-  transition: opacity 0.15s ease;
+  transition: opacity var(--motion-quick) ease;
 }
 
 .library-search-results--stale { opacity: 0.55; }
@@ -546,13 +562,12 @@
   font-size: 10px;
   font-weight: 500;
   letter-spacing: 0.02em;
-  border: 1px solid var(--ink-08);
-  color: var(--ink-60);
-  background: rgba(var(--ink-rgb), 0.04);
+  border: 1px solid var(--ink-15);
+  color: var(--text-secondary);
+  background: rgba(var(--ink-rgb), 0.06);
 }
 
-.library-kind-badge--meeting { color: var(--info-text); border-color: rgba(147, 197, 253, 0.2); background: rgba(59, 130, 246, 0.08); }
-.library-kind-badge--file { color: var(--amber-light); border-color: rgba(252, 211, 77, 0.2); background: rgba(245, 158, 11, 0.07); }
+/* Meetings, dictations and files share one neutral ink badge; the label says which. */
 
 .library-hit-meta {
   display: flex;
@@ -585,7 +600,7 @@
 }
 
 .library-hit-text mark {
-  background: rgba(250, 204, 21, 0.22);
+  background: rgba(var(--brand-rgb), 0.22);
   color: var(--text-primary);
   border-radius: 3px;
   padding: 0 1px;
@@ -602,7 +617,8 @@
 }
 
 .library-empty svg { color: var(--ink-20); margin-bottom: 4px; }
-.library-empty strong { color: var(--text-secondary); font-weight: 500; font-size: 13px; }
+.library-empty strong { color: var(--text-secondary); font-weight: 500; font-size: 13px; max-width: 46ch; overflow-wrap: anywhere; }
+.library-empty .library-link-btn { margin-top: 6px; font-size: 12px; }
 .library-empty span { font-size: 12px; }
 
 /* ── Transcript review ─────────────────────────────────────────────────── */
@@ -738,7 +754,7 @@
   border-right: 1.5px solid var(--ink-30);
   border-bottom: 1.5px solid var(--ink-30);
   transform: rotate(-45deg);
-  transition: transform 0.15s ease;
+  transition: transform var(--motion-quick) ease;
 }
 
 .remember-correction[open] summary::after { transform: rotate(45deg); }
@@ -881,15 +897,18 @@
 
 /* ── Meeting excerpt selection ─────────────────────────────────────────── */
 .excerpt-toolbar {
-  position: relative;
-  z-index: 1;
+  /* Stays in reach (Export, Cancel) however far down a long transcript goes. */
+  position: sticky;
+  top: 44px;
+  z-index: 2;
   display: flex;
   align-items: center;
   gap: 10px;
   min-height: 40px;
   padding: 6px 0;
   background: var(--bg-primary);
-  border-bottom: 1px solid var(--border-color);
+  /* The tab bar above already draws the rule: no second line right under it. */
+  border-bottom: 0;
 }
 
 .transcript-silence {
@@ -924,7 +943,9 @@
   .transcript-silence--active .transcript-silence-dots i { animation: none; opacity: 1; }
 }
 
-.excerpt-toolbar .excerpt-toggle { padding: 5px 10px; color: var(--ink-60); }
+/* Outlined like Copy / Export, so it never reads as disabled. */
+.excerpt-toolbar .excerpt-toggle { padding: 5px 10px; color: var(--text-secondary); background: transparent; border-color: var(--border-color); }
+.excerpt-toolbar .excerpt-toggle:hover:not(:disabled) { color: var(--text-primary); background: var(--bg-tertiary); border-color: var(--border-hover); }
 .excerpt-toolbar--active .excerpt-toggle { color: var(--text-primary); }
 
 .excerpt-status {
@@ -992,7 +1013,7 @@
   border: 1px solid var(--ink-08);
   border-radius: 6px;
   background: rgba(var(--ink-rgb), 0.015);
-  transition: opacity 0.15s ease;
+  transition: opacity var(--motion-quick) ease;
 }
 
 .profile-card--off { opacity: 0.6; }
@@ -1043,7 +1064,7 @@
   color: var(--text-muted);
 }
 
-.profile-section select.dict-input { appearance: auto; color-scheme: dark; }
+.profile-section select.dict-input { appearance: auto; color-scheme: inherit; }
 .profile-vocab textarea { resize: vertical; line-height: 1.5; }
 
 .profile-toolbar {

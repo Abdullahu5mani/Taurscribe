@@ -72,7 +72,7 @@
     font-size: 16px;
     font-weight: 600;
     outline: none;
-    transition: border-color 0.15s;
+    transition: border-color var(--motion-quick);
 }
 
 .review-title-input:focus {
@@ -90,7 +90,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    transition: all 0.12s;
+    transition: all var(--motion-quick);
     margin-left: 12px;
 }
 
@@ -143,7 +143,7 @@
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: all 0.12s;
+    transition: all var(--motion-quick);
 }
 
 .review-category-pill:hover {
@@ -203,7 +203,7 @@
     font-size: 13px;
     width: 170px;
     outline: none;
-    transition: border-color 0.15s;
+    transition: border-color var(--motion-quick);
 }
 
 .review-speaker-name-input:focus {
@@ -222,7 +222,7 @@
     display: flex;
     align-items: center;
     gap: 5px;
-    transition: all 0.12s;
+    transition: all var(--motion-quick);
 }
 
 .review-play-snippet-btn:hover {
@@ -305,7 +305,7 @@
     border-radius: 4px;
     font-size: 13px;
     cursor: pointer;
-    transition: all 0.12s;
+    transition: all var(--motion-quick);
 }
 
 .review-secondary-btn:hover {
@@ -325,7 +325,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    transition: background 0.12s;
+    transition: background var(--motion-quick);
 }
 
 .review-save-btn:hover {
@@ -335,6 +335,13 @@
 .review-save-btn:disabled {
     opacity: 0.6;
     cursor: wait;
+}
+
+.review-unsaved {
+    flex-basis: 100%;
+    color: var(--text-primary);
+    font-size: 12px;
+    line-height: 1.4;
 }
 
 .review-save-error {

@@ -104,7 +104,7 @@ function MenuHarness({ initial = true }: { initial?: boolean }) {
 const ran = () => (globalThis as any).__ran as string[];
 beforeEach(() => { (globalThis as any).__ran = []; });
 
-test("with motion a closing menu stays (app-menu--leaving, same items) for 90 ms, then goes", () => {
+test("with motion a closing menu stays (app-menu--leaving, same items) for 110 ms, then goes", () => {
     motion(false);
     jest.useFakeTimers();
     render(<MenuHarness />);
@@ -112,7 +112,7 @@ test("with motion a closing menu stays (app-menu--leaving, same items) for 90 ms
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.getByTestId("menu").className).toContain("app-menu--leaving");
     expect(screen.getByTestId("meetings-menu-rename")).toBeDefined();
-    act(() => { jest.advanceTimersByTime(89); });
+    act(() => { jest.advanceTimersByTime(109); });
     expect(screen.queryByTestId("menu")).not.toBeNull();
     act(() => { jest.advanceTimersByTime(1); });
     expect(screen.queryByTestId("menu")).toBeNull();
@@ -188,10 +188,10 @@ test("the delete dialog names the meeting, focuses Cancel, and Escape cancels un
     const view = render(dialog({}, events));
     expect(screen.getByTestId("meetings-delete-dialog-name").textContent).toBe("Pricing review");
     expect(document.activeElement).toBe(screen.getByTestId("meetings-delete-cancel-btn"));
-    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
     expect(events).toEqual(["cancel"]);
     view.rerender(dialog({ busy: true }, events));
-    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
     fireEvent.mouseDown(screen.getByTestId("meetings-delete-dialog-backdrop"));
     expect(events).toEqual(["cancel"]);
 });

@@ -69,7 +69,7 @@
   font-size: var(--font-sm);
   font-weight: 600;
   cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease;
+  transition: border-color var(--motion-quick) ease, background var(--motion-quick) ease;
 }
 .inperson-btn:hover:not(:disabled) { border-color: var(--border-hover); background: var(--bg-tertiary); }
 .inperson-btn:disabled { opacity: 0.45; cursor: default; }
@@ -188,7 +188,7 @@
 .inperson-people-opt {
   padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border-color);
   background: transparent; color: var(--text-secondary); font: inherit; cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+  transition: border-color var(--motion-quick) ease, background var(--motion-quick) ease, color var(--motion-quick) ease;
 }
 .inperson-people-opt:hover { border-color: var(--border-hover); color: var(--text-primary); }
 .inperson-people-opt.is-on { border-color: var(--accent, var(--text-primary)); color: var(--text-primary); background: rgba(var(--ink-rgb), 0.06); font-weight: 600; }

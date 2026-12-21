@@ -3,7 +3,7 @@
 .meeting-import-launcher-copy p { margin: 4px 0 0; color: var(--text-muted); line-height: 1.45; }
 .meeting-import-launcher-icon { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 40px; height: 40px; border: 1px solid rgba(20, 184, 166, .2); border-radius: 6px; color: var(--text-secondary); background: rgba(20, 184, 166, .08); }
 .meeting-import--dragging { border-color: #14b8a6; background: rgba(20, 184, 166, .1); }
-.meeting-import-overlay { position: fixed; inset: 0; z-index: var(--z-modal); display: flex; align-items: center; justify-content: center; padding: 20px; background: var(--modal-backdrop); backdrop-filter: blur(var(--modal-blur)); -webkit-backdrop-filter: blur(var(--modal-blur)); animation: meetingImportFade .16s ease-out; }
+.meeting-import-overlay { position: fixed; inset: 0; z-index: var(--z-modal); display: flex; align-items: center; justify-content: center; padding: 20px; background: var(--modal-backdrop); backdrop-filter: blur(var(--modal-blur)); -webkit-backdrop-filter: blur(var(--modal-blur)); animation: meetingImportFade var(--motion-in) var(--motion-ease); }
 .meeting-import-modal { display: flex; flex-direction: column; width: 660px; max-width: 100%; max-height: min(88vh, 820px); min-height: 0; border: 1px solid var(--modal-border); border-radius: var(--radius-xl); background: var(--modal-bg); color: var(--text-primary); box-shadow: var(--modal-shadow); overflow: hidden; outline: none; font-size: 12px; }
 .meeting-import-modal-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px 24px; border-bottom: 1px solid rgba(var(--ink-rgb), .07); flex-shrink: 0; }
 .meeting-import-modal-heading { display: flex; align-items: center; gap: 12px; }
@@ -127,3 +127,11 @@
 .meeting-transcript-file-name { font-weight: 500; overflow-wrap: anywhere; }
 .meeting-transcript-link { border: 0; padding: 0; background: none; color: var(--accent-primary); font: inherit; text-decoration: underline; cursor: pointer; }
 .meeting-import-modal .meeting-transcript-link { border-radius: 0; }
+
+/* Both import dialogs: Close and the primary action are the same size. */
+.meeting-import-modal-footer > button {
+  display: inline-flex; align-items: center; justify-content: center; height: 36px; min-height: 36px; padding: 0 14px;
+  font-size: 13px; font-weight: 500; border-radius: 6px;
+}
+.meeting-import-modal-footer > .meeting-vault-btn { background: transparent; border: 1px solid var(--border-color); color: var(--text-primary); }
+.meeting-import-modal-footer > .meeting-vault-btn:hover:not(:disabled) { background: var(--bg-tertiary); }

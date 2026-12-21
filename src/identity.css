@@ -12,7 +12,7 @@
   --rule: rgba(var(--ink-rgb), 0.1);
   --margin-rule: rgba(var(--brand-rgb), 0.38);
   /* Speakers: an ink family, not stock green and purple. */
-  --tone-1: #2f4a6b; --tone-2: #55683a; --tone-3: #a8741a; --tone-4: #7a4a62; --tone-5: #5d6b73;
+  --tone-1: #2f4a6b; --tone-2: #55683a; --tone-3: #8a5d0e; --tone-4: #7a4a62; --tone-5: #5d6b73;
 }
 :root:not([data-theme="light"]) {
   --tone-1: #8fa9c9; --tone-2: #a3b884; --tone-3: #d8a650; --tone-4: #c58aa6; --tone-5: #9eadb5;
@@ -23,12 +23,14 @@ html .output-area--feed .feed-item .feed-text,
 html .meetings-panel--workspace .turn-text,
 html .meeting-summary-list li,
 html .live-transcript-list span,
-html .venroll-passage {
+html .venroll-passage,
+html .files-transcript-text {
   font-family: var(--font-text);
 }
 html .output-area--feed .feed-item .feed-text { font-size: 15.5px; line-height: 1.6; }
 html .output-area--feed .feed-item .feed-text--code { font-family: var(--font-mono); font-size: 13px; }
 html .meetings-panel--workspace .turn-text { font-size: 15.5px; line-height: 1.65; }
+html .files-transcript-text { font-size: 15.5px; line-height: 1.65; }
 html .meeting-workspace-title h1,
 html .files-header-title h1,
 html .dictation-status .dictation-heading,
@@ -54,7 +56,13 @@ html .settings-sheet .setting-card {
 }
 html .settings-sheet .setting-card:hover { background: transparent !important; }
 html .settings-sheet .setting-card + .setting-card { margin-top: 0 !important; }
-html .settings-sheet .settings-section-title { font-size: 13px; font-weight: 600; margin-bottom: 2px; }
+/* Section names are quiet small-caps labels, so they don't compete with the setting names;
+   one rhythm everywhere: a clear gap above a section, a small one to its first row. */
+html .settings-sheet .settings-section-title {
+  margin: 30px 0 2px !important;
+  font-size: 12.5px; font-weight: 600; font-variant-caps: all-small-caps; letter-spacing: 0.05em; color: var(--text-muted);
+}
+html .settings-sheet .settings-section-title:first-child { margin-top: 12px !important; }
 html .settings-sheet .close-behavior-options { gap: 0; }
 html .settings-sheet .close-behavior-option,
 html .settings-sheet .close-behavior-option--active,
@@ -69,7 +77,9 @@ html .settings-sheet .close-behavior-option input[type="radio"] { accent-color: 
 html .settings-sheet .close-behavior-option--active .close-behavior-option-title { color: var(--text-primary); }
 
 /* ── 3. Dictations: a ledger with notes in the margin ──────────────────── */
-html .output-area--feed .feed-item { grid-template-columns: 116px minmax(0, 1fr) auto; }
+html .output-area--feed .feed-item { grid-template-columns: 116px minmax(0, 1fr) auto; align-items: baseline; }
+/* The margin note's first line (the time) sits on the text's first line. */
+html .output-area--feed .feed-item .feed-margin { padding-top: 0; }
 .feed-margin {
   display: flex; flex-direction: column; gap: 1px; min-width: 0; padding-top: 4px;
   font: 11px/1.45 var(--font-mono); color: var(--text-muted);
@@ -110,11 +120,26 @@ html .vault-avatar[data-tone="4"] { --tone: var(--tone-4); }
 html .vault-avatar[data-tone="5"] { --tone: var(--tone-5); }
 
 /* ── 7. One primary action per screen ──────────────────────────────────── */
+/* One height in every state, so Record and Stop don't nudge the status line below. */
+html .dictation-card .record-btn {
+  height: 40px;
+  transition: color var(--motion-quick) ease, background-color var(--motion-quick) ease,
+    border-color var(--motion-quick) ease, opacity var(--motion-quick) ease;
+}
 html .dictation-card .record-btn:not(.recording) {
-  height: 40px; background: var(--text-primary); color: var(--bg-primary); border-color: transparent;
+  background: var(--text-primary); color: var(--bg-primary); border-color: transparent;
 }
 html .dictation-card .record-btn:not(.recording):hover:not(:disabled) { background: var(--text-primary); filter: none; opacity: 0.9; }
 html .dictation-card .record-btn.recording { background: var(--brand); color: var(--brand-ink); border-color: transparent; }
+/* Red on the vermilion button could not be seen. */
+html .dictation-card .record-btn.recording::before { background: var(--brand-ink); box-shadow: none; }
+/* No speech model: Record is an outlined, faded control; the download button below is the primary action. */
+html .dictation-card .record-btn.disabled:disabled {
+  background: transparent; color: var(--text-primary); border: 1px solid var(--border-hover); opacity: 0.45;
+}
+html .dictation-card .record-btn.disabled:disabled::before { background: var(--text-muted); }
+html .empty-state-cta { background: var(--text-primary); color: var(--bg-primary); border-color: var(--text-primary); }
+html .empty-state-cta:hover { background: var(--text-primary); border-color: var(--text-primary); box-shadow: none; opacity: 0.9; }
 html .meeting-workspace-actions .meeting-vault-btn {
   background: transparent; border-color: transparent; box-shadow: none; color: var(--text-secondary);
 }
@@ -128,12 +153,13 @@ html .quick-settings {
   width: 300px !important; max-height: min(72vh, 640px); overflow-y: auto;
   background: var(--bg-elevated); border: 1px solid var(--border-color); border-radius: 8px;
   box-shadow: 0 16px 40px -16px rgba(var(--shade-rgb), 0.45);
-  opacity: 0; transform: translateY(-4px); pointer-events: none; visibility: hidden;
-  transition: opacity 0.14s ease, transform 0.14s ease, visibility 0s linear 0.14s;
+  opacity: 0; transform: translateY(-4px) scale(0.97); transform-origin: top right; pointer-events: none; visibility: hidden;
+  transition: opacity var(--motion-out) var(--motion-ease-out), transform var(--motion-out) var(--motion-ease-out),
+    visibility 0s linear var(--motion-out);
 }
 html .quick-settings.quick-settings--open {
   opacity: 1; transform: none; pointer-events: auto; visibility: visible;
-  transition: opacity 0.14s ease, transform 0.14s ease;
+  transition: opacity var(--motion-in) var(--motion-ease), transform var(--motion-in) var(--motion-ease);
 }
 html .quick-settings .qs-header { background: var(--bg-elevated); }
 .quick-settings-scrim { position: fixed; inset: 0; z-index: 59; }
@@ -148,7 +174,13 @@ html .settings-sheet .sync-request {
 
 /* ── The Mic page: one sheet, ruled, no boxes ──────────────────────────── */
 html .output-area--feed { background: transparent; border-radius: 0; border-top: 1px solid var(--rule); }
-html .dictation-card { border: 0; border-bottom: 1px solid var(--rule); border-radius: 0; background: transparent; box-shadow: none; }
+/* One rule between the dictation card and Recent dictations (the feed's top border), not two
+   with an empty strip between them. */
+html .dictation-card { border: 0; border-radius: 0; background: transparent; box-shadow: none; margin-bottom: 0; }
+html .output-area--feed .feed-section-head { padding-top: 14px; }
+/* Meetings and Files share the feed's frame but start with their own title: no rule above it,
+   so the title sits where Mic's does. */
+html .output-area--feed.output-area--meetings, html .output-area--feed.output-area--files { border-top: 0; }
 html .feed-section-title { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
 html .quick-settings .qs-title { font-size: 13px; font-weight: 600; color: var(--text-primary); }
 html .quick-settings .qs-section-label { font-size: 12px; font-weight: 500; color: var(--text-secondary); opacity: 1; }
@@ -191,3 +223,58 @@ html .model-group-badge, html .model-group-badge--warn {
   padding: 1px 6px; border: 1px solid var(--border-hover); border-radius: 3px; background: transparent;
   color: var(--text-secondary); font-size: 11px; font-weight: 500; text-transform: none; letter-spacing: 0; box-shadow: none;
 }
+
+/* ── Files matches Meetings: a ruled page, serif title, plain day headings ── */
+html .output-area.output-area--files { background: transparent; }
+html .files-shell { border: 0; border-radius: 0; }
+html .files-list { border-right: 1px solid var(--rule); }
+/* Narrow: the list is the whole page, so no divider (FilesLibrary.css clears it, but this rule outranks that one). */
+@media (max-width: 860px) { html .files-list { border-right: 0; } }
+html .files-detail-title h2,
+html .file-library-title h2 {
+  font-family: var(--font-text); font-weight: 600; letter-spacing: -0.01em; font-size: 24px;
+}
+/* Same as Meetings' date headers: opaque in the page colour, no grey band. */
+html .files-group h3 { background: var(--bg-primary); font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+
+/* Settings: two or three exclusive choices (Appearance, Close button) as a segmented
+   control. Still native radio inputs in a radiogroup: arrow keys move the choice. */
+html .settings-sheet .settings-segmented {
+  display: inline-flex; gap: 2px; margin-top: 10px; padding: 3px;
+  border: 1px solid var(--border-color); border-radius: 6px; background: rgba(var(--ink-rgb), 0.04);
+}
+html .settings-sheet .settings-segmented-option {
+  position: relative; display: inline-flex; align-items: center; padding: 6px 14px; border-radius: 4px;
+  font: 500 12.5px/1.3 var(--font-sans); color: var(--text-secondary); cursor: pointer;
+  transition: background var(--motion-quick) ease, color var(--motion-quick) ease, box-shadow var(--motion-quick) ease;
+}
+html .settings-sheet .settings-segmented-option:hover { color: var(--text-primary); }
+html .settings-sheet .settings-segmented-option--active {
+  background: var(--bg-elevated); color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(var(--shade-rgb, 0, 0, 0), 0.18), 0 0 0 1px var(--border-color);
+}
+/* Dark: the elevated surface is too close to the track; lift the choice with ink instead. */
+:root:not([data-theme="light"]) .settings-sheet .settings-segmented-option--active { background: rgba(var(--ink-rgb), 0.13); }
+/* The radio stays in the page for keyboards and screen readers, but out of sight. */
+html .settings-sheet .settings-segmented-option input[type="radio"] {
+  position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer;
+}
+html .settings-sheet .settings-segmented-option:focus-within { outline: 2px solid var(--brand); outline-offset: 1px; }
+html .settings-sheet .settings-segmented-option:focus-within:not(:has(:focus-visible)) { outline: none; }
+/* A name field sized for a name. */
+html .settings-sheet .setting-card input.setting-text-input.setting-text-input--name { max-width: 360px; }
+
+/* Settings › Models: "Use" is the loud button; delete is a quiet icon (still asks "Delete? Yes / No"). */
+html .settings-sheet .model-use-btn {
+  background: var(--text-primary); border-color: var(--text-primary); color: var(--bg-primary); font-weight: 600;
+}
+html .settings-sheet .model-use-btn:hover:not(:disabled) { background: var(--text-primary); border-color: var(--text-primary); color: var(--bg-primary); opacity: 0.9; }
+html .settings-sheet .model-use-btn:disabled { background: transparent; border-color: var(--border-color); color: var(--text-secondary); }
+html .settings-sheet .model-delete-icon-btn {
+  padding: 7px; border: 1px solid transparent; background: transparent; color: var(--text-muted);
+}
+html .settings-sheet .model-delete-icon-btn:hover { background: rgba(var(--ink-rgb), 0.05); border-color: transparent; color: var(--error-soft); }
+html .settings-sheet .model-delete-icon-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+
+/* Meeting Summary: "Bookmarks" is a section heading like "Summary" and "Action items". */
+html .meeting-summary-panel .meeting-bookmarks-title { font-size: 11px; font-weight: 600; color: var(--text-muted); }

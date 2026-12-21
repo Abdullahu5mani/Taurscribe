@@ -9,7 +9,7 @@
     justify-content: center;
     z-index: var(--z-modal);
     padding: 12px;
-    animation: speakerNamingIn 0.15s ease-out;
+    animation: speakerNamingIn var(--motion-in) var(--motion-ease);
 }
 
 @keyframes speakerNamingIn {
@@ -32,6 +32,8 @@
     gap: 10px;
 }
 
+/* It opens over the whole window, outside the panel these used to get their font from. */
+.speaker-naming-modal :is(button, input) { font-family: inherit; }
 .speaker-naming-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .speaker-naming-header h2 { margin: 0; font-size: 17px; font-weight: 600; }
 .speaker-naming-step { margin: 3px 0 0; font-size: 12.5px; color: var(--text-secondary); }

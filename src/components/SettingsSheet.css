@@ -12,11 +12,17 @@
   --s-border: rgba(var(--ink-rgb), 0.075);
   --s-divider: rgba(var(--ink-rgb), 0.06);
   --s-text: rgba(var(--ink-rgb), 0.92);
-  --s-text-2: rgba(var(--ink-rgb), 0.58);
-  --s-text-3: rgba(var(--ink-rgb), 0.38);
+  /* Lowest alphas that pass WCAG AA 4.5:1 on the sheet and on segmented tracks,
+     with --s-text-2 kept a clear step above --s-text-3. */
+  --s-text-2: rgba(var(--ink-rgb), 0.63);
+  --s-text-3: rgba(var(--ink-rgb), 0.51);
   --s-accent: var(--brand);
   --s-radius: 12px;
   --s-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+:root[data-theme="light"] .settings-sheet {
+  --s-text-2: rgba(var(--ink-rgb), 0.73);
+  --s-text-3: rgba(var(--ink-rgb), 0.61);
 }
 
 /* ── Overlay & sheet ────────────────────────────────────────────────── */
@@ -31,11 +37,17 @@
   justify-content: stretch !important;
 }
 
+/* The backdrop and the sheet animate themselves (below); the overlay's own
+   opacity/visibility fade from SettingsModal.css would run a second, stale
+   200 ms fade after the sheet has already gone. */
+.settings-overlay,
+.settings-overlay.settings-overlay--closed { transition: none; }
+
 .settings-overlay.settings-overlay--open {
   /* No !important: it would block the fade-in animation. */
   background-color: rgba(var(--shade-rgb), calc(0.55 * var(--shade-k)));
   backdrop-filter: none !important;
-  animation: settingsBackdropIn 200ms ease-out both !important;
+  animation: settingsBackdropIn var(--motion-in) var(--motion-ease) both;
   /* A visible margin of backdrop around the sheet; clicking it closes Settings. */
   cursor: default;
 }
@@ -44,7 +56,7 @@
   visibility: visible !important;
   opacity: 1 !important;
   background-color: transparent !important;
-  transition: background-color 180ms ease !important;
+  transition: background-color var(--motion-out) var(--motion-ease-out) !important;
 }
 
 .settings-modal.settings-sheet {
@@ -62,11 +74,11 @@
   border-radius: 7px;
   box-shadow: 0 24px 64px -12px rgba(0, 0, 0, 0.7);
   overflow: hidden;
-  animation: sheetIn 300ms var(--s-ease) both !important;
+  animation: sheetIn var(--motion-in) var(--motion-ease) both;
 }
 
 .settings-overlay--closing .settings-sheet {
-  animation: sheetOut 180ms cubic-bezier(0.4, 0, 1, 1) both !important;
+  animation: sheetOut var(--motion-out) var(--motion-ease-out) both;
 }
 
 @keyframes settingsBackdropIn {
@@ -120,7 +132,7 @@
   right: 0;
   border-radius: 4px;
   background: rgba(var(--ink-rgb), 0.085);
-  transition: transform 280ms var(--s-ease), height 280ms var(--s-ease);
+  transition: transform var(--motion-in) var(--motion-ease), height var(--motion-in) var(--motion-ease);
   pointer-events: none;
 }
 
@@ -139,13 +151,13 @@
   font: 500 13px/1.3 var(--font-sans);
   text-align: left;
   cursor: pointer;
-  transition: background 140ms ease, color 140ms ease;
+  transition: background var(--motion-quick) ease, color var(--motion-quick) ease;
 }
 
 .settings-nav-btn svg {
   flex-shrink: 0;
   color: var(--s-text-3);
-  transition: color 140ms ease, transform 200ms var(--s-ease);
+  transition: color var(--motion-quick) ease, transform 200ms var(--s-ease);
 }
 
 .settings-nav-btn:hover {
@@ -185,7 +197,7 @@
 }
 
 .settings-sheet--switched .settings-page-heading {
-  animation: settingsPageIn 240ms var(--s-ease) both;
+  animation: settingsPageIn var(--motion-in) var(--motion-ease) both;
 }
 
 .settings-page-heading h2 {
@@ -207,7 +219,7 @@
   background: transparent;
   color: var(--s-text-2);
   cursor: pointer;
-  transition: background 140ms ease, color 140ms ease, transform 140ms ease;
+  transition: background var(--motion-quick) ease, color var(--motion-quick) ease, transform var(--motion-quick) ease;
 }
 
 .settings-close:hover { background: rgba(var(--ink-rgb), 0.07); color: var(--s-text); }
@@ -229,7 +241,7 @@
 }
 
 .settings-sheet--switched .settings-content {
-  animation: settingsPageIn 260ms var(--s-ease) both !important;
+  animation: settingsPageIn var(--motion-in) var(--motion-ease) both !important;
 }
 
 @keyframes settingsPageIn {
@@ -282,7 +294,7 @@
 .settings-sheet .saved-confirm {
   font: 500 12px/1 var(--font-sans);
   color: var(--success, var(--emerald));
-  animation: settingsPageIn 200ms var(--s-ease) both;
+  animation: settingsPageIn var(--motion-in) var(--motion-ease) both;
 }
 
 /* ── Cards (a group of related controls) ────────────────────────────── */
@@ -382,8 +394,10 @@
 .settings-sheet .switch input:focus-visible + .slider { box-shadow: var(--focus-ring); }
 
 /* ── Segmented control ──────────────────────────────────────────────── */
+/* Sized to its labels like General's segmented controls, not stretched across the sheet. */
 .settings-sheet .recording-mode-seg {
-  display: flex;
+  display: inline-flex;
+  width: fit-content;
   gap: 2px;
   padding: 3px;
   border-radius: 5px;
@@ -392,8 +406,9 @@
 }
 
 .settings-sheet .recording-mode-seg button {
-  flex: 1;
-  padding: 6px 10px;
+  flex: 0 0 auto;
+  padding: 6px 16px;
+  white-space: nowrap;
   border: none;
   border-radius: 4px;
   background: transparent;
@@ -402,7 +417,7 @@
   letter-spacing: 0;
   text-transform: none;
   cursor: pointer;
-  transition: background 180ms var(--s-ease), color 140ms ease, box-shadow 180ms ease;
+  transition: background 180ms var(--s-ease), color var(--motion-quick) ease, box-shadow 180ms ease;
 }
 
 .settings-sheet .recording-mode-seg button:hover:not(:disabled):not(.active) {
@@ -414,6 +429,12 @@
   background: rgba(var(--ink-rgb), 0.13);
   color: var(--s-text);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(var(--ink-rgb), 0.06);
+}
+
+/* Light: the choice is a raised white pill, as in General. */
+:root[data-theme="light"] .settings-sheet .recording-mode-seg button.active {
+  background: var(--bg-raised);
+  box-shadow: 0 1px 2px rgba(var(--shade-rgb), 0.18), 0 0 0 1px var(--border-color);
 }
 
 .settings-sheet .recording-mode-seg button:disabled { opacity: 0.4; cursor: not-allowed; }
@@ -433,7 +454,7 @@
   letter-spacing: 0;
   text-transform: none;
   cursor: pointer;
-  transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
+  transition: background var(--motion-quick) ease, border-color var(--motion-quick) ease, transform var(--motion-quick) ease;
 }
 
 .settings-sheet .about-open-btn:hover,
@@ -458,7 +479,7 @@
   background: rgba(var(--shade-rgb), calc(0.35 * var(--shade-k)));
   border: 1px solid var(--s-border);
   color: var(--s-text);
-  transition: border-color 140ms ease, box-shadow 140ms ease;
+  transition: border-color var(--motion-quick) ease, box-shadow var(--motion-quick) ease;
 }
 
 .settings-sheet .select-input:focus,
@@ -501,8 +522,10 @@
   .settings-modal.settings-sheet,
   .settings-overlay--closing .settings-sheet,
   .settings-overlay--open,
+  .settings-overlay.settings-overlay--open,
   .settings-sheet--switched .settings-page-heading,
   .settings-sheet--switched .settings-content { animation: none !important; }
+  .settings-overlay--closing { transition: none !important; }
 }
 
 /* ── Legacy labels: sentence case, Plex, no tracking ───────────────── */
@@ -652,7 +675,7 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease;
+  transition: border-color var(--motion-quick) ease, background var(--motion-quick) ease;
 }
 .settings-sheet .device-row:hover:not(:disabled):not(.device-row--active) { background: rgba(var(--ink-rgb), 0.045); }
 .settings-sheet .device-row:disabled { cursor: default; }
@@ -684,7 +707,7 @@
 /* Models: three choices first, everything else behind "More models" and "Advanced". */
 .settings-sheet .model-meta { flex-wrap: wrap; row-gap: 2px; margin-top: 8px; }
 .settings-sheet .model-meta-name { color: var(--text-secondary); }
-.settings-sheet .model-details-toggle svg { transition: transform 0.15s ease; }
+.settings-sheet .model-details-toggle svg { transition: transform var(--motion-quick) ease; }
 .settings-sheet .model-details-toggle svg.is-open { transform: rotate(180deg); }
 .settings-sheet .model-details-toggle:hover svg { transform: none; }
 .settings-sheet .model-details-toggle:hover svg.is-open { transform: rotate(180deg); }
@@ -703,7 +726,7 @@
   font: inherit; font-weight: 600; text-align: left; cursor: pointer;
 }
 .settings-sheet .models-disclosure-toggle .model-group-sub { font-weight: 400; }
-.settings-sheet .models-disclosure-toggle svg { align-self: center; flex-shrink: 0; color: var(--text-muted); transition: transform 0.15s ease; }
+.settings-sheet .models-disclosure-toggle svg { align-self: center; flex-shrink: 0; color: var(--text-muted); transition: transform var(--motion-quick) ease; }
 .settings-sheet .models-disclosure-toggle svg.is-open { transform: rotate(90deg); }
 .settings-sheet .models-disclosure-toggle:hover svg { color: var(--text-primary); }
 .settings-sheet .models-disclosure-toggle:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 2px; border-radius: 4px; }
@@ -743,7 +766,7 @@
 .settings-sheet #model-memory-retention-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(72px, 100%), 1fr)); gap: 4px; max-width: 100%; }
 .settings-sheet #model-memory-retention-options > button { min-width: 0; padding: 7px 4px; white-space: normal; }
 .settings-sheet .recording-mode-seg { flex-wrap: wrap; max-width: 100%; }
-.settings-sheet .recording-mode-seg > button { min-width: 0; white-space: normal; }
+.settings-sheet .recording-mode-seg > button { min-width: 0; }
 .settings-sheet .storage-path { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; direction: ltr; user-select: text; }
 .settings-sheet .storage-meta { flex-wrap: wrap; gap: 5px 12px; }
 @media (max-width: 760px) {
@@ -776,7 +799,7 @@
 .settings-sheet .sync-device-color .device-dot { width: 12px; height: 12px; }
 .settings-sheet .sync-device-color:hover:not(:disabled), .settings-sheet .sync-device-color[aria-expanded="true"] { background: rgba(var(--ink-rgb), 0.08); }
 .settings-sheet .sync-device-swatches { flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 2px 0 6px 30px; }
-.settings-sheet .sync-device-swatch { width: 20px; height: 20px; padding: 0; border-radius: 50%; border: 2px solid transparent; background: var(--dot); background-clip: padding-box; box-shadow: 0 0 0 1px rgba(var(--ink-rgb), 0.12); cursor: pointer; transition: transform 0.12s ease; }
+.settings-sheet .sync-device-swatch { width: 20px; height: 20px; padding: 0; border-radius: 50%; border: 2px solid transparent; background: var(--dot); background-clip: padding-box; box-shadow: 0 0 0 1px rgba(var(--ink-rgb), 0.12); cursor: pointer; transition: transform var(--motion-quick) ease; }
 .settings-sheet .sync-device-swatch:hover:not(:disabled) { transform: scale(1.12); }
 .settings-sheet .sync-device-swatch[aria-checked="true"] { box-shadow: 0 0 0 2px var(--s-text); }
 .settings-sheet .sync-device-swatches .ghost-btn { margin-left: 4px; }
@@ -810,3 +833,6 @@
 .settings-sheet .sync-folder-health { display: inline-flex; align-items: center; gap: 6px; }
 .settings-sheet .sync-folder-health--error { display: block; font-size: 12px; color: var(--s-text-3); }
 .settings-sheet .sync-folder-health--error ul { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-family: var(--font-mono); font-size: 11.5px; }
+
+/* The microphone list under its label. */
+.settings-sheet label.setting-card-label[for="recording-device-select"] { margin-bottom: 6px; }

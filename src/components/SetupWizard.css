@@ -65,7 +65,7 @@
   color: var(--text-muted);
   text-align: left;
   cursor: pointer;
-  transition: background 0.15s var(--ease-smooth), color 0.15s var(--ease-smooth);
+  transition: background var(--motion-quick) var(--ease-smooth), color var(--motion-quick) var(--ease-smooth);
 }
 
 .wz-step:disabled { cursor: default; }
@@ -238,7 +238,7 @@
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.15s var(--ease-smooth), border-color 0.15s var(--ease-smooth), opacity 0.15s;
+  transition: background var(--motion-quick) var(--ease-smooth), border-color var(--motion-quick) var(--ease-smooth), opacity var(--motion-quick);
 }
 .wz-btn:hover:not(:disabled) { background: rgba(var(--ink-rgb), 0.08); }
 .wz-btn:disabled { opacity: 0.4; cursor: not-allowed; }

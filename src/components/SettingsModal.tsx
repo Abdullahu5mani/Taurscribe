@@ -1,6 +1,7 @@
 import { createPortal } from "react-dom";
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { IconX } from './Icons';
+import { EXIT_MS, usePresence } from '../hooks/usePresence';
 import { Logo } from './Logo';
 import './SettingsModal.css';
 import './SettingsSheet.css';
@@ -112,9 +113,6 @@ const TABS: { id: Tab; label: string; blurb: string; icon: React.ReactNode }[] =
       icon: <><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></> },
 ];
 
-/** Matches the close animation in SettingsSheet.css. */
-const CLOSE_MS = 180;
-
 export function SettingsModal({
     appProfiles,
     isOpen, onClose, initialTab, meetingSpeechModels = [], activeSpeechModelId, onRunSetup, runSetupBlockedReason,
@@ -136,13 +134,8 @@ export function SettingsModal({
 }: SettingsModalProps) {
     // Mounted already open (it is loaded on first use), start on the requested tab.
     const [activeTab, setActiveTab] = useState<Tab>(isOpen ? initialTab ?? 'models' : 'models');
-    // Stay rendered for the close animation after isOpen turns false.
-    const [mounted, setMounted] = useState(isOpen);
-    useEffect(() => {
-        if (isOpen) { setMounted(true); return; }
-        const t = setTimeout(() => setMounted(false), CLOSE_MS);
-        return () => clearTimeout(t);
-    }, [isOpen]);
+    // Stay rendered for the close animation after isOpen turns false (at once under Reduce Motion).
+    const presence = usePresence(isOpen, EXIT_MS);
     const modalRef = useRef<HTMLDivElement>(null);
     // The sidebar highlight slides to the active tab instead of jumping.
     const navRef = useRef<HTMLElement>(null);
@@ -342,11 +335,11 @@ export function SettingsModal({
         <div
             id="settings-modal-overlay"
             data-testid="settings-modal-overlay"
-            className={`settings-overlay ${isOpen ? 'settings-overlay--open' : 'settings-overlay--closed'}${mounted && !isOpen ? ' settings-overlay--closing' : ''}`}
+            className={`settings-overlay ${isOpen ? 'settings-overlay--open' : 'settings-overlay--closed'}${presence.leaving ? ' settings-overlay--closing' : ''}`}
             onClick={isOpen ? onClose : undefined}
             aria-hidden={!isOpen}
         >
-            {(isOpen || mounted) && (
+            {presence.render && (
                 <div
                     id="settings-modal"
                     data-testid="settings-modal"

@@ -9,7 +9,7 @@
   justify-content: center;
   z-index: var(--z-modal);
   padding: 16px;
-  animation: deleteMeetingIn 0.15s ease-out;
+  animation: deleteMeetingIn var(--motion-in) var(--motion-ease);
 }
 
 @keyframes deleteMeetingIn {

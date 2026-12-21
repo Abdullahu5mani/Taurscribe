@@ -169,9 +169,9 @@
   color: var(--text-muted);
   font: inherit;
   cursor: pointer;
-  transition: color 0.15s ease, background 0.15s ease;
+  transition: color var(--motion-quick) ease, background var(--motion-quick) ease;
 }
-.model-page-link svg { opacity: 0.7; transition: transform 0.15s ease; }
+.model-page-link svg { opacity: 0.7; transition: transform var(--motion-quick) ease; }
 .model-page-link:hover { color: var(--text-primary); background: rgba(var(--ink-rgb), 0.05); }
 .model-page-link:hover svg { opacity: 1; transform: translate(1px, -1px); }
 .model-page-link:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 1px; }
@@ -270,10 +270,10 @@
   font-family: var(--font-display);
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-              color 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-              border-color 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-              box-shadow 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+  transition: background var(--motion-quick) var(--motion-ease),
+              color var(--motion-quick) var(--motion-ease),
+              border-color var(--motion-quick) var(--motion-ease),
+              box-shadow var(--motion-quick) var(--motion-ease);
   border: 1px solid;
 }
 
@@ -536,11 +536,10 @@
   text-overflow: ellipsis;
 }
 
-/* Browsers don't support rgba/transparent backgrounds on <option> elements —
-   they fall back to the OS default (white on Windows), making near-white text
-   invisible. Force solid dark + light text so the dropdown list is readable. */
+/* Windows ignores see-through backgrounds here and draws white: use a solid
+   colour of the current theme. */
 .select-input option {
-  background: var(--black);
+  background: var(--bg-elevated);
   color: var(--text-primary);
 }
 
@@ -573,9 +572,9 @@
   font-size: var(--font-sm);
   font-family: var(--font-display);
   cursor: pointer;
-  transition: background 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-              color 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-              border-color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+  transition: background var(--motion-quick) var(--motion-ease),
+              color var(--motion-quick) var(--motion-ease),
+              border-color var(--motion-quick) var(--motion-ease);
 }
 
 .ghost-btn:hover {
@@ -634,9 +633,9 @@
   font-size: var(--font-sm);
   font-family: var(--font-display);
   cursor: pointer;
-  transition: background 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-              color 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-              border-color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+  transition: background var(--motion-quick) var(--motion-ease),
+              color var(--motion-quick) var(--motion-ease),
+              border-color var(--motion-quick) var(--motion-ease);
   text-align: center;
 }
 
@@ -675,8 +674,8 @@
   background: transparent;
   border: none;
   cursor: pointer;
-  transition: background 0.15s cubic-bezier(0.25, 1, 0.5, 1),
-              color 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+  transition: background var(--motion-quick) var(--motion-ease),
+              color var(--motion-quick) var(--motion-ease);
 }
 
 .backend-toggle-btn:first-child {
@@ -820,7 +819,7 @@
   padding: 2px 8px;
   background: transparent;
   cursor: pointer;
-  transition: background 0.15s;
+  transition: background var(--motion-quick);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -872,12 +871,16 @@
   box-shadow: 0 0 12px rgba(163, 230, 53, 0.15);
 }
 
+/* Neutral ink chip with a vermilion status dot: readable on paper and on ink. */
 .about-chip-badge--directml {
-  color: var(--info);
-  background: rgba(56, 189, 248, 0.12);
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  box-shadow: 0 0 12px rgba(56, 189, 248, 0.15);
+  color: rgba(var(--ink-rgb), 0.78);
+  background: rgba(var(--ink-rgb), 0.06);
+  border: 1px solid rgba(var(--ink-rgb), 0.14);
+  box-shadow: none;
+  font-size: 11px;
 }
+
+.about-chip-badge--directml .about-chip-dot { background: var(--brand); }
 
 .about-chip-badge--cpu {
   color: var(--text-secondary);
@@ -1020,7 +1023,7 @@
   border: 1px solid transparent;
   background: rgba(var(--ink-rgb), 0.03);
   cursor: pointer;
-  transition: border-color 0.15s cubic-bezier(0.25, 1, 0.5, 1), background 0.15s cubic-bezier(0.25, 1, 0.5, 1);
+  transition: border-color var(--motion-quick) var(--motion-ease), background var(--motion-quick) var(--motion-ease);
 }
 
 .close-behavior-option:hover {

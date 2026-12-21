@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { IconChevronRight } from "../Icons";
 import type { FileHistoryRecord } from "../../types/fileHistory";
 import type { FileItem, Selection } from "./fileTypes";
@@ -18,11 +19,15 @@ export function FileTranscriptDetail(props: {
             <button id="file-detail-back" data-testid="file-detail-back" type="button" className="files-back" onClick={() => props.setSelection(null)}><IconChevronRight size={13} style={{ transform: "rotate(180deg)" }} /> Files</button>
             {props.notice && <p id="file-detail-notice" data-testid="file-detail-notice" className="files-detail-note" role="status">{props.notice}</p>}
             {props.actionError && <p id="file-detail-action-error" data-testid="file-detail-action-error" className="file-card-error" role="alert">{props.actionError}</p>}
-            {props.activeJob
-                ? FileJobDetail({ ...props.job, item: props.activeJob, setSelection: props.setSelection })
-                : props.activeRecord
-                    ? FileHistoryDetail({ ...props.history, record: props.activeRecord })
-                    : <p className="files-detail-empty">Select a file to read its transcript.</p>}
+            {/* Keyed by the file, so choosing another one rises in (motion.css) while
+                updates to the same file (live transcript text) do not replay it. */}
+            <Fragment key={props.activeJob ? `job:${props.activeJob.id}` : props.activeRecord ? `record:${props.activeRecord.id}` : "none"}>
+                {props.activeJob
+                    ? FileJobDetail({ ...props.job, item: props.activeJob, setSelection: props.setSelection })
+                    : props.activeRecord
+                        ? FileHistoryDetail({ ...props.history, record: props.activeRecord })
+                        : <p className="files-detail-empty">Select a file to read its transcript.</p>}
+            </Fragment>
         </section>
     );
 }

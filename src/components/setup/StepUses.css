@@ -18,7 +18,7 @@
   color: var(--text-primary);
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s var(--ease-smooth), background 0.15s var(--ease-smooth), transform 0.15s var(--ease-smooth);
+  transition: border-color var(--motion-quick) var(--ease-smooth), background var(--motion-quick) var(--ease-smooth), transform var(--motion-quick) var(--ease-smooth);
 }
 .wz-use:hover { border-color: var(--border-hover); }
 .wz-use:active { transform: scale(0.99); }

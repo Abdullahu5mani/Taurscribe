@@ -105,13 +105,14 @@
   align-items: center;
   gap: 6px;
   border: none;
-  transition: all 0.12s;
+  transition: all var(--motion-quick);
   white-space: nowrap;
 }
 
 .meeting-live-btn--record {
   background: var(--success);
-  color: var(--brand-ink);
+  /* White on the light theme's dark green, near-black on the dark theme's bright one. */
+  color: var(--bg-primary);
 }
 
 .meeting-live-btn--record:hover {
@@ -120,7 +121,7 @@
 
 .meeting-live-btn--stop {
   background: var(--recording);
-  color: var(--text-primary);
+  color: var(--brand-ink);
 }
 
 .meeting-live-btn--stop:hover {
@@ -158,7 +159,7 @@
   color: var(--text-primary);
   font-size: 12px;
   outline: none;
-  transition: border-color 0.15s, background 0.15s;
+  transition: border-color var(--motion-quick), background var(--motion-quick);
 }
 
 .meeting-search-input:focus {
@@ -198,7 +199,7 @@
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: all 0.15s ease;
+  transition: all var(--motion-quick) ease;
   flex-shrink: 0;
 }
 
@@ -315,7 +316,7 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: all var(--motion-quick) var(--motion-ease);
   position: relative;
 }
 
@@ -369,7 +370,7 @@
   border-radius: 4px;
   cursor: pointer;
   user-select: none;
-  transition: background 0.12s;
+  transition: background var(--motion-quick);
 }
 
 .meeting-platform-group-header:hover {
@@ -477,6 +478,7 @@
   font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--brand);
+  overflow-wrap: anywhere;
 }
 
 .meeting-processing-card--error .meeting-processing-label {
@@ -528,7 +530,7 @@
 
 /* Meeting cards: gentle lift on hover, press feedback. */
 .meeting-list-card {
-  transition: transform 180ms var(--ease-smooth, ease), border-color 180ms ease, background 180ms ease, box-shadow 180ms ease;
+  transition: transform var(--motion-in) var(--motion-ease), border-color var(--motion-in) ease, background var(--motion-in) ease, box-shadow var(--motion-in) ease;
 }
 .meeting-list-card:hover {
   transform: translateY(-1px);

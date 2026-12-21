@@ -26,7 +26,7 @@
 }
 
 .engine-picker--closing {
-  animation: epOut 140ms cubic-bezier(0.4, 0, 1, 1) both;
+  animation: epOut var(--motion-out) var(--motion-ease-out) both;
   pointer-events: none;
 }
 
@@ -62,7 +62,7 @@
   font-family: var(--font-sans);
   font-size: 11px;
   font-weight: 500;
-  color: var(--ink-35, rgba(var(--ink-rgb), 0.4));
+  color: var(--text-secondary);
 }
 
 .ep-engines {
@@ -83,7 +83,7 @@
   font-family: var(--font-sans);
   color: var(--ink-70);
   animation: epRowIn 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  transition: background 140ms ease;
+  transition: background var(--motion-quick) ease;
 }
 
 .ep-row:hover { background: rgba(var(--ink-rgb), 0.055); }
@@ -125,14 +125,14 @@
 
 .ep-row-blurb {
   font-size: 11px;
-  color: var(--ink-35, rgba(var(--ink-rgb), 0.42));
+  color: var(--text-secondary);
 }
 
 .ep-row-badge {
   flex-shrink: 0;
   font-size: 10.5px;
   font-weight: 500;
-  color: var(--ink-35, rgba(var(--ink-rgb), 0.42));
+  color: var(--text-secondary);
 }
 .ep-row-badge--active { color: var(--engine-color); }
 /* Not on this computer yet: the row downloads it in place. */
@@ -142,13 +142,29 @@
   border-radius: 4px;
   color: var(--ink-80, rgba(var(--ink-rgb), 0.88));
 }
+/* A downloading row beside its Cancel button. */
+.ep-row-line { display: flex; align-items: center; gap: 4px; }
+.ep-row-line > .ep-row { flex: 1; min-width: 0; }
+.ep-row-cancel {
+  flex-shrink: 0;
+  margin-right: 8px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-hover, rgba(var(--ink-rgb), 0.2));
+  border-radius: 4px;
+  background: none;
+  color: var(--ink-80, rgba(var(--ink-rgb), 0.88));
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.ep-row-cancel:hover { background: rgba(var(--ink-rgb), 0.06); }
 .ep-row:disabled { cursor: default; opacity: 0.7; }
 .ep-row:disabled:hover { background: none; }
 .ep-row-pick {
   margin-left: 6px;
   font-size: 10.5px;
   font-weight: 400;
-  color: var(--ink-35, rgba(var(--ink-rgb), 0.42));
+  color: var(--text-secondary);
 }
 
 .ep-row-caret {
@@ -184,7 +200,7 @@
   background: none;
   color: var(--ink-45, rgba(var(--ink-rgb), 0.5));
   cursor: pointer;
-  transition: background 140ms ease, color 140ms ease;
+  transition: background var(--motion-quick) ease, color var(--motion-quick) ease;
 }
 .ep-back:hover {
   background: rgba(var(--ink-rgb), 0.07);
@@ -227,7 +243,7 @@
   font-size: 12.5px;
   color: var(--ink-60, rgba(var(--ink-rgb), 0.7));
   animation: epRowIn 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  transition: background 140ms ease, color 140ms ease;
+  transition: background var(--motion-quick) ease, color var(--motion-quick) ease;
 }
 
 .ep-model-row:hover:not(:disabled) {
@@ -263,7 +279,7 @@
   flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 10.5px;
-  color: var(--ink-35, rgba(var(--ink-rgb), 0.4));
+  color: var(--text-secondary);
 }
 
 .ep-model-state {
@@ -308,15 +324,15 @@
   border: none;
   border-radius: 4px;
   background: none;
-  color: var(--error, var(--error-light));
+  color: var(--error-light);
   font: 500 12px/1.4 var(--font-sans);
   text-align: left;
   cursor: pointer;
-  transition: background 140ms ease;
+  transition: background var(--motion-quick) ease;
 }
 .ep-unload:hover { background: rgba(248, 113, 113, 0.1); }
 .ep-unload:disabled { opacity: 0.5; cursor: not-allowed; }
-.ep-manage { color: var(--ink-60, rgba(var(--ink-rgb), 0.7)); }
+.ep-manage { color: var(--text-secondary); }
 .ep-manage:hover { background: rgba(var(--ink-rgb), 0.055); }
 
 @media (prefers-reduced-motion: reduce) {

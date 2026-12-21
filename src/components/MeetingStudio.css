@@ -42,11 +42,11 @@
   position: relative;
   padding: 11px 12px 11px 14px;
   border: 0; border-radius: 5px;
-  transition: background 0.12s;
+  transition: background var(--motion-quick);
 }
 .meetings-panel--workspace .meeting-list-card::before {
   content: ""; position: absolute; left: 4px; top: 12px; bottom: 12px; width: 2px; border-radius: 2px;
-  background: transparent; transition: background 0.12s;
+  background: transparent; transition: background var(--motion-quick);
 }
 .meetings-panel--workspace .meeting-list-card:hover { background: var(--studio-row-hover); }
 .meetings-panel--workspace .meeting-list-card.selected {
@@ -77,7 +77,7 @@
 .import-batch-row--stopped .import-batch-mark { border-style: dashed; }
 .import-batch-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .import-batch-files { color: var(--text-muted); }
-.import-batch-open { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 2px; transition: text-decoration-color 0.15s ease, color 0.15s ease; }
+.import-batch-open { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 2px; transition: text-decoration-color var(--motion-quick) ease, color var(--motion-quick) ease; }
 .import-batch-open:hover { color: var(--text-primary); text-decoration-color: currentColor; }
 .import-batch-open:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 3px; }
 .import-batch-status { font-variant-numeric: tabular-nums; color: var(--text-muted); white-space: nowrap; }
@@ -101,7 +101,7 @@
 .meetings-panel--workspace .detail-header { gap: 10px; padding: 0 0 16px; }
 .meetings-panel--workspace .detail-title-input { font-size: 26px; letter-spacing: -0.02em; line-height: 1.25; font-weight: 600; }
 .meetings-panel--workspace .detail-top-row { margin-bottom: 4px; }
-.meetings-panel--workspace .detail-tool-btn { border-radius: 4px; padding: 7px 11px; transition: background 0.12s, color 0.12s; }
+.meetings-panel--workspace .detail-tool-btn { border-radius: 4px; padding: 7px 11px; transition: background var(--motion-quick), color var(--motion-quick); }
 .meetings-panel--workspace .detail-tool-btn:hover { background: var(--bg-tertiary); color: var(--text-primary); }
 .meetings-panel--workspace .detail-meta-row { align-items: center; gap: 10px 14px; }
 .meetings-panel--workspace .meeting-transcription-model { margin: 0 0 12px; color: var(--text-muted); }
@@ -112,7 +112,7 @@
   padding: 0; margin-top: 6px; border: 0; background: none; cursor: pointer; text-align: left; color: inherit;
 }
 .meeting-talkshare-bar { display: flex; gap: 2px; height: 6px; border-radius: 6px; overflow: hidden; }
-.meeting-talkshare-bar > span { background: var(--tone); min-width: 3px; opacity: 0.9; transition: opacity 0.12s; }
+.meeting-talkshare-bar > span { background: var(--tone); min-width: 3px; opacity: 0.9; transition: opacity var(--motion-quick); }
 .meeting-talkshare:hover .meeting-talkshare-bar > span { opacity: 1; }
 .meeting-talkshare-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .meeting-talkshare-legend > span { display: inline-flex; align-items: center; gap: 6px; }
@@ -125,7 +125,7 @@
 }
 .meetings-panel--workspace .audio-play-toggle-btn {
   width: 36px; height: 36px; background: var(--brand); color: var(--brand-ink);
-  transition: transform 0.12s var(--ease-pop, ease), filter 0.12s;
+  transition: transform var(--motion-quick) var(--ease-pop, ease), filter var(--motion-quick);
 }
 .meetings-panel--workspace .audio-play-toggle-btn:hover { background: var(--brand); filter: brightness(1.08); }
 .meetings-panel--workspace .audio-play-toggle-btn:active { transform: scale(0.94); }
@@ -136,7 +136,13 @@
 /* ── Tabs ─────────────────────────────────────────────── */
 .meeting-detail-tabs { align-items: center; gap: 22px; }
 .meeting-detail-tabs > button:last-child { margin-left: 0; }
-.meeting-detail-tabs > button { font-size: 13.5px; transition: color 0.12s; }
+.meeting-detail-tabs > button { font-size: 13.5px; transition: color var(--motion-quick); }
+/* The underline is a fixed 100px bar scaled to the tab (MeetingDetail sets translateX + scaleX),
+   so switching tabs animates transform only, never width. Outranks motion.css's 200ms width transition. */
+html .meeting-detail-tabs > .meeting-tab-indicator { width: 100px; transform-origin: left center; }
+@media (prefers-reduced-motion: no-preference) {
+  html .meeting-detail-tabs > .meeting-tab-indicator { transition: transform var(--motion-in) var(--motion-ease), opacity var(--motion-quick) ease; }
+}
 .meeting-detail-tabs > button:hover { color: var(--meeting-ink); }
 .meeting-detail-tabs > button[aria-selected="true"] { border-bottom-color: var(--brand); }
 .meeting-transcript-search {
@@ -145,7 +151,7 @@
   width: 220px; max-width: 45%;
   padding: 0 10px; height: 30px;
   border: 1px solid var(--border-color); border-radius: 4px; background: var(--bg-tertiary);
-  color: var(--text-muted); transition: border-color 0.12s;
+  color: var(--text-muted); transition: border-color var(--motion-quick);
 }
 .meeting-transcript-search:focus-within { border-color: var(--border-hover); color: var(--text-secondary); }
 .meeting-transcript-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; color: var(--text-primary); font-size: 13px; }
@@ -159,7 +165,7 @@
   position: relative;
   padding: 14px 16px 14px 66px;
   border: 0; border-radius: 5px; margin: 0 0 2px;
-  transition: background 0.15s;
+  transition: background var(--motion-quick);
 }
 .meetings-panel--workspace .turn-bubble:hover { background: var(--studio-row-hover); }
 .meetings-panel--workspace .turn-bubble--spoken {
@@ -182,19 +188,25 @@
 .meetings-panel--workspace .turn-speaker-link:hover { text-decoration: none; filter: brightness(1.15); }
 .meetings-panel--workspace button.turn-time-stamp {
   font-family: var(--font-mono, "IBM Plex Mono", monospace); font-size: 11px; padding: 0;
-  color: var(--text-muted); transition: color 0.12s;
+  color: var(--text-muted); transition: color var(--motion-quick);
 }
 .meetings-panel--workspace button.turn-time-stamp:not(:disabled):hover { color: var(--text-primary); }
 .meetings-panel--workspace button.turn-copy-btn {
   display: inline-flex; align-items: center; justify-content: center;
   width: 24px; height: 24px; padding: 0; margin-left: 2px;
   color: var(--text-muted); border: 1px solid transparent; border-radius: 6px;
-  background: transparent; cursor: pointer; transition: color .12s, background .12s, border-color .12s;
+  background: transparent; cursor: pointer; transition: color var(--motion-quick), background var(--motion-quick), border-color var(--motion-quick);
 }
 .meetings-panel--workspace button.turn-copy-btn:hover,
 .meetings-panel--workspace button.turn-copy-btn:focus-visible {
   color: var(--text-primary); background: var(--bg-tertiary); border-color: var(--border-color);
 }
+/* Copy and clip show only on the passage being pointed at or focused (and while "Copied" shows). */
+.meetings-panel--workspace .turn-bubble button.turn-copy-btn { opacity: 0; transition: opacity var(--motion-quick), color var(--motion-quick), background var(--motion-quick), border-color var(--motion-quick); }
+.meetings-panel--workspace .turn-bubble:hover button.turn-copy-btn,
+.meetings-panel--workspace .turn-bubble:focus-within button.turn-copy-btn,
+.meetings-panel--workspace .turn-bubble button.turn-copy-btn--done { opacity: 1; }
+@media (hover: none) { .meetings-panel--workspace .turn-bubble button.turn-copy-btn { opacity: 0.7; } }
 .meetings-panel--workspace .turn-text { font-size: 15px; line-height: 1.7; max-width: 70ch; }
 .meetings-panel--workspace .turn-text mark {
   background: rgba(var(--brand-rgb), 0.3); color: inherit; border-radius: 3px; padding: 0 1px;
@@ -203,7 +215,7 @@
 .meetings-panel--workspace .turn-assign-btn {
   position: absolute; top: 12px; right: 12px; margin: 0;
   padding: 3px 9px; min-height: 0; font-size: 12px;
-  opacity: 0; transition: opacity 0.12s, background 0.12s;
+  opacity: 0; transition: opacity var(--motion-quick), background var(--motion-quick);
 }
 .meetings-panel--workspace .turn-bubble:hover .turn-assign-btn,
 .meetings-panel--workspace .turn-bubble:focus-within .turn-assign-btn,
@@ -216,7 +228,14 @@
 .meetings-panel--workspace .meeting-speaker-card {
   border: 1px solid var(--meeting-border); border-radius: 6px; padding: 16px;
   background: rgba(var(--ink-rgb), 0.02);
+  /* Cards in a row are the same height, their buttons on one line along the bottom. */
+  display: flex; flex-direction: column;
 }
+.meetings-panel--workspace .meeting-speaker-cards { align-items: stretch; }
+.meetings-panel--workspace .meeting-speaker-card > * { order: 2; }
+.meetings-panel--workspace .meeting-speaker-card > .meeting-speaker-card-heading { order: 0; }
+.meetings-panel--workspace .meeting-speaker-card > .meeting-speaker-background-note { order: 1; }
+.meetings-panel--workspace .meeting-speaker-card > .meeting-speaker-card-actions { margin-top: auto; }
 .meetings-panel--workspace .meeting-speaker-card-heading { margin-bottom: 10px; gap: 12px; }
 .meetings-panel--workspace .meeting-speaker-card-heading .turn-speaker-avatar {
   display: grid; place-items: center; width: 38px; height: 38px; border-radius: 50%;
@@ -243,7 +262,7 @@
 
 
 /* ── Following a passage word by word ─────────────────── */
-.meetings-panel--workspace .turn-word { border-radius: 4px; cursor: pointer; transition: color 0.15s, background 0.15s; }
+.meetings-panel--workspace .turn-word { border-radius: 4px; cursor: pointer; transition: color var(--motion-quick), background var(--motion-quick); }
 .meetings-panel--workspace .turn-word--past { color: var(--text-secondary); }
 .meetings-panel--workspace .turn-word--active {
   color: var(--text-primary);
@@ -253,7 +272,7 @@
 .meetings-panel--workspace .turn-word:hover { background: color-mix(in srgb, var(--tone) 16%, transparent); }
 
 @media (max-width: 1000px) {
-  .meetings-panel--workspace .meeting-catalog-layout { grid-template-columns: 250px minmax(0, 1fr); }
+  .meetings-panel--workspace .meeting-catalog-layout { grid-template-columns: 276px minmax(0, 1fr); }
   .meetings-panel--workspace .meeting-detail-card { padding: 18px 20px 0; }
   .meetings-panel--workspace .meeting-speaker-cards { grid-template-columns: 1fr; }
 }
@@ -281,6 +300,12 @@
   height: 30px; padding: 0 10px; border-color: transparent; color: var(--text-secondary);
 }
 .meetings-panel--workspace .detail-tool-btn:hover { border-color: var(--border-color); }
+/* The detail actions are outlined, as on Files. */
+.meetings-panel--workspace .detail-actions-toolbar .detail-tool-btn {
+  height: 30px; padding: 0 11px; border-color: var(--border-color);
+  border-radius: 4px; font-size: 12.5px; background: transparent;
+}
+.meetings-panel--workspace .detail-actions-toolbar .detail-tool-btn:hover { background: var(--bg-tertiary); }
 
 .meetings-panel--workspace .detail-meta-row {
   display: flex; align-items: center; flex-wrap: wrap; gap: 4px 0;
@@ -298,7 +323,7 @@
   display: inline-flex; align-items: center; gap: 4px; padding: 0;
   background: none; border: 0; color: inherit; text-decoration: none;
 }
-.meetings-panel--workspace .detail-meta-row .detail-platform-url-link svg { opacity: 0.5; transition: opacity 0.12s; }
+.meetings-panel--workspace .detail-meta-row .detail-platform-url-link svg { opacity: 0.5; transition: opacity var(--motion-quick); }
 .meetings-panel--workspace .detail-meta-row .detail-platform-url-link:hover { text-decoration: underline; text-underline-offset: 3px; }
 .meetings-panel--workspace .detail-meta-row .detail-platform-url-link:hover svg { opacity: 1; }
 .meetings-panel--workspace .detail-meta-row .meeting-transcription-model { margin: 0; color: var(--text-muted); }
@@ -329,11 +354,11 @@
 .meeting-live-meters { display: flex; align-items: center; gap: 18px; flex-shrink: 0; }
 .meeting-live-who {
   display: inline-flex; align-items: center; gap: 6px;
-  font-size: 12px; color: var(--text-muted); transition: color 0.15s;
+  font-size: 12px; color: var(--text-muted); transition: color var(--motion-quick);
 }
 .meeting-live-who.is-speaking { color: var(--text-primary); }
 .meeting-live-who-track { width: 54px; height: 4px; border-radius: 4px; background: rgba(var(--ink-rgb), 0.08); overflow: hidden; }
-.meeting-live-who-track > span { display: block; height: 100%; border-radius: inherit; background: var(--text-muted); transition: width 0.08s linear, background 0.15s; }
+.meeting-live-who-track > span { display: block; height: 100%; border-radius: inherit; background: var(--text-muted); transition: width 0.08s linear, background var(--motion-quick); }
 .meeting-live-who.is-speaking .meeting-live-who-track > span { background: var(--success); }
 @media (max-width: 760px) {
   .meetings-panel--workspace .meeting-live-banner { flex-wrap: wrap; }
@@ -341,7 +366,8 @@
 }
 
 /* ── List: search with a filter button; two-line rows ───── */
-.meetings-panel--workspace .meeting-filter-bar { position: relative; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; }
+/* z-index: the filter popover below floats over the list (and its sticky headers). */
+.meetings-panel--workspace .meeting-filter-bar { position: relative; z-index: 10; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; }
 .meetings-panel--workspace .meeting-filter-bar .meeting-search-input-wrap { flex: 1; min-width: 0; }
 .meeting-filter-toggle {
   position: relative; flex-shrink: 0; display: grid; place-items: center; width: 36px; height: 36px;
@@ -351,8 +377,16 @@
 .meeting-filter-toggle.is-active::after {
   content: ""; position: absolute; top: 6px; right: 6px; width: 6px; height: 6px; border-radius: 50%; background: var(--brand);
 }
-.meetings-panel--workspace .meeting-library-filters { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 6px; }
+/* Floats under the search row instead of pushing the meeting list down (and snapping it back). */
+.meetings-panel--workspace .meeting-library-filters {
+  position: absolute; top: calc(100% - 6px); left: 12px; right: 12px; z-index: 20;
+  display: grid; grid-template-columns: 52px minmax(0, 1fr); align-items: center; gap: 6px 8px;
+  padding: 10px 12px; border: 1px solid var(--border-color); border-radius: 6px; background: var(--bg-elevated, var(--bg-tertiary));
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.08);
+}
 .meetings-panel--workspace .meeting-library-filters[hidden] { display: none; }
+.meetings-panel--workspace .meeting-library-filter-label { font-size: 11.5px; font-weight: 500; color: var(--text-secondary); }
+.meetings-panel--workspace .meeting-library-filters select { width: 100%; height: 30px; padding: 0 8px; color: var(--text-primary); }
 
 .meetings-panel--workspace .meeting-list-row { padding: 9px 12px 9px 14px; }
 .meetings-panel--workspace .meeting-list-row .meeting-card-title {
@@ -362,6 +396,8 @@
 .meeting-row-meta { display: block; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .meeting-row-meta > span { white-space: nowrap; }
 .meeting-row-meta > span + span::before { content: "·"; margin: 0 6px; }
+/* A narrow list wraps the meta line between fields instead of cutting one off. */
+.meetings-panel--workspace .meeting-row-meta { white-space: normal; overflow: visible; flex-wrap: wrap; row-gap: 2px; }
 .meeting-row-platform { display: inline-flex; align-items: center; gap: 5px; }
 .meeting-row-platform > i { width: 6px; height: 6px; border-radius: 50%; background: var(--platform, var(--text-muted)); }
 /* The call being recorded, as a row (a <button>, so it needs the row's look back). */
@@ -384,11 +420,18 @@
 .meeting-tools-back:hover { color: var(--text-primary); }
 
 /* ── Summary tab ──────────────────────────────────────── */
-.meeting-summary-panel { display: flex; flex-direction: column; max-width: 72ch; padding: 6px 2px 8px; }
+/* Full detail width, so the buttons line up with the tabs; the text keeps a reading measure.
+   Summary, Action items and Bookmarks share one section rhythm. */
+.meeting-summary-panel { --summary-section-gap: 24px; display: flex; flex-direction: column; padding: 6px 2px 8px; }
 .meeting-summary-heading {
   margin: 18px 0 8px; font-size: 11px; font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--text-muted);
 }
 .meeting-summary-heading:first-child { margin-top: 4px; }
+.meeting-summary-panel .meeting-summary-heading-row { margin-top: var(--summary-section-gap); }
+.meeting-summary-panel > .meeting-summary-heading-row:first-child { margin-top: 4px; }
+.meeting-summary-panel .meeting-summary-heading-row > .meeting-summary-heading { margin: 0 0 8px; }
+.meeting-summary-panel .meeting-summary-list > li, .meeting-summary-panel .meeting-summary-empty,
+.meeting-summary-panel .meeting-action-list label { max-width: 80ch; }
 .meeting-summary-heading > span { text-transform: none; letter-spacing: 0; font-weight: 500; }
 .meeting-summary-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 14.5px; line-height: 1.6; color: var(--text-primary); }
 .meeting-summary-list li::marker { color: var(--text-muted); }
@@ -402,7 +445,7 @@
 .meeting-action-list input { margin-top: 4px; accent-color: var(--text-secondary); }
 .meeting-action-list strong { font-weight: 600; }
 .meeting-action-list .is-done span { color: var(--text-muted); text-decoration: line-through; }
-.meeting-summary-panel .meeting-bookmarks { margin-top: 18px; }
+.meeting-summary-panel .meeting-bookmarks { margin-top: var(--summary-section-gap); padding: 0; border-bottom: 0; }
 
 /* ── Player docked along the bottom ───────────────────── */
 .meetings-panel--workspace .meeting-audio-player--dock {
@@ -415,6 +458,11 @@
 .meeting-scrubber-mark {
   position: absolute; top: 50%; width: 2px; height: 12px; margin-top: -6px; border-radius: 1px;
   background: var(--brand); pointer-events: none; z-index: 1;
+}
+/* A new bookmark's chip and its tick on the scrubber pop in together. */
+@media (prefers-reduced-motion: no-preference) {
+  html .meeting-bookmarks .bookmark-chip,
+  html .meeting-scrubber .meeting-scrubber-mark { animation: ts-pop-in var(--motion-quick) var(--motion-ease) both; }
 }
 @media (max-width: 1000px) {
   .meetings-panel--workspace .meeting-audio-player--dock { margin: 0 -20px; padding: 10px 18px; }
@@ -443,6 +491,7 @@
   .meeting-workspace-actions .meeting-import--compact { gap: 0; }
   .meetings-panel--workspace .detail-actions-toolbar { gap: 4px; }
   .meetings-panel--workspace .detail-tool-btn { padding: 6px 8px; }
+  .meetings-panel--workspace .detail-actions-toolbar .detail-tool-btn { padding: 0 8px; }
   .meetings-panel--workspace .meeting-detail-card { padding: 12px 14px 0; }
   .meetings-panel--workspace .meeting-audio-player--dock { margin: 0 -14px; padding: 8px 10px; }
   .meeting-bookmarks-row, .bookmark-add { min-width: 0; flex-wrap: wrap; }
@@ -495,14 +544,15 @@
   .meeting-video small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
 
-/* NuExtract name suggestions for many meetings. */
+/* Taurscribe Actions name suggestions for many meetings. */
 .bulk-names-list { list-style:none; margin:10px 0 4px; padding:0; display:flex; flex-direction:column; gap:2px; max-height:260px; overflow-y:auto; }
-.bulk-names-row { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1.3fr) auto; align-items:center; gap:10px; padding:5px 6px; border-radius:6px; font-size:12.5px; animation:bulk-names-in .25s ease-out both; }
+.bulk-names-row { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:2px 8px; padding:5px 6px; border-radius:6px; font-size:12.5px; animation:bulk-names-in .25s ease-out both; }
 .bulk-names-row--busy { background:rgba(var(--ink-rgb), .035); }
-.bulk-names-old { min-width:0; padding:0; border:0; background:none; color:var(--text-muted); font:inherit; text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; }
+.bulk-names-old { grid-column:1 / -1; min-width:0; padding:0; border:0; background:none; color:var(--text-muted); font:inherit; text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; }
 .bulk-names-old:hover { color:var(--text-primary); }
 .bulk-names-arrow { color:var(--text-muted); }
-.bulk-names-new { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+/* In full: "Use all" renames to exactly what is written here. */
+.bulk-names-new { min-width:0; overflow-wrap:anywhere; }
 .bulk-names-new strong { font-weight:600; color:var(--text-primary); animation:bulk-names-in .25s ease-out both; }
 .bulk-names-muted { color:var(--text-muted); }
 .bulk-names-error { color:var(--rose-soft); }
@@ -528,9 +578,21 @@
 .my-task--done .my-task-text { color:var(--text-muted); text-decoration:line-through; }
 .my-task-meta { display:flex; flex-wrap:wrap; gap:4px 10px; margin-top:3px; font-size:12px; color:var(--text-secondary); }
 .my-tasks-done-toggle { margin-top:10px; font-size:12px; }
+/* A neutral card, not the brand-tinted processing alert, with AA text. */
+.meetings-panel--workspace .meeting-processing-card.my-tasks { background:var(--bg-tertiary); border:1px solid var(--border-color); border-radius:6px; }
+.my-tasks .meeting-processing-label { color:var(--text-primary); font-size:12px; }
+.my-tasks .meeting-processing-elapsed { color:var(--text-secondary); opacity:1; }
+.my-tasks .bulk-names-muted { color:var(--text-secondary); }
+#my-tasks-close { display:grid; place-items:center; color:var(--text-secondary); opacity:1; width:24px; height:24px; padding:0; border-radius:4px; }
+#my-tasks-close:hover { color:var(--text-primary); background:rgba(var(--ink-rgb), .06); }
+/* Closing fades the card out (Presence keeps it for EXIT_MS) instead of snapping shut;
+   html + two classes outrank motion.css's .meeting-processing-card rise-in. */
+@media (prefers-reduced-motion: no-preference) {
+  html .my-tasks.is-leaving { animation: ts-fade-out var(--motion-out) var(--motion-ease-out) forwards; }
+}
 
 /* Search hit inside a meeting card: jump straight to the moment. */
-.meeting-card-match { display:flex; align-items:baseline; gap:8px; width:100%; margin-top:6px; padding:6px 8px; border:0; border-radius:6px; background:rgba(var(--ink-rgb), .035); color:var(--text-secondary); font:inherit; font-size:12px; text-align:left; cursor:pointer; transition:background .15s; animation:bulk-names-in .2s ease-out both; }
+.meeting-card-match { display:flex; align-items:baseline; gap:8px; width:100%; margin-top:6px; padding:6px 8px; border:0; border-radius:6px; background:rgba(var(--ink-rgb), .035); color:var(--text-secondary); font:inherit; font-size:12px; text-align:left; cursor:pointer; transition:background var(--motion-quick); animation:bulk-names-in .2s ease-out both; }
 .meeting-card-match:hover { background:rgba(var(--ink-rgb), .07); color:var(--text-primary); }
 .meeting-card-match:focus-visible { outline:2px solid var(--brand); outline-offset:1px; }
 .meeting-card-match-time { flex:none; color:var(--brand); font-variant-numeric:tabular-nums; }
@@ -544,6 +606,28 @@
 @media (prefers-reduced-motion: reduce) { .turn-bubble--found { animation: none; outline: 2px solid rgba(var(--brand-rgb), 0.55); } }
 
 /* Background noise isn't a person: dashed, quieter, and labelled as such. */
-.meeting-speaker-card--background { border-style: dashed !important; opacity: 0.8; }
+.meeting-speaker-card--background { border-style: dashed !important; }
 .meeting-speaker-card--background .turn-speaker-avatar { background: transparent !important; border: 1px dashed rgba(var(--ink-rgb), 0.3); color: var(--text-muted) !important; }
-.meeting-speaker-background-note { margin: 0 0 8px; font-size: 12px; color: var(--text-muted); }
+.meeting-speaker-background-note { margin: 0 0 14px; font-size: 12px; line-height: 1.5; color: var(--text-muted); }
+
+/* Background noise: a quiet full-width strip under the real speakers, so it
+   never stretches a person's card beside it. 272px keeps Merge and Rename on
+   one line in a card, and fits three cards in a 1280px window. */
+.meetings-panel--workspace .meeting-speaker-cards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 272px), 1fr)); }
+.meetings-panel--workspace .meeting-speaker-card--background {
+  grid-column: 1 / -1; order: 99; border-style: dashed; background: transparent;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 16px;
+}
+.meetings-panel--workspace .meeting-speaker-card--background .meeting-speaker-share { display: none; }
+.meetings-panel--workspace .meeting-speaker-card--background .meeting-speaker-card-heading { margin-bottom: 0; }
+.meetings-panel--workspace .meeting-speaker-card--background .meeting-speaker-background-note { margin: 0 0 0 50px; }
+.meetings-panel--workspace .meeting-speaker-card--background .meeting-speaker-card-actions { grid-column: 2; grid-row: 1 / span 2; margin-top: 0; }
+.meetings-panel--workspace .meeting-speaker-card--background .turn-merge-select { min-width: 143px; }
+
+/* Bookmarks that failed to load: a plain message with Retry on its right. */
+.bookmark-load-error { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.bookmark-load-error > button {
+  flex: none; padding: 4px 12px; border: 1px solid currentColor; border-radius: 4px;
+  background: var(--bg-primary); color: inherit; font: inherit; font-weight: 500; cursor: pointer;
+}
+.bookmark-load-error > button:hover { background: var(--bg-tertiary); }

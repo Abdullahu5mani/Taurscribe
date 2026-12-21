@@ -1,7 +1,7 @@
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { menuPosition, type MenuPlacement } from "../utils/menuPosition";
-import { prefersReducedMotion, usePresence } from "../hooks/usePresence";
+import { EXIT_MS, prefersReducedMotion, usePresence } from "../hooks/usePresence";
 import "./Menu.css";
 
 /**
@@ -15,9 +15,6 @@ import "./Menu.css";
  * `aria-haspopup="menu"` opens a page (Right arrow or click), and Left arrow
  * goes back (`onBack`). Each new page puts focus on its first item.
  */
-/** Matches .app-menu--leaving in Menu.css. */
-const MENU_EXIT_MS = 90;
-
 export function Menu({ anchorRef, anchorPoint, open, onClose, label, className, id, testId, page, onBack, children }: {
     anchorRef?: RefObject<HTMLElement | null>;
     /** Open at this window position instead of beside `anchorRef`. */
@@ -108,9 +105,13 @@ export function Menu({ anchorRef, anchorPoint, open, onClose, label, className, 
     }, [open, placed, page]);
 
     // Fades out where it was (with what it showed), rather than vanishing.
-    const presence = usePresence(open, MENU_EXIT_MS);
+    const presence = usePresence(open, EXIT_MS);
     const lastChildren = useRef<ReactNode>(children);
     if (open) lastChildren.current = children;
+    // A pointer menu grows from its top-left corner; it keeps that while leaving
+    // even if the caller has already cleared its point.
+    const fromStart = useRef(false);
+    if (open) fromStart.current = anchorX !== undefined;
 
     // Moving to another page slides its items in and eases the height
     // instead of jumping (forward to a page, back to the first).
@@ -135,7 +136,7 @@ export function Menu({ anchorRef, anchorPoint, open, onClose, label, className, 
     if (!presence.render) return null;
     const menu = (
         <div ref={menuRef} id={id} data-testid={testId} role="menu" aria-label={label}
-            className={`app-menu${placement && !placement.opensBelow ? " app-menu--above" : ""}${presence.leaving ? " app-menu--leaving" : ""}${className ? ` ${className}` : ""}`}
+            className={`app-menu${fromStart.current ? " app-menu--start" : ""}${placement && !placement.opensBelow ? " app-menu--above" : ""}${presence.leaving ? " app-menu--leaving" : ""}${className ? ` ${className}` : ""}`}
             // Inline so a menu's own class (sized or styled elsewhere) can't move it.
             style={placement
                 ? { position: "fixed", top: placement.top, left: placement.left, right: "auto", bottom: "auto", maxHeight: placement.maxHeight }

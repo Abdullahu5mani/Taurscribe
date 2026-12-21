@@ -8,7 +8,7 @@
     align-items: center;
     justify-content: center;
     z-index: var(--z-modal);
-    animation: vaultFadeIn 0.15s ease-out;
+    animation: vaultFadeIn var(--motion-in) var(--motion-ease);
 }
 
 @keyframes vaultFadeIn {
@@ -64,7 +64,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    transition: background 0.12s, color 0.12s;
+    transition: background var(--motion-quick), color var(--motion-quick);
 }
 
 .vault-close-btn:hover {
@@ -103,7 +103,7 @@
     background: rgba(var(--ink-rgb), 0.03);
     border: 1px solid rgba(var(--ink-rgb), 0.06);
     border-radius: 5px;
-    transition: background 0.15s, border-color 0.15s;
+    transition: background var(--motion-quick), border-color var(--motion-quick);
 }
 
 .vault-item:hover {
@@ -200,7 +200,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    transition: all 0.12s;
+    transition: all var(--motion-quick);
 }
 
 .vault-action-btn:hover {
@@ -236,7 +236,7 @@
     font-size: 13px;
     font-weight: 500;
     cursor: pointer;
-    transition: background 0.12s;
+    transition: background var(--motion-quick);
 }
 
 .vault-done-btn:hover {

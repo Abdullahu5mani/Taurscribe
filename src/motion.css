@@ -6,7 +6,10 @@
    Timing: things arrive in about 160 ms (--motion-in) and leave faster
    (--motion-out, 110 ms; EXIT_MS in hooks/usePresence.ts must match).
    Everything new animates only under `prefers-reduced-motion: no-preference`;
-   with Reduce Motion on, the last block also stops transitions everywhere.
+   with Reduce Motion on, the last block also stops transitions and keyframe
+   animations everywhere (loops play once and rest on their solid state).
+   Component sheets use these tokens too: entrances --motion-in --motion-ease,
+   exits --motion-out --motion-ease-out, hover and colour --motion-quick.
    ════════════════════════════════════════════════════════════════════════ */
 :root {
   --motion-in: 160ms;
@@ -66,18 +69,19 @@ html .is-leaving { pointer-events: none; }
 /* ── Tabs: one underline slides along; the incoming panel rises in ────── */
 html .meeting-detail-tabs { position: relative; }
 html .meeting-tab-indicator {
-  position: absolute; left: 0; bottom: -1px; height: 2px; border-radius: 1px;
+  position: absolute; left: 0; top: 0; height: 2px; border-radius: 1px;
   background: var(--meeting-accent, var(--brand)); pointer-events: none;
 }
 html .meeting-detail-tabs--sliding > button[aria-selected="true"] { border-bottom-color: transparent; }
 @media (prefers-reduced-motion: no-preference) {
   html .meeting-tab-indicator {
-    transition: transform 200ms var(--motion-ease), width 200ms var(--motion-ease), opacity var(--motion-quick) ease;
+    /* Moves and sizes by transform (translateX + scaleX, MeetingStudio.css), not width. */
+    transition: transform var(--motion-in) var(--motion-ease), opacity var(--motion-quick) ease;
   }
   html .meeting-detail-card [role="tabpanel"]:not([hidden]) {
     animation: ts-rise-in var(--motion-in) var(--motion-ease) both;
   }
-  html .transcript-feed { animation: ts-rise-in 200ms var(--motion-ease) both; }
+  html .transcript-feed { animation: ts-rise-in var(--motion-in) var(--motion-ease) both; }
 }
 
 /* ── Expand and collapse: content eases open, chevrons turn ───────────── */
@@ -98,7 +102,7 @@ html .platform-group-chevron-icon--open { transform: rotate(90deg); }
     animation: ts-fade-out var(--motion-out) var(--motion-ease-out) forwards;
     pointer-events: none;
   }
-  html .platform-group-chevron-icon { transition: transform 150ms var(--motion-ease); }
+  html .platform-group-chevron-icon { transition: transform var(--motion-in) var(--motion-ease); }
 }
 
 /* ── Lists: new rows and lines fade in; removed ones fade out ─────────── */
@@ -106,12 +110,15 @@ html .platform-group-chevron-icon--open { transform: rotate(90deg); }
   html .live-transcript-list li,
   html .meeting-list-row,
   html .meeting-processing-card {
-    animation: ts-rise-in 180ms var(--motion-ease) both;
+    animation: ts-rise-in var(--motion-in) var(--motion-ease) both;
   }
   html .is-removing {
     animation: ts-fade-out var(--motion-out) var(--motion-ease-out) forwards;
     pointer-events: none;
   }
+  /* A dictation row fades and closes up itself (TranscriptFeed.tsx), so its
+     day heading can stay put when other rows of that day remain. */
+  html .feed-item-wrapper.is-removing { animation: none; }
 }
 
 /* ── Notices, errors and banners appear instead of popping ──────────────── */
@@ -160,13 +167,19 @@ html .copy-swap-icon { display: inline-flex; }
 @keyframes ts-from-right { from { opacity: 0; transform: translateX(14px); } }
 @keyframes ts-from-left { from { opacity: 0; transform: translateX(-14px); } }
 @media (prefers-reduced-motion: no-preference) {
-  html main.container { animation: ts-fade-in 220ms var(--motion-ease) both; }
+  html main.container { animation: ts-fade-in var(--motion-in) var(--motion-ease) both; }
   html .silence-banner.is-leaving { animation: ts-fade-out var(--motion-out) var(--motion-ease-out) forwards; }
   html .saved-confirm { animation: ts-pop-in var(--motion-quick) var(--motion-ease) both; }
 }
 @media (prefers-reduced-motion: no-preference) and (max-width: 860px) {
   html .files-library--has-selection .files-detail { animation: ts-from-right 200ms var(--motion-ease) both; }
   html .files-library:not(.files-library--has-selection) .files-list { animation: ts-from-left 200ms var(--motion-ease) both; }
+}
+/* Wide Files: choosing another file eases its detail in (FileTranscriptDetail
+   remounts these per file, not on live text updates). */
+@media (prefers-reduced-motion: no-preference) and (min-width: 861px) {
+  /* :where() keeps this weaker than a child's own entrance (errors, metadata). */
+  html :where(.files-detail) > * { animation: ts-rise-in var(--motion-in) var(--motion-ease) both; }
 }
 
 /* ── Hover and press: colours ease instead of flicking ──────────────────── */
@@ -194,8 +207,14 @@ html .setup-checklist-dismiss {
 }
 
 /* ── Reduce Motion: no movement anywhere, new or old ───────────────────── */
+/* Keyframes run once in 0.01 ms (not `none`) so animationend still fires and
+   `both`/`forwards` fills land on their end frame; a looping dot or spinner
+   then rests on its plain style, a solid dot instead of a pulse. */
 @media (prefers-reduced-motion: reduce) {
   html *, html *::before, html *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }

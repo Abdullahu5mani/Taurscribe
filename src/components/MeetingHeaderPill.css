@@ -119,7 +119,8 @@
 .meeting-header-pill__action-hint {
   padding: 1px 6px;
   border-radius: 4px;
-  background: rgba(var(--success-rgb), 0.25);
+  /* An outline: the green text is too faint on a green fill in the light theme. */
+  box-shadow: inset 0 0 0 1px rgba(var(--success-rgb), 0.45);
   color: var(--success-light);
   font-size: 10px;
   font-weight: 600;
@@ -143,7 +144,7 @@
   font-family: var(--font-sans);
   font-size: 11px;
   pointer-events: none;
-  animation: meetingTooltipFadeIn 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: meetingTooltipFadeIn var(--motion-in) var(--motion-ease);
 }
 
 @keyframes meetingTooltipFadeIn {
