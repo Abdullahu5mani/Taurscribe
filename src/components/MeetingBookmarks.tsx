@@ -20,6 +20,8 @@ export function MeetingBookmarks({
   const [marks, setMarks] = useState<Bookmark[]>([]);
   const [label, setLabel] = useState("");
   const [error, setError] = useState("");
+  // Loading the list failed: the add form is hidden and Retry is offered.
+  const [loadError, setLoadError] = useState("");
   const [busy, setBusy] = useState(false);
   const alive = useRef(true);
   const pending = useRef(false);
@@ -34,14 +36,23 @@ export function MeetingBookmarks({
   };
   useEffect(() => {
     alive.current = true;
+    setLoadError("");
     void load().catch((e) => {
-      if (alive.current) setError(String(e));
+      if (alive.current) setLoadError(String(e));
     });
     return () => {
       alive.current = false;
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps -- reloads when the meeting changes; load is recreated every render
   }, [meetingId]);
+  const retryLoad = async () => {
+    setLoadError("");
+    try {
+      await load();
+    } catch (e) {
+      if (alive.current) setLoadError(String(e));
+    }
+  };
   const mutate = async (command: string, args: Record<string, unknown>) => {
     if (pending.current) return;
     pending.current = true;
@@ -61,7 +72,7 @@ export function MeetingBookmarks({
   const clock = (ms: number) =>
     `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
   // Without a recording there is nothing to mark or play: show saved marks only.
-  if (!canPlay && marks.length === 0 && !error) return null;
+  if (!canPlay && marks.length === 0 && !error && !loadError) return null;
   return (
     <section className="meeting-bookmarks" aria-label="Meeting bookmarks">
       <div className="meeting-bookmarks-row">
@@ -108,7 +119,7 @@ export function MeetingBookmarks({
             ))}
           </ul>
         )}
-        <form
+        {!loadError && <form
           className="bookmark-add"
           onSubmit={(e) => {
             e.preventDefault();
@@ -138,11 +149,29 @@ export function MeetingBookmarks({
           >
             + Mark {clock(currentMs)}
           </button>
-        </form>
+        </form>}
       </div>
-      {error && (
-        <p
+      {loadError ? (
+        <div
           id="bookmark-error"
+          data-testid="bookmark-error"
+          className="library-error library-error--inline bookmark-load-error"
+          role="alert"
+          title={loadError}
+        >
+          <span>Couldn’t load bookmarks. Your meeting and transcript are unaffected.</span>
+          <button
+            id="bookmark-retry"
+            data-testid="bookmark-retry"
+            type="button"
+            onClick={() => void retryLoad()}
+          >
+            Retry
+          </button>
+        </div>
+      ) : error && (
+        <p
+          id="bookmark-list-error"
           data-testid="bookmark-error"
           className="library-error library-error--inline"
           role="alert"

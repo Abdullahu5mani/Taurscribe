@@ -51,6 +51,23 @@ test("a failed save is shown and keeps the typed label", async () => {
     expect((screen.getByTestId("bookmark-label") as HTMLInputElement).value).toBe("Pricing");
 });
 
+test("bookmarks that fail to load say so plainly, hide the add form, and Retry loads them", async () => {
+    let fail = true;
+    backend.handlers.set("list_meeting_bookmarks", () => { if (fail) throw new Error("no such table: meeting_bookmarks"); return [{ id: "a", at_ms: 61_000, label: "Decision" }]; });
+    render(<MeetingBookmarks meetingId={4} currentMs={0} canPlay onSeek={() => {}} />);
+    const error = await waitFor(() => screen.getByTestId("bookmark-error"));
+    expect(error.textContent).toContain("Couldn’t load bookmarks. Your meeting and transcript are unaffected.");
+    expect(error.getAttribute("title")).toContain("no such table: meeting_bookmarks");
+    expect(screen.queryByTestId("bookmark-add")).toBeNull();
+    expect(screen.queryByTestId("bookmark-label")).toBeNull();
+    fail = false;
+    fireEvent.click(screen.getByTestId("bookmark-retry"));
+    await waitFor(() => expect(screen.getByTestId("bookmark-seek-0")).toBeDefined());
+    expect(screen.queryByTestId("bookmark-error")).toBeNull();
+    expect(screen.getByTestId("bookmark-add")).toBeDefined();
+    expect(backend.called("list_meeting_bookmarks").length).toBe(2);
+});
+
 test("switching meetings loads that meeting's marks", async () => {
     const seen: number[][] = [];
     const view = render(<MeetingBookmarks meetingId={1} currentMs={0} canPlay onSeek={() => {}} onMarksChange={p => seen.push(p)} />);

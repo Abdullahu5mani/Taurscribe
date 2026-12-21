@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import type { DownloadableModel } from "./types";
 import type { DownloadProgress } from "./types";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { IconShieldCheck, IconTrash, IconCheck, IconWarning, IconDownload } from "../Icons";
+import { IconShieldCheck, IconTrash, IconCheck, IconDownload } from "../Icons";
 
 interface ModelRowProps {
     model: DownloadableModel;
@@ -325,12 +325,12 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
                                         className={`download-btn downloaded${!model.verified ? ' download-btn--unverified' : ''}`}
                                         disabled
                                         aria-label={`${model.name} is ${model.verified ? 'Verified' : 'Installed'}`}
-                                        title={model.verified ? "Verified Integrity" : "Unverified"}
+                                        title={model.verified ? "Verified Integrity" : "Installed · not integrity-checked yet"}
                                     >
                                         {model.verified ? (
                                             <><IconShieldCheck size={14} /> Verified</>
                                         ) : (
-                                            <><IconWarning size={14} /> Installed</>
+                                            <><IconCheck size={14} /> Installed</>
                                         )}
                                     </button>}
                                 </>
