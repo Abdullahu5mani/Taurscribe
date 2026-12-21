@@ -19,7 +19,7 @@ mock.module("@tauri-apps/api/event", () => ({ ...events, listen: async (name: st
 const { useActiveMeeting } = await import("../../src/hooks/useActiveMeeting");
 
 const call = (pid: number, confidence: number, extra: Partial<MeetingInfo> = {}) =>
-  ({ pid, confidence, should_record: false, platform: "zoom", title: `Call ${pid}`, ...extra }) as unknown as MeetingInfo;
+  ({ pid, confidence, should_record: false, platform: "zoom", title: `Call ${pid}`, url: "", ...extra }) as unknown as MeetingInfo;
 const emit = (name: string, payload: MeetingInfo) => listeners.get(name)!({ payload });
 
 beforeEach(() => { scanned = []; polled = []; listeners.clear(); });
@@ -73,4 +73,25 @@ test("the safety-net poll catches a missed end", async () => {
   } finally {
     jest.useRealTimers();
   }
+});
+
+test("another call in the same browser replaces the shown one, even with the same title", async () => {
+  const meet = (code: string) => call(7, 90, { platform: "meet", title: "Standup", url: `https://meet.google.com/${code}` });
+  const first = meet("aaa-bbbb-ccc"), second = meet("ddd-eeee-fff");
+  const { handle, settle } = renderHook(() => useActiveMeeting(true));
+  await settle();
+  emit("meeting-detected", first);
+  // A second tab changes while the first call goes on: the first stays.
+  polled = [first, second];
+  emit("meeting-changed", second);
+  await settle(); await settle();
+  expect(handle.current?.url).toBe(first.url);
+  // The browser has only the second call left.
+  polled = [second];
+  emit("meeting-changed", second);
+  await settle(); await settle();
+  expect(handle.current?.url).toBe(second.url);
+  emit("meeting-ended", second);
+  await settle();
+  expect(handle.current).toBeNull();
 });

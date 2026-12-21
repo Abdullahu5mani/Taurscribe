@@ -21,11 +21,13 @@ export const DONE_FLASH_MS = 1600;
  * slow working wave while transcribing, and a check draws itself when the
  * text is done. Reduced-motion settings keep all of it still.
  */
-export function DictationStatus({ isRecording, isPaused, isProcessing, pendingCount, waitingCount = 0, getRecordingMs, message }: {
+export function DictationStatus({ isRecording, isPaused, isProcessing, pendingCount, waitingCount = 0, getRecordingMs, message, noModel = false }: {
     isRecording: boolean; isPaused: boolean; isProcessing: boolean; pendingCount: number;
     /** Of `pendingCount`, dictations already transcribed and only waiting to paste. */
     waitingCount?: number;
     getRecordingMs: () => number; message?: string | null;
+    /** The active engine has no speech model, so dictation can't start yet. */
+    noModel?: boolean;
 }) {
     const levels = useAudioWaveform(isRecording && !isPaused, 15);
     const phase = dictationPhase(isRecording, isPaused, isProcessing);
@@ -58,15 +60,17 @@ export function DictationStatus({ isRecording, isPaused, isProcessing, pendingCo
 
     const keys = binding?.keys.map((key, i) => <span key={key}>{i > 0 && <span className="dictation-key-plus">+</span>}<kbd>{KEY_LABELS[key] ?? key}</kbd></span>);
     const toggle = binding?.mode === "toggle";
+    const idleNoModel = noModel && phase === "ready";
     const hint = message
         ? <span className="dictation-hint-message">{message}</span>
+        : idleNoModel ? <>Download a speech model below to start dictating.</>
         : !binding ? <>Press Record to start dictating.</>
         : isRecording ? <>{toggle ? "Press" : "Release"} {keys} {toggle ? "again " : ""}to finish and paste.</>
         : <>{toggle ? "Press" : "Hold"} {keys} anywhere to dictate.</>;
 
     const readyCount = Math.min(waitingCount, pendingCount);
     const transcribingCount = pendingCount - readyCount;
-    const heading = phase === "paused" ? "Paused" : phase === "listening" ? "Listening" : phase === "transcribing" ? "Transcribing…" : "Ready to dictate";
+    const heading = phase === "paused" ? "Paused" : phase === "listening" ? "Listening" : phase === "transcribing" ? "Transcribing…" : idleNoModel ? "No model downloaded" : "Ready to dictate";
     const working = phase === "transcribing";
     return <div className={`dictation-status dictation-status--${phase}`} data-testid="dictation-status" data-phase={phase}>
         <div className="dictation-status-heading">
@@ -79,7 +83,7 @@ export function DictationStatus({ isRecording, isPaused, isProcessing, pendingCo
             {(isRecording || working) && (
                 <span className="dictation-live" key={working ? "working" : "live"}>
                     <span className={`dictation-wave${isPaused ? " dictation-wave--paused" : ""}${working ? " dictation-wave--working" : ""}`} aria-hidden="true">
-                        {levels.map((level, i) => <i key={i} style={working ? { animationDelay: `${i * 70}ms` } : { height: `${3 + level * 22}px` }} />)}
+                        {levels.map((level, i) => <i key={i} style={working ? { animationDelay: `${i * 70}ms` } : { transform: `scaleY(${(3 + level * 22) / 25})` }} />)}
                     </span>
                     {isRecording && <time className="dictation-timer" aria-label="Recording duration">{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, "0")}</time>}
                 </span>
