@@ -67,7 +67,8 @@ test("bookmarks: add at the playhead, seek to one, and delete it", async () => {
     fireEvent.click(screen.getByTestId("bookmark-seek-0"));
     expect(seeks).toEqual([65_000]);
     fireEvent.click(screen.getByTestId("bookmark-delete-0"));
-    await waitFor(() => expect(screen.queryByTestId("bookmark-seek-0")).toBeNull());
+    // A boolean: printing the element when a retry fails takes Bun most of a minute.
+    await waitFor(() => expect(!!screen.queryByTestId("bookmark-seek-0")).toBe(false));
     expect(positions).toEqual([]);
 });
 

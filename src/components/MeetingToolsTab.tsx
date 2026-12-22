@@ -84,7 +84,7 @@ export function MeetingToolsTab({
         <p>Use the original recording to rebuild the transcript and speaker labels, with any speech model you've downloaded.</p>
         {speechModels.length > 0 && (
           <label className="meeting-model-pick">Transcribe with
-            <select id="meetings-model-select" data-testid="meetings-model-select" value={meetingModelId ?? ""} disabled={busy}
+            <select aria-label="Transcribe with" id="meetings-model-select" data-testid="meetings-model-select" value={meetingModelId ?? ""} disabled={busy}
               onChange={e => onChooseModel(e.target.value)}>
               {speechModels.map(choice => <option key={choice.id} value={choice.id}>
                 {choice.label}{choice.id === recommendedModelId ? " (recommended)" : ""}{choice.id === meeting.transcription_model ? " · used now" : ""}
@@ -122,8 +122,8 @@ export function MeetingToolsTab({
           <summary>{sources.length} imported recording{sources.length === 1 ? "" : "s"} · original timeline</summary>
           <ol>{sources.map((source, index) => <li key={`${source.path}-${index}`}>
             <button id={`meetings-source-play-${index}`} data-testid={`meetings-source-play-${index}`} type="button" disabled={noAudio || !canPlay}
-              onClick={() => onPlayFrom(source.offset_ms / 1000)}>
-              {formatDurationMs(source.offset_ms)} · {source.name} · {recordingDate(source.recorded_start)}
+              onClick={() => onPlayFrom(Math.max(0, source.offset_ms) / 1000)}>
+              {formatDurationMs(Math.max(0, source.offset_ms))} · {source.name} · {recordingDate(source.recorded_start)}
               {source.recorded_end ? ` → ${recordingDate(source.recorded_end)}` : ""}
             </button>
             {source.timestamp_source && <p>{source.timestamp_source}</p>}
