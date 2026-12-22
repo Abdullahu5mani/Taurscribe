@@ -36,11 +36,11 @@ const advance = (ms: number) => act(async () => { jest.advanceTimersByTime(ms); 
 const banner = () => document.getElementById("meeting-banner");
 const subline = () => banner()?.querySelector(".meeting-banner-sub")?.textContent ?? "";
 
-function mount(props: { meeting: MeetingInfo | null; isRecording?: boolean; isProcessing?: boolean; suppressBanner?: boolean }) {
-    let current = { isRecording: false, isProcessing: false, suppressBanner: false, ...props };
+function mount(props: { meeting: MeetingInfo | null; isRecording?: boolean; isDictating?: boolean; isProcessing?: boolean; suppressBanner?: boolean; start?: Promise<void>; onDiscard?: () => void }) {
+    let current = { isRecording: false, isDictating: false, isProcessing: false, suppressBanner: false, ...props };
     const el = () => (
-        <MeetingBanner meeting={current.meeting} isRecording={current.isRecording} isProcessing={current.isProcessing} suppressBanner={current.suppressBanner}
-            onStartDualRecording={() => { starts.push(backend.calls.length); }} />
+        <MeetingBanner meeting={current.meeting} isRecording={current.isRecording} isDictating={current.isDictating} isProcessing={current.isProcessing} suppressBanner={current.suppressBanner}
+            onStartDualRecording={() => { starts.push(backend.calls.length); return props.start; }} onDiscardRecording={props.onDiscard} />
     );
     const view = render(el());
     return {
@@ -64,6 +64,59 @@ test("the discard window counts down on the banner, then the banner slides away"
     expect(banner()?.className).toContain("is-leaving");
     await advance(EXIT_MS);
     expect(banner()).toBeNull();
+});
+
+test("a call that starts during a dictation is recorded once the dictation ends", async () => {
+    const view = mount({ meeting: null, isRecording: true, isDictating: true });
+    await flush();
+    await view.update({ meeting: meetTab });
+    await advance(5000);
+    expect(starts).toHaveLength(0); // one recording at a time
+    await view.update({ isRecording: false, isDictating: false });
+    await advance(1000);
+    expect(starts).toHaveLength(1);
+    // That recording stopped by hand: a dictation afterwards doesn't bring it back.
+    await view.update({ isRecording: true });
+    await advance(5000);
+    await view.update({ isRecording: false });
+    await view.update({ isRecording: true, isDictating: true });
+    await view.update({ isRecording: false, isDictating: false });
+    await advance(5000);
+    expect(starts).toHaveLength(1);
+});
+
+const nextRoom: MeetingInfo = { ...meetTab, title: "Meet - Retro", url: "https://meet.google.com/xyz-abcd-efg" };
+
+test("joining the next call before the last one's recording stopped still records it", async () => {
+    const view = mount({ meeting: meetTab });
+    await flush();
+    expect(starts).toHaveLength(1);
+    await view.update({ isRecording: true });
+    await advance(5000);
+    // The next call takes over; the recording ends by itself 2 s later.
+    await view.update({ meeting: nextRoom });
+    await advance(2000);
+    expect(starts).toHaveLength(1);
+    await view.update({ isRecording: false });
+    await advance(1000);
+    expect(starts).toHaveLength(2);
+    // Once only: stopping that one by hand doesn't start it again.
+    await view.update({ isRecording: true });
+    await view.update({ isRecording: false });
+    await advance(5000);
+    expect(starts).toHaveLength(2);
+});
+
+test("a recording kept going into the next call covers it: stopping doesn't start another", async () => {
+    const view = mount({ meeting: meetTab });
+    await flush();
+    await view.update({ isRecording: true });
+    await advance(5000);
+    await view.update({ meeting: nextRoom });
+    await advance(60_000); // "Keep recording"
+    await view.update({ isRecording: false });
+    await advance(5000);
+    expect(starts).toHaveLength(1);
 });
 
 test("a banner hidden by settings or the meetings view still shows while a recording can be discarded", async () => {
@@ -183,4 +236,60 @@ test("a recognised call service such as Meet is never offered to be ignored", as
     mount({ meeting: zoomApp });
     await flush();
     expect(screen.queryByTestId("meeting-banner-ignore-site-btn")).toBeNull();
+});
+
+/** A start the test finishes by hand, as the app's does once the engine answers. */
+const slowStart = () => {
+    let finish!: () => void;
+    const promise = new Promise<void>(resolve => { finish = resolve; });
+    return { promise, finish: () => act(async () => { finish(); for (let i = 0; i < 20; i++) await Promise.resolve(); }) };
+};
+const dismiss = () => act(async () => { fireEvent.click(screen.getByTestId("meeting-banner-dismiss-btn")); });
+
+test("a start that failed offers to record again, and ✕ then discards nothing later", async () => {
+    let discards = 0;
+    const view = mount({ meeting: zoomApp, start: Promise.resolve(), onDiscard: () => { discards++; } });
+    await flush();
+    expect(starts).toHaveLength(1);
+    expect(subline()).not.toContain("Starting to record");
+    expect(screen.getByTestId("meeting-banner-record-btn")).toBeDefined();
+    await dismiss();
+    // Recording by hand (or dictating) later in the same call.
+    await view.update({ isRecording: true });
+    expect(discards).toBe(0);
+});
+
+test("✕ during a start that then fails discards nothing later", async () => {
+    let discards = 0;
+    const start = slowStart();
+    const view = mount({ meeting: zoomApp, start: start.promise, onDiscard: () => { discards++; } });
+    await flush();
+    expect(subline()).toBe("Starting to record this call…");
+    await dismiss();
+    await start.finish();
+    await view.update({ isRecording: true });
+    expect(discards).toBe(0);
+});
+
+test("✕ during a start that then records discards that recording once", async () => {
+    let discards = 0;
+    const start = slowStart();
+    const view = mount({ meeting: zoomApp, start: start.promise, onDiscard: () => { discards++; } });
+    await flush();
+    await dismiss();
+    await view.update({ isRecording: true });
+    await start.finish();
+    expect(discards).toBe(1);
+});
+
+test("a start that records keeps its discard window", async () => {
+    let discards = 0;
+    const start = slowStart();
+    const view = mount({ meeting: zoomApp, start: start.promise, onDiscard: () => { discards++; } });
+    await flush();
+    await view.update({ isRecording: true });
+    await start.finish();
+    expect(subline()).toBe("Recording this call • press ✕ within 3s to discard it");
+    await dismiss();
+    expect(discards).toBe(1);
 });

@@ -6,7 +6,7 @@ import { scheduleAutoRecord } from "../utils/autoRecord";
 import "./MeetingBanner.css";
 import { settingsStore } from "../settings";
 import { EVENTS } from "../events";
-import { callIdentity } from "../hooks/useRecordingMeeting";
+import { callIdentity, CALL_END_AUTO_STOP_MS, sameCall } from "../hooks/useRecordingMeeting";
 import { useMeetingWaiting, waitsForOthers, WAITING_TEXT } from "../hooks/useMeetingWaiting";
 import { EXIT_MS, usePresence } from "../hooks/usePresence";
 import { ignorableSite, ignoreSite } from "../utils/ignoredSites";
@@ -18,17 +18,26 @@ export type { MeetingInfo };
 /** How long a dismissed call stays dismissed after its room stops being detected. */
 export const CALL_RESTART_GRACE_MS = 30_000;
 
+/**
+ * A recording still running this long after another call took over is recording
+ * that call too ("Keep recording"). Sooner, it is on its way to stopping itself.
+ */
+const CALL_TAKEOVER_MS = CALL_END_AUTO_STOP_MS + 3_000;
+
 interface MeetingBannerProps {
     meeting: MeetingInfo | null;
     isRecording: boolean;
+    /** The recording is a dictation, not a meeting: a call that starts meanwhile is recorded once it ends. */
+    isDictating?: boolean;
     isProcessing?: boolean;
-    onStartDualRecording: () => void;
+    /** A promise here settles once the start has worked or been given up. */
+    onStartDualRecording: () => void | Promise<unknown>;
     /** Throws away the recording auto-record just started (✕ within its window). */
     onDiscardRecording?: () => void;
     suppressBanner?: boolean;
 }
 
-export function MeetingBanner({ meeting, isRecording, isProcessing = false, onStartDualRecording, onDiscardRecording, suppressBanner }: MeetingBannerProps) {
+export function MeetingBanner({ meeting, isRecording, isDictating = false, isProcessing = false, onStartDualRecording, onDiscardRecording, suppressBanner }: MeetingBannerProps) {
     const [dismissedMeetingKey, setDismissedMeetingKey] = useState<string | null>(null);
     const [autoRecordCountdown, setAutoRecordCountdown] = useState<number | null>(null);
     const waiting = useMeetingWaiting(isRecording);
@@ -46,6 +55,7 @@ export function MeetingBanner({ meeting, isRecording, isProcessing = false, onSt
     onDiscardRecordingRef.current = onDiscardRecording;
     // ✕ pressed while auto-record was still starting: discard once it records.
     const discardWhenRecordingRef = useRef(false);
+    const [finishedStarts, setFinishedStarts] = useState(0);
 
     const cancelAutoRecord = () => {
         cancelAutoRecordRef.current?.();
@@ -156,11 +166,16 @@ export function MeetingBanner({ meeting, isRecording, isProcessing = false, onSt
             isRecording: () => isRecordingRef.current,
             start: () => {
                 consumedMeetingKeyRef.current = meetingKey;
+                const record = () => {
+                    const started = onStartDualRecordingRef.current();
+                    const finished = () => setFinishedStarts(n => n + 1);
+                    if (started) void started.then(finished, finished);
+                };
                 // Joining a Discord channel alone looks like a call: record once someone else talks.
                 if (waitsForOthers(meeting.platform)) {
-                    void invoke("request_meeting_wait_for_others").catch(() => {}).finally(() => onStartDualRecordingRef.current());
+                    void invoke("request_meeting_wait_for_others").catch(() => {}).finally(record);
                 } else {
-                    onStartDualRecordingRef.current();
+                    record();
                 }
             },
             onCountdown: setAutoRecordCountdown,
@@ -178,17 +193,43 @@ export function MeetingBanner({ meeting, isRecording, isProcessing = false, onSt
     // A manual/hotkey recording consumes auto-record for this call, even if it
     // stops at once; stopping doesn't re-arm it. Auto-record's own recording
     // (already marked consumed) keeps its discard window.
+    // Joining the next call before the last one's recording has stopped does not
+    // consume the next call: its turn comes when that recording ends. Nor does
+    // a dictation: a call that began during one was never recorded.
+    const recordedCallRef = useRef<{ meeting: MeetingInfo | null } | null>(null);
     useEffect(() => {
-        if (!isRecording) return;
+        if (!isRecording) {
+            const ended = recordedCallRef.current;
+            recordedCallRef.current = null;
+            if (ended && meetingKey && consumedMeetingKeyRef.current !== meetingKey) setAutoRecordRevision(v => v + 1);
+            return;
+        }
+        recordedCallRef.current ??= { meeting };
         if (discardWhenRecordingRef.current) {
             discardWhenRecordingRef.current = false;
             onDiscardRecordingRef.current?.();
         }
-        if (consumedMeetingKeyRef.current !== meetingKey) {
+        if (isDictating || consumedMeetingKeyRef.current === meetingKey) return;
+        const consume = () => {
             consumedMeetingKeyRef.current = meetingKey;
             cancelAutoRecord();
+        };
+        const recorded = recordedCallRef.current.meeting;
+        if (recorded && meeting && !sameCall(recorded, meeting)) {
+            const timer = setTimeout(consume, CALL_TAKEOVER_MS);
+            return () => clearTimeout(timer);
         }
-    }, [isRecording, meetingKey]);
+        consume();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the meeting's identity (meetingKey), not on every new meeting object from the detector
+    }, [isRecording, isDictating, meetingKey]);
+
+    // A start that failed leaves nothing to discard: a later recording or
+    // dictation in this call is the user's own.
+    useEffect(() => {
+        if (!finishedStarts || isRecordingRef.current) return;
+        cancelAutoRecord();
+        discardWhenRecordingRef.current = false;
+    }, [finishedStarts]);
 
     // While an auto-recording can still be discarded, the banner shows even when
     // banners are off or the meetings view shows its own header pill: its ✕ is
