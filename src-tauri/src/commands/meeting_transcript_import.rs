@@ -32,19 +32,41 @@ pub struct TranscriptPreview {
 
 /// The text of a transcript file. Teams and some Windows tools write UTF-16.
 pub(crate) fn read_transcript_file(path: &Path) -> AppResult<String> {
-    let size = std::fs::metadata(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?.len();
-    if size > MAX_FILE_BYTES {
-        return Err("That file is too large to be a transcript (over 20 MB)".into());
+    use std::io::Read;
+    let could_not = |e: std::io::Error| format!("Could not read {}: {e}", path.display());
+    let file = std::fs::File::open(path).map_err(could_not)?;
+    // A pipe or a device (/dev/zero) would never end or never fit.
+    let meta = file.metadata().map_err(could_not)?;
+    if !meta.is_file() {
+        return Err("That isn't a transcript file. Choose a .txt, .vtt or .srt file.".into());
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(TOO_LARGE.into());
+    }
+    // Read no more than the limit, even if the file grows while it's read.
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(could_not)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(TOO_LARGE.into());
+    }
     decode_text(&bytes)
 }
+
+const TOO_LARGE: &str = "That file is too large to be a transcript (over 20 MB)";
 
 fn decode_text(bytes: &[u8]) -> AppResult<String> {
     let utf16 = |little: bool| {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
-            .map(|pair| if little { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) })
+            .map(|pair| {
+                if little {
+                    u16::from_le_bytes([pair[0], pair[1]])
+                } else {
+                    u16::from_be_bytes([pair[0], pair[1]])
+                }
+            })
             .collect();
         String::from_utf16_lossy(&units)
     };
@@ -52,7 +74,10 @@ fn decode_text(bytes: &[u8]) -> AppResult<String> {
         [0xFF, 0xFE, ..] => utf16(true),
         [0xFE, 0xFF, ..] => utf16(false),
         [b'P', b'K', 3, 4, ..] => {
-            return Err("Word and other document files can't be read. Save or export the transcript as .txt, .vtt or .srt.".into())
+            return Err(
+                "Word and other document files can't be read. Save or export the transcript as .txt, .vtt or .srt."
+                    .into(),
+            )
         }
         _ => String::from_utf8_lossy(bytes).into_owned(),
     };
@@ -65,6 +90,9 @@ fn decode_text(bytes: &[u8]) -> AppResult<String> {
 /// The pasted text, or else the file's.
 fn source_text(text: Option<String>, path: Option<&str>) -> AppResult<String> {
     match (text.filter(|t| !t.trim().is_empty()), path) {
+        (Some(text), _) if text.len() as u64 > MAX_FILE_BYTES => {
+            Err("That's too much text to be a transcript (over 20 MB)".into())
+        }
         (Some(text), _) => Ok(text),
         (None, Some(path)) => read_transcript_file(Path::new(path)),
         (None, None) => Err("Paste a transcript or choose a transcript file".into()),
@@ -72,7 +100,9 @@ fn source_text(text: Option<String>, path: Option<&str>) -> AppResult<String> {
 }
 
 fn file_stem(path: Option<&str>) -> Option<String> {
-    path.and_then(|p| Path::new(p).file_stem()).map(|s| s.to_string_lossy().trim().to_string()).filter(|s| !s.is_empty())
+    path.and_then(|p| Path::new(p).file_stem())
+        .map(|s| s.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 pub(crate) fn preview(parsed: &ParsedTranscript, path: Option<&str>) -> TranscriptPreview {
@@ -83,7 +113,8 @@ pub(crate) fn preview(parsed: &ParsedTranscript, path: Option<&str>) -> Transcri
         words: parsed.turns.iter().map(|t| t.text.split_whitespace().count()).sum(),
         duration_ms: parsed.duration_ms,
         file_name: file_stem(path),
-        started_at: path.map(|p| super::meetings::recording_started(Path::new(p), parsed.duration_ms as i64).to_rfc3339()),
+        started_at: path
+            .map(|p| super::meetings::recording_started(Path::new(p), parsed.duration_ms as i64).to_rfc3339()),
     }
 }
 
@@ -94,7 +125,12 @@ pub(crate) fn save_transcript_meeting(
     title: &str,
     started_at: Option<DateTime<Utc>>,
 ) -> AppResult<i64> {
-    let transcript = parsed.turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+    let transcript = parsed
+        .turns
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     super::meetings::insert_meeting(
         conn,
         &super::meetings::NewMeeting {
@@ -157,7 +193,8 @@ pub async fn import_meeting_transcript(
             .or_else(|| file_stem(path.as_deref()))
             .unwrap_or_else(|| DEFAULT_TITLE.to_string());
         let started_at = started_at.or_else(|| {
-            path.as_deref().map(|p| super::meetings::recording_started(Path::new(p), parsed.duration_ms as i64))
+            path.as_deref()
+                .map(|p| super::meetings::recording_started(Path::new(p), parsed.duration_ms as i64))
         });
         let conn = super::meetings::open_connection()?;
         save_transcript_meeting(&conn, &parsed, &title, started_at)
@@ -166,7 +203,10 @@ pub async fn import_meeting_transcript(
     .map_err(|e| format!("Importing the transcript failed: {e}"))??;
     crate::meeting_sync::request_sync();
     // The meetings list reloads on this, as after a recording import.
-    let _ = app.emit(crate::events::MEETING_PROCESSING_COMPLETE, serde_json::json!({"meeting_id": id, "imported": true}));
+    let _ = app.emit(
+        crate::events::MEETING_PROCESSING_COMPLETE,
+        serde_json::json!({"meeting_id": id, "imported": true}),
+    );
     Ok(id)
 }
 
@@ -177,8 +217,12 @@ mod tests {
     #[test]
     fn saves_a_meeting_without_audio() {
         let conn = crate::test_support::meetings_db();
-        let parsed = parse_transcript("Alice: We will ship on Friday.\nBob: I'll send the notes to Priya.\nAlice: Thanks.\n").unwrap();
-        let start = DateTime::parse_from_rfc3339("2026-12-01T15:00:00Z").unwrap().with_timezone(&Utc);
+        let parsed =
+            parse_transcript("Alice: We will ship on Friday.\nBob: I'll send the notes to Priya.\nAlice: Thanks.\n")
+                .unwrap();
+        let start = DateTime::parse_from_rfc3339("2026-12-01T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
         let id = save_transcript_meeting(&conn, &parsed, "Planning", Some(start)).unwrap();
         let (title, platform, created, audio, speakers, duration, raw): (String, String, String, Option<String>, i64, i64, String) = conn
             .query_row(
@@ -193,7 +237,11 @@ mod tests {
         assert_eq!(speakers, 2);
         assert_eq!(duration as u64, parsed.duration_ms);
         assert!(raw.starts_with("We will ship on Friday."));
-        let turns: i64 = conn.query_row("SELECT COUNT(*) FROM meeting_turns WHERE meeting_id=?1", [id], |r| r.get(0)).unwrap();
+        let turns: i64 = conn
+            .query_row("SELECT COUNT(*) FROM meeting_turns WHERE meeting_id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(turns, 3);
     }
 
@@ -212,9 +260,15 @@ mod tests {
 
     #[test]
     fn pasted_text_wins_and_titles_come_from_the_file_name() {
-        assert_eq!(source_text(Some("Ann: hi".into()), Some("/nope.txt")).unwrap(), "Ann: hi");
+        assert_eq!(
+            source_text(Some("Ann: hi".into()), Some("/nope.txt")).unwrap(),
+            "Ann: hi"
+        );
         assert!(source_text(Some("  ".into()), None).is_err());
-        assert_eq!(file_stem(Some("/x/Weekly sync 2026-12-01.vtt")).as_deref(), Some("Weekly sync 2026-12-01"));
+        assert_eq!(
+            file_stem(Some("/x/Weekly sync 2026-12-01.vtt")).as_deref(),
+            Some("Weekly sync 2026-12-01")
+        );
         assert!(parse_started_at(Some("yesterday")).is_err());
         assert_eq!(parse_started_at(Some("")).unwrap(), None);
         assert!(parse_started_at(Some("2026-12-01T10:00:00-05:00")).unwrap().is_some());
@@ -225,7 +279,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ts-transcript-import-{:08x}", rand::random::<u32>()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Team call.vtt");
-        std::fs::write(&path, "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n<v Ann>Hello\n\n00:00:02.000 --> 00:00:04.000\n<v Ben>Hi Ann\n").unwrap();
+        std::fs::write(
+            &path,
+            "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n<v Ann>Hello\n\n00:00:02.000 --> 00:00:04.000\n<v Ben>Hi Ann\n",
+        )
+        .unwrap();
         let path = path.to_string_lossy().to_string();
         let parsed = parse_transcript(&source_text(None, Some(&path)).unwrap()).unwrap();
         let shown = preview(&parsed, Some(&path));

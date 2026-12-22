@@ -1,7 +1,11 @@
 use super::*;
 
 fn said(parsed: &ParsedTranscript) -> Vec<(&str, &str)> {
-    parsed.turns.iter().map(|t| (t.speaker_name.as_str(), t.text.as_str())).collect()
+    parsed
+        .turns
+        .iter()
+        .map(|t| (t.speaker_name.as_str(), t.text.as_str()))
+        .collect()
 }
 
 fn times(parsed: &ParsedTranscript) -> Vec<(u64, u64)> {
@@ -24,7 +28,13 @@ fn webvtt_with_voice_tags_merges_a_speakers_cues() {
     let text = "\u{feff}WEBVTT\r\nKind: captions\r\n\r\nNOTE written by Teams\r\n\r\n1\r\n00:00:01.000 --> 00:00:04.000\r\n<v Alice Smith>Hello everyone.</v>\r\n\r\n2\r\n00:00:04.500 --> 00:00:06.000\r\n<v Alice Smith>Let's start.</v>\r\n\r\n3\r\n00:00:06.000 --> 00:00:09.250 align:start\r\n<v Bob>Sounds <i>good</i> &amp; ready.</v>\r\n";
     let parsed = parse_transcript(text).unwrap();
     assert_eq!(parsed.format, TranscriptFormat::WebVtt);
-    assert_eq!(said(&parsed), vec![("Alice Smith", "Hello everyone. Let's start."), ("Bob", "Sounds good & ready.")]);
+    assert_eq!(
+        said(&parsed),
+        vec![
+            ("Alice Smith", "Hello everyone. Let's start."),
+            ("Bob", "Sounds good & ready.")
+        ]
+    );
     assert_eq!(times(&parsed), vec![(1_000, 6_000), (6_000, 9_250)]);
     assert_eq!(parsed.duration_ms, 9_250);
     assert_eq!(parsed.turns[0].speaker_id, "imported_1");
@@ -32,10 +42,38 @@ fn webvtt_with_voice_tags_merges_a_speakers_cues() {
 }
 
 #[test]
+fn names_written_last_first_are_speakers() {
+    let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSmith, John: hello\n\n00:00:03.000 --> 00:00:04.000\nDoe, Jane: hi\n\n00:00:05.000 --> 00:00:06.000\nSmith, John: bye\n";
+    let parsed = parse_transcript(vtt).unwrap();
+    assert_eq!(speaker_names(&parsed.turns), ["Smith, John", "Doe, Jane"]);
+    assert_eq!(said(&parsed)[0], ("Smith, John", "hello"));
+    let headings = parse_transcript("Smith, John  0:05\nhello\n\nvan Dyke, Anna M.  0:09\nhi\n").unwrap();
+    assert_eq!(speaker_names(&headings.turns), ["Smith, John", "van Dyke, Anna M."]);
+    for name in [
+        "Yes, and then",
+        "Monday, 3 March",
+        "Well, okay",
+        "Smith,John",
+        "Smith, ",
+        ", John",
+        "A, B, C",
+    ] {
+        assert!(!looks_like_name(name), "{name}");
+    }
+}
+
+#[test]
 fn webvtt_with_name_prefixes_and_class_voice_tags() {
     let zoom = "WEBVTT\n\n1\n00:00:00.000 --> 00:00:02.000\nAlice: Hi Bob.\n\n2\n00:00:02.000 --> 00:00:05.000\nBob: Hi Alice, how are you?\n\n3\n00:00:05.000 --> 00:00:07.000\nAlice: Good.\n";
     let parsed = parse_transcript(zoom).unwrap();
-    assert_eq!(said(&parsed), vec![("Alice", "Hi Bob."), ("Bob", "Hi Alice, how are you?"), ("Alice", "Good.")]);
+    assert_eq!(
+        said(&parsed),
+        vec![
+            ("Alice", "Hi Bob."),
+            ("Bob", "Hi Alice, how are you?"),
+            ("Alice", "Good.")
+        ]
+    );
     assert_eq!(parsed.turns[2].speaker_id, "imported_1");
 
     let classed = "WEBVTT\n\n00:01.000 --> 00:03.000\n<v.loud Carol>Quiet please\n";
@@ -58,7 +96,14 @@ fn srt_is_read_with_comma_milliseconds() {
     let parsed = parse_transcript(text).unwrap();
     assert_eq!(parsed.format, TranscriptFormat::Srt);
     // The 16.5 s pause keeps Dana's cues apart.
-    assert_eq!(said(&parsed), vec![("Dana", "First line still Dana"), ("Dana", "After a long pause"), ("Eli", "My turn")]);
+    assert_eq!(
+        said(&parsed),
+        vec![
+            ("Dana", "First line still Dana"),
+            ("Dana", "After a long pause"),
+            ("Eli", "My turn")
+        ]
+    );
     assert_eq!(times(&parsed)[0], (1_000, 3_500));
     assert_eq!(parsed.turns[0].speaker_id, parsed.turns[1].speaker_id);
 }
@@ -67,7 +112,13 @@ fn srt_is_read_with_comma_milliseconds() {
 fn captions_without_speakers_become_one_speaker_in_bounded_turns() {
     let mut text = String::from("WEBVTT\n\n");
     for i in 0..60u64 {
-        text.push_str(&format!("00:{:02}:{:02}.000 --> 00:{:02}:{:02}.500\nline {i}\n\n", i * 3 / 60, i * 3 % 60, i * 3 / 60, i * 3 % 60 + 2));
+        text.push_str(&format!(
+            "00:{:02}:{:02}.000 --> 00:{:02}:{:02}.500\nline {i}\n\n",
+            i * 3 / 60,
+            i * 3 % 60,
+            i * 3 / 60,
+            i * 3 % 60 + 2
+        ));
     }
     let parsed = parse_transcript(&text).unwrap();
     assert!(parsed.turns.len() >= 2, "180 s of captions should not be one turn");
@@ -131,13 +182,20 @@ fn timestamped_chat_lines_in_several_styles() {
 #[test]
 fn timestamped_lines_without_names_and_continuation_lines() {
     let parsed = parse_transcript("[00:00:01] first thing\n[00:00:04] second thing\nmore of the second\n").unwrap();
-    assert_eq!(said(&parsed), vec![("Speaker 1", "first thing"), ("Speaker 1", "second thing more of the second")]);
+    assert_eq!(
+        said(&parsed),
+        vec![
+            ("Speaker 1", "first thing"),
+            ("Speaker 1", "second thing more of the second")
+        ]
+    );
     assert_eq!(times(&parsed)[0], (1_000, 4_000));
 }
 
 #[test]
 fn speaker_lines_without_times_get_synthesised_times() {
-    let text = "Alice: We should ship it on Friday if the tests pass.\nBob: Agreed.\nAlice: Great, I'll tell the team.\n";
+    let text =
+        "Alice: We should ship it on Friday if the tests pass.\nBob: Agreed.\nAlice: Great, I'll tell the team.\n";
     let parsed = parse_transcript(text).unwrap();
     assert_eq!(parsed.format, TranscriptFormat::SpeakerLines);
     assert_eq!(said(&parsed)[1], ("Bob", "Agreed."));
@@ -152,7 +210,10 @@ fn speaker_lines_without_times_get_synthesised_times() {
 #[test]
 fn speaker_headings_without_times() {
     let parsed = parse_transcript("Alice:\nHello there\nhow are you\n\nBob:\nFine thanks\n").unwrap();
-    assert_eq!(said(&parsed), vec![("Alice", "Hello there how are you"), ("Bob", "Fine thanks")]);
+    assert_eq!(
+        said(&parsed),
+        vec![("Alice", "Hello there how are you"), ("Bob", "Fine thanks")]
+    );
 }
 
 #[test]
@@ -170,7 +231,9 @@ fn labels_that_are_not_people_stay_in_the_text() {
     assert_eq!(parsed.turns[0].text, "Note: the budget is due.");
 
     // One stray "word: text" among prose is not a speaker either.
-    let parsed = parse_transcript("Reminder: bring snacks.\nThen we discussed the roadmap at length.\nAnd the launch.\n").unwrap();
+    let parsed =
+        parse_transcript("Reminder: bring snacks.\nThen we discussed the roadmap at length.\nAnd the launch.\n")
+            .unwrap();
     assert_eq!(parsed.format, TranscriptFormat::Plain);
     assert_eq!(parsed.turns.len(), 1);
 }
@@ -196,7 +259,13 @@ fn sentences_and_urls_are_not_names() {
 fn plain_paragraphs_are_turns_of_one_speaker() {
     let parsed = parse_transcript("First paragraph\nwraps here.\n\n\nSecond paragraph.\n").unwrap();
     assert_eq!(parsed.format, TranscriptFormat::Plain);
-    assert_eq!(said(&parsed), vec![("Speaker 1", "First paragraph wraps here."), ("Speaker 1", "Second paragraph.")]);
+    assert_eq!(
+        said(&parsed),
+        vec![
+            ("Speaker 1", "First paragraph wraps here."),
+            ("Speaker 1", "Second paragraph.")
+        ]
+    );
     assert_eq!(parsed.turns[0].speaker_id, parsed.turns[1].speaker_id);
     assert_ordered(&parsed);
 }
@@ -205,7 +274,14 @@ fn plain_paragraphs_are_turns_of_one_speaker() {
 fn google_meet_style_time_markers_date_the_next_line() {
     let text = "Project kickoff - Transcript\n00:00:00\n\nAlice: Welcome all.\nBob: Thanks.\n00:05:00\n\nAlice: Five minutes in.\n";
     let parsed = parse_transcript(text).unwrap();
-    assert_eq!(said(&parsed), vec![("Alice", "Welcome all."), ("Bob", "Thanks."), ("Alice", "Five minutes in.")]);
+    assert_eq!(
+        said(&parsed),
+        vec![
+            ("Alice", "Welcome all."),
+            ("Bob", "Thanks."),
+            ("Alice", "Five minutes in.")
+        ]
+    );
     assert_eq!(parsed.turns[0].start_ms, 0);
     assert_eq!(parsed.turns[2].start_ms, 300_000);
     assert_ordered(&parsed);
@@ -221,7 +297,12 @@ fn speaker_names_match_regardless_of_case_and_keep_first_spelling() {
 
 #[test]
 fn empty_input_is_an_error() {
-    for text in ["", "\u{feff}  \r\n\r\n", "WEBVTT\n\nNOTE nothing here\n", "Transcribed by https://otter.ai"] {
+    for text in [
+        "",
+        "\u{feff}  \r\n\r\n",
+        "WEBVTT\n\nNOTE nothing here\n",
+        "Transcribed by https://otter.ai",
+    ] {
         let error = parse_transcript(text).unwrap_err();
         assert!(error.contains("No transcript text"), "{text:?}: {error}");
     }
@@ -240,7 +321,10 @@ fn times_parse_with_fractions() {
 fn teams_vtt_with_cue_ids_and_otter_unknown_speakers() {
     let teams = "WEBVTT\n\n6b3c9a2e-1f4d-4c2a-9e0b-1a2b3c4d5e6f/17-0\n00:00:03.120 --> 00:00:05.480\n<v Priya Patel>Can everyone hear me?</v>\n\n6b3c9a2e-1f4d-4c2a-9e0b-1a2b3c4d5e6f/18-0\n00:00:06.000 --> 00:00:07.000\n<v Sam Lee>Yes.</v>\n";
     let parsed = parse_transcript(teams).unwrap();
-    assert_eq!(said(&parsed), vec![("Priya Patel", "Can everyone hear me?"), ("Sam Lee", "Yes.")]);
+    assert_eq!(
+        said(&parsed),
+        vec![("Priya Patel", "Can everyone hear me?"), ("Sam Lee", "Yes.")]
+    );
 
     let otter = "Unknown Speaker  0:00\nHello?\n\nSpeaker 2  0:03\nHi, yes.\n";
     let parsed = parse_transcript(otter).unwrap();
@@ -250,9 +334,80 @@ fn teams_vtt_with_cue_ids_and_otter_unknown_speakers() {
 #[test]
 fn odd_input_never_panics() {
     for text in [
-        "-->", "00:00 --> ", "1\n99:99:99,999 --> 00:00:00,000\nx", "[]: :", "::::", "[0:00]", "0:00\n0:01\n", "a:\n:b",
-        "<v >", "WEBVTT\n\n00:00.000 --> 00:01.000\n<v Ann>", "\u{feff}", "\0\0", "é: ü\né: ö", "[00:00:01.5555] x",
+        "-->",
+        "00:00 --> ",
+        "1\n99:99:99,999 --> 00:00:00,000\nx",
+        "[]: :",
+        "::::",
+        "[0:00]",
+        "0:00\n0:01\n",
+        "a:\n:b",
+        "<v >",
+        "WEBVTT\n\n00:00.000 --> 00:01.000\n<v Ann>",
+        "\u{feff}",
+        "\0\0",
+        "é: ü\né: ö",
+        "[00:00:01.5555] x",
     ] {
         let _ = parse_transcript(text);
     }
+}
+
+#[test]
+fn a_sentence_that_ends_with_a_time_stays_what_was_said() {
+    for (text, expected) in [
+        (
+            "Alice Smith  0:05\nCan we move the review?\nLet's do it at 2:30\n\nBob  0:12\nSure.\n",
+            "Can we move the review? Let's do it at 2:30",
+        ),
+        (
+            "Alice Smith  0:05\nThe call starts at 10:00\nso join a bit early.\n\nBob  0:12\nSure.\n",
+            "The call starts at 10:00 so join a bit early.",
+        ),
+        (
+            "Alice Smith  0:05\nWe are free\nUntil Friday 10:00\n\nBob  0:12\nSure.\n",
+            "We are free Until Friday 10:00",
+        ),
+    ] {
+        let parsed = parse_transcript(text).unwrap();
+        assert_eq!(said(&parsed), [("Alice Smith", expected), ("Bob", "Sure.")]);
+    }
+}
+
+#[test]
+fn headings_written_with_one_space_are_still_speakers() {
+    let parsed = parse_transcript("Alice van der Berg 0:05\nHello.\nSpeaker 2 0:09\nHi.\n").unwrap();
+    assert_eq!(said(&parsed), [("Alice van der Berg", "Hello."), ("Speaker 2", "Hi.")]);
+    // A title on the line above doesn't make the first heading part of it.
+    let parsed = parse_transcript("Weekly sync\nAlice Smith 0:05\nHello.\nBob d'Angelo 0:09\nHi.\n").unwrap();
+    assert_eq!(speaker_names(&parsed.turns), ["Alice Smith", "Bob d'Angelo"]);
+    // Two spaces mark a heading however the name is written.
+    let parsed = parse_transcript("maria from sales  0:05\nHello.\n\nbob  0:09\nHi.\n").unwrap();
+    assert_eq!(said(&parsed), [("maria from sales", "Hello."), ("bob", "Hi.")]);
+}
+
+#[test]
+fn a_long_opening_paragraph_without_a_name_is_kept() {
+    let intro = "Welcome everyone and thank you for joining on such short notice today because we have a lot to cover before the board meets on Friday and I want every one of these points written down.";
+    let short = "Okay, let's get started with the budget review then.";
+    for opening in [intro, short] {
+        let text = format!("{opening}\n\nAlice: I will take the budget.\nBob: I will take hiring.\nAlice: Good.\n");
+        let parsed = parse_transcript(&text).unwrap();
+        assert_eq!(said(&parsed)[0], ("Speaker 1", opening));
+    }
+    // A title and a date are still left out.
+    let parsed =
+        parse_transcript("Weekly sync\nThu, 7 Nov 2026\n\nAlice: Morning.\nBob: Hi.\nAlice: Right.\n").unwrap();
+    assert_eq!(said(&parsed)[0].0, "Alice");
+}
+
+#[test]
+fn clock_times_that_cross_midnight_stay_in_order() {
+    let text =
+        "[23:58:10] Alice: Nearly midnight, last item.\n[23:59:40] Bob: Agreed.\n[00:01:05] Alice: Happy new year.\n";
+    let parsed = parse_transcript(text).unwrap();
+    assert_ordered(&parsed);
+    let starts: Vec<u64> = times(&parsed).iter().map(|t| t.0).collect();
+    assert_eq!(starts, [0, 90_000, 175_000]);
+    assert!(parsed.duration_ms < 4 * 60 * 1000, "{}", parsed.duration_ms);
 }
