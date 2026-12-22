@@ -189,88 +189,162 @@ fn whisper_file_model_id(name: &str) -> Option<String> {
     config.files.iter().any(|file| file.filename == name).then_some(id)
 }
 
-fn owned_recording_files(recordings: &Path) -> Result<Vec<PathBuf>, String> {
+/// Whether `name`, in the recordings subfolder `folder`, is a file the app wrote.
+fn is_app_recording(folder: &str, name: &str) -> bool {
+    if folder == "continuation" {
+        return name == "pending.json"
+            || name
+                .strip_prefix("meeting_")
+                .and_then(|n| n.strip_suffix(".wav"))
+                .is_some_and(|id| id.parse::<i64>().is_ok());
+    }
+    [
+        "meeting_",
+        "import_",
+        "trimmed_",
+        "recovered_",
+        "synced_",
+        "snippet_",
+        "sample-",
+        "voice-",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+        || (folder.starts_with("audio")
+            && name
+                .strip_prefix("dictation_")
+                .and_then(|name| name.strip_suffix(".wav"))
+                .is_some_and(|id| id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())))
+}
+
+fn owned_files_in(recordings: &Path, folder: &str) -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
-    for folder in ["audio", "snippets", "voicebank", "continuation"] {
-        let entries = match fs::read_dir(recordings.join(folder)) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("Could not inspect {folder} before resetting: {e}")),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let owned = if folder == "continuation" {
-                name == "pending.json"
-                    || name
-                        .strip_prefix("meeting_")
-                        .and_then(|n| n.strip_suffix(".wav"))
-                        .is_some_and(|id| id.parse::<i64>().is_ok())
-            } else {
-                name.starts_with("meeting_")
-                    || name.starts_with("snippet_")
-                    || name.starts_with("sample-")
-                    || name.starts_with("voice-")
-                    || name.starts_with("import_")
-                    || (folder == "audio"
-                        && name
-                            .strip_prefix("dictation_")
-                            .and_then(|name| name.strip_suffix(".wav"))
-                            .is_some_and(|id| id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())))
-            };
-            if owned {
-                paths.push(entry.path());
-            }
+    let entries = match fs::read_dir(recordings.join(folder)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
+        Err(e) => return Err(format!("Could not inspect {folder} before resetting: {e}")),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_type().map_err(|e| e.to_string())?.is_file()
+            && is_app_recording(folder, &entry.file_name().to_string_lossy())
+        {
+            paths.push(entry.path());
         }
     }
     Ok(paths)
 }
 
-fn custom_reset_manifest() -> Result<ResetManifest, String> {
-    let mut managed_files = Vec::new();
-    let recordings = crate::storage::current_dir(crate::storage::Area::Recordings)?;
-    let default_recordings = crate::storage::default_dir(crate::storage::Area::Recordings)?;
-    if recordings != default_recordings {
-        if !recordings.exists() {
-            return Err("Reconnect the custom recordings drive before resetting app data".into());
+fn owned_recording_files(recordings: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    // Trimming keeps the whole original in audio/before-trim.
+    for folder in ["audio", "audio/before-trim", "snippets", "voicebank", "continuation"] {
+        paths.extend(owned_files_in(recordings, folder)?);
+    }
+    Ok(paths)
+}
+
+/// Recordings the library still names in folders used before `current`, and
+/// what trimming set aside there.
+fn earlier_recording_files(conn: &rusqlite::Connection, current: &Path) -> Result<Vec<PathBuf>, String> {
+    let name = |path: &Path| {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let mut paths = Vec::new();
+    let mut earlier = std::collections::BTreeSet::new();
+    for path in crate::recordings_elsewhere::recordings_outside(conn, current)? {
+        let Some(dir) = path.parent() else { continue };
+        let folder = name(dir);
+        if ["audio", "snippets", "voicebank"].contains(&folder.as_str()) && is_app_recording(&folder, &name(&path)) {
+            earlier.extend(dir.parent().map(Path::to_path_buf));
+            paths.push(path);
         }
-        let conn = crate::commands::meetings::open_connection()?;
-        for (table, column, json) in [
-            ("meetings", "audio_path", false),
-            ("transcriptions", "review_audio_path", false),
-            ("meeting_turns", "snippet_path", false),
-            ("meeting_turns", "candidate_snippets", true),
-            ("speaker_vault", "snippet_path", false),
-            ("speaker_vault", "candidate_snippets", true),
-            ("speaker_voiceprints", "clip_path", false),
-        ] {
-            let Ok(mut statement) = conn.prepare(&format!("SELECT {column} FROM {table} WHERE {column} IS NOT NULL"))
-            else {
-                continue;
+    }
+    for root in earlier {
+        paths.extend(owned_files_in(&root, "audio/before-trim")?);
+    }
+    Ok(paths)
+}
+
+/// Whether `name` in a models folder is something this app downloaded.
+fn is_managed_model(name: &str) -> bool {
+    whisper_file_model_id(name).is_some()
+        || (!name.starts_with("ggml-") && crate::commands::model_registry::get_model_config(name).is_some())
+        || matches!(
+            name,
+            crate::llm::MODEL_DIR
+                | crate::llm::V3_DIR
+                | "speaker"
+                | "diarization-nemotron3"
+                | crate::action_extraction::MODEL_DIR
+                | crate::action_extraction::OLD_MODEL_DIR
+                | "verified.json"
+        )
+        || name.ends_with(".downloading")
+        || (name.starts_with("ggml-") && name.ends_with("-encoder.mlmodelc"))
+}
+
+/// Files the library names inside the custom recordings folder.
+fn named_in_folder(conn: &rusqlite::Connection, recordings: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    for (table, column, json) in [
+        ("meetings", "audio_path", false),
+        ("transcriptions", "review_audio_path", false),
+        ("meeting_turns", "snippet_path", false),
+        ("meeting_turns", "candidate_snippets", true),
+        ("speaker_vault", "snippet_path", false),
+        ("speaker_vault", "candidate_snippets", true),
+        ("speaker_voiceprints", "clip_path", false),
+    ] {
+        let Ok(mut statement) = conn.prepare(&format!("SELECT {column} FROM {table} WHERE {column} IS NOT NULL"))
+        else {
+            continue;
+        };
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for value in rows {
+            let value = value.map_err(|e| e.to_string())?;
+            let paths = if json {
+                serde_json::from_str::<Vec<String>>(&value).unwrap_or_default()
+            } else {
+                vec![value]
             };
-            let rows = statement
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|e| e.to_string())?;
-            for value in rows {
-                let value = value.map_err(|e| e.to_string())?;
-                let paths = if json {
-                    serde_json::from_str::<Vec<String>>(&value).unwrap_or_default()
-                } else {
-                    vec![value]
-                };
-                for path in paths {
-                    let path = PathBuf::from(path);
-                    if path.starts_with(&recordings) && path.is_file() {
-                        managed_files.push(path);
-                    }
+            for path in paths {
+                let path = PathBuf::from(path);
+                if path.starts_with(recordings) && path.is_file() {
+                    found.push(path);
                 }
             }
         }
     }
-    if recordings != default_recordings {
+    Ok(found)
+}
+
+fn custom_reset_manifest() -> Result<ResetManifest, String> {
+    let mut managed_files = Vec::new();
+    let recordings = crate::storage::current_dir(crate::storage::Area::Recordings)?;
+    let custom = recordings != crate::storage::default_dir(crate::storage::Area::Recordings)?;
+    if custom && !recordings.exists() {
+        return Err("Reconnect the custom recordings drive before resetting app data".into());
+    }
+    let named = || -> Result<Vec<PathBuf>, String> {
+        let conn = crate::commands::meetings::open_connection()?;
+        let mut paths = earlier_recording_files(&conn, &recordings)?;
+        if custom {
+            paths.extend(named_in_folder(&conn, &recordings)?);
+        }
+        Ok(paths)
+    };
+    match named() {
+        Ok(paths) => managed_files.extend(paths),
+        // A damaged library is a reason to reset, not to refuse one.
+        Err(e) if !custom => log::warn!("[RESET] Could not look for recordings in an earlier folder: {e}"),
+        Err(e) => return Err(e),
+    }
+    if custom {
         managed_files.extend(owned_recording_files(&recordings)?);
     }
     let models = crate::storage::current_dir(crate::storage::Area::Models)?;
@@ -281,14 +355,7 @@ fn custom_reset_manifest() -> Result<ResetManifest, String> {
         for entry in fs::read_dir(&models).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let known = whisper_file_model_id(&name).is_some()
-                || (!name.starts_with("ggml-") && crate::commands::model_registry::get_model_config(&name).is_some())
-                || matches!(
-                    name.as_str(),
-                    "flowscribe_v3" | "speaker" | "diarization-nemotron3" | "verified.json"
-                )
-                || name.ends_with(".downloading")
-                || (name.starts_with("ggml-") && name.ends_with("-encoder.mlmodelc"));
+            let known = is_managed_model(&name);
             if known {
                 managed_files.push(entry.path());
             }
@@ -299,18 +366,28 @@ fn custom_reset_manifest() -> Result<ResetManifest, String> {
     Ok(ResetManifest { managed_files })
 }
 
-/// Runs a pending factory reset: clears the app's folders under `local` (and
-/// `roaming`, where settings.json lives on Windows), then removes `marker`.
-/// On failure the marker stays, so the reset retries on the next launch.
-fn run_pending_factory_reset(
+/// True when the library changed well after the reset was asked for. The app
+/// quits to run a reset, so that is work a reset must not take with it.
+fn used_since(marker: &Path, local: &Path) -> bool {
+    // Longer than the app takes to write its history while quitting.
+    const MARGIN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    let Some(asked) = modified(marker) else {
+        return false;
+    };
+    ["Taurscribe", "taurscribe"].iter().any(|name| {
+        ["transcript_history.db", "transcript_history.db-wal"]
+            .iter()
+            .any(|file| modified(&local.join(name).join(file)).is_some_and(|at| at > asked + MARGIN))
+    })
+}
+
+fn clear_for_reset(
     marker: &Path,
     local: &Path,
     roaming: Option<&Path>,
     program_dir: Option<&Path>,
-) -> Result<bool, String> {
-    if !marker.exists() {
-        return Ok(false);
-    }
+) -> Result<(), String> {
     let manifest = fs::read(marker)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ResetManifest>(&bytes).ok())
@@ -328,7 +405,42 @@ fn run_pending_factory_reset(
             let _ = clear_app_data_root(&roaming.join(name), program_dir);
         }
     }
-    remove_path_with_retries(marker)?;
+    Ok(())
+}
+
+/// Runs a pending factory reset: clears the app's folders under `local` (and
+/// `roaming`, where settings.json lives on Windows), then removes `marker`.
+/// A reset gets one try: one that fails, or that the app has been used since,
+/// is dropped and reported, so it can never take later work with it.
+fn run_pending_factory_reset(
+    marker: &Path,
+    local: &Path,
+    roaming: Option<&Path>,
+    program_dir: Option<&Path>,
+) -> Result<bool, String> {
+    if !marker.exists() {
+        return Ok(false);
+    }
+    let result = if used_since(marker, local) {
+        Err(
+            "An earlier factory reset never finished. It wasn't run now because you've used the app since. \
+             To reset, go to Settings → About."
+                .to_string(),
+        )
+    } else {
+        clear_for_reset(marker, local, roaming, program_dir).map_err(|e| {
+            format!(
+                "A file couldn't be removed, so the factory reset stopped partway and won't run again by itself. \
+                 Close anything using it, then reset again in Settings → About. {e}"
+            )
+        })
+    };
+    let removed = remove_path_with_retries(marker);
+    result?;
+    // Left behind, it is dropped by the check above once the app is used again.
+    if let Err(e) = removed {
+        log::warn!("[RESET] {e}");
+    }
     log::info!("[RESET] Factory reset completed successfully.");
     Ok(true)
 }
@@ -336,6 +448,8 @@ fn run_pending_factory_reset(
 /// Set when this launch finished a factory reset, until the page has cleared
 /// the webview's own storage (which lives outside the app's data folders).
 static RESET_THIS_LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Why this launch's pending reset did not finish, until the window has shown it.
+static RESET_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// True when this launch finished a pending reset. Runs before the log file
 /// is open (the reset would delete it), so the caller logs the outcome.
@@ -346,17 +460,25 @@ pub fn perform_pending_factory_reset_on_startup() -> Result<bool, String> {
     let marker_path = factory_reset_marker_path()?;
     let app_data = data_local_dir().ok_or_else(|| "Could not find app data directory".to_string())?;
     let program = program_dir();
-    let done = run_pending_factory_reset(&marker_path, &app_data, dirs::data_dir().as_deref(), program.as_deref())?;
-    if done {
-        RESET_THIS_LAUNCH.store(true, std::sync::atomic::Ordering::Release);
+    let done = run_pending_factory_reset(&marker_path, &app_data, dirs::data_dir().as_deref(), program.as_deref());
+    match &done {
+        Ok(true) => RESET_THIS_LAUNCH.store(true, std::sync::atomic::Ordering::Release),
+        Ok(false) => {}
+        Err(e) => *RESET_FAILURE.lock_or_recover() = Some(e.clone()),
     }
-    Ok(done)
+    done
 }
 
 /// True once, on the first call after a launch that finished a factory reset.
 #[tauri::command]
 pub fn take_factory_reset_completed() -> bool {
     RESET_THIS_LAUNCH.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// Why this launch's factory reset did not finish, once.
+#[tauri::command]
+pub fn take_factory_reset_failure() -> Option<String> {
+    RESET_FAILURE.lock_or_recover().take()
 }
 
 /// Unloads loaded models, resets in-memory runtime state, updates the tray/overlay,
@@ -638,6 +760,14 @@ mod factory_reset_tests {
     }
 
     #[test]
+    fn a_reset_removes_every_model_the_app_downloads_from_a_custom_folder() {
+        assert!(is_managed_model(crate::action_extraction::MODEL_DIR));
+        assert!(is_managed_model(crate::action_extraction::OLD_MODEL_DIR));
+        assert!(is_managed_model(crate::llm::MODEL_DIR));
+        assert!(!is_managed_model("my-own-model"));
+    }
+
+    #[test]
     fn reset_manifest_removes_managed_custom_data_and_preserves_unrelated_files() {
         let tmp = tempdir();
         let (local, roaming, marker) = tree(tmp.path());
@@ -720,19 +850,114 @@ mod factory_reset_tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_failed_reset_keeps_the_marker_so_it_retries() {
+    fn a_failed_reset_is_reported_and_never_runs_again_by_itself() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempdir();
         let (local, roaming, marker) = tree(tmp.path());
-        fs::write(&marker, b"pending").unwrap();
-        let locked = local.join("Taurscribe/meetings");
-        fs::write(locked.join("m.db"), b"x").unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        let held = tmp.path().join("custom/audio");
+        fs::create_dir_all(&held).unwrap();
+        let recording = held.join("meeting_1.wav");
+        fs::write(&recording, b"old").unwrap();
+        let manifest = ResetManifest {
+            managed_files: vec![recording.clone()],
+        };
+        fs::write(&marker, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::set_permissions(&held, fs::Permissions::from_mode(0o500)).unwrap();
+        let first = run_pending_factory_reset(&marker, &local, Some(&roaming), None);
+        fs::set_permissions(&held, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(first.unwrap_err().contains("won't run again by itself"));
+        assert!(!marker.exists());
 
-        let result = run_pending_factory_reset(&marker, &local, Some(&roaming), None);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(result.is_err(), "an undeletable folder is reported");
-        assert!(marker.exists(), "marker kept for the next launch");
+        // The app opens as usual and the user records more.
+        let newer = local.join("Taurscribe/transcript_history.db");
+        fs::write(&newer, b"new meetings").unwrap();
+        assert!(!run_pending_factory_reset(&marker, &local, Some(&roaming), None).unwrap());
+        assert!(newer.exists() && recording.exists());
+    }
+
+    fn set_age(path: &Path, seconds: u64) {
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_reset_the_app_has_been_used_since_is_not_run() {
+        let tmp = tempdir();
+        let (local, roaming, marker) = tree(tmp.path());
+        fs::write(&marker, b"pending").unwrap();
+        set_age(&marker, 24 * 60 * 60);
+        let history = local.join("Taurscribe/transcript_history.db");
+        fs::write(&history, b"a day of meetings").unwrap();
+
+        let error = run_pending_factory_reset(&marker, &local, Some(&roaming), None).unwrap_err();
+        assert!(error.contains("wasn't run"), "{error}");
+        assert!(history.exists() && !marker.exists());
+    }
+
+    #[test]
+    fn history_written_while_quitting_does_not_stop_a_reset() {
+        let tmp = tempdir();
+        let (local, roaming, marker) = tree(tmp.path());
+        fs::write(&marker, b"pending").unwrap();
+        set_age(&marker, 30);
+        fs::write(local.join("Taurscribe/transcript_history.db"), b"checkpoint").unwrap();
+        assert!(run_pending_factory_reset(&marker, &local, Some(&roaming), None).unwrap());
+        assert!(!local.join("Taurscribe").exists());
+    }
+
+    #[test]
+    fn factory_reset_removes_untrimmed_originals_in_a_custom_folder() {
+        let tmp = tempdir();
+        let custom = tmp.path().join("custom");
+        let aside = custom.join("audio/before-trim");
+        fs::create_dir_all(&aside).unwrap();
+        let originals = ["meeting_1.webm", "synced_m_abc.webm", "recovered_meeting_2.wav"].map(|n| aside.join(n));
+        let unrelated = aside.join("holiday.webm");
+        for path in originals.iter().chain([&unrelated]) {
+            fs::write(path, b"the whole call").unwrap();
+        }
+        let managed = owned_recording_files(&custom).unwrap();
+        assert!(originals.iter().all(|path| managed.contains(path)), "{managed:?}");
+        assert!(!managed.contains(&unrelated));
+    }
+
+    #[test]
+    fn factory_reset_removes_recordings_left_in_an_earlier_folder() {
+        let tmp = tempdir();
+        let earlier = tmp.path().join("earlier");
+        let recording = earlier.join("audio/meeting_1760000000000.webm");
+        let original = earlier.join("audio/before-trim/meeting_1750000000000.webm");
+        // Not the app's: the reset keeps it even though a meeting names it.
+        let own = tmp.path().join("Desktop/meeting_notes.wav");
+        let beside = earlier.join("audio/holiday.wav");
+        for path in [&recording, &original, &own, &beside] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"a call").unwrap();
+        }
+        let conn = crate::commands::meetings::open_connection().unwrap();
+        for path in [&recording, &own] {
+            conn.execute(
+                "INSERT INTO meetings(session_id,title,platform,app_name,url,created_at,duration_ms,audio_path,transcript_raw,category)
+                 VALUES(?1,'Call','p','a','','2026-11-17T10:00:00Z',1,?2,'t','work')",
+                rusqlite::params![format!("earlier-{:x}", rand::random::<u64>()), path.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        // The recordings folder in use is the default one.
+        let managed = custom_reset_manifest().unwrap().managed_files;
+        conn.execute(
+            "DELETE FROM meetings WHERE audio_path IN (?1,?2)",
+            [&recording, &own].map(|p| p.to_string_lossy()),
+        )
+        .unwrap();
+        assert!(managed.contains(&recording), "{managed:?}");
+        assert!(managed.contains(&original), "{managed:?}");
+        assert!(!managed.contains(&own) && !managed.contains(&beside), "{managed:?}");
     }
     #[test]
     fn a_reset_keeps_the_program_installed_in_the_data_folder() {
@@ -786,12 +1011,20 @@ mod exit_cleanup_tests {
         let source = include_str!("reset.rs");
         let body = &source[source.find("pub async fn factory_reset_app_data").unwrap()..];
         let windows = &body[body.find("#[cfg(target_os = \"windows\")]").unwrap()..];
-        let exit = windows.find("std::process::exit(0)").expect("Windows branch exits the process");
+        let exit = windows
+            .find("std::process::exit(0)")
+            .expect("Windows branch exits the process");
         let lib = include_str!("../lib.rs");
         let run_exit = &lib[lib.find("tauri::RunEvent::Exit =>").unwrap()..];
-        assert!(run_exit[..200].contains("release_outside_resources()"), "the Exit handler releases them");
+        assert!(
+            run_exit[..200].contains("release_outside_resources()"),
+            "the Exit handler releases them"
+        );
         let helper = &lib[lib.find("pub(crate) fn release_outside_resources()").unwrap()..];
-        assert!(helper[..200].contains("sync_setup::stop()"), "releasing stops the sync helper");
+        assert!(
+            helper[..200].contains("sync_setup::stop()"),
+            "releasing stops the sync helper"
+        );
         assert!(
             windows[..exit].contains("crate::release_outside_resources()"),
             "the Windows reset exits without releasing the sync helper and CLI endpoint"

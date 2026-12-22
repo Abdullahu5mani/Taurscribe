@@ -1,9 +1,9 @@
 use super::move_ops::{
-    publish_recordings_move, recover_recordings_move, remove_verified_sources, rewrite_recording_paths_in_db,
-    run_guarded_location_switch, MoveJournal, Mover,
+    prepare_location_switch, publish_recordings_move, recover_recordings_move, remove_verified_sources,
+    rewrite_recording_paths_in_db, run_guarded_location_switch, MoveJournal, Mover,
 };
 use super::speed::measure;
-use super::usage::{app_dir_bytes, breakdown_for, data_size};
+use super::usage::{app_dir_bytes, breakdown_for, data_size, linux_app_bytes};
 use super::*;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -137,7 +137,10 @@ fn write_atomic_cleans_up_temp_file_on_failure() {
     let target_dir = dir.path().join("occupied");
     std::fs::create_dir(&target_dir).unwrap();
     assert!(write_atomic(&target_dir, b"cannot replace directory").is_err());
-    assert!(!has_suffix_entry(dir.path(), ".tmp"), "temp file leaked after rename error");
+    assert!(
+        !has_suffix_entry(dir.path(), ".tmp"),
+        "temp file leaked after rename error"
+    );
 }
 
 #[test]
@@ -162,6 +165,7 @@ fn guarded_location_switch_validates_before_unload_and_publishes_after_guards_dr
         old.clone(),
         old.clone(),
         true,
+        None,
         |_| {
             unloaded_called.store(true, Ordering::SeqCst);
             Ok((true, true))
@@ -188,6 +192,7 @@ fn guarded_location_switch_validates_before_unload_and_publishes_after_guards_dr
         old.clone(),
         conflict,
         true,
+        None,
         |_| {
             unloaded_called.store(true, Ordering::SeqCst);
             Ok((true, true))
@@ -208,6 +213,7 @@ fn guarded_location_switch_validates_before_unload_and_publishes_after_guards_dr
         old.clone(),
         old.join("nested"),
         true,
+        None,
         |_| {
             unloaded_called.store(true, Ordering::SeqCst);
             Ok((true, true))
@@ -230,6 +236,7 @@ fn guarded_location_switch_validates_before_unload_and_publishes_after_guards_dr
         old,
         valid_dst,
         true,
+        None,
         |guard| {
             unload_saw_guard_alive = !guard.0.load(Ordering::SeqCst);
             Ok((true, true))
@@ -457,8 +464,7 @@ fn rewrite_paths_moves_only_old_folder_preserves_json_and_is_repeatable() {
         )
         .unwrap();
     }
-    let candidates =
-        serde_json::to_string(&[old_snippet.to_string_lossy(), outside.to_string_lossy()]).unwrap();
+    let candidates = serde_json::to_string(&[old_snippet.to_string_lossy(), outside.to_string_lossy()]).unwrap();
     conn.execute(
         "INSERT INTO meeting_turns (meeting_id, speaker_id, speaker_name, start_ms, end_ms, channel, text, snippet_path, candidate_snippets)
          VALUES (1, 'x', 'X', 0, 1, 1, '', ?1, ?2)",
@@ -478,11 +484,9 @@ fn rewrite_paths_moves_only_old_folder_preserves_json_and_is_repeatable() {
         ]
     );
     let (snippet, cands): (String, String) = conn
-        .query_row(
-            "SELECT snippet_path, candidate_snippets FROM meeting_turns",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .query_row("SELECT snippet_path, candidate_snippets FROM meeting_turns", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .unwrap();
     assert_eq!(snippet, new_snippet.to_string_lossy());
     assert_eq!(
@@ -495,8 +499,7 @@ fn rewrite_paths_moves_only_old_folder_preserves_json_and_is_repeatable() {
 #[test]
 fn rewrite_paths_does_not_repeat_when_new_path_extends_old() {
     let mut conn = db_with_paths(&["/data/meetings/a.webm"], r#"["/data/meetings/s1.wav"]"#);
-    rewrite_recording_paths_in_db(&mut conn, Path::new("/data/meetings/"), Path::new("/data/meetings-ext"))
-        .unwrap();
+    rewrite_recording_paths_in_db(&mut conn, Path::new("/data/meetings/"), Path::new("/data/meetings-ext")).unwrap();
     assert_eq!(audio_paths(&conn), ["/data/meetings-ext/a.webm"]);
     let cands: String = conn
         .query_row("SELECT candidate_snippets FROM meeting_turns", [], |r| r.get(0))
@@ -522,9 +525,7 @@ fn path_migration_rolls_back_if_any_column_update_fails() {
          BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
     )
     .unwrap();
-    assert!(
-        rewrite_recording_paths_in_db(&mut conn, Path::new("/tmp/meetings"), Path::new("/tmp/meetings2")).is_err()
-    );
+    assert!(rewrite_recording_paths_in_db(&mut conn, Path::new("/tmp/meetings"), Path::new("/tmp/meetings2")).is_err());
     let meeting_path: String = conn
         .query_row("SELECT audio_path FROM meetings", [], |row| row.get(0))
         .unwrap();
@@ -555,7 +556,8 @@ fn move_and_rollback_include_voiceprints_caches_and_nested_undo_paths() {
     conn.execute("INSERT INTO meeting_speaker_merges(meeting_id,from_speaker_id,from_speaker_name,into_speaker_id,into_speaker_name,turns_json,created_at) VALUES(1,'guest','Guest','alice','Alice',?1,'')", [turns.to_string()]).unwrap();
     rewrite_recording_paths_in_db(&mut conn, old, new).unwrap();
     assert_eq!(
-        conn.query_row("SELECT clip_path FROM speaker_voiceprints", [], |r| r.get::<_, String>(0))
+        conn.query_row("SELECT clip_path FROM speaker_voiceprints", [], |r| r
+            .get::<_, String>(0))
             .unwrap(),
         expected
     );
@@ -588,7 +590,8 @@ fn move_and_rollback_include_voiceprints_caches_and_nested_undo_paths() {
     .unwrap();
     assert_eq!(restored, turns);
     assert_eq!(
-        conn.query_row("SELECT clip_path FROM speaker_voiceprints", [], |r| r.get::<_, String>(0))
+        conn.query_row("SELECT clip_path FROM speaker_voiceprints", [], |r| r
+            .get::<_, String>(0))
             .unwrap(),
         clip
     );
@@ -600,14 +603,16 @@ fn review_audio_paths_move_and_roll_back_without_changing_import_sources() {
     conn.execute_batch("CREATE TABLE transcriptions(id INTEGER PRIMARY KEY,review_audio_path TEXT,source_path TEXT);INSERT INTO transcriptions VALUES(1,'/old/audio/dictation_test.wav','/external/source.wav');").unwrap();
     rewrite_recording_paths_in_db(&mut conn, Path::new("/old"), Path::new("/new")).unwrap();
     assert_eq!(
-        conn.query_row("SELECT review_audio_path FROM transcriptions", [], |r| r.get::<_, String>(0))
+        conn.query_row("SELECT review_audio_path FROM transcriptions", [], |r| r
+            .get::<_, String>(0))
             .unwrap(),
         // Joined with the platform's separator (`/new\audio/…` on Windows).
         Path::new("/new").join("audio/dictation_test.wav").to_string_lossy()
     );
     rewrite_recording_paths_in_db(&mut conn, Path::new("/new"), Path::new("/old")).unwrap();
     assert_eq!(
-        conn.query_row("SELECT review_audio_path FROM transcriptions", [], |r| r.get::<_, String>(0))
+        conn.query_row("SELECT review_audio_path FROM transcriptions", [], |r| r
+            .get::<_, String>(0))
             .unwrap(),
         Path::new("/old").join("audio/dictation_test.wav").to_string_lossy()
     );
@@ -636,6 +641,32 @@ fn dir_size_counts_nested_files() {
     std::fs::write(root.path().join("x/y/b"), [0u8; 5]).unwrap();
     assert_eq!(dir_size(root.path()), 15);
     assert_eq!(dir_size(&root.path().join("missing")), 0);
+}
+
+#[test]
+fn the_linux_program_and_its_libraries_are_counted_as_the_app() {
+    let root = TempDir::new("linux-app");
+    let file = |path: &str, size: usize| {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![0u8; size]).unwrap();
+        path
+    };
+    // Run from its own folder, the libraries beside it.
+    let built = file("build/taurscribe", 5_000);
+    file("build/libggml-base.so", 3_000);
+    file("build/libllama.so.0", 200);
+    file("build/notes.txt", 9);
+    assert_eq!(linux_app_bytes(&built, None), 8_200);
+    // Installed from a package: the neighbours in bin are other programs.
+    let installed = file("usr/bin/taurscribe", 500);
+    file("usr/bin/other-program", 900);
+    file("usr/lib/libssl.so", 900);
+    file("usr/lib/Taurscribe/linux-libs/libggml.so", 300);
+    assert_eq!(linux_app_bytes(&installed, None), 800);
+    let appimage = file("Taurscribe.AppImage", 4_000);
+    assert_eq!(linux_app_bytes(&installed, Some(&appimage)), 4_000);
+    assert_eq!(linux_app_bytes(&installed, Some(&root.path().join("gone"))), 800);
 }
 
 #[test]
@@ -732,8 +763,122 @@ fn move_contents_moves_nested_files_and_keeps_existing() {
     m.copy_contents(&src, &dst).unwrap();
     assert_eq!(std::fs::read(dst.join("sub").join("two.bin")).unwrap(), b"world!");
     assert!(src.join("one.bin").exists());
-    remove_verified_sources(&src, &dst, &m.verified).unwrap();
-    assert!(!src.join("one.bin").exists() && !src.join("sub").exists());
+    // Something that arrived after the copy was listed was never copied.
+    std::fs::write(src.join("sub").join("late.bin"), b"not copied").unwrap();
+    remove_verified_sources(&src, &dst, &m.verified, &Default::default()).unwrap();
+    assert!(!src.join("one.bin").exists() && !src.join("sub").join("two.bin").exists());
+    assert_eq!(std::fs::read(src.join("sub").join("late.bin")).unwrap(), b"not copied");
+}
+
+/// A move as `set_storage_location` makes it, without the database.
+fn move_area(area: super::Area, old: &Path, new: &Path, other: &Path) -> Result<(), String> {
+    let plan = prepare_location_switch(old.to_path_buf(), new.to_path_buf(), true, Some((area, other)))?;
+    let Some(total) = plan.copy_bytes else {
+        return Ok(());
+    };
+    let mut mover = Mover::new(&|_, _| {}, total);
+    mover.stays = plan.stays.clone();
+    mover.copy_contents(&plan.old, &plan.new)?;
+    assert_eq!(mover.done, total, "the size to move is what is moved");
+    remove_verified_sources(&plan.old, &plan.new, &mover.verified, &plan.stays)
+}
+
+fn put(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, path.file_name().unwrap().to_string_lossy().as_bytes()).unwrap();
+}
+
+#[test]
+fn models_and_recordings_sharing_a_folder_move_apart() {
+    use super::Area::{Models, Recordings};
+    let root = TempDir::new("shared");
+    let shared = root.path().join("shared");
+    let recordings = [
+        "audio/meeting_1.webm",
+        "audio/before-trim/meeting_0.webm",
+        "snippets/a.wav",
+        "voicebank/v.wav",
+    ];
+    let models = ["ggml-base.bin", "speaker/model.onnx", "granite/audio/weights.bin"];
+    for file in recordings.iter().chain(&models) {
+        put(&shared.join(file));
+    }
+    let new_models = root.path().join("models");
+    move_area(Models, &shared, &new_models, &shared).unwrap();
+    for file in recordings {
+        assert!(shared.join(file).is_file(), "{file} left with the models");
+        assert!(!new_models.join(file).exists(), "{file}");
+    }
+    for file in models {
+        assert!(new_models.join(file).is_file() && !shared.join(file).exists(), "{file}");
+    }
+
+    // And the other way: moving the recordings leaves the models.
+    put(&shared.join("ggml-tiny.bin"));
+    let new_recordings = root.path().join("recordings");
+    move_area(Recordings, &shared, &new_recordings, &shared).unwrap();
+    assert!(shared.join("ggml-tiny.bin").is_file() && !new_recordings.join("ggml-tiny.bin").exists());
+    for file in recordings {
+        assert!(
+            new_recordings.join(file).is_file() && !shared.join(file).exists(),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn a_folder_of_the_other_area_inside_the_one_moving_stays() {
+    use super::Area::{Models, Recordings};
+    let root = TempDir::new("nested-areas");
+    let outer = root.path().join("outer");
+    put(&outer.join("ggml-base.bin"));
+    put(&outer.join("calls/audio/meeting_1.webm"));
+    move_area(Models, &outer, &root.path().join("models"), &outer.join("calls")).unwrap();
+    assert!(outer.join("calls/audio/meeting_1.webm").is_file());
+    assert!(!outer.join("ggml-base.bin").exists());
+
+    // An empty folder of the other area's is not tidied away either.
+    std::fs::create_dir_all(outer.join("weights")).unwrap();
+    put(&outer.join("audio/meeting_2.webm"));
+    move_area(
+        Recordings,
+        &outer,
+        &root.path().join("recordings"),
+        &outer.join("weights"),
+    )
+    .unwrap();
+    assert!(outer.join("weights").is_dir());
+
+    // Models kept among the recordings themselves can't be told apart.
+    put(&outer.join("audio/model.bin"));
+    let refused = move_area(Recordings, &outer, &root.path().join("again"), &outer.join("audio"));
+    assert!(refused.unwrap_err().contains("Move the models first"));
+    let refused = move_area(Models, &outer.join("audio"), &root.path().join("again"), &outer);
+    assert!(refused.unwrap_err().contains("also holds recordings"));
+    assert!(outer.join("audio/model.bin").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_holding_a_link_is_not_moved() {
+    let root = TempDir::new("linked");
+    let (old, new, drive) = (
+        root.path().join("meetings"),
+        root.path().join("new"),
+        root.path().join("drive"),
+    );
+    put(&drive.join("meeting_1.webm"));
+    put(&old.join("snippets/a.wav"));
+    std::os::unix::fs::symlink(&drive, old.join("audio")).unwrap();
+    let error = prepare_location_switch(old.clone(), new.clone(), true, None)
+        .err()
+        .expect("a move that would leave the linked recordings behind");
+    assert!(error.contains("is a link"), "{error}");
+    let mut mover = Mover::new(&|_, _| {}, 1);
+    assert!(mover.copy_contents(&old, &new).is_err());
+    assert!(old.join("audio/meeting_1.webm").is_file() && old.join("snippets/a.wav").is_file());
+    // Changing the folder without moving anything is still allowed.
+    assert!(prepare_location_switch(old, new, false, None).is_ok());
 }
 
 #[test]
@@ -745,7 +890,7 @@ fn move_refuses_same_size_different_content() {
     std::fs::write(src.join("recording.wav"), b"one!").unwrap();
     std::fs::write(dst.join("recording.wav"), b"two!").unwrap();
     let mut mover = Mover::new(&|_, _| {}, 4);
-    assert!(Mover::check_conflicts(&src, &dst).is_err());
+    assert!(Mover::check_conflicts(&src, &dst, &Default::default()).is_err());
     assert!(mover.copy_contents(&src, &dst).is_err());
     assert_eq!(std::fs::read(src.join("recording.wav")).unwrap(), b"one!");
     assert_eq!(std::fs::read(dst.join("recording.wav")).unwrap(), b"two!");
@@ -761,7 +906,7 @@ fn vm_nested_conflict_is_found_before_any_file_is_copied() {
     std::fs::write(src.join("nested").join("last.wav"), b"original").unwrap();
     std::fs::write(dst.join("nested").join("last.wav"), b"conflict").unwrap();
 
-    assert!(Mover::check_conflicts(&src, &dst).is_err());
+    assert!(Mover::check_conflicts(&src, &dst, &Default::default()).is_err());
     assert!(!dst.join("first.wav").exists());
     assert_eq!(std::fs::read(src.join("nested").join("last.wav")).unwrap(), b"original");
     assert_eq!(std::fs::read(dst.join("nested").join("last.wav")).unwrap(), b"conflict");
@@ -849,7 +994,10 @@ fn recording_keys_follow_a_recordings_move() {
     let (new_a, new_b) = (new.join("audio/a.webm"), new.join("audio/b.webm"));
     std::fs::write(&new_a, b"recording a").unwrap();
     std::fs::write(&new_b, b"recording b").unwrap();
-    assert_ne!(key(&new_a), valid.replace(&*old.to_string_lossy(), &new.to_string_lossy()));
+    assert_ne!(
+        key(&new_a),
+        valid.replace(&*old.to_string_lossy(), &new.to_string_lossy())
+    );
 
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
@@ -862,12 +1010,19 @@ fn recording_keys_follow_a_recordings_move() {
         [&valid, &stale],
     )
     .unwrap();
-    conn.execute("INSERT INTO meeting_sync_state VALUES('m1','l','r',?1,'sha','')", [&valid])
-        .unwrap();
+    conn.execute(
+        "INSERT INTO meeting_sync_state VALUES('m1','l','r',?1,'sha','')",
+        [&valid],
+    )
+    .unwrap();
     rewrite_recording_paths_in_db(&mut conn, &old, &new).unwrap();
     let timing = |id: i64| -> String {
-        conn.query_row("SELECT audio_key FROM meeting_word_timings WHERE turn_id=?1", [id], |r| r.get(0))
-            .unwrap()
+        conn.query_row(
+            "SELECT audio_key FROM meeting_word_timings WHERE turn_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
     };
     assert_eq!(timing(1), key(&new_a));
     assert_eq!(timing(2), format!("{}:3:12345", new_b.to_string_lossy()));
@@ -875,4 +1030,28 @@ fn recording_keys_follow_a_recordings_move() {
         .query_row("SELECT audio_key FROM meeting_sync_state", [], |r| r.get(0))
         .unwrap();
     assert_eq!(synced, key(&new_a));
+}
+
+#[cfg(unix)]
+#[test]
+fn whole_drives_home_hidden_and_system_folders_cant_hold_files() {
+    use super::move_ops::unsuitable_folder;
+    let home = Path::new("/Users/a");
+    let app = Path::new("/Users/a/Library/Application Support/Taurscribe");
+    let refused = |p: &str| unsuitable_folder(Path::new(p), Some(home), Some(app)).is_some();
+    assert!(refused("/"));
+    assert!(refused("/Users/a"));
+    assert!(refused("/Users/a/.ssh"));
+    assert!(refused("/Users/a/.config/taurscribe"));
+    assert!(refused("/Users/a/Library/Application Support/Taurscribe"));
+    assert!(refused("/usr/local/meetings"));
+    assert!(refused("/Users/a/Meetings/../.ssh"));
+    // Ordinary folders, and the usual default under the app's folder.
+    assert!(!refused("/Users/a/Meetings"));
+    assert!(!refused("/Users/a/Library/Application Support/Taurscribe/meetings"));
+    assert!(!refused("/Users/a/Documents/Taurscribe recordings"));
+    if cfg!(target_os = "macos") {
+        assert!(refused("/Volumes/ExternalSSD"));
+        assert!(!refused("/Volumes/ExternalSSD/TaurscribeData/meetings"));
+    }
 }

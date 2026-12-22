@@ -92,13 +92,32 @@ fn save_config(cfg: &StorageConfig) -> Result<(), String> {
 
 /// Replaces `path` whole or not at all: an interrupted write leaves the old file.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, bytes, false)
+}
+
+/// `write_atomic` for files holding secrets (keys): readable by this user only
+/// (0600 on Unix), from the moment the file exists.
+pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, bytes, true)
+}
+
+fn write_atomic_with(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!(".taurscribe-{:032x}.tmp", rand::random::<u128>()));
     let result = (|| {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut f = options.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -346,6 +365,10 @@ pub fn allow_recordings_in_asset_scope(app: &AppHandle) {
         if let Err(e) = app.asset_protocol_scope().allow_directory(&dir, true) {
             log::warn!("[STORAGE] Could not allow {} for playback: {e}", dir.display());
         }
+        // Beside the start: it reads the library, and an earlier folder may be
+        // on a slow or sleeping drive.
+        let app = app.clone();
+        std::thread::spawn(move || crate::recordings_elsewhere::allow_playback(&app, &dir));
     }
 }
 
@@ -491,11 +514,17 @@ pub async fn set_storage_location(
             Some(p) => PathBuf::from(p),
             None => default_dir(area)?,
         };
+        let other_area = match area {
+            Area::Models => Area::Recordings,
+            Area::Recordings => Area::Models,
+        };
+        let other = current_dir(other_area)?;
         move_ops::run_guarded_location_switch(
             guards,
             old,
             new,
             move_files,
+            Some((area, other.as_path())),
             |(models_gate, _, _, _, _)| {
                 if area != Area::Models {
                     return Ok((false, false));
@@ -526,6 +555,7 @@ pub async fn set_storage_location(
                         );
                     };
                     let mut mover = move_ops::Mover::new(&emit, total);
+                    mover.stays = plan.stays.clone();
                     mover.copy_contents(&plan.old, &plan.new)?;
                     verified = std::mem::take(&mut mover.verified);
                 }
@@ -548,7 +578,7 @@ pub async fn set_storage_location(
                     save_config(&cfg)?;
                 }
                 if copying {
-                    if let Err(e) = move_ops::remove_verified_sources(&plan.old, &plan.new, &verified) {
+                    if let Err(e) = move_ops::remove_verified_sources(&plan.old, &plan.new, &verified, &plan.stays) {
                         log::warn!("[STORAGE] Files were switched but old copies could not all be removed: {e}");
                     }
                 }

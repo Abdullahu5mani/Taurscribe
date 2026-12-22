@@ -61,6 +61,7 @@ mod overlay;
 pub mod platform_tuning;
 pub mod recording_import;
 pub mod recording_recovery;
+mod recordings_elsewhere;
 pub mod speaker_embedding;
 mod spoken_amounts;
 mod state;
@@ -245,10 +246,7 @@ pub fn run() {
     match reset {
         Ok(true) => log::info!("[RESET] Factory reset completed"),
         Ok(false) => {}
-        Err(e) => log::warn!(
-            "[RESET] Failed to complete pending factory reset (retries next launch): {}",
-            e
-        ),
+        Err(e) => log::warn!("[RESET] Pending factory reset did not finish: {}", e),
     }
     // Roll back an interrupted move before any worker can read or convert audio
     // using the paths still recorded in its journal.
@@ -485,6 +483,7 @@ pub fn run() {
             commands::recording::set_meeting_transcription_model,
             commands::reset::factory_reset_app_data,
             commands::reset::take_factory_reset_completed,
+            commands::reset::take_factory_reset_failure,
             commands::settings::set_tray_icon_visible,
             commands::settings::get_backend_info,
             commands::settings::get_engine_selection_state,

@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::{app_data_root, current_dir, dir_size, disk_info, same_device, same_place, write_atomic, Area};
+use super::{app_data_root, current_dir, disk_info, same_device, same_place, write_atomic, Area};
 
 /// Written before a recordings move rewrites the paths in the database, and
 /// removed once the new folder is saved in storage.json. If the app stops in
@@ -96,13 +96,206 @@ pub(super) struct MovePlan {
     pub(super) new: PathBuf,
     /// Total bytes to copy when files must be moved; `None` for config-only switches.
     pub(super) copy_bytes: Option<u64>,
+    pub(super) stays: Stays,
+}
+
+/// Which entries of the folder being moved stay where they are: the other
+/// area's, when the two keep their files in one folder or one inside the other.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Stays {
+    /// Both areas use this folder; each owns its own top-level entries.
+    shared: Option<(PathBuf, Area)>,
+    /// The other area's folder, somewhere inside the one moving.
+    nested: Option<PathBuf>,
+}
+
+impl Stays {
+    fn holds(&self, path: &Path) -> bool {
+        self.nested.as_deref() == Some(path)
+            || self.shared.as_ref().is_some_and(|(root, moving)| {
+                path.parent() == Some(root.as_path())
+                    && path
+                        .file_name()
+                        .is_some_and(|name| is_recording_entry(name) != (*moving == Area::Recordings))
+            })
+    }
+}
+
+/// What the app keeps at the top of a recordings folder; anything else in a
+/// shared folder goes with the models.
+fn is_recording_entry(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    ["audio", "snippets", "voicebank", "continuation"].contains(&name.as_str()) || name.starts_with("earlier-folder-")
+}
+
+/// The names leading from `outer` down to `inner`; empty when they're one folder.
+fn names_below(inner: &Path, outer: &Path) -> Option<Vec<std::ffi::OsString>> {
+    // By identity, so another spelling of the same folder counts.
+    let same = |a: &Path, b: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+                return (a.dev(), a.ino()) == (b.dev(), b.ino());
+            }
+        }
+        same_place(a, b)
+    };
+    let inner = inner.canonicalize().unwrap_or_else(|_| inner.to_path_buf());
+    let mut at = inner.as_path();
+    let mut names = Vec::new();
+    while !same(at, outer) {
+        names.push(at.file_name()?.to_os_string());
+        at = at.parent()?;
+    }
+    names.reverse();
+    Some(names)
+}
+
+/// Works out what a move of `area`'s files from `old` leaves for the other
+/// area in `other`, refusing layouts where the two can't be told apart.
+fn stays_behind(area: Area, old: &Path, other: &Path) -> Result<Stays, String> {
+    let mut stays = Stays::default();
+    if let Some(below) = names_below(other, old) {
+        match below.first() {
+            None => stays.shared = Some((old.to_path_buf(), area)),
+            Some(first) if area == Area::Recordings && is_recording_entry(first) => {
+                return Err(
+                    "The models folder is among these recordings, so they can't be moved apart. Move the models first."
+                        .into(),
+                )
+            }
+            Some(_) => stays.nested = Some(below.iter().fold(old.to_path_buf(), |path, name| path.join(name))),
+        }
+    } else if area == Area::Models
+        && names_below(old, other).is_some_and(|below| below.first().is_some_and(|first| is_recording_entry(first)))
+    {
+        return Err("This folder also holds recordings. Change the models folder without moving files.".into());
+    }
+    Ok(stays)
+}
+
+/// The size of what a move takes, links aside.
+fn moving_size(dir: &Path, stays: &Stays) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| !stays.holds(&entry.path()))
+        .map(|entry| match entry.file_type() {
+            Ok(t) if t.is_dir() => moving_size(&entry.path(), stays),
+            Ok(t) if t.is_file() => entry.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// A link is neither copied nor followed, so a move that met one would leave
+/// its files behind while saying they had moved.
+fn refuse_link(path: &Path) -> Result<(), String> {
+    Err(format!(
+        "{} is a link to somewhere else, so it can't be moved. Replace it with what it points to, or change the \
+         folder without moving files.",
+        path.display()
+    ))
+}
+
+/// Why `dir` can't hold Taurscribe's files, if it can't. Recordings are
+/// readable by the app's web view, and a move deletes the old folder's files
+/// afterwards, so a whole drive, the home folder, a hidden settings folder
+/// (such as ~/.ssh) or a system folder is refused.
+pub(super) fn unsuitable_folder(dir: &Path, home: Option<&Path>, app_root: Option<&Path>) -> Option<String> {
+    use std::path::Component;
+    if dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Some("Pick a folder path without . or .. in it.".into());
+    }
+    // "/", "D:\\" and, on a Mac, "/Volumes/Drive".
+    let whole_drive =
+        dir.parent().is_none() || (cfg!(target_os = "macos") && dir.parent() == Some(Path::new("/Volumes")));
+    if whole_drive {
+        return Some("Pick or create a folder on that drive rather than the whole drive.".into());
+    }
+    if home == Some(dir) {
+        return Some("Pick or create a folder inside your home folder rather than the home folder itself.".into());
+    }
+    if let Some(home) = home {
+        if let Ok(rest) = dir.strip_prefix(home) {
+            if rest
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+            {
+                return Some("Pick a folder that isn't a hidden settings folder.".into());
+            }
+        }
+    }
+    if app_root == Some(dir) {
+        return Some("Pick a folder other than Taurscribe's own data folder.".into());
+    }
+    const SYSTEM: &[&str] = if cfg!(windows) {
+        &[
+            "C:\\Windows",
+            "C:\\Program Files",
+            "C:\\Program Files (x86)",
+            "C:\\ProgramData",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "/System",
+            "/Library",
+            "/Applications",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/private/etc",
+            "/dev",
+            "/cores",
+        ]
+    } else {
+        &[
+            "/etc", "/usr", "/bin", "/sbin", "/boot", "/dev", "/proc", "/sys", "/lib", "/lib64", "/var/lib", "/root",
+        ]
+    };
+    let system = SYSTEM.iter().any(|root| {
+        let root = Path::new(root);
+        if cfg!(windows) {
+            let (d, r) = (
+                dir.to_string_lossy().to_lowercase(),
+                root.to_string_lossy().to_lowercase(),
+            );
+            d == r || d.starts_with(&format!("{r}\\"))
+        } else {
+            dir.starts_with(root)
+        }
+    });
+    if system {
+        return Some("Pick a folder outside the system folders.".into());
+    }
+    None
 }
 
 /// Validates target path, writability, containment, free space, and filename
 /// conflicts before any loaded models are unloaded or any files are copied.
-pub(super) fn prepare_location_switch(old: PathBuf, new: PathBuf, move_files: bool) -> Result<MovePlan, String> {
+/// `sharing` is the area moving and the other area's folder.
+pub(super) fn prepare_location_switch(
+    old: PathBuf,
+    new: PathBuf,
+    move_files: bool,
+    sharing: Option<(Area, &Path)>,
+) -> Result<MovePlan, String> {
     if new.as_os_str().is_empty() || !new.is_absolute() {
         return Err("Pick a full folder path.".into());
+    }
+    let home = dirs::home_dir();
+    let app_root = app_data_root().ok();
+    for candidate in std::iter::once(new.clone()).chain(new.canonicalize().ok()) {
+        if let Some(reason) = unsuitable_folder(&candidate, home.as_deref(), app_root.as_deref()) {
+            return Err(reason);
+        }
     }
     std::fs::create_dir_all(&new).map_err(|e| format!("Can't use {}: {e}", new.display()))?;
     let probe = new.join(".taurscribe-write-test");
@@ -110,6 +303,7 @@ pub(super) fn prepare_location_switch(old: PathBuf, new: PathBuf, move_files: bo
     let _ = std::fs::remove_file(&probe);
 
     let copying = move_files && old.exists() && !same_place(&old, &new);
+    let mut stays = Stays::default();
     let copy_bytes = if copying {
         if new
             .canonicalize()
@@ -119,7 +313,18 @@ pub(super) fn prepare_location_switch(old: PathBuf, new: PathBuf, move_files: bo
         {
             return Err("The new folder can't be inside the current one.".into());
         }
-        let total = dir_size(&old);
+        if old
+            .canonicalize()
+            .ok()
+            .zip(new.canonicalize().ok())
+            .is_some_and(|(o, n)| o.starts_with(&n))
+        {
+            return Err("The new folder can't contain the current one.".into());
+        }
+        if let Some((area, other)) = sharing {
+            stays = stays_behind(area, &old, other)?;
+        }
+        let total = moving_size(&old, &stays);
         // On the same volume files are hard-linked and need no space.
         if let (false, (Some(free), _, _)) = (same_device(&old, &new), disk_info(&new)) {
             if free < total {
@@ -130,22 +335,29 @@ pub(super) fn prepare_location_switch(old: PathBuf, new: PathBuf, move_files: bo
                 ));
             }
         }
-        Mover::check_conflicts(&old, &new)?;
+        Mover::check_conflicts(&old, &new, &stays)?;
         Some(total)
     } else {
         None
     };
 
-    Ok(MovePlan { old, new, copy_bytes })
+    Ok(MovePlan {
+        old,
+        new,
+        copy_bytes,
+        stays,
+    })
 }
 
 /// Runs preflight validation before unloading models, applies the switch while
 /// `guards` are held, drops `guards`, and only then publishes unload events.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_guarded_location_switch<G, T>(
     guards: G,
     old: PathBuf,
     new: PathBuf,
     move_files: bool,
+    sharing: Option<(Area, &Path)>,
     unload_for_copy: impl FnOnce(&G) -> Result<(bool, bool), String>,
     apply: impl FnOnce(MovePlan) -> Result<T, String>,
     on_unloaded: impl FnOnce(bool, bool),
@@ -153,7 +365,7 @@ pub(super) fn run_guarded_location_switch<G, T>(
     let mut asr_unloaded = false;
     let mut llm_unloaded = false;
     let result = (|| {
-        let plan = prepare_location_switch(old, new, move_files)?;
+        let plan = prepare_location_switch(old, new, move_files, sharing)?;
         if plan.copy_bytes.is_some() {
             let (asr, llm) = unload_for_copy(&guards)?;
             asr_unloaded = asr;
@@ -177,6 +389,7 @@ pub(super) struct Mover<'a> {
     /// compared, or already there and equal): their sources can be removed
     /// without reading both files again.
     pub(super) verified: std::collections::HashSet<PathBuf>,
+    pub(super) stays: Stays,
 }
 
 impl<'a> Mover<'a> {
@@ -187,6 +400,7 @@ impl<'a> Mover<'a> {
             done: 0,
             last_emit: Instant::now(),
             verified: Default::default(),
+            stays: Default::default(),
         }
     }
 
@@ -251,12 +465,18 @@ impl<'a> Mover<'a> {
     }
 
     /// Check all destination names before writing anything.
-    pub(super) fn check_conflicts(src: &Path, dst: &Path) -> Result<(), String> {
+    pub(super) fn check_conflicts(src: &Path, dst: &Path, stays: &Stays) -> Result<(), String> {
         for entry in std::fs::read_dir(src).map_err(|e| format!("Could not read {}: {e}", src.display()))? {
             let entry = entry.map_err(|e| e.to_string())?;
             let from = entry.path();
             let to = dst.join(entry.file_name());
             let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if stays.holds(&from) {
+                continue;
+            }
+            if kind.is_symlink() {
+                refuse_link(&from)?;
+            }
             if kind.is_dir() {
                 if to.exists() && !to.is_dir() {
                     return Err(format!(
@@ -264,7 +484,7 @@ impl<'a> Mover<'a> {
                         to.display()
                     ));
                 }
-                Self::check_conflicts(&from, &to)?;
+                Self::check_conflicts(&from, &to, stays)?;
             } else if kind.is_file() && to.exists() && !files_equal(&from, &to)? {
                 return Err(format!(
                     "{} already contains a different file; no files were moved.",
@@ -285,6 +505,12 @@ impl<'a> Mover<'a> {
             let from = entry.path();
             let to = dst.join(entry.file_name());
             let ft = entry.file_type().map_err(|e| e.to_string())?;
+            if self.stays.holds(&from) {
+                continue;
+            }
+            if ft.is_symlink() {
+                refuse_link(&from)?;
+            }
             if ft.is_dir() {
                 self.copy_contents(&from, &to)?;
                 continue;
@@ -321,14 +547,19 @@ pub(super) fn remove_verified_sources(
     src: &Path,
     dst: &Path,
     verified: &std::collections::HashSet<PathBuf>,
+    stays: &Stays,
 ) -> Result<(), String> {
     for entry in std::fs::read_dir(src).map_err(|e| format!("Could not read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
         let kind = entry.file_type().map_err(|e| e.to_string())?;
+        // Not even an empty folder of the other area's is removed.
+        if stays.holds(&from) {
+            continue;
+        }
         if kind.is_dir() {
-            remove_verified_sources(&from, &to, verified)?;
+            remove_verified_sources(&from, &to, verified, stays)?;
             let _ = std::fs::remove_dir(&from);
         } else if kind.is_file() && verified.contains(&to) {
             std::fs::remove_file(&from).map_err(|e| format!("Could not remove {}: {e}", from.display()))?;
