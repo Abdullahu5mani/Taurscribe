@@ -60,6 +60,8 @@ function TranscriptText({ text }: { text: string }) {
     return <p className={`feed-text${code ? " feed-text--code" : ""}`}>{preview}</p>;
 }
 
+/** How long a first click on Delete waits for the second one. */
+const DELETE_CONFIRM_MS = 4000;
 
 function TranscriptFeedComponent({
     refreshKey,
@@ -67,6 +69,7 @@ function TranscriptFeedComponent({
 }: TranscriptFeedProps) {
     const [reviewId, setReviewId] = useState<number | null>(null);
     const [items, setItems] = useState<TranscriptRecord[]>([]);
+    const [loadError, setLoadError] = useState("");
     const feedRef = useRef<HTMLDivElement>(null);
     const scrollAnchorRef = useRef<ReturnType<typeof captureFeedAnchor>>(null);
     useLayoutEffect(() => {
@@ -76,12 +79,20 @@ function TranscriptFeedComponent({
     const [copiedId, setCopiedId] = useState<number | null>(null);
     // The dictation whose right-click menu is open, and where.
     const [menu, setMenu] = useState<{ id: number; x: number; y: number } | null>(null);
-    const [copyError, setCopyError] = useState<string | null>(null);
+    // The last row action the backend refused.
+    const [actionError, setActionError] = useState<string | null>(null);
     const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const historyGenerationRef = useRef(0);
     const copyGenerationRef = useRef(0);
     const mountedRef = useRef(true);
     const deletedIdsRef = useRef(new Set<number>());
+    // The row whose delete was clicked once: the next click deletes it.
+    const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+    useEffect(() => {
+        if (confirmDeleteId === null) return;
+        const timer = setTimeout(() => setConfirmDeleteId(null), DELETE_CONFIRM_MS);
+        return () => clearTimeout(timer);
+    }, [confirmDeleteId]);
     // How many dictations to show; "Load older" raises it, and reloads keep it.
     const limitRef = useRef(FEED_PAGE_SIZE);
     const [hasMore, setHasMore] = useState(false);
@@ -107,10 +118,12 @@ function TranscriptFeedComponent({
             // A read can capture a row just before its successful deletion.
             const rows = response.filter(row => row.kind === "dictation" && !deletedIdsRef.current.has(row.id));
             scrollAnchorRef.current = captureFeedAnchor(feedRef.current);
+            setLoadError("");
             setItems(rows);
             setHasMore(response.length >= limit);
         } catch (e) {
             log.error("[TranscriptFeed] Failed to load history:", e);
+            if (mountedRef.current && request === historyGenerationRef.current) setLoadError(String(e));
         }
     }, []);
 
@@ -164,14 +177,14 @@ function TranscriptFeedComponent({
         const request = ++copyGenerationRef.current;
         if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
         setCopiedId(null);
-        setCopyError(null);
+        setActionError(null);
         try {
             await copyText(text);
             if (!mountedRef.current || request !== copyGenerationRef.current) return;
             setCopiedId(id);
             copyTimerRef.current = setTimeout(() => { setCopiedId(null); copyTimerRef.current = null; }, 1500);
         } catch (error) {
-            if (mountedRef.current && request === copyGenerationRef.current) setCopyError(`Could not copy transcript: ${String(error)}`);
+            if (mountedRef.current && request === copyGenerationRef.current) setActionError(`Could not copy transcript: ${String(error)}`);
         }
     };
 
@@ -187,7 +200,7 @@ function TranscriptFeedComponent({
     const arrivals = useSyncArrivals(items, item => item.id, item => item.origin_device, "dictations");
     const syncDeviceState = useSyncDevices();
 
-    /** Fades a row out, then the rows below close up. */
+    /** Fades a row out while the rows below close up into its place. */
     const removeRow = (id: number) => {
         setRemoving(prev => new Set(prev).add(id));
         const drop = () => {
@@ -195,22 +208,57 @@ function TranscriptFeedComponent({
             setItems(prev => prev.filter(item => item.id !== id));
             setRemoving(prev => { const next = new Set(prev); next.delete(id); return next; });
         };
-        if (prefersReducedMotion()) drop(); else setTimeout(drop, EXIT_MS);
+        if (prefersReducedMotion()) { drop(); return; }
+        collapseRow(id);
+        setTimeout(drop, EXIT_MS);
+    };
+
+    /** Eases the leaving row's height to nothing over the exit, so the rows below
+     *  slide up instead of jumping when it is removed. Its day heading goes with it
+     *  only when no other row of that day is left (otherwise the next row takes it). */
+    const collapseRow = (id: number) => {
+        const row = feedRef.current?.querySelector<HTMLElement>(`#transcript-card-${id}`);
+        if (!row || typeof row.animate !== "function") return;
+        const index = items.findIndex(item => item.id === id);
+        const day = index >= 0 ? dictationDay(items[index].created_at) : null;
+        const next = items[index + 1];
+        const dayGoes = !next || dictationDay(next.created_at) !== day;
+        const heading = row.parentElement?.querySelector<HTMLElement>(":scope > .feed-day-heading");
+        for (const el of dayGoes && heading ? [row, heading] : [row]) {
+            const cs = getComputedStyle(el);
+            const box = { boxSizing: "border-box", overflow: "hidden" };
+            el.animate([
+                { ...box, height: `${el.offsetHeight}px`, paddingTop: cs.paddingTop, paddingBottom: cs.paddingBottom,
+                    marginTop: cs.marginTop, marginBottom: cs.marginBottom, borderBottomWidth: cs.borderBottomWidth, opacity: 1 },
+                { ...box, height: "0px", paddingTop: "0px", paddingBottom: "0px",
+                    marginTop: "0px", marginBottom: "0px", borderBottomWidth: "0px", opacity: 0 },
+            ], { duration: EXIT_MS, easing: "cubic-bezier(0.4, 0, 1, 1)", fill: "forwards" });
+        }
     };
 
     /** Archives a dictation (or brings it back): it moves between the feed and the Archived view. */
     const onArchive = async (e: React.MouseEvent, id: number, archived: boolean) => {
         e.stopPropagation();
+        setActionError(null);
         try {
             await invoke("set_transcript_archived", { id, archived });
             if (mountedRef.current) removeRow(id);
         } catch (err) {
             log.warn("[TranscriptFeed] Failed to archive row:", err);
+            if (mountedRef.current) setActionError(`Could not ${archived ? "archive" : "unarchive"} transcript: ${String(err)}. Try again.`);
         }
     };
 
+    /** Deleting can't be undone, so it takes a second click. True once it deletes. */
     const onDelete = async (e: React.MouseEvent, id: number) => {
         e.stopPropagation();
+        if (confirmDeleteId !== id) {
+            setConfirmDeleteId(id);
+            return;
+        }
+        setConfirmDeleteId(null);
+        setMenu(null);
+        setActionError(null);
         try {
             await invoke("delete_transcript_history", { id });
             if (!mountedRef.current) return;
@@ -218,6 +266,7 @@ function TranscriptFeedComponent({
             removeRow(id);
         } catch (err) {
             log.warn("[TranscriptFeed] Failed to delete row:", err);
+            if (mountedRef.current) setActionError(`Could not delete transcript: ${String(err)}. Try again.`);
         }
     };
 
@@ -232,7 +281,7 @@ function TranscriptFeedComponent({
             aria-live="polite"
         >
             <Presence show={reviewId !== null}>{reviewId !== null && <TranscriptReview key={reviewId} id={reviewId} onClose={() => setReviewId(null)} onRemember={onRemember} onChanged={() => void loadHistory()} />}</Presence>
-            {copyError && <p id="feed-copy-error" data-testid="feed-copy-error" className="file-card-error" role="alert">{copyError}</p>}
+            {actionError && <p id="feed-copy-error" data-testid="feed-copy-error" className="file-card-error" role="alert">{actionError}</p>}
             {(items.length > 0 || showArchived) && (
                 <div className="feed-section-head">
                     <h2 className="feed-section-title">{showArchived ? "Archived dictations" : "Recent dictations"}</h2>
@@ -240,9 +289,11 @@ function TranscriptFeedComponent({
                         onClick={() => setShowArchived(v => !v)}>{showArchived ? "Back to dictations" : "Archived"}</button>
                 </div>
             )}
-            {items.length === 0 && (showArchived
+            {items.length === 0 && (loadError
+                ? <div className="feed-empty" id="feed-load-error" data-testid="feed-load-error" role="alert"><p className="feed-empty-title">Couldn't load your dictations</p><p className="feed-empty-hint">{loadError}</p><button type="button" className="feed-view-toggle" id="feed-load-retry" data-testid="feed-load-retry" onClick={() => void loadHistory()}>Try again</button></div>
+                : showArchived
                 ? <div className="feed-empty" id="feed-empty-state" data-testid="feed-empty-state"><p className="feed-empty-title">Nothing archived</p><p className="feed-empty-hint">Archive a dictation to keep it out of the feed without deleting it.</p></div>
-                : <div className="feed-empty" id="feed-empty-state" data-testid="feed-empty-state"><p className="feed-empty-title">Your words, saved here</p><p className="feed-empty-hint">Dictate a thought to start your history.</p><button type="button" className="feed-view-toggle" id="feed-archive-view-empty" data-testid="feed-archive-view-empty" onClick={() => setShowArchived(true)}>View archived</button></div>)}
+                : <div className="feed-empty" id="feed-first-use-state" data-testid="feed-empty-state"><p className="feed-empty-title">Your words, saved here</p><p className="feed-empty-hint">Dictate a thought to start your history.</p><button type="button" className="feed-view-toggle" id="feed-archive-view-empty" data-testid="feed-archive-view-empty" onClick={() => setShowArchived(true)}>View archived</button></div>)}
 
             {items.map((item, index) => {
                 const isLatest = index === 0;
@@ -272,7 +323,7 @@ function TranscriptFeedComponent({
                             </div>
                             {item.transcript.trim() ? <TranscriptText text={item.transcript} /> : (
                                 <p className="feed-failed" data-testid={`transcript-failed-${item.id}`}>
-                                    Transcription failed. <button type="button" className="feed-failed-link" onClick={() => setReviewId(item.id)}>Open to re-transcribe</button>
+                                    Transcription failed. <button id={`feed-failed-link-${item.id}`} data-testid={`feed-failed-link-${item.id}`} type="button" className="feed-failed-link" onClick={() => setReviewId(item.id)}>Open to re-transcribe</button>
                                 </p>
                             )}
                             <div className="feed-row-side">
@@ -288,7 +339,8 @@ function TranscriptFeedComponent({
                                     >
                                         <IconEdit size={13} />
                                     </button>
-                                    <button
+                                    {/* A failed dictation has no text: copying it would empty the clipboard. */}
+                                    {item.transcript.trim() && <button
                                         type="button"
                                         id={`transcript-copy-${item.id}`}
                                         data-testid={`transcript-copy-${item.id}`}
@@ -298,7 +350,7 @@ function TranscriptFeedComponent({
                                         aria-label={copiedId === item.id ? "Copied transcript" : "Copy transcript to clipboard"}
                                     >
                                         {copiedId === item.id ? <IconCheck size={13} /> : <IconCopy size={13} />}
-                                    </button>
+                                    </button>}
                                     <button
                                         type="button"
                                         id={`transcript-archive-${item.id}`}
@@ -314,12 +366,14 @@ function TranscriptFeedComponent({
                                         type="button"
                                         id={`transcript-delete-${item.id}`}
                                         data-testid={`transcript-delete-${item.id}`}
-                                        className="feed-icon-btn feed-delete-btn"
+                                        className={`feed-icon-btn feed-delete-btn${confirmDeleteId === item.id ? " feed-delete-btn--confirm" : ""}`}
                                         onClick={(e) => onDelete(e, item.id)}
-                                        title="Delete this record"
-                                        aria-label={`Delete transcript from ${formatTimestamp(item.created_at)}`}
+                                        title={confirmDeleteId === item.id ? "Click again to delete" : "Delete this record"}
+                                        aria-label={confirmDeleteId === item.id
+                                            ? `Click again to delete transcript from ${formatTimestamp(item.created_at)}`
+                                            : `Delete transcript from ${formatTimestamp(item.created_at)}`}
                                     >
-                                        <IconX size={12} />
+                                        {confirmDeleteId === item.id && !menu ? "Delete?" : <IconX size={12} />}
                                     </button>
                                 </div>
                             </div>
@@ -337,16 +391,16 @@ function TranscriptFeedComponent({
                 const item = menu ? items.find(row => row.id === menu.id) : undefined;
                 const original = item?.original_transcript?.trim();
                 return (
-                    <Menu anchorPoint={menu} open={!!item} onClose={() => setMenu(null)} label="Dictation actions">
+                    <Menu anchorPoint={menu} open={!!item} onClose={() => { setMenu(null); setConfirmDeleteId(null); }} label="Dictation actions">
                         {item && <>
-                            <button id="transcript-feed-button-1" data-testid="transcript-feed-button-1" type="button" role="menuitem" onClick={e => { setMenu(null); void onCopy(e, item.id, item.transcript); }}>Copy</button>
+                            {item.transcript.trim() && <button id="transcript-feed-button-1" data-testid="transcript-feed-button-1" type="button" role="menuitem" onClick={e => { setMenu(null); void onCopy(e, item.id, item.transcript); }}>Copy</button>}
                             {original && original !== item.transcript.trim() && (
                                 <button id="transcript-feed-button-2" data-testid="transcript-feed-button-2" type="button" role="menuitem" onClick={e => { setMenu(null); void onCopy(e, item.id, original); }}>Copy original (before cleanup)</button>
                             )}
                             <button id="transcript-feed-button-3" data-testid="transcript-feed-button-3" type="button" role="menuitem" onClick={() => { setMenu(null); setReviewId(item.id); }}>Review and edit…</button>
                             <div id="transcript-feed-div-4" data-testid="transcript-feed-div-4" className="app-menu-separator" role="separator" />
                             <button id="transcript-feed-archive" data-testid="transcript-feed-archive" type="button" role="menuitem" onClick={e => { setMenu(null); void onArchive(e, item.id, !showArchived); }}>{showArchived ? "Unarchive" : "Archive"}</button>
-                            <button id="transcript-feed-button-5" data-testid="transcript-feed-button-5" type="button" role="menuitem" className="app-menu-danger" onClick={e => { setMenu(null); void onDelete(e, item.id); }}>Delete</button>
+                            <button id="transcript-feed-button-5" data-testid="transcript-feed-button-5" type="button" role="menuitem" className="app-menu-danger" onClick={e => void onDelete(e, item.id)}>{confirmDeleteId === item.id ? "Click again to delete" : "Delete"}</button>
                         </>}
                     </Menu>
                 );

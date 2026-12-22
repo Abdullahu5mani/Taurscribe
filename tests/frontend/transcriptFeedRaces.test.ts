@@ -46,8 +46,10 @@ test("an in-flight history read cannot resurrect a successfully deleted transcri
     const h = fixture(); await h.settle();
     const pending = deferred<any[]>(); respond = (cmd) => cmd === "list_transcript_history" ? pending.promise : null;
     h.refresh(); await h.settle();
-    const button = nodes(h.handle.current).find(n => n.props?.id === "transcript-delete-1");
-    await button.props.onClick({ stopPropagation() {} }); await h.settle();
+    const button = () => nodes(h.handle.current).find(n => n.props?.id === "transcript-delete-1");
+    // The first click only asks.
+    await button().props.onClick({ stopPropagation() {} }); await h.settle();
+    await button().props.onClick({ stopPropagation() {} }); await h.settle();
     pending.resolve([row(1), row(2)]); await h.settle(); trace("final.after-delete", ids(h.handle.current));
     expect(ids(h.handle.current)).toEqual(["transcript-card-2"]);
 });

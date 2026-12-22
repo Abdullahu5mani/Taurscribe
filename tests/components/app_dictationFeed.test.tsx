@@ -121,6 +121,7 @@ test("Delete from the menu fades the row out, then removes it", async () => {
     await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
     fireEvent.contextMenu(screen.getByTestId("transcript-card-1"), { clientX: 10, clientY: 10 });
     fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Click again to delete" }));
     await waitFor(() => expect(backend.called("delete_transcript_history")).toHaveLength(1));
     expect(backend.called("delete_transcript_history")[0].args).toEqual({ id: 1 });
     // Still on screen, marked as leaving.
@@ -137,7 +138,31 @@ test("with reduced motion a deleted row goes at once", async () => {
     render(<TranscriptFeed refreshKey={0} />);
     await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
     fireEvent.click(screen.getByTestId("transcript-delete-1"));
-    await waitFor(() => expect(screen.queryByTestId("transcript-card-1")).toBeNull());
+    fireEvent.click(screen.getByTestId("transcript-delete-1"));
+    // A boolean: printing an element in a failed retry takes bun forever.
+    await waitFor(() => expect(!!screen.queryByTestId("transcript-card-1")).toBe(false));
+});
+
+test("one click on Delete asks; only a second click on the same row deletes", async () => {
+    rows = [
+        { id: 2, created_at: at(0, 10), transcript: "keep" },
+        { id: 1, created_at: at(0, 9), transcript: "important words" },
+    ];
+    render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    fireEvent.click(screen.getByTestId("transcript-delete-1"));
+    expect(screen.getByTestId("transcript-delete-1").textContent).toBe("Delete?");
+    // Another row's Delete asks about that row instead.
+    fireEvent.click(screen.getByTestId("transcript-delete-2"));
+    expect(screen.getByTestId("transcript-delete-1").textContent).toBe("");
+    expect(screen.getByTestId("transcript-delete-2").textContent).toBe("Delete?");
+    // Closing the menu forgets the first click.
+    fireEvent.contextMenu(screen.getByTestId("transcript-card-1"), { clientX: 10, clientY: 10 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(!!document.querySelector("[role=menu]")).toBe(false));
+    expect(screen.getByTestId("transcript-delete-1").textContent).toBe("");
+    expect(backend.called("delete_transcript_history")).toHaveLength(0);
 });
 
 test("the first load appears without animation; a new dictation fades in alone", async () => {
@@ -184,4 +209,40 @@ test("Archive moves a dictation out of the feed into the Archived view, and Unar
     fireEvent.click(screen.getByTestId("feed-archive-view"));
     await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
     expect(screen.getByTestId("transcript-card-2")).toBeDefined();
+});
+
+test("a failed dictation offers nothing to copy", async () => {
+    rows = [{ id: 1, created_at: at(0, 9), transcript: "" }];
+    render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    expect(screen.queryByTestId("transcript-copy-1") === null).toBe(true);
+    fireEvent.contextMenu(screen.getByTestId("transcript-card-1"), { clientX: 40, clientY: 50 });
+    const menu = await screen.findByRole("menu", { name: "Dictation actions" });
+    expect([...menu.querySelectorAll("[role=menuitem]")].map((i) => i.textContent))
+        .toEqual(["Review and edit…", "Archive", "Delete"]);
+});
+
+test.each([
+    ["delete", "delete_transcript_history", "Could not delete"],
+    ["archive", "set_transcript_archived", "Could not archive"],
+])("a refused %s is reported and the dictation stays", async (action, command, message) => {
+    rows = [{ id: 1, created_at: at(0, 9), transcript: "call the bank" }];
+    const allowed = backend.handlers.get(command)!;
+    let refuse = true;
+    backend.handlers.set(command, (args) => { if (refuse) throw "database is locked"; return allowed(args); });
+    render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    const press = async () => {
+        fireEvent.click(screen.getByTestId(`transcript-${action}-1`));
+        if (action === "delete") fireEvent.click(screen.getByTestId("transcript-delete-1"));
+        await act(() => wait(30));
+    };
+    await press();
+    expect(screen.getByRole("alert").textContent).toContain(message);
+    expect(screen.getByRole("alert").textContent).toContain("database is locked");
+    expect(screen.queryByTestId("transcript-card-1") !== null).toBe(true);
+    // Trying again clears the message.
+    refuse = false;
+    await press();
+    expect(screen.queryByRole("alert") === null).toBe(true);
 });
