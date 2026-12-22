@@ -646,14 +646,15 @@ impl Target {
             .map_or(0, |i| i as i32)
     }
 
-    /// The matching llama.cpp device index (its own registry), if any.
-    pub fn llama_device(&self) -> Option<usize> {
+    /// llama.cpp's `main_gpu` for this device, if llama.cpp can use it.
+    pub fn llama_main_gpu(&self) -> Option<i32> {
         let id = self.gpu_id()?;
-        let devices: Vec<(usize, String)> = llama_cpp_2::list_llama_ggml_backend_devices()
+        let devices: Vec<(usize, String)> = crate::llama_devices::gpus()
             .into_iter()
-            .map(|d| (d.index, device_id(&llama_backend_kind(&d.backend), &d.description)))
+            .enumerate()
+            .map(|(i, d)| (i, device_id(&llama_backend_kind(&d.backend), &d.description)))
             .collect();
-        match_llama_device(&id, &devices)
+        match_llama_device(&id, &devices).and_then(|i| i32::try_from(i).ok())
     }
 }
 

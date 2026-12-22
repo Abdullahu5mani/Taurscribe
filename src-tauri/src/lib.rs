@@ -29,6 +29,7 @@ mod hotkeys;
 pub mod known_names;
 pub mod librispeech_wer;
 pub mod live_chunks;
+mod llama_devices;
 pub mod llm;
 pub mod load_trace;
 pub(crate) mod lock;
