@@ -3,6 +3,7 @@ import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { IconBolt, IconCpu, IconVolumeHigh, IconVolumeLow, IconVolumeMuted, InfoTooltip } from "./Icons";
 import { SyncQuickRow } from "./SyncButton";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { deviceChoices, deviceLabel, loadDeviceReport, selectedDeviceId, type DeviceReport } from "../utils/computeDevices";
 
 const STYLES: { value: string; label: string }[] = [
@@ -109,12 +110,7 @@ function QuickSettingsComponent({
     open = false, onClose,
 }: QuickSettingsProps) {
     // Escape closes the popover.
-    useEffect(() => {
-        if (!open || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-        const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose?.(); };
-        window.addEventListener("keydown", onKey);
-        return () => window.removeEventListener("keydown", onKey);
-    }, [open, onClose]);
+    const panel = useDialogFocus(() => onClose?.(), open);
     // macOS fix: Detect platform to hide the GPU/CPU backend toggle which
     // is irrelevant on macOS (Apple Silicon uses Metal automatically).
     const [platform, setPlatform] = useState('');
@@ -146,7 +142,8 @@ function QuickSettingsComponent({
     return (
         <>
         {open && <div className="quick-settings-scrim" onClick={onClose} aria-hidden="true" />}
-        <aside className={`quick-settings${open ? " quick-settings--open" : ""}`} id="quick-settings" aria-label="Quick settings" aria-hidden={!open}>
+        <div ref={panel} className={`quick-settings${open ? " quick-settings--open" : ""}`} id="quick-settings" aria-label="Quick settings"
+            {...(open ? { role: "dialog", "aria-modal": true } : { "aria-hidden": true, inert: true })}>
             <div className="qs-header">
                 <span className="qs-title">Quick settings</span>
                 <button type="button" className="qs-close" id="quick-settings-close" data-testid="quick-settings-close" aria-label="Close quick settings" onClick={onClose}>✕</button>
@@ -160,7 +157,7 @@ function QuickSettingsComponent({
                 <Section label="Post-processing" />
 
                 <Row label="Grammar LLM" hint={llmHint}
-                    info="FlowScribe 2.5 0.5B fixes grammar, punctuation, and tone after each recording.">
+                    info="FlowScribe fixes grammar, punctuation, and tone after each recording.">
                     <Toggle
                         id="qs-grammar"
                         aria-label="Grammar LLM post-processing"
@@ -182,20 +179,20 @@ function QuickSettingsComponent({
                 </Row>
 
                 <Row label="Overlay"
-                    info="Floating transcript window — see words appear as you speak.">
+                    info="A small live waveform at the bottom of the screen while you dictate.">
                     <Toggle
                         id="qs-overlay"
-                        aria-label="Floating transcript overlay"
+                        aria-label="Recording overlay"
                         checked={enableOverlay}
                         onChange={setEnableOverlay}
                     />
                 </Row>
 
-                <Row label="Mute mic BG"
-                    info="Mutes system audio while recording to prevent bleed-in.">
+                <Row label="Mute other audio"
+                    info="Mutes everything else playing on this computer while you record. Your microphone stays on.">
                     <Toggle
                         id="qs-mute-bg"
-                        aria-label="Mute mic background audio"
+                        aria-label="Mute other audio while recording"
                         checked={muteBackgroundAudio}
                         onChange={setMuteBackgroundAudio}
                     />
@@ -343,7 +340,7 @@ function QuickSettingsComponent({
                     <span className="qs-volume-label">{volumeLabel}</span>
                 </div>
             </div>
-        </aside>
+        </div>
         </>
     );
 }

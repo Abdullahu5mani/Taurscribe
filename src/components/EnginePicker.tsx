@@ -1,7 +1,9 @@
 import { createPortal } from "react-dom";
 import { popoverPosition } from "../utils/popoverPosition";
-import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "react";
+import { useState, useLayoutEffect, useRef, useCallback } from "react";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useDismissOnOutside } from "../hooks/useDismissOnOutside";
+import { EXIT_MS, prefersReducedMotion } from "../hooks/usePresence";
 import type { ASREngine } from "../hooks/useEngineSwitch";
 import type { ModelInfo, GraniteModelInfo, Cohere2ModelInfo } from "../hooks/useModels";
 import type { DownloadProgress } from "./settings/types";
@@ -40,6 +42,7 @@ interface EnginePickerProps {
   moreModels?: DownloadableModel[];
   /** Download a model that isn't on this computer yet, without leaving the picker. */
   onDownload?: (id: string, name: string) => void;
+  onCancelDownload?: (id: string) => void;
 }
 
 const ENGINE_META: Record<ASREngine, { label: string; color: string; blurb: string }> = {
@@ -54,8 +57,8 @@ const ENGINES: ASREngine[] = ["whisper", "granite", "cohere2"];
 /** Download states in which the model is still on its way. */
 const DOWNLOADING = ["starting", "downloading", "copying", "extracting", "verifying", "finalizing"];
 
-/** Matches the exit animation in EnginePicker.css. */
-const CLOSE_MS = 140;
+/** Matches the exit animation (--motion-out) in EnginePicker.css. */
+const CLOSE_MS = EXIT_MS;
 
 /**
  * Speech model picker, anchored above the engine chip. One flat list; only an
@@ -70,7 +73,7 @@ export function EnginePicker(props: EnginePickerProps) {
     disabled,
     onSelectWhisperModel, onSelectGraniteModel, onSelectCohere2Model,
     onUnload, onOpenDownloads, onClose,
-    choices = [], moreModels = [], onDownload, downloadProgress,
+    choices = [], moreModels = [], onDownload, onCancelDownload, downloadProgress,
   } = props;
 
   const [drilled, setDrilled] = useState<ASREngine | null>(null);
@@ -79,12 +82,11 @@ export function EnginePicker(props: EnginePickerProps) {
   const [height, setHeight] = useState<number | null>(null);
   const [position, setPosition] = useState<ReturnType<typeof popoverPosition> | null>(null);
   const viewRef = useRef<HTMLDivElement>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
 
   const close = useCallback(() => {
     if (closing) return;
     setClosing(true);
-    setTimeout(onClose, CLOSE_MS);
+    setTimeout(onClose, prefersReducedMotion() ? 0 : CLOSE_MS);
   }, [closing, onClose]);
 
   const open = (engine: ASREngine) => {
@@ -96,18 +98,7 @@ export function EnginePicker(props: EnginePickerProps) {
     setDrilled(null);
   };
 
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        if (drilled) back();
-        else close();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [close, drilled]);
+  const dialogRef = useDialogFocus(() => { if (drilled) back(); else close(); });
 
   useDismissOnOutside(dialogRef, close, { ignoreSelector: "#engine-chip-button" });
 
@@ -134,7 +125,7 @@ export function EnginePicker(props: EnginePickerProps) {
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => { window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true); };
-  }, [height, drilled]);
+  }, [height, drilled, dialogRef]);
 
   /** The models on this computer for one engine, as the drill-down lists them. */
   const installedFor = (engine: ASREngine) => engine === "whisper"
@@ -254,7 +245,7 @@ export function EnginePicker(props: EnginePickerProps) {
             ? (downloading ? "downloading" : "missing")
             : installed.length === 1 ? "single" : "several";
           const size = installed.length === 1 ? installed[0].size : undefined;
-          return (
+          const row = (
             <button
               key={engine}
               type="button"
@@ -296,6 +287,16 @@ export function EnginePicker(props: EnginePickerProps) {
                 <svg className="ep-row-caret" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5" stroke="currentColor" strokeWidth="1.5" fill="none" strokeLinecap="round" strokeLinejoin="round" /></svg>
               )}
             </button>
+          );
+          if (state !== "downloading" || !offer || !progress || !onCancelDownload) return row;
+          return (
+            <div key={engine} className="ep-row-line">
+              {row}
+              <button id={`ep-cancel-${engine}-btn`} type="button" className="ep-row-cancel" data-testid={`ep-cancel-${engine}-btn`}
+                onClick={() => onCancelDownload(offer.id)} aria-label={`Cancel the ${title} download`}>
+                Cancel
+              </button>
+            </div>
           );
         })}
         {otherInstalled.map(({ engine, row }, i) => {

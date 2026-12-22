@@ -175,3 +175,12 @@ test("a user on an older model keeps it: it has its own row, selected, while the
   older.props.onClick(); await view.settle();
   expect(picked).toEqual(["tiny.en"]);
 });
+
+test("a download in progress can be cancelled from the picker", () => {
+  const cancelled: string[] = [];
+  const view=renderHook(()=>EnginePicker({...props,moreModels:[nano],onDownload(){},onCancelDownload:(id: string)=>cancelled.push(id),
+    downloadProgress:{"cohere-transcribe-2.0-nano":{bytes:42,total:100,status:"downloading"}}}));
+  expect(text(byTest(view.handle.current,"ep-engine-row-cohere2"))).toContain("Downloading 42%");
+  byTest(view.handle.current,"ep-cancel-cohere2-btn").props.onClick();
+  expect(cancelled).toEqual(["cohere-transcribe-2.0-nano"]);
+});
