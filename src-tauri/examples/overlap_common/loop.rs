@@ -223,7 +223,14 @@ fn run(audio: &Path, granite: &Path, campplus: &Path, mode: Mode) {
 }
 
 pub fn run_jsonl(audio: &str, granite: &str, campplus: &str, out: &str) {
-    run(Path::new(audio), Path::new(granite), Path::new(campplus), Mode::Jsonl { out: PathBuf::from(out) });
+    run(
+        Path::new(audio),
+        Path::new(granite),
+        Path::new(campplus),
+        Mode::Jsonl {
+            out: PathBuf::from(out),
+        },
+    );
 }
 
 pub fn run_stdout(audio: &str, granite: &str, campplus: &str, max_minutes: f64) {

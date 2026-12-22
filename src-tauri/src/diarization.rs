@@ -71,8 +71,8 @@ pub use acoustics::{
     adaptive_speech_threshold, cluster_remote_turns, detect_channel_speech_segments, extract_3s_audio_snippet,
     extract_acoustic_features, extract_candidate_snippets, score_turn_purity, voice_sample_path, write_voice_sample,
 };
-pub use align::split_into_sentences;
 pub(crate) use acoustics::{is_stock_phrase, keep_voiced_turns};
+pub use align::split_into_sentences;
 pub(crate) use align::{align_turns, TurnAlignment};
 
 /// Splits the call channel into speakers: Nemotron-3 Diarization when its model
@@ -86,10 +86,9 @@ fn split_remote_speakers_hint(
         return (Vec::new(), Vec::new());
     }
     if crate::neural_diarizer::model_path().is_some() {
-        let neural = crate::audio_preprocess::mono_16k(sys_samples, sample_rate)
-            .and_then(|pcm| {
-                crate::neural_diarizer::diarize_and_refine_16k_with_raw(&pcm, false, expected).map(|(turns, _)| turns)
-            });
+        let neural = crate::audio_preprocess::mono_16k(sys_samples, sample_rate).and_then(|pcm| {
+            crate::neural_diarizer::diarize_and_refine_16k_with_raw(&pcm, false, expected).map(|(turns, _)| turns)
+        });
         match neural {
             Ok(turns) if !turns.is_empty() => {
                 return turns_to_segments(&turns, sys_samples, sample_rate);
@@ -308,7 +307,6 @@ fn turns_to_segments(
         .collect();
     (segments, profiles)
 }
-
 
 /// Transcribes one turn's audio; an empty success means no speech, an error
 /// aborts completion so the caller keeps the stereo source for recovery.
@@ -553,7 +551,7 @@ pub fn finish_room_import(
     crate::meeting_job::check_current()?;
     let memory = |step: &str| crate::memory::maybe_log_process_memory_with_sizes(&format!("room import: {step}"), &[]);
     memory("start");
-    let (turns, mut profiles, raw) =
+    let (turns, profiles, raw) =
         if let Some(Ok((turns, raw))) = neural.filter(|r| r.as_ref().is_ok_and(|(t, _)| !t.is_empty())) {
             let pcm = crate::audio_preprocess::mono_16k(samples, sample_rate)?;
             let turns = refine_with_voiceprints(turns, &pcm, true, expected);
@@ -563,6 +561,12 @@ pub fn finish_room_import(
         } else {
             split_room_speakers(samples, sample_rate, expected)
         };
+    let (turns, mut profiles, raw) = if expected == Some(1) {
+        let (turns, profiles) = as_one_speaker(turns, profiles);
+        (turns, profiles, Vec::new())
+    } else {
+        (turns, profiles, raw)
+    };
     memory("segments");
     let turns = finish_room_segments(room, &mut *transcriber, turns, &mut profiles)?;
     let turns = add_overlap_lines(turns, samples, sample_rate, &raw, transcriber);

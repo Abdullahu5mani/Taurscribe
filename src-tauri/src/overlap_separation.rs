@@ -20,8 +20,9 @@
 //! from 84.7% to 52.9% with the speaker required to be right
 //! (`scripts/separation/score_ami_overlap.py`). A region is left as it was when
 //! the voiceprints do not tell the streams apart, when a third speaker's turn
-//! touches it, or when a speaker has too little clean speech for a voiceprint.
-//! The recording itself is never changed.
+//! touches it, when a speaker has too little clean speech for a voiceprint, or
+//! when a speaker whose turn would be cut gets no line back. Words are never
+//! dropped to make the speakers tidier. The recording itself is never changed.
 use crate::diarization::DiarizedTurn;
 use crate::neural_diarizer::SpeakerTurn;
 use crate::speaker_embedding::cosine_similarity;
@@ -48,9 +49,9 @@ pub const MIN_ASSIGNMENT_MARGIN: f32 = 0.15;
 /// is transcribed) holds no speech; the recognizer would invent words for it
 /// ("thank you"). On AMI, -20 dB dropped those without losing real words.
 pub const SILENT_STREAM_DB: f32 = -20.0;
-/// Pieces of a turn shorter than this, left next to an overlap, are not
-/// transcribed again on their own (too short for the recognizer).
-const MIN_PIECE_MS: u64 = 400;
+/// Pieces of a turn shorter than this, left next to an overlap, are shorter
+/// than any spoken word and are not transcribed again.
+const MIN_PIECE_MS: u64 = 100;
 
 /// Time (ms) when two different speakers talk at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,11 +376,19 @@ pub fn add_overlap_lines(
         else {
             continue;
         };
-        let kept: Vec<OverlapLine> = lines
-            .into_iter()
-            .filter(|l| l.level_db >= SILENT_STREAM_DB && !l.text.trim().is_empty())
-            .collect();
-        if kept.is_empty() {
+        let audible = |l: &OverlapLine| l.level_db >= SILENT_STREAM_DB;
+        // Sound the recognizer makes nothing of is lost words, not silence.
+        if lines.iter().any(|l| audible(l) && l.text.is_empty()) {
+            continue;
+        }
+        let kept: Vec<OverlapLine> = lines.into_iter().filter(|l| audible(l)).collect();
+        // The stretch is cut out of every turn in it, so each of those speakers
+        // needs a line to put back.
+        let everyone_has_a_line = final_turns
+            .iter()
+            .filter(|t| t.start_ms < span_end && t.end_ms > span_start)
+            .all(|t| kept.iter().any(|l| l.speaker == t.speaker));
+        if !everyone_has_a_line {
             continue;
         }
         used.push((span_start, span_end, *region, kept));
@@ -410,8 +419,17 @@ pub fn add_overlap_lines(
         }
         for (s, e) in pieces.into_iter().filter(|(s, e)| e - s >= MIN_PIECE_MS) {
             crate::meeting_job::check_current()?;
-            let text = (tools.transcribe)(&pcm[ms_to_sample(s, pcm.len())..ms_to_sample(e, pcm.len())])?;
-            if !text.trim().is_empty() {
+            // Prepared as the whole turn was: a quiet speaker brought up, and a
+            // brief reply padded with silence to the recognizer's minimum.
+            let piece = &pcm[ms_to_sample(s, pcm.len())..ms_to_sample(e, pcm.len())];
+            let mut audio = crate::audio_preprocess::balance_turn_level(piece);
+            audio.resize(audio.len().max(ms_to_sample(MIN_ASR_MS, usize::MAX)), 0.0);
+            let text = (tools.transcribe)(&audio)?;
+            // Given mostly silence, the recognizer says "you" or "thank you".
+            let invented = e - s < MIN_ASR_MS
+                && crate::diarization::is_stock_phrase(&text)
+                && crate::denoise::sustained_voice_ms(piece, 16_000).is_ok_and(|ms| ms == 0);
+            if !text.trim().is_empty() && !invented {
                 out.push(DiarizedTurn {
                     start_ms: s,
                     end_ms: e,
@@ -683,6 +701,196 @@ mod tests {
         let (out, report) = run(&pcm, turns, &raw, [0.11, 0.001]);
         assert_eq!((report.used, report.lines), (1, 1));
         assert!(out.iter().all(|t| t.speaker_id == "a" || t.text == "b alone"));
+    }
+
+    /// A quiet far speaker (one "word" per second, told apart by level) and a
+    /// loud close one who comes in at 8 s. The separator is perfect and the
+    /// recognizer writes what it hears.
+    #[test]
+    fn the_quieter_speakers_words_survive_an_overlap() {
+        const RATE_MS: usize = 16;
+        let len = 16_000 * RATE_MS;
+        let (mut a, mut b) = (vec![0.0f32; len], vec![0.0f32; len]);
+        for (i, sample) in a.iter_mut().enumerate().take(10_000 * RATE_MS) {
+            *sample = 0.020 + 0.001 * (i / (1000 * RATE_MS)) as f32;
+        }
+        for v in &mut b[8_000 * RATE_MS..] {
+            *v = 0.4;
+        }
+        let pcm: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
+        let hear = |audio: &[f32]| -> String {
+            let mut counts = std::collections::BTreeMap::<String, usize>::new();
+            for &v in audio.iter().filter(|v| **v != 0.0) {
+                let (a_level, b_heard) = if v >= 0.41 {
+                    (Some(v - 0.4), true)
+                } else if v > 0.1 {
+                    (None, true)
+                } else {
+                    (Some(v), false)
+                };
+                if let Some(level) = a_level {
+                    *counts
+                        .entry(format!("a{}", ((level - 0.020) / 0.001).round() as i64))
+                        .or_default() += 1;
+                }
+                if b_heard {
+                    *counts.entry("b".into()).or_default() += 1;
+                }
+            }
+            counts
+                .into_iter()
+                .filter(|(_, n)| *n >= 100 * RATE_MS)
+                .map(|(w, _)| w)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let turns = vec![
+            turn("a", 0, 10_000, "a0 a1 a2 a3 a4 a5 a6 a7 a8 a9"),
+            turn("b", 10_000, 16_000, "b"),
+        ];
+        let raw = [t(0, 10_000, 0), t(8_000, 16_000, 1)];
+        let base = pcm.as_ptr() as usize;
+        let mut separate = |audio: &[f32]| -> Result<[Vec<f32>; 2], String> {
+            let from = (audio.as_ptr() as usize - base) / std::mem::size_of::<f32>();
+            Ok([
+                a[from..from + audio.len()].to_vec(),
+                b[from..from + audio.len()].to_vec(),
+            ])
+        };
+        let mut embed = |audio: &[f32]| -> Option<Vec<f32>> {
+            let loud = audio.iter().filter(|v| **v > 0.1).count();
+            let quiet = audio.iter().filter(|v| **v > 0.0 && **v <= 0.1).count();
+            Some(if quiet > loud { vec![1.0, 0.0] } else { vec![0.0, 1.0] })
+        };
+        let mut transcribe = |audio: &[f32]| -> Result<String, String> { Ok(hear(audio)) };
+        let mut tools = OverlapTools {
+            separate: &mut separate,
+            embed: &mut embed,
+            transcribe: &mut transcribe,
+        };
+        let (out, report) = add_overlap_lines(turns, &pcm, &raw, &mut tools).unwrap();
+        let said: Vec<&str> = out
+            .iter()
+            .filter(|t| t.speaker_id == "a")
+            .flat_map(|t| t.text.split_whitespace())
+            .collect();
+        let missing: Vec<String> = (0..10)
+            .map(|n| format!("a{n}"))
+            .filter(|w| !said.contains(&w.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?} are gone ({report:?}): {said:?}");
+    }
+
+    /// The recognizer gets nothing out of one separated stream: whoever it
+    /// belongs to, the meeting keeps the words it had.
+    #[test]
+    fn a_stream_that_transcribes_empty_leaves_the_turns_alone() {
+        let (pcm, turns, raw) = meeting();
+        // 0.11 is the stream of "a", who holds the turn; 0.31 is "b", who joins.
+        for silent_on in [0.11f32, 0.31] {
+            let mut separate = |audio: &[f32]| -> Result<[Vec<f32>; 2], String> {
+                Ok([vec![0.11; audio.len()], vec![0.31; audio.len()]])
+            };
+            let mut embed = embed;
+            let mut transcribe = |audio: &[f32]| -> Result<String, String> {
+                let voiced: Vec<f32> = audio.iter().copied().filter(|v| *v != 0.0).collect();
+                Ok(if (mean(&voiced) - silent_on).abs() < 0.001 {
+                    String::new()
+                } else {
+                    format!("level {:.2}", mean(&voiced))
+                })
+            };
+            let mut tools = OverlapTools {
+                separate: &mut separate,
+                embed: &mut embed,
+                transcribe: &mut transcribe,
+            };
+            let (out, report) = add_overlap_lines(turns.clone(), &pcm, &raw, &mut tools).unwrap();
+            assert_eq!(report.used, 0, "{silent_on}");
+            assert_eq!(
+                out.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+                ["mixed words", "b alone"],
+                "{silent_on}"
+            );
+        }
+    }
+
+    /// "b" answers over the end of "a"'s turn and goes on a moment longer:
+    /// what is left of their turn after the overlap is 350 ms.
+    #[test]
+    fn the_end_of_a_short_reply_after_an_overlap_is_kept() {
+        let mut pcm = vec![0.1f32; 16 * 16_000];
+        pcm[16 * 8_000..16 * 10_000].fill(0.4);
+        pcm[16 * 10_000..].fill(0.3);
+        pcm[16 * 10_300..16 * 10_600].fill(0.29); // "sure"
+        pcm[16 * 10_600..16 * 12_000].fill(0.0);
+        let turns = vec![
+            turn("a", 0, 10_000, "mixed words"),
+            turn("b", 10_000, 10_600, "yes sure"),
+            turn("b", 12_000, 16_000, "b alone"),
+        ];
+        let raw = [t(0, 10_000, 7), t(8_000, 10_600, 3), t(12_000, 16_000, 3)];
+        let mut separate =
+            |audio: &[f32]| -> Result<[Vec<f32>; 2], String> { Ok([vec![0.11; audio.len()], vec![0.31; audio.len()]]) };
+        let mut embed = embed;
+        let mut transcribe = |audio: &[f32]| -> Result<String, String> {
+            assert!(audio.len() >= 16 * 400, "shorter than the recognizer takes");
+            let voiced: Vec<f32> = audio.iter().copied().filter(|v| *v != 0.0).collect();
+            // The piece is brought up in level like the turn it came from, so
+            // "sure" is told apart by being the steady, short one.
+            let short = voiced.len() <= 16 * 350;
+            Ok(if short {
+                "sure".into()
+            } else {
+                format!("level{:.1}", mean(&voiced))
+            })
+        };
+        let mut tools = OverlapTools {
+            separate: &mut separate,
+            embed: &mut embed,
+            transcribe: &mut transcribe,
+        };
+        let (out, report) = add_overlap_lines(turns, &pcm, &raw, &mut tools).unwrap();
+        let shown: Vec<(&str, u64, u64, &str)> = out
+            .iter()
+            .map(|t| (t.speaker_id.as_str(), t.start_ms, t.end_ms, t.text.as_str()))
+            .collect();
+        assert_eq!(report.used, 1, "{shown:?}");
+        assert!(shown.contains(&("b", 10_250, 10_600, "sure")), "{shown:?}");
+    }
+
+    /// Padding a few hundred milliseconds of silence invites "you" and "thank
+    /// you" from the recognizer.
+    #[test]
+    fn a_silent_remainder_beside_an_overlap_adds_no_words() {
+        let (mut pcm, mut turns, mut raw) = meeting();
+        // "a" stops at 6.55 s: 300 ms of silence are left after the overlap.
+        pcm[16 * 6_250..16 * 10_000].fill(0.0);
+        turns[0].end_ms = 6_550;
+        raw[0].end_ms = 6_550;
+        let mut separate =
+            |audio: &[f32]| -> Result<[Vec<f32>; 2], String> { Ok([vec![0.11; audio.len()], vec![0.31; audio.len()]]) };
+        let mut embed = embed;
+        let mut transcribe = |audio: &[f32]| -> Result<String, String> {
+            let voiced: Vec<f32> = audio.iter().copied().filter(|v| *v != 0.0).collect();
+            Ok(if voiced.is_empty() {
+                "you".into()
+            } else {
+                "words".into()
+            })
+        };
+        let mut tools = OverlapTools {
+            separate: &mut separate,
+            embed: &mut embed,
+            transcribe: &mut transcribe,
+        };
+        let (out, report) = add_overlap_lines(turns, &pcm, &raw, &mut tools).unwrap();
+        assert_eq!(report.used, 1);
+        assert!(
+            out.iter().all(|t| t.text != "you"),
+            "{:?}",
+            out.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
     }
 
     #[test]

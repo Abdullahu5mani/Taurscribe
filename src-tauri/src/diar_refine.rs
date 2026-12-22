@@ -423,7 +423,6 @@ pub fn merge_voices_with_hint(
     turns
 }
 
-
 /// First-pass voiceprint merge, then the pooled short-turn pass when that pass
 /// is enabled. With the pass off this is only the first merge.
 pub fn merge_voices(

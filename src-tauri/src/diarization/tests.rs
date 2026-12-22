@@ -214,7 +214,7 @@ fn timestamped_import_reuses_clear_turns_and_decodes_crossing_boundaries() {
     assert_eq!(calls, 0);
     assert_eq!(
         result.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
-        vec!["Hello", "goodbye"]
+        vec!["Hello", "Goodbye"]
     );
     let mut crossing = cached.clone();
     crossing.units[0].end_ms = 1050;
@@ -1011,4 +1011,176 @@ fn a_short_turn_pooled_with_its_voice_keeps_that_speaker() {
     assert_eq!(speaker_at(19_000), speaker_at(0), "{out:?}");
     assert_eq!(speaker_at(6_000), speaker_at(0), "{out:?}");
     assert_ne!(speaker_at(12_000), speaker_at(0), "{out:?}");
+}
+
+#[test]
+fn an_import_with_one_person_has_one_speaker() {
+    use crate::meeting_transcript::{TimedText, TimedTranscript};
+    let dir = std::env::temp_dir().join(format!("import-one-person-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tone = |hz: f32, i: usize| (i as f32 * hz * std::f32::consts::TAU / 16000.0).sin() * 0.3;
+    let samples: Vec<f32> = (0..16 * 16000)
+        .map(|i| tone(if i < 8 * 16000 { 120.0 } else { 260.0 }, i))
+        .collect();
+    let cached = TimedTranscript {
+        text: "Hello there. Goodbye now.".into(),
+        units: [(500, 7000, "Hello there."), (8500, 15000, "Goodbye now.")]
+            .map(|(start_ms, end_ms, text)| TimedText {
+                start_ms,
+                end_ms,
+                text: text.into(),
+            })
+            .to_vec(),
+    };
+    let speaker = |start_ms: u64, end_ms: u64, speaker: usize| crate::neural_diarizer::SpeakerTurn {
+        start_ms,
+        end_ms,
+        speaker,
+    };
+    let neural = Ok((vec![speaker(0, 8000, 0), speaker(8000, 16000, 1)], Vec::new()));
+    let mut decode = |_: &[f32], _: u32| -> Result<String, String> { Ok("Hello".into()) };
+    let turns = finish_room_import(
+        &RoomRecording {
+            samples: &samples,
+            sample_rate: 16000,
+            snippets_dir: &dir,
+            stamp: 1,
+            cached: &cached,
+        },
+        &mut decode,
+        Some(1),
+        Some(neural),
+    )
+    .unwrap();
+    let speakers: std::collections::HashSet<_> = turns.iter().map(|t| t.speaker_id.as_str()).collect();
+    assert_eq!(speakers.len(), 1, "{speakers:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reused_import_text_is_tidied_and_spells_known_names() {
+    use crate::lock::Recover as _;
+    use crate::meeting_transcript::{TimedText, TimedTranscript};
+    let _guard = crate::test_profile::app_db_lock().lock_or_recover();
+    let conn = crate::commands::meetings::open_connection().unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO speaker_vault (id,name,created_at,sample_count,meeting_count,last_seen) VALUES ('p_reused','Abdullah','2026-12-21T00:00:00Z',0,0,'2026-12-21T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("import-tidy-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let samples = vec![0.2f32; 4 * 16000];
+    let text = "thanks Abdulla , that works [music]";
+    let cached = TimedTranscript {
+        text: text.into(),
+        units: vec![TimedText {
+            start_ms: 100,
+            end_ms: 3000,
+            text: text.into(),
+        }],
+    };
+    let mut decode = |_: &[f32], _: u32| -> Result<String, String> { panic!("the timed text is reused") };
+    let turns = align_turns(
+        &TurnAlignment {
+            mic_noise: &[],
+            mic_turns: &[],
+            remote_turns: &[AudioTurnSegment {
+                channel: 1,
+                start_sample: 0,
+                end_sample: samples.len(),
+                start_ms: 0,
+                end_ms: 4000,
+                features: AcousticFeatures::default(),
+                cluster_id: 0,
+            }],
+            remote_profiles: &[profile("Alice", vec![])],
+            raw_transcript: &cached.text,
+            snippets_dir: &dir,
+            meeting_id: 1,
+            mic_samples: &samples,
+            sys_samples: &samples,
+            sample_rate: 16000,
+            two_channels: false,
+            cached: Some(&cached),
+        },
+        Some(&mut decode),
+    );
+    conn.execute("DELETE FROM speaker_vault WHERE id='p_reused'", [])
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(turns.unwrap()[0].text, "Thanks Abdullah, that works");
+}
+
+/// One chunk of an import with a time it cannot have, or no word times at all,
+/// must not take the rescue of missed speech away from the rest of the meeting.
+#[test]
+fn speech_no_turn_covers_is_kept_when_another_chunk_has_bad_times() {
+    use crate::meeting_transcript::{TimedText, TimedTranscript};
+    let _db = crate::test_profile::app_db_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let unit = |start_ms, end_ms, text: &str| TimedText {
+        start_ms,
+        end_ms,
+        text: text.into(),
+    };
+    for (label, last_end, next_has_times) in [
+        ("sound times", 30_900, true),
+        ("ends past its chunk", 30_920, true),
+        ("a later chunk has no word times", 30_900, false),
+    ] {
+        let mut cached = TimedTranscript::default();
+        // Chunk 29.1-60.0 s: speech, then a remark at 45 s that no speaker turn covers.
+        cached.append(
+            TimedTranscript {
+                text: "first. missed remark. later.".into(),
+                units: vec![
+                    unit(0, 9_000, "first."),
+                    unit(15_900, 16_900, "missed remark."),
+                    unit(22_000, last_end, "later."),
+                ],
+            },
+            29_100,
+        );
+        cached.append(
+            TimedTranscript {
+                text: "next.".into(),
+                units: next_has_times.then(|| unit(0, 4_000, "next.")).into_iter().collect(),
+            },
+            60_000,
+        );
+        let samples = vec![0.2f32; 16_000 * 92];
+        let turn = |start_ms, end_ms, speaker| crate::neural_diarizer::SpeakerTurn {
+            start_ms,
+            end_ms,
+            speaker,
+        };
+        let turns = vec![turn(29_100, 40_000, 0), turn(50_000, 92_000, 1)];
+        let mut transcribe = |_: &[f32], _: u32| -> Result<String, String> { Ok("turn words".to_string()) };
+        let dir = std::env::temp_dir().join(format!("import-chunks-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = finish_room_import(
+            &RoomRecording {
+                samples: &samples,
+                sample_rate: 16_000,
+                snippets_dir: &dir,
+                stamp: 5,
+                cached: &cached,
+            },
+            &mut transcribe,
+            None,
+            Some(Ok((turns, Vec::new()))),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.iter()
+                .any(|t| t.speaker_id == "speaker_unassigned" && t.start_ms == 45_000),
+            "{label}: the remark at 45 s is gone: {:?}",
+            out.iter()
+                .map(|t| (t.speaker_id.as_str(), t.start_ms, t.end_ms))
+                .collect::<Vec<_>>()
+        );
+    }
 }

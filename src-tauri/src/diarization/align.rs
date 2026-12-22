@@ -61,7 +61,10 @@ fn fallback_turn(two_channels: bool, raw_transcript: &str) -> DiarizedTurn {
 }
 
 /// Aligns a transcribed string or sentences to diarized turns.
-pub(crate) fn align_turns(input: &TurnAlignment, transcriber: Option<TurnTranscriber<'_>>) -> Result<Vec<DiarizedTurn>, String> {
+pub(crate) fn align_turns(
+    input: &TurnAlignment,
+    transcriber: Option<TurnTranscriber<'_>>,
+) -> Result<Vec<DiarizedTurn>, String> {
     let TurnAlignment {
         mic_turns,
         remote_turns,
@@ -130,9 +133,11 @@ pub(crate) fn align_turns(input: &TurnAlignment, transcriber: Option<TurnTranscr
 
     // Recognition can hear speech that diarization missed altogether. Keep it
     // at its original timestamp with an unknown speaker, rather than silently
-    // dropping it or attributing it to the nearest person.
+    // dropping it or attributing it to the nearest person. Unlike reuse below,
+    // this needs no complete transcript: each decoded piece has sound times or
+    // none, and one without them must not lose what the others heard.
     if transcriber.is_some() {
-        if let Some(cached) = cached.filter(|text| text.covers_text()) {
+        if let Some(cached) = cached {
             let missing: Vec<_> = cached
                 .units
                 .iter()
@@ -190,6 +195,12 @@ pub(crate) fn align_turns(input: &TurnAlignment, transcriber: Option<TurnTranscr
         let mut per_turn = Vec::new();
         let intervals: Vec<_> = consolidated.iter().map(|t| (t.start_ms, t.end_ms)).collect();
         let cached = cached.filter(|text| text.covers_text());
+        // Reused text never went through the transcriber, which tidies its
+        // text and spells the names of people the user knows.
+        let names = cached.map_or_else(
+            || crate::known_names::KnownNames::from_parts(Vec::new(), Vec::new(), false),
+            |_| crate::known_names::KnownNames::load(),
+        );
         let mut reused_count = 0;
         for (turn_index, t) in consolidated.iter().enumerate() {
             crate::meeting_job::check_current()?;
@@ -237,9 +248,14 @@ pub(crate) fn align_turns(input: &TurnAlignment, transcriber: Option<TurnTranscr
                 reused_count += 1;
             }
             let text = reused
-                .map(Ok)
+                .map(|text| Ok(names.correct(&crate::utils::clean_transcript(&text))))
                 .unwrap_or_else(|| transcribe(audio, sample_rate))
-                .map_err(|e| format!("Could not transcribe {} at {}–{} ms: {e}", t.speaker_name, t.start_ms, t.end_ms))?;
+                .map_err(|e| {
+                    format!(
+                        "Could not transcribe {} at {}–{} ms: {e}",
+                        t.speaker_name, t.start_ms, t.end_ms
+                    )
+                })?;
             {
                 let text = text.trim().to_string();
                 let noise_phrase = t.channel == 0
@@ -300,7 +316,10 @@ pub(crate) fn align_turns(input: &TurnAlignment, transcriber: Option<TurnTranscr
     }
 
     let total_chars: usize = sentences.iter().map(|s| s.len().max(1)).sum();
-    let total_dur_ms: u64 = consolidated.iter().map(|t| t.end_ms.saturating_sub(t.start_ms).max(1000)).sum();
+    let total_dur_ms: u64 = consolidated
+        .iter()
+        .map(|t| t.end_ms.saturating_sub(t.start_ms).max(1000))
+        .sum();
 
     let mut turn_texts: Vec<Vec<String>> = vec![Vec::new(); consolidated.len()];
     let mut cum_chars = 0usize;

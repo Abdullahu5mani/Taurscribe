@@ -86,8 +86,12 @@ pub fn diarize_and_refine_16k_with_raw(
             crate::meeting_job::check_current()?;
             let path = model_path().ok_or("diarization model not installed")?;
             let t = std::time::Instant::now();
-            let (turns, raw, backend) =
-                neural_worker::isolated_diarization(&path, pcm, &exe, Some(neural_worker::refine_arg(split, expected)))?;
+            let (turns, raw, backend) = neural_worker::isolated_diarization(
+                &path,
+                pcm,
+                &exe,
+                Some(neural_worker::refine_arg(split, expected)),
+            )?;
             crate::meeting_job::check_current()?;
             log::info!(
                 "[DIARIZE] Nemotron-3 + voiceprints on {backend} (worker): {:.1}s of audio in {:.2}s, {} turns, {} speakers",
@@ -425,13 +429,58 @@ pub fn split_mixed_speakers(
         next_speaker += groups.len() - 1;
         changed = true;
     }
-    if changed {
-        tidy_turns_with_order(pieces).0
-    } else {
-        turns
+    if !changed {
+        return turns;
     }
+    // The pieces only say who is speaking. Each turn keeps all of its time, so
+    // quiet speech between them is still transcribed.
+    let mut pieces = pieces.into_iter().zip(turn_of).peekable();
+    let mut out = Vec::new();
+    for (n, turn) in turns.iter().enumerate() {
+        let own = std::iter::from_fn(|| pieces.next_if(|(_, of)| *of == n).map(|(p, _)| p));
+        out.extend(share_turn(turn, own));
+    }
+    tidy_turns_with_order(out).0
 }
 
+/// Divides `turn` among the voices of its `pieces`, in order: it changes hands
+/// midway through the pause between two voices.
+fn share_turn(turn: &SpeakerTurn, pieces: impl Iterator<Item = SpeakerTurn>) -> Vec<SpeakerTurn> {
+    let mut parts: Vec<SpeakerTurn> = Vec::new();
+    for piece in pieces {
+        match parts.last_mut() {
+            Some(last) if last.speaker == piece.speaker => last.end_ms = piece.end_ms,
+            Some(last) => {
+                let cut = (last.end_ms + piece.start_ms) / 2;
+                last.end_ms = cut;
+                parts.push(SpeakerTurn { start_ms: cut, ..piece });
+            }
+            None => parts.push(SpeakerTurn {
+                start_ms: turn.start_ms,
+                ..piece
+            }),
+        }
+    }
+    if let Some(last) = parts.last_mut() {
+        last.end_ms = turn.end_ms;
+    }
+    // A part too short to stand as a turn would be dropped as a fragment: its
+    // time goes to the neighbour.
+    let mut kept: Vec<SpeakerTurn> = Vec::new();
+    for part in parts {
+        match kept.last_mut() {
+            Some(last) if part.end_ms - part.start_ms < MIN_TURN_MS => last.end_ms = part.end_ms,
+            Some(last) if last.end_ms - last.start_ms < MIN_TURN_MS => {
+                *last = SpeakerTurn {
+                    start_ms: last.start_ms,
+                    ..part
+                }
+            }
+            _ => kept.push(part),
+        }
+    }
+    kept
+}
 
 fn count_speakers(turns: &[SpeakerTurn]) -> usize {
     turns.iter().map(|t| t.speaker + 1).max().unwrap_or(0)
@@ -440,11 +489,11 @@ fn count_speakers(turns: &[SpeakerTurn]) -> usize {
 #[path = "neural_worker.rs"]
 mod neural_worker;
 
-pub use neural_worker::run_worker;
-#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
-use neural_worker::parse_refine_arg;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use neural_worker::diarize_and_refine_with_worker;
+#[cfg(test)]
+use neural_worker::parse_refine_arg;
+pub use neural_worker::run_worker;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 use neural_worker::{isolated_diarization, read_pcm, write_pcm, BLOCK_SAMPLES};
 

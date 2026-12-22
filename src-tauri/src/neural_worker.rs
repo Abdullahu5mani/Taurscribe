@@ -1,4 +1,6 @@
-use super::{model_path, renumber_raw, tidy_turns_with_order, SpeakerTurn};
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+use super::model_path;
+use super::{renumber_raw, tidy_turns_with_order, SpeakerTurn};
 
 /// `diarize_and_refine_16k_with_raw` through a given app executable's worker, for the
 /// memory probe (a test binary cannot be its own worker).
@@ -249,7 +251,7 @@ pub(super) fn run_model(path: &std::path::Path, pcm: &[f32]) -> Result<(Vec<Spea
     let model = transcribe_cpp::Model::load_with(path, &transcribe_cpp::ModelOptions::default())
         .map_err(|e| format!("load {}: {e}", path.display()))?;
     let backend = model.backend();
-    let mut session = model.session().map_err(|e| format!("session: {e}"))?;
+    let mut session = model.diarize_session().map_err(|e| format!("session: {e}"))?;
     let watch = crate::meeting_job::current_cancel().map(crate::meeting_job::NativeCancelWatch::new);
     if let Some(watch) = watch.as_ref() {
         session.set_cancel_token(&watch.token);
@@ -257,11 +259,10 @@ pub(super) fn run_model(path: &std::path::Path, pcm: &[f32]) -> Result<(Vec<Spea
     crate::meeting_job::check_current()?;
     // Default preset = NVIDIA's offline configuration (30.4 s lookahead), the
     // most accurate one; the recording is complete, so latency does not matter.
-    let out = session
-        .run(pcm, &transcribe_cpp::RunOptions::default())
+    let segments = session
+        .run(pcm, &transcribe_cpp::DiarizeOptions::default())
         .map_err(|e| format!("diarize: {e}"))?;
-    let turns = out
-        .speaker_segments
+    let turns = segments
         .iter()
         .filter(|s| s.speaker_id > 0 && s.t1_ms > s.t0_ms)
         .map(|s| SpeakerTurn {
