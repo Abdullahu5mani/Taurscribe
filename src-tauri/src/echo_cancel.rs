@@ -3,8 +3,11 @@
 //! callers otherwise come back on the mic track and get transcribed as "You".
 //!
 //! The callers track is the echo reference for WebRTC's AEC3 (the pure-Rust
-//! `sonora` port). With headphones there is no echo and AEC3's transparent mode
-//! leaves the mic alone.
+//! `sonora` port). With headphones there is no echo, and AEC3 would only damage
+//! the local voice while both sides talk: the mic is then passed on untouched
+//! (see `echo_presence`). AEC3 keeps running, ready for an echo to appear.
+//! Telling takes about a second of the callers' talk; what is said meanwhile
+//! is held back, so it too comes out the right way.
 
 use sonora::config::EchoCanceller as AecConfig;
 use sonora::{AudioProcessing, Config, StreamConfig};
@@ -19,12 +22,28 @@ const FRAME: usize = RATE as usize / 100;
 /// the mic. Both tracks come out delayed by it, so they stay aligned.
 const LEAD_FRAMES: usize = 10; // 100 ms
 
+/// The longest the sound is held back to learn whether there is an echo.
+const HOLD_FRAMES: usize = 300; // 3 s
+/// Quieter than this, the callers say nothing and AEC3 leaves the mic alone.
+const CALLERS_TALK: f32 = 0.002;
+
+/// 10 ms of both tracks waiting for that.
+struct Held {
+    raw: Vec<f32>,
+    cleaned: [f32; FRAME],
+    sys: Vec<f32>,
+}
+
 pub struct EchoCanceller {
     apm: AudioProcessing,
     mic: VecDeque<f32>,
     sys: VecDeque<f32>,
     /// Samples at the front of `sys` already fed to AEC3 as reference.
     rendered: usize,
+    presence: crate::echo_presence::EchoPresence,
+    /// How much of the output is AEC3's (1) and how much the untouched mic (0).
+    cleaned_share: f32,
+    held: VecDeque<Held>,
 }
 
 impl Default for EchoCanceller {
@@ -50,6 +69,9 @@ impl EchoCanceller {
             mic: VecDeque::new(),
             sys: VecDeque::new(),
             rendered: 0,
+            presence: crate::echo_presence::EchoPresence::new(),
+            cleaned_share: 0.0,
+            held: VecDeque::new(),
         }
     }
 
@@ -60,6 +82,7 @@ impl EchoCanceller {
         debug_assert_eq!(mic.len(), sys.len());
         self.mic.extend(mic);
         self.sys.extend(sys);
+        self.presence.listen(mic, sys);
         self.feed_reference();
         self.drain(|this| this.rendered >= FRAME * (LEAD_FRAMES + 1))
     }
@@ -69,6 +92,10 @@ impl EchoCanceller {
     pub fn flush(&mut self) -> (Vec<f32>, Vec<f32>) {
         self.feed_reference();
         let (mut mic, mut sys) = self.drain(|this| this.rendered >= FRAME);
+        let mut rest = (Vec::new(), Vec::new());
+        self.release(true, &mut rest);
+        mic.extend(rest.0);
+        sys.extend(rest.1);
         mic.extend(self.mic.drain(..));
         sys.extend(self.sys.drain(..));
         self.rendered = 0;
@@ -85,19 +112,40 @@ impl EchoCanceller {
     }
 
     fn drain(&mut self, ready: impl Fn(&Self) -> bool) -> (Vec<f32>, Vec<f32>) {
-        let mut mic_out = Vec::new();
-        let mut sys_out = Vec::new();
-        let mut cleaned = [0.0f32; FRAME];
+        let mut out = (Vec::new(), Vec::new());
         while self.mic.len() >= FRAME && ready(self) {
-            let frame: Vec<f32> = self.mic.drain(..FRAME).collect();
-            match self.apm.process_capture_f32(&[&frame], &mut [&mut cleaned]) {
-                Ok(()) => mic_out.extend_from_slice(&cleaned),
-                Err(_) => mic_out.extend_from_slice(&frame),
-            }
-            sys_out.extend(self.sys.drain(..FRAME));
+            let raw: Vec<f32> = self.mic.drain(..FRAME).collect();
+            let sys: Vec<f32> = self.sys.drain(..FRAME).collect();
             self.rendered -= FRAME;
+            let mut cleaned = [0.0f32; FRAME];
+            if self.apm.process_capture_f32(&[&raw], &mut [&mut cleaned]).is_err() {
+                cleaned.copy_from_slice(&raw);
+            }
+            // Held from the callers' first word on. A muted mic has nothing to protect.
+            let sounds = |track: &[f32], over: f32| track.iter().any(|s| s.abs() > over);
+            let talk = !self.held.is_empty() || (sounds(&sys, CALLERS_TALK) && sounds(&raw, 1e-5));
+            self.held.push_back(Held { raw, cleaned, sys });
+            if self.presence.known() || !talk || self.held.len() >= HOLD_FRAMES {
+                self.release(talk, &mut out);
+            }
         }
-        (mic_out, sys_out)
+        out
+    }
+
+    /// Without `talk` from the callers so far there is nothing to remove.
+    fn release(&mut self, talk: bool, (mic_out, sys_out): &mut (Vec<f32>, Vec<f32>)) {
+        let echo = self.presence.heard() && (talk || self.presence.known());
+        let wanted = if echo { 1.0 } else { 0.0 };
+        for Held { raw, cleaned, sys } in self.held.drain(..) {
+            // Faded over one frame, so a change of mind makes no click.
+            let (from, step) = (self.cleaned_share, (wanted - self.cleaned_share) / FRAME as f32);
+            mic_out.extend(raw.iter().zip(&cleaned).enumerate().map(|(i, (raw, clean))| {
+                let share = from + step * (i + 1) as f32;
+                raw + (clean - raw) * share
+            }));
+            sys_out.extend(sys);
+            self.cleaned_share = wanted;
+        }
     }
 }
 
@@ -162,6 +210,27 @@ mod tests {
         let before = rms(&mic[tail..]);
         let after = rms(&m[tail..]);
         assert!(after < before * 0.25, "echo not removed: {before} -> {after}");
+    }
+
+    #[test]
+    fn both_talking_without_an_echo_leaves_the_local_voice_untouched() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav");
+        let (audio, rate) = crate::audio_decode::decode_audio_mono_f32(&path).unwrap();
+        let all = crate::audio_preprocess::resample_mono_ratio(&audio, rate, RATE).unwrap();
+        let half = all.len() / 2;
+        let (near, far) = (all[..half].repeat(3), all[half..half * 2].repeat(3));
+        let (m, _) = run(&mut EchoCanceller::new(), &near, &far);
+        assert_eq!(m, near, "the local voice was changed, perhaps only its first words");
+    }
+
+    #[test]
+    fn nothing_is_held_back_while_the_callers_are_silent_or_the_mic_is_muted() {
+        let talk = noise(48_000 * 2, 3).iter().map(|v| v * 0.2).collect::<Vec<_>>();
+        let silent = vec![0.0f32; talk.len()];
+        for (mic, sys) in [(&talk, &silent), (&silent, &talk)] {
+            let (out, _) = EchoCanceller::new().push(mic, sys);
+            assert_eq!(out.len(), mic.len() - FRAME * LEAD_FRAMES);
+        }
     }
 
     #[test]

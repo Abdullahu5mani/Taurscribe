@@ -19,6 +19,7 @@ pub mod diar_refine;
 pub mod diarization;
 mod dictation_speech;
 pub mod echo_cancel;
+mod echo_presence;
 pub mod error;
 pub mod events;
 /// Granite Speech 5 and Cohere Transcribe 2 (GGUF, transcribe.cpp).
