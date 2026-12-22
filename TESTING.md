@@ -37,11 +37,12 @@ All of these run without models, a microphone or a GPU.
   after every test.
 - Tauri calls are mocked per file with `mock.module("@tauri-apps/api/core")`
   and `mock.module("@tauri-apps/api/event")`.
-- `bun run test` runs three separate `bun test` processes, because the hook
+- `bun run test` runs four separate `bun test` processes, because the hook
   harness replaces React for its whole process and the component tests
   replace the Tauri API: `tests/frontend`, `tests/components` (happy-dom and
   Testing Library, with the fake backend in `tests/components/backend.ts`),
-  then `tests/app`.
+  `tests/bughunt` (races found by bug hunts, on the same fake backend), then
+  `tests/app`.
 - Waits longer than a few milliseconds use fake timers
   (`jest.useFakeTimers()` and `jest.advanceTimersByTime`); `settle()` works
   under them.
