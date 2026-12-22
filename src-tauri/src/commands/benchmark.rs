@@ -1,5 +1,5 @@
 //! Settings → Models speed test: compare a genuinely unloaded model with a
-//! resident model on the same speech clip, optionally including FlowScribe V3.
+//! resident model on the same speech clip, optionally including FlowScribe.
 
 use crate::error::{AppError, AppResult};
 use crate::lock::Recover as _;
@@ -273,10 +273,10 @@ pub async fn benchmark_compute_devices(
     device_ids: Option<Vec<String>>,
 ) -> AppResult<CommandResult<SpeedReport>> {
     let include_flow = include_flowscribe.unwrap_or(false);
-    if include_flow && crate::llm::v3_model_path().is_none() {
+    if include_flow && crate::llm::installed_model().is_none() {
         return Ok(CommandResult::err(
             "model_missing",
-            "Download FlowScribe V3 from Models before including it in the speed test",
+            "Download FlowScribe from Models before including it in the speed test",
         ));
     }
     if state.recording_handle.lock_or_recover().is_some() {

@@ -21,7 +21,13 @@ impl GgufAsr {
 
     /// Load on a specific backend (`Auto` picks the best compiled-in device).
     pub fn load_on(path: &Path, backend: transcribe_cpp::Backend) -> Result<Self, String> {
-        Self::load_with(path, &transcribe_cpp::ModelOptions { backend, ..Default::default() })
+        Self::load_with(
+            path,
+            &transcribe_cpp::ModelOptions {
+                backend,
+                ..Default::default()
+            },
+        )
     }
 
     /// Load with explicit transcribe.cpp options (e.g. a specific GPU device).
@@ -56,7 +62,8 @@ impl GgufAsr {
             let max_samples = self.max_samples();
             recover_decode_limits(pcm, max_samples, &mut |_origin, audio| {
                 run_with_minimum_audio(audio, self.minimum_samples, &mut |input| {
-                    run_guarded(&mut self.session, self.loop_guard, input, &|| false).map(|out| out.text.trim().to_string())
+                    run_guarded(&mut self.session, self.loop_guard, input, &|| false)
+                        .map(|out| out.text.trim().to_string())
                 })
             })
             .map_err(|e| format!("transcribe: {e}"))
@@ -157,8 +164,10 @@ impl GgufAsr {
                 });
             }
             run_with_minimum_audio(audio, self.minimum_samples, &mut |input| {
-                run_guarded(&mut self.session, self.loop_guard, input, &|| cancel.load(Ordering::Relaxed))
-                    .map(|out| out.text.trim().to_string())
+                run_guarded(&mut self.session, self.loop_guard, input, &|| {
+                    cancel.load(Ordering::Relaxed)
+                })
+                .map(|out| out.text.trim().to_string())
             })
         });
         done.store(true, Ordering::Relaxed);
@@ -246,7 +255,10 @@ fn run_guarded(
 fn loop_guard(
     run: &mut dyn FnMut(transcribe_cpp::TranscriptStyle) -> Result<transcribe_cpp::Transcript, transcribe_cpp::Error>,
     cancelled: &dyn Fn() -> bool,
-) -> (Result<transcribe_cpp::Transcript, transcribe_cpp::Error>, Option<String>) {
+) -> (
+    Result<transcribe_cpp::Transcript, transcribe_cpp::Error>,
+    Option<String>,
+) {
     use transcribe_cpp::{Error, TranscriptStyle};
     let first = run(TranscriptStyle::Default);
     let reason = match &first {
@@ -466,7 +478,6 @@ fn recover_from(
         .join(" "))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,10 +575,7 @@ mod tests {
         );
         assert_eq!(collapse_loops("very very good"), "very very good");
         // Two loops in one text, each cut on its own.
-        assert_eq!(
-            collapse_loops("a a a a a a b c b c b c b c b c d"),
-            "a b c d"
-        );
+        assert_eq!(collapse_loops("a a a a a a b c b c b c b c b c d"), "a b c d");
     }
 
     fn transcript(text: &str) -> transcribe_cpp::Transcript {
@@ -585,7 +593,11 @@ mod tests {
         let (result, note) = loop_guard(
             &mut |style| {
                 styles.push(style);
-                Ok(transcript(if style == TranscriptStyle::Clean { "the mouse" } else { &looped }))
+                Ok(transcript(if style == TranscriptStyle::Clean {
+                    "the mouse"
+                } else {
+                    &looped
+                }))
             },
             &|| false,
         );
@@ -699,8 +711,8 @@ mod tests {
 
 #[cfg(test)]
 mod decode_limit_tests {
-    use super::*;
     use super::super::gguf_in;
+    use super::*;
     use std::path::Path;
     /// Uses a real model but injects the first status-18 result, making the
     /// recovery reproducible without depending on nondeterministic hallucination.

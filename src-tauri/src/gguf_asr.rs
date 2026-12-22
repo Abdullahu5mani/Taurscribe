@@ -205,14 +205,11 @@ impl GgufAsrManager {
     }
 
     fn load_family(&mut self, model_id: Option<&str>, force_cpu: bool) -> Result<String, String> {
-        self.unload();
         let (spec, path) = self.resolve_model(model_id)?;
 
         let started = std::time::Instant::now();
-        let trace = crate::load_trace::LoadTrace::begin(
-            spec.display_name,
-            std::fs::metadata(&path).ok().map(|m| m.len()),
-        );
+        let trace =
+            crate::load_trace::LoadTrace::begin(spec.display_name, std::fs::metadata(&path).ok().map(|m| m.len()));
         let target = crate::gpu::Target::resolve(force_cpu);
         let options = transcribe_cpp::ModelOptions {
             backend: if target == crate::gpu::Target::Cpu {
@@ -223,7 +220,22 @@ impl GgufAsrManager {
             device: target.transcribe_device(),
             ..Default::default()
         };
-        crate::low_memory::ensure_room_for_model(spec.display_name, &path, target != crate::gpu::Target::Cpu)?;
+        // Checked before the loaded model goes (its size counts as freed): a
+        // load refused for memory keeps the model that works.
+        let freed = self
+            .engine
+            .as_ref()
+            .and(self.model_id.as_deref())
+            .and_then(|id| self.resolve_model(Some(id)).ok())
+            .and_then(|(_, loaded)| std::fs::metadata(loaded).ok())
+            .map_or(0, |m| m.len());
+        crate::low_memory::ensure_room_for_model_freeing(
+            spec.display_name,
+            &path,
+            target != crate::gpu::Target::Cpu,
+            freed,
+        )?;
+        self.unload();
         crate::load_trace::warm_file_cache(&path);
         let resolved = started.elapsed();
         let mut engine = GgufAsr::load_with(&path, &options)?;
@@ -427,12 +439,16 @@ pub fn sentence_case(text: &str) -> String {
 }
 
 /// The single `.gguf` file in a model folder, if there is exactly one.
+/// Dotfiles (macOS writes an AppleDouble `._<model>.gguf` beside each file on
+/// exFAT, FAT32 and SMB drives) and folders don't count.
 pub fn gguf_in(dir: &Path) -> Option<PathBuf> {
     let mut found = std::fs::read_dir(dir)
         .ok()?
         .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")));
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
+        .filter(|p| p.is_file());
     let first = found.next()?;
     found.next().is_none().then_some(first)
 }
@@ -504,10 +520,7 @@ mod tests {
 
     #[test]
     fn managers_start_unloaded() {
-        for mut m in [
-            GgufAsrManager::granite(),
-            GgufAsrManager::cohere(),
-        ] {
+        for mut m in [GgufAsrManager::granite(), GgufAsrManager::cohere()] {
             assert!(!m.get_status().loaded);
             assert_eq!(m.transcribe_chunk(&[], 16_000, None).unwrap(), "");
             assert!(m.transcribe_chunk(&[0.0; 10], 16_000, None).is_err());
@@ -522,9 +535,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let manager = GgufAsrManager::cohere();
         let id = COHERE_MODELS[0].id;
-        assert!(manager.resolve_model_in(&dir, Some(id)).err().unwrap().contains("not downloaded"));
-        assert!(manager.resolve_model_in(&dir, None).err().unwrap().contains("No Cohere model"));
-        assert!(manager.resolve_model_in(&dir, Some("nope")).err().unwrap().contains("Unknown"));
+        assert!(manager
+            .resolve_model_in(&dir, Some(id))
+            .err()
+            .unwrap()
+            .contains("not downloaded"));
+        assert!(manager
+            .resolve_model_in(&dir, None)
+            .err()
+            .unwrap()
+            .contains("No Cohere model"));
+        assert!(manager
+            .resolve_model_in(&dir, Some("nope"))
+            .err()
+            .unwrap()
+            .contains("Unknown"));
         std::fs::create_dir_all(dir.join(id)).unwrap();
         std::fs::write(dir.join(id).join("model.gguf"), b"").unwrap();
         let (spec, path) = manager.resolve_model_in(&dir, None).unwrap();
@@ -535,12 +560,7 @@ mod tests {
 
     #[test]
     fn model_ids_are_unique_folders() {
-        let ids: std::collections::HashSet<_> = GRANITE_MODELS
-            .iter()
-            .chain(COHERE_MODELS)
-            .map(|m| m.id)
-            .collect();
+        let ids: std::collections::HashSet<_> = GRANITE_MODELS.iter().chain(COHERE_MODELS).map(|m| m.id).collect();
         assert_eq!(ids.len(), GRANITE_MODELS.len() + COHERE_MODELS.len());
     }
 }
-

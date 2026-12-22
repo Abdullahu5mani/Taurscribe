@@ -287,7 +287,8 @@ mod tests {
             0.0
         );
         // 22 words; one wrong, one missing.
-        let one_each = "And so my fellow Americans ask not what your country can do for me ask what you can do for country";
+        let one_each =
+            "And so my fellow Americans ask not what your country can do for me ask what you can do for country";
         assert!((wer(JFK_TRANSCRIPT, one_each) - 2.0 / 22.0).abs() < 1e-6);
         assert_eq!(wer(JFK_TRANSCRIPT, ""), 1.0);
     }
@@ -354,8 +355,16 @@ mod tests {
         assert_eq!(result.engine, ASREngine::Cohere);
         assert!(!result.backend.is_empty());
         assert!(result.load_ms > 0 && result.load_ms < 120_000, "{}", result.load_ms);
-        assert!(result.dictation_ms > 0 && result.dictation_ms < 11_000, "{}", result.dictation_ms);
-        assert!(result.realtime_factor > 1.0 && result.realtime_factor < 2_000.0, "{}", result.realtime_factor);
+        assert!(
+            result.dictation_ms > 0 && result.dictation_ms < 11_000,
+            "{}",
+            result.dictation_ms
+        );
+        assert!(
+            result.realtime_factor > 1.0 && result.realtime_factor < 2_000.0,
+            "{}",
+            result.realtime_factor
+        );
         assert!(result.wer <= 0.25, "{}", result.wer);
     }
 }

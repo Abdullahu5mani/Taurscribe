@@ -6,20 +6,17 @@ pub(crate) mod speech_engine;
 #[path = "whisper_models.rs"]
 mod models;
 
-use models::{
-    decode_language, decode_language_with, retain_prompt_tail, system_language, whisper_language_of_locale,
-};
-use speech_engine::SpeechEngine;
+use models::{decode_language, retain_prompt_tail};
+#[cfg(test)]
+use models::{decode_language_with, system_language, whisper_language_of_locale};
 use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction}; // Import tools for resampling audio (changing sample rate)
+use speech_engine::SpeechEngine;
 use std::borrow::Cow;
 use std::ffi::c_void; // Import raw pointer types for interacting with C code
 use std::os::raw::c_char; // Import C-style character types
 use whisper_rs::{
     print_system_info, set_log_callback, FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters,
 }; // Import the Whisper AI library functions
-
-/// whisper.cpp exposes GGML capability flags. Older builds used `CUDA = 1`; newer builds
-/// often use `CUDA : ARCHS = …` when the CUDA backend is compiled in and active.
 
 /// whisper-rs's pinned safe wrapper casts a boxed trait object to the closure
 /// type. Pass a stable AtomicBool directly instead. The caller's Arc outlives
@@ -28,6 +25,8 @@ unsafe extern "C" fn aborted(user_data: *mut std::ffi::c_void) -> bool {
     unsafe { &*(user_data as *const std::sync::atomic::AtomicBool) }.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// whisper.cpp exposes GGML capability flags. Older builds used `CUDA = 1`; newer builds
+/// often use `CUDA : ARCHS = …` when the CUDA backend is compiled in and active.
 fn infer_whisper_backend_from_system_info(info: &str) -> Option<GpuBackend> {
     if info.contains("CUDA = 1") || info.contains("CUDA=1") {
         return Some(GpuBackend::Cuda);
@@ -322,8 +321,7 @@ impl WhisperManager {
                 }
             };
             // The current model is reported by its list id, whichever form was asked for.
-            let target_model =
-                crate::commands::model_registry::whisper_list_id(&target_model).unwrap_or(target_model);
+            let target_model = crate::commands::model_registry::whisper_list_id(&target_model).unwrap_or(target_model);
             let absolute_path = Self::model_file_in(&models_dir, &target_model)?;
 
             // Drop any existing context first so GPU/CPU reload does not briefly hold two models in VRAM.
@@ -356,12 +354,10 @@ impl WhisperManager {
             let (ctx, backend) = if target == crate::gpu::Target::Cpu {
                 self.try_cpu(&absolute_path)?
             } else {
-                let (ctx, backend) = self
-                    .try_gpu(&absolute_path, target.whisper_gpu_index())
-                    .or_else(|_| {
-                        loaded_on = crate::gpu::Target::Cpu;
-                        self.try_cpu(&absolute_path)
-                    })?;
+                let (ctx, backend) = self.try_gpu(&absolute_path, target.whisper_gpu_index()).or_else(|_| {
+                    loaded_on = crate::gpu::Target::Cpu;
+                    self.try_cpu(&absolute_path)
+                })?;
                 // A build with two GPU backends reports both in its system info;
                 // the chosen device says which one runs.
                 let backend = match (&target, &backend) {
@@ -868,7 +864,7 @@ impl WhisperManager {
 
             let mut result = crate::meeting_transcript::TimedTranscript {
                 text: strip_whitelisted_sound_captions(transcript.trim()),
-                units,
+                units: timed_units(units, audio_data.len() as u64 / 16),
             };
             if !result.covers_text() {
                 result.units.clear();
@@ -886,7 +882,6 @@ impl WhisperManager {
         Ok(mono)
     }
 }
-
 
 impl SpeechEngine for WhisperManager {
     fn initialize(&mut self, model_id: Option<&str>, force_cpu: bool) -> Result<String, String> {
@@ -906,7 +901,11 @@ impl SpeechEngine for WhisperManager {
         log::info!("[INFO] Context cleared - starting fresh");
     }
 
-    fn keep_ready(&mut self, seconds: f32, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+    fn keep_ready(
+        &mut self,
+        seconds: f32,
+        cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
         self.warm_ready(seconds, cancel)
     }
 
@@ -931,6 +930,45 @@ impl SpeechEngine for WhisperManager {
     }
 }
 
+/// Whisper's segments as the timed units of a clip `clip_ms` long. Its times
+/// are guesses that can run past the audio, collapse or step back, and words
+/// are only reused, and missed speech only kept, while every unit sits inside
+/// the clip after the one before it. A segment left with no time of its own
+/// keeps its words with a neighbour.
+fn timed_units(
+    segments: Vec<crate::meeting_transcript::TimedText>,
+    clip_ms: u64,
+) -> Vec<crate::meeting_transcript::TimedText> {
+    let mut units: Vec<crate::meeting_transcript::TimedText> = Vec::new();
+    let mut untimed = String::new();
+    for mut unit in segments {
+        // Captions are stripped from the text, so from its units too.
+        unit.text = strip_whitelisted_sound_captions(&unit.text);
+        if unit.text.is_empty() {
+            continue;
+        }
+        let earliest = units.last().map_or(0, |u| u.end_ms);
+        unit.start_ms = unit.start_ms.max(earliest).min(clip_ms);
+        unit.end_ms = unit.end_ms.min(clip_ms);
+        if unit.end_ms > unit.start_ms {
+            if !untimed.is_empty() {
+                unit.text = format!("{} {}", std::mem::take(&mut untimed), unit.text);
+            }
+            units.push(unit);
+            continue;
+        }
+        let words = match units.last_mut() {
+            Some(last) => &mut last.text,
+            None => &mut untimed,
+        };
+        if !words.is_empty() {
+            words.push(' ');
+        }
+        words.push_str(&unit.text);
+    }
+    units
+}
+
 /// The device key kept with a loaded model. Callers reload when it differs
 /// from `Target::resolve(force_cpu).key()`. A build without a Whisper GPU runs
 /// every request on the CPU, so it keeps the request's key (else each
@@ -946,8 +984,72 @@ fn stored_device_key(gpu_compiled: bool, requested: &crate::gpu::Target, loaded_
 
 #[cfg(test)]
 mod tests {
-    use super::WhisperManager;
+    fn unit(start_ms: u64, end_ms: u64, text: &str) -> crate::meeting_transcript::TimedText {
+        crate::meeting_transcript::TimedText {
+            start_ms,
+            end_ms,
+            text: text.into(),
+        }
+    }
 
+    /// The timed units of a clip must still cover its text once chunks are
+    /// appended, whatever times the model guessed.
+    #[test]
+    fn segment_times_stay_inside_their_clip_and_keep_every_word() {
+        use crate::meeting_transcript::TimedTranscript;
+        for segments in [
+            // Ends past the audio.
+            vec![unit(0, 9_000, " First."), unit(22_000, 30_920, " Later.")],
+            // No length at all, at the start, in the middle and past the end.
+            vec![
+                unit(0, 0, " Well."),
+                unit(0, 9_000, " First."),
+                unit(9_000, 9_000, " Um."),
+                unit(22_000, 30_000, " Later."),
+                unit(30_900, 31_500, " Bye."),
+            ],
+            // Steps back over the one before.
+            vec![
+                unit(0, 9_000, " First."),
+                unit(8_000, 12_000, " Later."),
+                unit(11_000, 11_500, " Again."),
+            ],
+            // A sound caption, which the clip's text leaves out.
+            vec![
+                unit(0, 9_000, " First."),
+                unit(9_000, 12_000, " [Music]"),
+                unit(12_000, 13_000, " Later."),
+            ],
+        ] {
+            let text = segments.iter().map(|s| s.text.trim()).collect::<Vec<_>>().join(" ");
+            let text = crate::utils::strip_whitelisted_sound_captions(&text);
+            let units = super::timed_units(segments, 30_900);
+            assert!(units.iter().all(|u| u.end_ms <= 30_900), "{units:?}");
+            let clip = TimedTranscript {
+                text: text.clone(),
+                units,
+            };
+            let mut whole = TimedTranscript::default();
+            whole.append(clip.clone(), 0);
+            whole.append(
+                TimedTranscript {
+                    text: "Next.".into(),
+                    units: vec![unit(0, 4_000, " Next.")],
+                },
+                30_900,
+            );
+            assert!(clip.covers_text() && whole.covers_text(), "{text}: {:?}", clip.units);
+        }
+    }
+
+    /// Times that are already sound are passed on as they are.
+    #[test]
+    fn sound_segment_times_are_unchanged() {
+        let segments = vec![unit(0, 9_000, " First."), unit(9_500, 30_900, " Later.")];
+        let out = super::timed_units(segments, 30_900);
+        let got: Vec<_> = out.iter().map(|u| (u.start_ms, u.end_ms, u.text.as_str())).collect();
+        assert_eq!(got, [(0, 9_000, "First."), (9_500, 30_900, "Later.")]);
+    }
 
     #[test]
     fn spoken_language_setting_picks_the_decoder_language() {
@@ -983,8 +1085,8 @@ mod tests {
     #[test]
     fn system_info_gpu_backend_detection_and_mismatch_warning_agree() {
         use super::{
-            infer_whisper_backend_from_system_info, system_info_has_gpu_backend,
-            warn_whisper_backend_mismatch, GpuBackend,
+            infer_whisper_backend_from_system_info, system_info_has_gpu_backend, warn_whisper_backend_mismatch,
+            GpuBackend,
         };
         for (info, expected) in [
             ("ROCm : gfx1100", GpuBackend::Rocm),
@@ -1003,21 +1105,29 @@ mod tests {
 
         assert_eq!(infer_whisper_backend_from_system_info("AVX2 = 1 | NEON = 0"), None);
         assert!(!system_info_has_gpu_backend("AVX2 = 1 | NEON = 0"));
-        assert!(warn_whisper_backend_mismatch("AVX2 = 1 | NEON = 0", &GpuBackend::Vulkan));
+        assert!(warn_whisper_backend_mismatch(
+            "AVX2 = 1 | NEON = 0",
+            &GpuBackend::Vulkan
+        ));
         assert!(!warn_whisper_backend_mismatch("AVX2 = 1 | NEON = 0", &GpuBackend::Cpu));
     }
-
 
     #[test]
     fn stored_device_key_matches_what_the_next_request_compares() {
         use super::stored_device_key;
         use crate::gpu::Target;
         // CPU-only build: the same request must not reload.
-        assert_eq!(stored_device_key(false, &Target::Auto, &Target::Cpu), Target::Auto.key());
+        assert_eq!(
+            stored_device_key(false, &Target::Auto, &Target::Cpu),
+            Target::Auto.key()
+        );
         // GPU build that fell back to the CPU: labelled CPU, so a GPU request retries.
         assert_eq!(stored_device_key(true, &Target::Auto, &Target::Cpu), Target::Cpu.key());
         assert_ne!(stored_device_key(true, &Target::Auto, &Target::Cpu), Target::Auto.key());
         // GPU build on the GPU.
-        assert_eq!(stored_device_key(true, &Target::Auto, &Target::Auto), Target::Auto.key());
+        assert_eq!(
+            stored_device_key(true, &Target::Auto, &Target::Auto),
+            Target::Auto.key()
+        );
     }
 }

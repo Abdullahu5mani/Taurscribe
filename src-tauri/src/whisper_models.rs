@@ -85,7 +85,6 @@ pub(super) fn system_locale() -> Option<String> {
         .find(|v| !v.trim().is_empty())
 }
 
-
 // Whisper consumes a small prompt window; retaining an entire meeting wastes
 // memory and repeatedly tokenizes text that cannot enter that window.
 pub(super) fn retain_prompt_tail(text: &mut String) {
@@ -225,7 +224,6 @@ impl super::WhisperManager {
 
         name
     }
-
 }
 
 #[cfg(test)]

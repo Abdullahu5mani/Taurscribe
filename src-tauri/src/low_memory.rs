@@ -40,7 +40,12 @@ pub fn tray_notice() -> Option<Vec<String>> {
 
 /// A short line for the tray tooltip while memory is low.
 pub fn tooltip_notice() -> Option<String> {
-    NOTICE.lock().ok()?.as_ref()?.first().map(|l| l.trim_start_matches("⚠︎ ").to_string())
+    NOTICE
+        .lock()
+        .ok()?
+        .as_ref()?
+        .first()
+        .map(|l| l.trim_start_matches("⚠︎ ").to_string())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,13 +160,24 @@ fn room_error(name: &str, file_bytes: u64, on_gpu: bool, mem: SystemMemory) -> O
 /// Refuses a model load that won't fit in memory, so it fails with a clear
 /// error instead of paging the computer to a standstill.
 pub fn ensure_room_for_model(name: &str, path: &std::path::Path, on_gpu: bool) -> Result<(), String> {
+    ensure_room_for_model_freeing(name, path, on_gpu, 0)
+}
+
+/// `ensure_room_for_model`, checked while a model of `freed_bytes` is still
+/// loaded and will be unloaded first: a refused load then keeps that model.
+pub fn ensure_room_for_model_freeing(
+    name: &str,
+    path: &std::path::Path,
+    on_gpu: bool,
+    freed_bytes: u64,
+) -> Result<(), String> {
     let Ok(file_bytes) = std::fs::metadata(path).map(|m| m.len()) else {
         return Ok(());
     };
     let Some(mem) = read() else {
         return Ok(());
     };
-    match room_error(name, file_bytes, on_gpu, mem) {
+    match room_error(name, file_bytes.saturating_sub(freed_bytes), on_gpu, mem) {
         None => Ok(()),
         Some(message) if cfg!(target_os = "macos") => {
             log::warn!("[MEMORY] {message} (loading anyway; macOS compresses memory)");
@@ -318,7 +334,12 @@ mod tests {
 
     #[test]
     fn a_refused_load_is_retried_once_when_it_fits_and_not_after_an_unload() {
-        let set = |file_bytes| *DEFERRED.lock().unwrap() = Some(Deferred { file_bytes, on_gpu: false });
+        let set = |file_bytes| {
+            *DEFERRED.lock().unwrap() = Some(Deferred {
+                file_bytes,
+                on_gpu: false,
+            })
+        };
         // Nothing refused: nothing to retry.
         clear_deferred_load();
         assert!(!take_deferred_load_if_room());
@@ -396,7 +417,10 @@ mod tests {
     fn the_notice_says_when_it_cannot_see_the_programs_using_memory() {
         // The laptop: training run as administrator held 13 GB the app couldn't read.
         let text = notice_lines(mem(0.4, Some(1.8)), &[("msedgewebview2".into(), GIB / 5)], GIB).join("\n");
-        assert!(text.contains("13.9 GB used by programs Task Manager can show"), "{text}");
+        assert!(
+            text.contains("13.9 GB used by programs Task Manager can show"),
+            "{text}"
+        );
     }
 
     #[test]
