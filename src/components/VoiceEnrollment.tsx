@@ -77,6 +77,7 @@ export function VoiceEnrollment({
     const [progress, setProgress] = useState<Progress>({ elapsed_ms: 0, total_ms: 1, level: 0 });
     const [quietMs, setQuietMs] = useState(0);
     const [error, setError] = useState("");
+    const [confirmDelete, setConfirmDelete] = useState(false);
     const lastTick = useRef(0);
     const recordingRef = useRef(false);
     recordingRef.current = phase === "recording";
@@ -133,6 +134,13 @@ export function VoiceEnrollment({
         }
     };
 
+    const remove = async () => {
+        if (!confirmDelete) { setConfirmDelete(true); return; }
+        setConfirmDelete(false);
+        try { apply(await invoke<MyVoiceStatus>("delete_my_voice")); }
+        catch (e) { setError(`Couldn't delete your voice: ${String(e)}`); setPhase("error"); }
+    };
+
     const finish = () => {
         setPhase("finishing");
         invoke("stop_my_voice").catch(() => {});
@@ -175,7 +183,7 @@ export function VoiceEnrollment({
 
             {live && (
                 <div className="venroll-live" data-testid={`${idPrefix}-voice-live`}>
-                    <div className="venroll-meter" role="meter" aria-label="Microphone level" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(level * 100)}>
+                    <div id={`${idPrefix}-voice-meter`} data-testid={`${idPrefix}-voice-meter`} className="venroll-meter" role="meter" aria-label="Microphone level" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(level * 100)}>
                         <IconMic size={13} />
                         <span className="venroll-bars">
                             {Array.from({ length: METER_BARS }, (_, i) => (
@@ -187,7 +195,7 @@ export function VoiceEnrollment({
                         <span className={enough ? "venroll-progress-fill venroll-progress-fill--ok" : "venroll-progress-fill"}
                             style={{ width: `${Math.min(100, (speechMs / GOOD_SPEECH_MS) * 100)}%` }} />
                     </span>
-                    <span className={tooQuiet ? "venroll-status venroll-status--warn" : "venroll-status"} role="status" data-testid={`${idPrefix}-voice-status`}>
+                    <span id={`${idPrefix}-voice-status`} className={tooQuiet ? "venroll-status venroll-status--warn" : "venroll-status"} role="status" data-testid={`${idPrefix}-voice-status`}>
                         {liveStatus}
                     </span>
                     {progress.device && <span className="venroll-device">Microphone: {progress.device}</span>}
@@ -213,7 +221,7 @@ export function VoiceEnrollment({
             )}
 
             {phase === "error" && error && (
-                <p className="venroll-error" role="alert" data-testid={`${idPrefix}-voice-error`}><IconWarning size={14} /> {error}</p>
+                <p id={`${idPrefix}-voice-error`} className="venroll-error" role="alert" data-testid={`${idPrefix}-voice-error`}><IconWarning size={14} /> {error}</p>
             )}
 
             {modelMissing && phase === "idle" && (
@@ -233,12 +241,16 @@ export function VoiceEnrollment({
                         onClick={finish} disabled={phase === "finishing"}>
                         {phase === "finishing" ? "Saving…" : "Done"}
                     </button>
-                ) : phase === "saved" || phase === "pending" ? (
+                ) : phase === "saved" || phase === "pending" ? (<>
                     <button type="button" className="venroll-btn" id={`${idPrefix}-voice-again-btn`} data-testid={`${idPrefix}-voice-again-btn`}
-                        onClick={() => void record()} disabled={disabled}>
+                        onClick={() => { setConfirmDelete(false); void record(); }} disabled={disabled}>
                         Record again
                     </button>
-                ) : (
+                    <button type="button" className="venroll-btn" id={`${idPrefix}-voice-delete-btn`} data-testid={`${idPrefix}-voice-delete-btn`}
+                        onClick={() => void remove()} onBlur={() => setConfirmDelete(false)} title="Meetings stop recognising you by voice until you record it again">
+                        {confirmDelete ? "Click again to delete" : "Delete my voice"}
+                    </button>
+                </>) : (
                     <button type="button" className="venroll-btn venroll-btn--primary" id={`${idPrefix}-record-voice-btn`} data-testid={`${idPrefix}-record-voice-btn`}
                         onClick={() => void record()} disabled={disabled || phase === "loading"}>
                         <IconMic size={13} /> {phase === "error" ? "Try again" : "Start reading"}

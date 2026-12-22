@@ -3,6 +3,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { SpeakerVaultRecord } from "../types/meetings";
 import { IconX, IconPlay, IconStop, IconTrash, IconCheck, IconUsers, IconRefresh, IconSearch } from "./Icons";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useSpeakerModelInstalled } from "../hooks/useSpeakerModelInstalled";
 import { toggleSnippetPlayback } from "../utils/snippetPlayback";
 import { VoiceBankPanel } from "./VoiceBankPanel";
@@ -37,6 +38,7 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
     const { installed: speakerModelInstalled } = useSpeakerModelInstalled(isOpen);
     const [speakers, setSpeakers] = useState<SpeakerVaultRecord[]>([]);
     const [loading, setLoading] = useState(false);
+    const [loadError, setLoadError] = useState("");
     const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
     const [newName, setNewName] = useState("");
     const [playingSnippetId, setPlayingSnippetId] = useState<string | null>(null);
@@ -50,14 +52,18 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
     const [voiceBank, setVoiceBank] = useState<{ personId: string; mode: "find" | "samples" } | null>(null);
 
     const audioRef = useRef<HTMLAudioElement | null>(null);
+    const playingRef = useRef(playingSnippetId);
+    playingRef.current = playingSnippetId;
 
     const loadVault = async () => {
         setLoading(true);
         try {
             const list = await invoke<SpeakerVaultRecord[]>("list_speaker_vault");
             setSpeakers(list);
+            setLoadError("");
         } catch (err) {
             log.error("Failed to load speaker vault:", err);
+            setLoadError(String(err));
         } finally {
             setLoading(false);
         }
@@ -79,11 +85,12 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
         setPlayingSnippetId(null);
     };
 
-    const handlePlaySnippet = (speaker: SpeakerVaultRecord) => {
+    /** Plays the person's clip, or stops it when `playingId` is already them. */
+    const handlePlaySnippet = (speaker: SpeakerVaultRecord, playingId = playingSnippetId) => {
         toggleSnippetPlayback({
             id: speaker.id,
             snippetPath: speaker.snippet_path,
-            playingId: playingSnippetId,
+            playingId,
             setPlayingId: setPlayingSnippetId,
             audioRef,
             stopAudio,
@@ -156,10 +163,7 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
                     return s;
                 })
             );
-            if (playingSnippetId === speaker.id) {
-                stopAudio();
-                handlePlaySnippet({ ...speaker, snippet_path: nextPath });
-            }
+            if (playingRef.current === speaker.id) handlePlaySnippet({ ...speaker, snippet_path: nextPath }, null);
             setActionError("");
             onSpeakerUpdated?.();
         } catch (err) {
@@ -169,31 +173,23 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
     };
 
     // Escape backs out one step: a delete question or rename first, then the vault.
-    useEffect(() => {
-        if (!isOpen) return;
-        const onKeyDown = (event: KeyboardEvent) => {
-            if (event.key !== "Escape" || event.defaultPrevented) return;
-            event.preventDefault();
-            if (confirmDeleteId) setConfirmDeleteId(null);
-            else if (editingSpeakerId) setEditingSpeakerId(null);
-            else onClose();
-        };
-        if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-        window.addEventListener("keydown", onKeyDown);
-        return () => window.removeEventListener("keydown", onKeyDown);
-    }, [isOpen, confirmDeleteId, editingSpeakerId, onClose]);
+    const dialog = useDialogFocus(() => {
+        if (confirmDeleteId) setConfirmDeleteId(null);
+        else if (editingSpeakerId) setEditingSpeakerId(null);
+        else onClose();
+    }, isOpen);
     const presence = usePresence(isOpen, EXIT_MS);
 
     if (!presence.render) return null;
 
     const content = (
         <div className={`speaker-vault-overlay${leavingClass(presence.leaving)}`} onClick={onClose}>
-            <div className="speaker-vault-modal" onClick={(e) => e.stopPropagation()}>
+            <div id="speaker-vault-modal" data-testid="speaker-vault-modal" ref={dialog} className="speaker-vault-modal" role="dialog" aria-modal="true" aria-labelledby="speaker-vault-title" onClick={(e) => e.stopPropagation()}>
                 <div className="vault-header">
                     <div className="vault-title-wrap">
                         <IconUsers size={20} style={{ color: "var(--brand)" }} />
                         <div>
-                            <h2>Speaker Voiceprint Vault</h2>
+                            <h2 id="speaker-vault-title">Speaker Voiceprint Vault</h2>
                             <p className="vault-subtitle">
                                 Recognized meeting participants and custom voice profiles
                             </p>
@@ -231,6 +227,12 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
                         </div>
                     ) : loading && speakers.length === 0 ? (
                         <div className="vault-empty">Loading voiceprints...</div>
+                    ) : speakers.length === 0 && loadError ? (
+                        <div id="speaker-vault-load-error" data-testid="speaker-vault-load-error" className="vault-empty" role="alert">
+                            <p>Couldn't read the people list.</p>
+                            <span>{loadError}</span>
+                            <button id="speaker-vault-retry-btn" data-testid="speaker-vault-retry-btn" type="button" className="vault-download-btn" onClick={() => void loadVault()}>Try again</button>
+                        </div>
                     ) : speakers.length === 0 ? (
                         <div className="vault-empty">
                             <IconUsers size={32} style={{ opacity: 0.3 }} />
@@ -410,9 +412,9 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
                     )}
                 </div>
 
-                {actionError && (
+                {(actionError || (loadError && speakers.length > 0)) && (
                     <p id="speaker-vault-error" data-testid="speaker-vault-error" className="vault-error" role="alert">
-                        {actionError}
+                        {actionError || `Couldn't read the people list: ${loadError}`}
                     </p>
                 )}
 

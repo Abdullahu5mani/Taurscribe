@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import type { SpeakerNameSuggestion, SpeakerVaultRecord } from "../types/meetings";
 import { claimAudioPlayback, releaseAudioPlayback } from "../utils/audioPlayback";
 import "./SpeakerNamingDialog.css";
@@ -10,7 +12,10 @@ export interface NamingTurn { speaker_id: string; speaker_name: string; start_ms
 export interface NamingSpeaker { speaker_id: string; name: string }
 
 /** A speaker label nobody has named yet ("Speaker 2", "Unknown", "Remote participant"). */
-export const isPlaceholderName = (name: string) => !name.trim() || /^(speaker\s*\d+|unknown|remote( participant)?)$/i.test(name.trim());
+export const isPlaceholderName = (name: string) => !name.trim() || /^(speaker\s*\d+|unknown|remote( participant| speaker)?)$/i.test(name.trim());
+
+/** The label lines filed as noise carry; never someone's name. */
+const isBackgroundName = (name: string) => /^background( noise)?$/i.test(name.trim());
 
 /**
  * The turns worth playing to recognise a speaker, best first: long enough to
@@ -116,7 +121,7 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
     const samples = useMemo(() => speaker ? sampleTurns(turns, speaker.speaker_id) : [], [turns, speaker]);
     const sample = samples.length ? samples[sampleIndex % samples.length] : null;
     const guess = speaker ? guesses[speaker.speaker_id] : undefined;
-    const names = useMemo(() => Array.from(new Set([...knownNames, ...vaultNames].map(n => n.trim()).filter(n => n && !isPlaceholderName(n) && n.toLowerCase() !== "you"))).sort((a, b) => a.localeCompare(b)), [knownNames, vaultNames]);
+    const names = useMemo(() => Array.from(new Set([...knownNames, ...vaultNames].map(n => n.trim()).filter(n => n && !isPlaceholderName(n) && !isBackgroundName(n) && n.toLowerCase() !== "you"))).sort((a, b) => a.localeCompare(b)), [knownNames, vaultNames]);
     // Someone already in this meeting, by name: saving that name merges instead.
     const others = speaker ? named.filter(p => p.speaker_id !== speaker.speaker_id) : [];
     const sameAs = (value: string) => others.find(p => p.name.trim().toLowerCase() === value.trim().toLowerCase()
@@ -149,16 +154,7 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
     useEffect(() => { setName(""); setOneOff(false); setError(""); setSampleIndex(0); inputRef.current?.focus(); }, [index]);
     useEffect(() => () => player.stop(), []); // eslint-disable-line react-hooks/exhaustive-deps -- stops playback on close only
 
-    useEffect(() => {
-        const onKeyDown = (event: KeyboardEvent) => {
-            if (event.key !== "Escape" || event.defaultPrevented) return;
-            event.preventDefault();
-            onClose();
-        };
-        if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-        window.addEventListener("keydown", onKeyDown);
-        return () => window.removeEventListener("keydown", onKeyDown);
-    }, [onClose]);
+    const dialog = useDialogFocus(onClose, !!speaker);
 
     const next = () => { if (index + 1 < queue.length) setIndex(index + 1); else onClose(); };
     const act = async (outcome: string, work: () => Promise<void>) => {
@@ -168,10 +164,18 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
         catch (e) { setError(String(e)); }
         finally { setSaving(false); }
     };
-    const merge = (into: NamingSpeaker) => void act(`same as ${label(into.name)}`, () => onMerge!(speaker.speaker_id, into.speaker_id));
+    // Naming someone can give them a new id (their entry in the Speaker Vault),
+    // so whoever has that name in the meeting now is meant.
+    const currentId = (person: NamingSpeaker) => {
+        const sameName = people.filter(p => p.name.trim().toLowerCase() === person.name.trim().toLowerCase());
+        return (sameName.find(p => p.speaker_id === person.speaker_id) ?? sameName[0] ?? person).speaker_id;
+    };
+    const merge = (into: NamingSpeaker) => void act(`same as ${label(into.name)}`, () => onMerge!(speaker.speaker_id, currentId(into)));
     const save = () => {
         const value = name.trim();
         if (!value) return;
+        // Typed as a name it means the same as the button: noise isn't a person.
+        if (isBackgroundName(value)) { background(); return; }
         const existing = onMerge && !oneOff ? sameAs(value) : undefined;
         if (existing) { merge(existing); return; }
         void act(oneOff ? `${value} (this meeting only)` : value, async () => {
@@ -183,9 +187,10 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
     if (!speaker) return null;
 
     const playing = player.playing;
-    return (
+    // On the page itself: the open meeting's own box would otherwise hold it in.
+    const content = (
         <div className={`speaker-naming-overlay${leavingClass(leaving)}`} onClick={onClose}>
-            <div className="speaker-naming-modal" role="dialog" aria-modal="true" aria-labelledby="speaker-naming-title" id="speaker-naming-dialog" data-testid="speaker-naming-dialog" onClick={e => e.stopPropagation()}>
+            <div ref={dialog} className="speaker-naming-modal" role="dialog" aria-modal="true" aria-labelledby="speaker-naming-title" id="speaker-naming-dialog" data-testid="speaker-naming-dialog" onClick={e => e.stopPropagation()}>
                 <div className="speaker-naming-header">
                     <div>
                         <h2 id="speaker-naming-title">Who is speaking?</h2>
@@ -211,7 +216,7 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
 
                 <label className="speaker-naming-label" htmlFor="speaker-naming-name">Name</label>
                 <div className="speaker-naming-input-row">
-                    <input ref={inputRef} type="text" id="speaker-naming-name" data-testid="speaker-naming-name" list="speaker-naming-known" maxLength={80}
+                    <input ref={inputRef} data-autofocus type="text" id="speaker-naming-name" data-testid="speaker-naming-name" list="speaker-naming-known" maxLength={80}
                         placeholder="Type a name or pick one" value={name} disabled={saving}
                         onChange={e => setName(e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); save(); } }} />
                     <datalist id="speaker-naming-known">{names.map(n => <option key={n} value={n} />)}</datalist>
@@ -228,7 +233,7 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
                         <span className="speaker-naming-group-label">Same person as</span>
                         <div className="speaker-naming-chips">
                             {others.map(p => (
-                                <button key={p.speaker_id} type="button" className="speaker-naming-chip speaker-naming-chip--merge" data-testid={`speaker-naming-merge-${p.speaker_id}`} disabled={saving}
+                                <button id={`speaker-naming-merge-${p.speaker_id}`} key={p.speaker_id} type="button" className="speaker-naming-chip speaker-naming-chip--merge" data-testid={`speaker-naming-merge-${p.speaker_id}`} disabled={saving}
                                     onClick={() => merge(p)} title={`${speaker.name}'s lines become ${label(p.name)}'s`}>{label(p.name)}</button>
                             ))}
                         </div>
@@ -243,12 +248,12 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
                             onClick={() => { setName(nextGuest); setOneOff(true); }} title="Someone who joined just this once">{nextGuest}</button>
                         {!named.some(p => isYouName(p.name)) && <button type="button" className="speaker-naming-chip" id="speaker-naming-me" data-testid="speaker-naming-me" disabled={saving} onClick={() => setName("You")}>{label("You")}</button>}
                         {pastNames.filter(n => n !== guess?.person_name).map(n => (
-                            <button key={n} type="button" className="speaker-naming-chip" data-testid={`speaker-naming-name-${n}`} disabled={saving} onClick={() => setName(n)}>{n}</button>
+                            <button id={`speaker-naming-name-${n}`} key={n} type="button" className="speaker-naming-chip" data-testid={`speaker-naming-name-${n}`} disabled={saving} onClick={() => setName(n)}>{n}</button>
                         ))}
                     </div>
                 </div>
 
-                {error && <p className="speaker-naming-error" role="alert">{error}</p>}
+                {error && <p id="speaker-naming-error" data-testid="speaker-naming-error" className="speaker-naming-error" role="alert">{error}</p>}
 
                 <div className="speaker-naming-footer">
                     <button type="button" className="speaker-naming-btn speaker-naming-btn--background" id="speaker-naming-background" data-testid="speaker-naming-background" disabled={saving}
@@ -268,4 +273,5 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
             </div>
         </div>
     );
+    return typeof document !== "undefined" && document.body ? createPortal(content, document.body) : content;
 }

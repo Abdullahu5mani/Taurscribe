@@ -36,7 +36,7 @@ export function MeetingSpeakersSection({
                             data-testid="meetings-download-diarization-model-btn"
                             className="about-open-btn"
                             onClick={onOpenModels}
-                        >Download</button>
+                        >Open Models</button>
                     )}
                 </div>
                 <p className="setting-card-desc">
@@ -69,7 +69,7 @@ export function MeetingSpeakersSection({
                             data-testid="meetings-download-speaker-model-btn"
                             className="about-open-btn"
                             onClick={onOpenModels}
-                        >Download</button>
+                        >Open Models</button>
                     )}
                 </div>
                 <p className="setting-card-desc">

@@ -196,3 +196,46 @@ test("cycling the sample shows the next clip; running out of clips is explained"
     await settle();
     expect(textOf(byTest(handle.current, "speaker-vault-error"))).toContain("No other voice samples");
 });
+
+test("switching clips while one plays goes on to play the next one", async () => {
+    const clips: { src: string; paused: boolean }[] = [];
+    const previousAudio = (globalThis as any).Audio;
+    (globalThis as any).Audio = class {
+        paused = true;
+        onpause: ((event: unknown) => void) | undefined;
+        constructor(public src: string) { clips.push(this); }
+        pause() { this.paused = true; this.onpause?.({}); }
+        play() { this.paused = false; return Promise.resolve(); }
+    };
+    try {
+        const view = await open();
+        byTest(view.handle.current, "speaker-vault-play-p1").props.onClick();
+        await view.settle();
+        await byTest(view.handle.current, "speaker-vault-cycle-sample-p1").props.onClick();
+        await view.settle();
+        expect(clips.map(clip => [clip.src, clip.paused])).toEqual([["/clips/alice-1.wav", true], ["/clips/alice-2.wav", false]]);
+        expect(textOf(byTest(view.handle.current, "speaker-vault-play-p1"))).toContain("Playing");
+        // Nothing playing: the next clip is only picked, not started.
+        byTest(view.handle.current, "speaker-vault-play-p1").props.onClick();
+        await view.settle();
+        await byTest(view.handle.current, "speaker-vault-cycle-sample-p1").props.onClick();
+        await view.settle();
+        expect(clips).toHaveLength(2);
+        view.unmount();
+    } finally {
+        (globalThis as any).Audio = previousAudio;
+    }
+});
+
+test("a people list that can't be read says so, not that nobody is saved", async () => {
+    failures.list_speaker_vault = "database is locked";
+    const view = await open();
+    expect(textOf(view.handle.current)).not.toContain("No people saved yet");
+    expect(textOf(view.handle.current)).toContain("Couldn't read the people list");
+    expect(textOf(view.handle.current)).toContain("database is locked");
+    delete failures.list_speaker_vault;
+    byTest(view.handle.current, "speaker-vault-retry-btn").props.onClick();
+    await view.settle();
+    expect(textOf(view.handle.current)).toContain("Alice");
+    expect(textOf(view.handle.current)).not.toContain("Couldn't read the people list");
+});

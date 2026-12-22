@@ -58,11 +58,11 @@ export function MeetingDetailSpeakersTab({
             onClick={onOpenSpeakerNaming}>Name speakers</button>
         )}
       </div>
-      <SpeakerSuggestions meetingId={meeting.id} onLabelled={onSuggestionLabelled} />
+      <SpeakerSuggestions meetingId={meeting.id} speakers={meetingSpeakers} onLabelled={onSuggestionLabelled} />
       {meeting.merges?.[0] && (
         <button id="meetings-undo-merge-btn" data-testid="meetings-undo-merge-btn" type="button" className="turn-clip-btn" disabled={speakerBusy}
           onClick={() => onUndoMerge(meeting.merges![0].id)}>
-          Undo merge: {meeting.merges[0].from_speaker_name} → {meeting.merges[0].into_speaker_name}
+          Undo merge: {who(meeting.merges[0].from_speaker_name)} → {who(meeting.merges[0].into_speaker_name)}
         </button>
       )}
       <div className="meeting-speaker-cards">
@@ -90,7 +90,7 @@ export function MeetingDetailSpeakersTab({
                   <span>One-off: this meeting only, don't remember their voice</span>
                 </label>
               )}
-              <span>{meeting.turns.filter(turn => turn.speaker_id === t.speaker_id).length} segments{stat ? ` · ${formatDurationMs(stat.talkMs)}` : ""}</span>
+              <span>{segmentLabel(meeting.turns.filter(turn => turn.speaker_id === t.speaker_id).length)}{stat ? ` · ${formatDurationMs(stat.talkMs)}` : ""}</span>
             </div>
             {stat && <div className="meeting-speaker-share" aria-label={`${Math.round(stat.share * 100)}% of talk time`}><span style={{ width: `${Math.max(2, stat.share * 100)}%` }} /></div>}
             <div className="meeting-speaker-card-actions">
@@ -101,13 +101,13 @@ export function MeetingDetailSpeakersTab({
                   <span>{isSnippetPlaying ? "Stop sample" : "Play sample"}</span>
                 </button>
               )}
-              {hasAudio && !isYou && t.speaker_id !== "background" && <button id={`meetings-compare-samples-${t.speaker_id}`} data-testid={`meetings-compare-samples-${t.speaker_id}`} type="button" className="turn-clip-btn" aria-label={`Compare voice samples for ${t.speaker_name}`}
+              {hasAudio && !isYou && t.speaker_id !== "background" && <button id={`meetings-compare-samples-${t.speaker_id}`} data-testid={`meetings-compare-samples-${t.speaker_id}`} type="button" className="turn-clip-btn" aria-label={`Compare voice samples for ${who(t.speaker_name)}`}
                 onClick={() => onCompareSamples({ id: t.speaker_id, name: t.speaker_name, path: t.snippet_path })}>Compare samples</button>}
-              <select id={`meetings-merge-select-${t.speaker_id}`} data-testid={`meetings-merge-select-${t.speaker_id}`} aria-label={`Merge ${t.speaker_name} into`} className="turn-merge-select"
+              <select id={`meetings-merge-select-${t.speaker_id}`} data-testid={`meetings-merge-select-${t.speaker_id}`} aria-label={`Merge ${who(t.speaker_name)} into`} className="turn-merge-select"
                 value="" disabled={speakerBusy} onChange={e => { if (e.target.value) onMergeSpeakers(t.speaker_id, e.target.value); }}>
                 <option value="">Merge into…</option>
                 {t.speaker_id !== "background" && <option value="background">Background noise</option>}
-                {meetingSpeakers.filter(other => other.speaker_id !== t.speaker_id && other.speaker_id !== "background").map(other => <option key={other.speaker_id} value={other.speaker_id}>{other.speaker_name}</option>)}
+                {meetingSpeakers.filter(other => other.speaker_id !== t.speaker_id && other.speaker_id !== "background").map(other => <option key={other.speaker_id} value={other.speaker_id}>{who(other.speaker_name)}</option>)}
               </select>
               {!isYou && t.speaker_id !== "background" && (
                 <button id={`meetings-rename-speaker-btn-${idx}`} data-testid={`meetings-rename-speaker-btn-${idx}`} type="button" className="turn-clip-btn"
@@ -122,4 +122,9 @@ export function MeetingDetailSpeakersTab({
       </div>
     </section>
   );
+}
+
+/** "1 segment", "3 segments". */
+function segmentLabel(count: number): string {
+  return `${count} ${count === 1 ? "segment" : "segments"}`;
 }
