@@ -10,12 +10,14 @@ struct Evidence {
 impl Evidence {
     // 120 ms: the shortest spoken words measured 140 ms, while key clicks and
     // clothing rustle measured 50 ms or less.
+    const SPEECH: usize = 12;
     fn speech(&self) -> bool {
-        self.longest_run >= 12
+        self.longest_run >= Self::SPEECH
     }
 }
 
-fn evidence(audio: &[f32], sample_rate: u32) -> Result<Evidence, String> {
+/// Reads until `enough` unbroken 10 ms frames of speech, or the end.
+fn evidence(audio: &[f32], sample_rate: u32, enough: usize) -> Result<Evidence, String> {
     if sample_rate == 0 {
         return Err("Invalid recording sample rate".into());
     }
@@ -63,7 +65,7 @@ fn evidence(audio: &[f32], sample_rate: u32) -> Result<Evidence, String> {
             let speech_band = total_power > 0.0 && speech_band_power >= total_power * 0.03;
             run = if probability >= 0.5 && speech_band { run + 1 } else { 0 };
             result.longest_run = result.longest_run.max(run);
-            if result.speech() {
+            if result.longest_run >= enough {
                 return Ok(result);
             }
         }
@@ -71,8 +73,13 @@ fn evidence(audio: &[f32], sample_rate: u32) -> Result<Evidence, String> {
     Ok(result)
 }
 
+/// The longest unbroken speech in `audio`, in 10 ms frames, counted up to `enough`.
+pub(crate) fn longest_speech(audio: &[f32], sample_rate: u32, enough: usize) -> Result<usize, String> {
+    Ok(evidence(audio, sample_rate, enough)?.longest_run)
+}
+
 pub(crate) fn has_speech(audio: &[f32], sample_rate: u32) -> Result<bool, String> {
-    let result = evidence(audio, sample_rate)?;
+    let result = evidence(audio, sample_rate, Evidence::SPEECH)?;
     log::info!(
         "[DICTATION_VAD] peak={:.3}, sustained_speech={}ms",
         result.peak,
@@ -119,7 +126,7 @@ mod tests {
             let (pcm, rate) = crate::audio_decode::decode_audio_mono_f32(std::path::Path::new(&path)).unwrap();
             for gain in [1.0, 0.1, 0.02] {
                 let input: Vec<_> = pcm.iter().map(|s| s * gain).collect();
-                let e = evidence(&input, rate).unwrap();
+                let e = evidence(&input, rate, Evidence::SPEECH).unwrap();
                 println!("THANK_YOU gain={gain} speech evidence: {e:?}");
                 assert!(e.speech());
             }
@@ -136,7 +143,7 @@ mod tests {
         for gain in [1.0, 0.1, 0.02] {
             let mut input: Vec<_> = word.iter().map(|s| s * gain).collect();
             input.extend(std::iter::repeat_n(0.0, 16000 * 400 / 1000));
-            let e = evidence(&input, 16000).unwrap();
+            let e = evidence(&input, 16000, Evidence::SPEECH).unwrap();
             println!("SHORT_WORD gain={gain}: {e:?}");
             assert!(e.speech());
         }
@@ -146,17 +153,17 @@ mod tests {
         let pcm = jfk();
         for gain in [1.0, 0.1, 0.02] {
             let input: Vec<_> = pcm.iter().map(|s| s * gain).collect();
-            let e = evidence(&input, 16000).unwrap();
+            let e = evidence(&input, 16000, Evidence::SPEECH).unwrap();
             println!("JFK gain={gain}: {e:?}");
             assert!(e.speech());
         }
         for seconds in [1, 2, 12] {
-            let e = evidence(&vec![0.; seconds * 16000], 16000).unwrap();
+            let e = evidence(&vec![0.; seconds * 16000], 16000, Evidence::SPEECH).unwrap();
             println!("silence seconds={seconds}: {e:?}");
             assert!(!e.speech());
         }
         for amplitude in [0.0003, 0.003, 0.02] {
-            let e = evidence(&noise(12, amplitude), 16000).unwrap();
+            let e = evidence(&noise(12, amplitude), 16000, Evidence::SPEECH).unwrap();
             println!("noise amplitude={amplitude}: {e:?}");
             assert!(!e.speech());
         }
@@ -164,13 +171,13 @@ mod tests {
             let hum: Vec<_> = (0..16000 * 12)
                 .map(|i| (i as f32 * frequency * std::f32::consts::TAU / 16000.0).sin() * 0.03)
                 .collect();
-            let e = evidence(&hum, 16000).unwrap();
+            let e = evidence(&hum, 16000, Evidence::SPEECH).unwrap();
             println!("HUM {frequency}Hz: {e:?}");
             assert!(!e.speech());
         }
         let mut click = vec![0.0; 16000 * 12];
         click[3000..3048].fill(0.8);
-        let e = evidence(&click, 16000).unwrap();
+        let e = evidence(&click, 16000, Evidence::SPEECH).unwrap();
         println!("click: {e:?}");
         assert!(!e.speech());
     }
@@ -200,7 +207,7 @@ mod tests {
                 }
                 at += (rate as f32 * (0.09 + rand() * 0.16)) as usize;
             }
-            let e = evidence(&pcm, rate).unwrap();
+            let e = evidence(&pcm, rate, Evidence::SPEECH).unwrap();
             println!("typing at {rate} Hz: {e:?}");
             assert!(!e.speech(), "{rate} Hz: {e:?}");
             assert!(!has_speech(&pcm, rate).unwrap());
