@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { EVENTS } from '../../events';
+import { createTask, useTask } from './backgroundTasks';
 
 /** What `sync_setup_status` reports (sync_setup.rs). */
 export interface SetupPeer {
@@ -54,25 +55,58 @@ export function peerLine(p: SetupPeer, now = Date.now()): { text: string; tone: 
     }
 }
 
+/** "Set up syncing", which downloads Syncthing and can outlast the panel. */
+interface Enable {
+    running: boolean;
+    progress: [number, number] | null;
+    error: string;
+    /** What it ended with when it worked, for whichever panel is open then. */
+    result: SetupStatus | null;
+}
+const enableTask = createTask<Enable>({ running: false, progress: null, error: '', result: null }, s => s.running);
+
+async function enableSync() {
+    if (enableTask.get().running) return;
+    enableTask.set({ running: true, progress: null, error: '', result: null });
+    let stop: (() => void) | undefined;
+    try {
+        stop = await listen<[number, number]>(EVENTS.syncSetupProgress, e => enableTask.set({ progress: e.payload })).catch(() => undefined);
+        const result = await invoke<SetupStatus>('sync_setup_enable');
+        enableTask.set({ running: false, progress: null, result });
+    } catch (e) {
+        enableTask.set({ error: String(e) });
+    } finally {
+        stop?.();
+        enableTask.set({ running: false, progress: null });
+    }
+}
+
 /**
  * One-click syncing: Taurscribe installs and runs Syncthing, finds your other
  * computers on this network, and pairs with a press on each side.
  * `onEnabled` refreshes the sync card once the shared folder is in use.
  */
-export function SyncSetupPanel({ syncOn, onEnabled, onChooseFolder }: {
+export function SyncSetupPanel({ syncOn, onEnabled, onChooseFolder, latest }: {
     syncOn: boolean;
     onEnabled: () => void;
     onChooseFolder: () => void;
+    /** A status the card got from a setup command of its own (Stop syncing). */
+    latest?: SetupStatus | null;
 }) {
     const [setup, setSetup] = useState<SetupStatus | null>(null);
-    const [busy, setBusy] = useState(false);
-    const [progress, setProgress] = useState<[number, number] | null>(null);
-    const [error, setError] = useState('');
+    const enable = useTask(enableTask);
+    const [calling, setBusy] = useState(false);
+    const [callError, setError] = useState('');
+    const busy = calling || enable.running;
+    const progress = enable.progress;
+    const error = callError || enable.error;
     const [refreshing, setRefreshing] = useState(false);
     const [checked, setChecked] = useState<{ text: string; ok: boolean } | null>(null);
     const [trying, setTrying] = useState<string | null>(null);
     const [peerError, setPeerError] = useState<{ id: string; message: string } | null>(null);
     const [showErrors, setShowErrors] = useState(false);
+
+    useEffect(() => { if (latest) setSetup(latest); }, [latest]);
 
     useEffect(() => {
         if (!checked) return;
@@ -86,26 +120,31 @@ export function SyncSetupPanel({ syncOn, onEnabled, onChooseFolder }: {
         void load();
         // Nearby computers and requests come and go.
         const timer = setInterval(load, 4000);
-        const off = listen<[number, number]>(EVENTS.syncSetupProgress, e => setProgress(e.payload));
-        return () => { disposed = true; clearInterval(timer); off.then(f => f()); };
+        return () => { disposed = true; clearInterval(timer); };
     }, []);
 
+    // Set up: show it at once and let the card read the folder now in use.
+    const seen = useRef(enable.result);
+    useEffect(() => {
+        if (!enable.result || enable.result === seen.current) return;
+        seen.current = enable.result;
+        setSetup(enable.result);
+        onEnabled();
+    }, [enable.result, onEnabled]);
+
     const run = async (cmd: string, args?: Record<string, unknown>) => {
-        setBusy(true); setError('');
+        setBusy(true); setError(''); enableTask.set({ error: '' });
         try {
-            const next = await invoke<SetupStatus>(cmd, args);
-            setSetup(next);
-            if (cmd === 'sync_setup_enable') onEnabled();
+            setSetup(await invoke<SetupStatus>(cmd, args));
         } catch (e) {
             setError(String(e));
         } finally {
             setBusy(false);
-            setProgress(null);
         }
     };
 
     const refresh = async () => {
-        setRefreshing(true); setError(''); setPeerError(null); setChecked(null);
+        setRefreshing(true); setError(''); enableTask.set({ error: '' }); setPeerError(null); setChecked(null);
         try {
             const next = await invoke<SetupStatus>('sync_setup_refresh');
             setSetup(next);
@@ -136,6 +175,11 @@ export function SyncSetupPanel({ syncOn, onEnabled, onChooseFolder }: {
 
     if (!setup) return null;
 
+    // What Syncthing itself reports (not answering, failed to start), apart from a refused button press.
+    const statusError = setup.error && setup.error !== error ? (
+        <p className="storage-warning storage-warning--error" role="alert" id="sync-setup-status-error" data-testid="sync-setup-status-error">{setup.error}</p>
+    ) : null;
+
     // Off: offer to set it up, or to use a folder you already sync.
     if (!setup.running) {
         if (syncOn) return null; // a folder of your own is in use
@@ -143,7 +187,7 @@ export function SyncSetupPanel({ syncOn, onEnabled, onChooseFolder }: {
             <div className="sync-setup" id="sync-setup" data-testid="sync-setup">
                 {setup.available && (
                     <>
-                        <button type="button" id="sync-setup-enable" data-testid="sync-setup-enable" className="ghost-btn storage-primary" disabled={busy} onClick={() => void run('sync_setup_enable')}>
+                        <button type="button" id="sync-setup-enable" data-testid="sync-setup-enable" className="ghost-btn storage-primary" disabled={busy} onClick={() => { setError(''); void enableSync(); }}>
                             {busy ? <><span className="storage-spinner" /> {progress && progress[1] ? `Downloading Syncthing · ${Math.round(progress[0] / MB)} of ${Math.round(progress[1] / MB)} MB` : 'Setting up…'}</> : 'Set up syncing'}
                         </button>
                         <span className="storage-hint">
@@ -155,6 +199,7 @@ export function SyncSetupPanel({ syncOn, onEnabled, onChooseFolder }: {
                 <button type="button" id="sync-choose" data-testid="sync-choose" className={`ghost-btn${setup.available ? '' : ' storage-primary'}`} disabled={busy} onClick={onChooseFolder}>
                     Use a folder I already sync…
                 </button>
+                {statusError}
                 {error && <p className="storage-warning storage-warning--error" role="alert" id="sync-setup-error" data-testid="sync-setup-error">{error}</p>}
             </div>
         );
@@ -178,6 +223,7 @@ export function SyncSetupPanel({ syncOn, onEnabled, onChooseFolder }: {
                     {refreshing ? <><span className="storage-spinner" /> Checking…</> : 'Refresh'}
                 </button>
             </div>
+            {statusError}
             <FolderHealth setup={setup} showErrors={showErrors} onToggle={() => setShowErrors(v => !v)} />
             {setup.paired.length ? (
                 <ul className="sync-peers">

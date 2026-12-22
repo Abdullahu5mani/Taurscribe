@@ -10,6 +10,7 @@ import {
   DIARIZATION_MODEL_ID, SPEAKER_MODEL_ID,
   type DownloadableModel, type DownloadProgress,
 } from '../settings/types';
+import { changeStorageFolder, folderChanges, useTask } from '../settings/backgroundTasks';
 import { downloadState } from './setupShared';
 import { Check, Head, Nav, Switch } from './chrome';
 
@@ -45,23 +46,20 @@ export function StepSetup({ sysInfo, gpuReport, isMac, recommendation, primary, 
 }) {
   const [speakers, setSpeakers] = useState(true);
   const [area, setArea] = useState<ModelsArea | null>(null);
-  const [storageError, setStorageError] = useState('');
-  const [moving, setMoving] = useState(false);
+  // A move goes on when the step is left, so it is followed outside it.
+  const change = useTask(folderChanges.models);
   useEffect(() => {
     invoke<ModelsArea[]>('get_storage_locations')
       .then(list => setArea(list.find(a => a.area === 'models') ?? null))
       .catch(() => setArea(null));
-  }, []);
+  }, [change.finished]);
 
   const changeFolder = async () => {
-    setStorageError('');
+    folderChanges.models.set({ error: null });
     const picked = await openDialog({ directory: true, multiple: false, title: 'Choose a folder for models' }).catch(() => null);
     if (!picked || typeof picked !== 'string') return;
-    setMoving(true);
-    try {
-      setArea(await invoke<ModelsArea>('set_storage_location', { area: 'models', path: picked, moveFiles: (area?.used_bytes ?? 0) > 0 }));
-    } catch (e) { setStorageError(String(e)); }
-    finally { setMoving(false); }
+    const next = await changeStorageFolder('models', picked, (area?.used_bytes ?? 0) > 0, area?.used_bytes ?? 0);
+    if (next) setArea(next);
   };
 
   const verdict = hardwareVerdict(sysInfo, gpuReport, isMac);
@@ -107,7 +105,7 @@ export function StepSetup({ sysInfo, gpuReport, isMac, recommendation, primary, 
       {verdict && <p className={`wz-note${verdict.warn ? ' wz-note--warn' : ''}`}>{verdict.title && <strong>{verdict.title} </strong>}{verdict.text}</p>}
 
       {currentModel && (
-        <div className="wz-styles wz-styles--two" role="radiogroup" aria-label="Speech model">
+        <div id="wizard-speech-choice" data-testid="wizard-speech-choice" className="wz-styles wz-styles--two" role="radiogroup" aria-label="Speech model">
           <button type="button" role="radio" id="wizard-keep-current-model" data-testid="wizard-keep-current-model"
             aria-checked={keepCurrent} className={`wz-style${keepCurrent ? ' wz-style--on' : ''}`} onClick={() => setKeepCurrent(true)}>
             <span className="wz-style-title">Keep {currentModel.name}</span>
@@ -145,10 +143,10 @@ export function StepSetup({ sysInfo, gpuReport, isMac, recommendation, primary, 
             <span className="wz-row-desc wz-path" title={area?.path}>
               {area ? `${area.path}${area.free_bytes != null ? ` · ${formatGb(area.free_bytes)}` : ''}` : 'Default app folder'}
             </span>
-            {storageError && <span className="wz-row-error" role="alert">{storageError}</span>}
+            {change.error && <span id="wizard-models-folder-error" data-testid="wizard-models-folder-error" className="wz-row-error" role="alert">{change.error}</span>}
           </div>
-          <button type="button" id="wizard-storage-change-btn" data-testid="wizard-storage-change-btn" className="wz-btn wz-btn--small" onClick={changeFolder} disabled={moving}>
-            {moving ? 'Moving…' : 'Change…'}
+          <button type="button" id="wizard-storage-change-btn" data-testid="wizard-storage-change-btn" className="wz-btn wz-btn--small" onClick={changeFolder} disabled={change.running}>
+            {change.running ? 'Moving…' : 'Change…'}
           </button>
         </div>
       </div>

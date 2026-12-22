@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { formatBytes } from './StorageTab';
 import { EVENTS } from '../../events';
+import { createTask, useTask } from './backgroundTasks';
 
 /** What `backup_estimate` / `backup_inspect` / `backup_restore` report (backup.rs). */
 interface Estimate { meetings: number; dictations: number; speakers: number; audio_files: number; audio_bytes: number; data_bytes: number }
@@ -11,6 +12,8 @@ export interface BackupManifest {
     created_at: string; device_name: string; platform: string; app_version: string;
     includes_audio: boolean; includes_voices: boolean; includes_settings: boolean;
     meetings: number; dictations: number; speakers: number; audio_files: number; audio_bytes: number;
+    /** Recordings that weren't in the folder when it was made (0 or absent: none). */
+    audio_missing?: number;
 }
 export interface RestoreReport {
     meetings_added: number; meetings_skipped: number; dictations_added: number; dictations_skipped: number;
@@ -37,6 +40,47 @@ export function restoreSummary(r: RestoreReport) {
     return `Added ${list}.${had ? ` ${plural(had, 'item')} ${had === 1 ? 'was' : 'were'} already here.` : ''}`;
 }
 
+/** What a new backup holds, and what it had to leave out. */
+export function backupSummary(m: BackupManifest, name: string) {
+    const saved = `Saved ${contents(m, m.includes_audio ? `${formatBytes(m.audio_bytes)} of recordings` : undefined)} to ${name}.`;
+    const missing = m.audio_missing ?? 0;
+    return missing
+        ? `${saved} ${plural(missing, 'recording')} ${missing === 1 ? 'wasn’t' : 'weren’t'} in the recordings folder, so ${missing === 1 ? 'it isn’t' : 'they aren’t'} in this backup.`
+        : saved;
+}
+
+type Restore = { path: string; manifest: BackupManifest };
+
+/** A backup or restore under way, or how the last one ended. */
+interface BackupTask {
+    busy: 'backup' | 'restore' | null;
+    progress: { done: number; total: number } | null;
+    done: string | null;
+    error: string;
+    /** The restore under way, so its panel is there when the tab is opened again. */
+    restoring: (Restore & { mode: 'add' | 'replace' }) | null;
+    /** Goes up when a restore added to this computer, to count it again. */
+    added: number;
+}
+const backupTask = createTask<BackupTask>({ busy: null, progress: null, done: null, error: '', restoring: null, added: 0 }, s => s.busy !== null);
+
+/** Runs a backup or restore to its end, whether or not the card stays open. */
+async function runBackupTask(start: Partial<BackupTask>, failure: string, work: () => Promise<void>) {
+    // One at a time, however often the card has been opened since.
+    if (backupTask.get().busy) return;
+    backupTask.set({ ...start, progress: null, done: null, error: '' });
+    let stop: (() => void) | undefined;
+    try {
+        stop = await listen<{ done: number; total: number }>(EVENTS.backupProgress, e => backupTask.set({ progress: e.payload })).catch(() => undefined);
+        await work();
+    } catch (e) {
+        backupTask.set({ error: `${failure}: ${String(e)}` });
+    } finally {
+        stop?.();
+        backupTask.set({ busy: null, progress: null, restoring: null });
+    }
+}
+
 /** Today's date where you are, as 2026-11-23. */
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
@@ -48,52 +92,42 @@ export function BackupCard() {
     const [estimate, setEstimate] = useState<Estimate | null>(null);
     const [audio, setAudio] = useState(true);
     const [voices, setVoices] = useState(true);
-    const [busy, setBusy] = useState<'backup' | 'restore' | null>(null);
-    const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
-    const [done, setDone] = useState<string | null>(null);
-    const [error, setError] = useState('');
-    const [picked, setPicked] = useState<{ path: string; manifest: BackupManifest } | null>(null);
+    const { busy, progress, done, error, restoring, added } = useTask(backupTask);
+    const [picked, setPicked] = useState<Restore | null>(null);
     const [confirmReplace, setConfirmReplace] = useState(false);
 
-    useEffect(() => { invoke<Estimate>('backup_estimate').then(setEstimate).catch(() => {}); }, []);
-    useEffect(() => {
-        const off = listen<{ done: number; total: number }>(EVENTS.backupProgress, e => setProgress(e.payload));
-        return () => { off.then(f => f()).catch(() => {}); };
-    }, []);
+    useEffect(() => { invoke<Estimate>('backup_estimate').then(setEstimate).catch(() => {}); }, [added]);
 
     const backUp = async () => {
-        setError(''); setDone(null);
+        backupTask.set({ error: '', done: null });
         const path = await save({ defaultPath: `Taurscribe backup ${today()}.taurscribe`, filters: [{ name: 'Taurscribe backup', extensions: ['taurscribe'] }] }).catch(() => null);
         if (!path) return;
-        setBusy('backup'); setProgress(null);
-        try {
+        await runBackupTask({ busy: 'backup' }, 'Couldn’t back up', async () => {
             const m = await invoke<BackupManifest>('backup_create', { path, includeAudio: audio, includeVoices: voices });
-            const name = path.split(/[\\/]/).pop();
-            setDone(`Saved ${contents(m, m.includes_audio ? `${formatBytes(m.audio_bytes)} of recordings` : undefined)} to ${name}.`);
-        } catch (e) { setError(`Couldn’t back up: ${String(e)}`); }
-        finally { setBusy(null); setProgress(null); }
+            backupTask.set({ done: backupSummary(m, path.split(/[\\/]/).pop() ?? path) });
+        });
     };
 
     const choose = async () => {
-        setError(''); setDone(null); setConfirmReplace(false);
+        backupTask.set({ error: '', done: null }); setConfirmReplace(false);
         const path = await open({ multiple: false, directory: false, filters: [{ name: 'Taurscribe backup', extensions: ['taurscribe'] }] }).catch(() => null);
         if (typeof path !== 'string') return;
         try { setPicked({ path, manifest: await invoke<BackupManifest>('backup_inspect', { path }) }); }
-        catch (e) { setError(String(e)); }
+        catch (e) { backupTask.set({ error: String(e) }); }
     };
 
     const restore = async (mode: 'add' | 'replace') => {
         if (!picked) return;
-        setError(''); setBusy('restore'); setProgress(null);
-        try {
+        await runBackupTask({ busy: 'restore', restoring: { ...picked, mode } }, 'Couldn’t restore', async () => {
             const report = await invoke<RestoreReport>('backup_restore', { path: picked.path, mode });
-            setDone(restoreSummary(report));
-            if (!report.restart) { setPicked(null); invoke<Estimate>('backup_estimate').then(setEstimate).catch(() => {}); }
-        } catch (e) { setError(`Couldn’t restore: ${String(e)}`); }
-        finally { setBusy(null); setProgress(null); setConfirmReplace(false); }
+            backupTask.set({ done: restoreSummary(report), added: backupTask.get().added + (report.restart ? 0 : 1) });
+            if (!report.restart) setPicked(null);
+        });
+        setConfirmReplace(false);
     };
 
-    const m = picked?.manifest;
+    const confirming = restoring ? restoring.mode === 'replace' : confirmReplace;
+    const m = (restoring ?? picked)?.manifest;
     const made = m ? new Date(m.created_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
     const pct = progress?.total ? Math.min(100, (progress.done / progress.total) * 100) : 0;
 
@@ -146,9 +180,9 @@ export function BackupCard() {
                 <div className="storage-confirm" id="backup-restore" data-testid="backup-restore">
                     <p className="storage-confirm-title">Backup from {m.device_name}, {made}</p>
                     <p className="storage-estimate" id="backup-restore-contents" data-testid="backup-restore-contents">
-                        {contents(m)}{m.includes_audio ? `, with ${formatBytes(m.audio_bytes)} of recordings` : ', without recordings'}{m.includes_settings ? '' : ', without settings'}.
+                        {contents(m)}{m.includes_audio ? `, with ${formatBytes(m.audio_bytes)} of recordings` : ', without recordings'}{m.includes_voices ? '' : ', without speaker profiles'}{m.includes_settings ? '' : ', without settings'}.
                     </p>
-                    {!confirmReplace ? (
+                    {!confirming ? (
                         <>
                             <div className="storage-confirm-actions">
                                 <button type="button" className="ghost-btn storage-primary" id="backup-restore-add" data-testid="backup-restore-add" disabled={!!busy} onClick={() => void restore('add')}>
@@ -162,7 +196,8 @@ export function BackupCard() {
                     ) : (
                         <>
                             <p className="storage-warning" role="note" id="backup-replace-warning" data-testid="backup-replace-warning">
-                                This computer’s meetings, dictations{m.includes_settings ? ' and settings' : ''} become the backup’s. What’s here now is saved first, in the <code>backups</code> folder of Taurscribe’s data. Taurscribe restarts to finish.
+                                This computer’s meetings, dictations{m.includes_settings ? ' and settings' : ''} become the backup’s.
+                                {m.includes_voices ? '' : ' The backup has no speaker profiles, so the ones on this computer are removed.'} What’s here now is saved first, in the <code>backups</code> folder of Taurscribe’s data. Taurscribe restarts to finish.
                             </p>
                             <div className="storage-confirm-actions">
                                 <button type="button" className="ghost-btn storage-primary" id="backup-replace-confirm" data-testid="backup-replace-confirm" disabled={!!busy} onClick={() => void restore('replace')}>

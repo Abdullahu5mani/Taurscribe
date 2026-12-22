@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { EVENTS } from '../../events';
 import { updateSyncDevices, type SyncDevice } from '../../utils/syncDevices';
-import { SyncSetupPanel } from './SyncSetupPanel';
+import { SyncSetupPanel, type SetupStatus } from './SyncSetupPanel';
 import { DEVICE_COLORS, DEVICE_COLOR_NAMES, deviceColor, deviceColorVar, type DeviceColor } from '../../utils/deviceColors';
 import '../../deviceColors.css';
 import type { CSSProperties } from 'react';
@@ -71,6 +71,7 @@ export function SyncFolderCard() {
     const [, tick] = useState(0);
     const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
     const show = (next: SyncStatus) => { setStatus(next); updateSyncDevices(next); };
+    const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
 
     useEffect(() => {
         invoke<SyncStatus>('get_meeting_sync').then(show).catch(e => setError(String(e)));
@@ -80,21 +81,47 @@ export function SyncFolderCard() {
         return () => { off.then(f => f()); clearInterval(timer); };
     }, []);
 
-    const apply = async (folder: string | null, includeAudio: boolean) => {
+    /** Whether the backend took the change. */
+    const apply = async (folder: string | null, includeAudio: boolean): Promise<boolean> => {
         setBusy(true);
         setError('');
         try {
             show(await invoke<SyncStatus>('set_meeting_sync', { folder, includeAudio }));
+            return true;
         } catch (e) {
             setError(String(e));
+            return false;
         } finally {
             setBusy(false);
         }
     };
 
+    // Stops one-click Syncthing; the setup panel shows the result at once.
+    const stopSyncthing = async (): Promise<string> => {
+        try {
+            setSetupStatus(await invoke<SetupStatus>('sync_setup_disable'));
+            return '';
+        } catch (e) {
+            return String(e);
+        }
+    };
+
+    const stopSync = async () => {
+        if (!status) return;
+        const disableError = await stopSyncthing();
+        await apply(null, status.include_audio);
+        if (disableError) setError(disableError);
+    };
+
     const choose = async () => {
         const picked = await open({ directory: true, multiple: false, title: 'Choose a folder to sync meetings through' }).catch(() => null);
-        if (typeof picked === 'string') await apply(picked, status?.include_audio ?? true);
+        if (typeof picked !== 'string') return;
+        // One-click Syncthing only syncs its own folder: moving away from it stops
+        // it, but only once the new folder has been accepted.
+        const setup = await invoke<SetupStatus>('sync_setup_status').catch(() => null);
+        if (!await apply(picked, status?.include_audio ?? true)) return;
+        const disableError = setup?.running && setup.folder !== picked ? await stopSyncthing() : '';
+        if (disableError) setError(disableError);
     };
 
     const [coloring, setColoring] = useState<string | null>(null);
@@ -163,7 +190,7 @@ export function SyncFolderCard() {
                                 {running ? <><span className="storage-spinner" /> Syncing…</> : 'Sync now'}
                             </button>
                             <button id="sync-change" data-testid="sync-change" type="button" className="ghost-btn" onClick={() => void choose()} disabled={busy || running}>Change…</button>
-                            <button id="sync-stop" data-testid="sync-stop" type="button" className="ghost-btn" onClick={() => { void invoke('sync_setup_disable').catch(() => {}); void apply(null, status.include_audio); }} disabled={busy}>Stop syncing</button>
+                            <button id="sync-stop" data-testid="sync-stop" type="button" className="ghost-btn" onClick={() => void stopSync()} disabled={busy}>Stop syncing</button>
                         </div>
                     </div>
                     <label className="sync-option" htmlFor="sync-include-audio">
@@ -230,7 +257,7 @@ export function SyncFolderCard() {
                     <p className="storage-hint">Edited on two computers at once? The later sync wins, and the other version is saved in the folder’s <code>conflicts</code> folder.</p>
                 </>
             ) : null}
-            <SyncSetupPanel syncOn={on} onChooseFolder={() => void choose()}
+            <SyncSetupPanel syncOn={on} onChooseFolder={() => void choose()} latest={setupStatus}
                 onEnabled={() => { invoke<SyncStatus>('get_meeting_sync').then(show).catch(() => {}); }} />
             {error && <p className="storage-warning storage-warning--error" role="alert" id="sync-set-error" data-testid="sync-set-error">{error}</p>}
         </div>

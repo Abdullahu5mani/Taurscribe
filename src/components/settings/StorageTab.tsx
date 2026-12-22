@@ -1,24 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
-import { EVENTS } from "../../events";
 import { BackupCard } from './BackupCard';
-
-type Area = 'models' | 'recordings';
-
-interface AreaInfo {
-    area: Area;
-    path: string;
-    default_path: string;
-    is_custom: boolean;
-    is_other_drive: boolean;
-    is_removable: boolean;
-    available: boolean;
-    used_bytes: number;
-    free_bytes: number | null;
-    drive_name: string | null;
-}
+import { changeStorageFolder, folderChanges, useTask, type AreaInfo, type StorageArea as Area } from './backgroundTasks';
 
 interface Speed {
     path: string;
@@ -95,8 +79,11 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
     const [baseline, setBaseline] = useState<Speed | null>(null);
     const [measuring, setMeasuring] = useState(false);
     const [pending, setPending] = useState<{ path: string; speed: Speed | null } | null>(null);
-    const [moving, setMoving] = useState<{ done: number; total: number } | null>(null);
+    // A move goes on when the tab is left, so it is followed outside this card.
+    const change = useTask(folderChanges[area]);
+    const moving = change.progress;
     const [error, setError] = useState<string | null>(null);
+    const clearError = () => { setError(null); folderChanges[area].set({ error: null }); };
     const measurementRequest = useRef(0);
     useEffect(() => () => { ++measurementRequest.current; }, []);
     const cancelMeasurement = () => {
@@ -104,17 +91,10 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
         setMeasuring(false);
     };
 
-    useEffect(() => {
-        const un = listen<{ area: Area; done_bytes: number; total_bytes: number }>(EVENTS.storageMoveProgress, (e) => {
-            if (e.payload.area === area) setMoving({ done: e.payload.done_bytes, total: e.payload.total_bytes });
-        });
-        return () => { un.then((f) => f()); };
-    }, [area]);
-
     const measure = async () => {
         const request = ++measurementRequest.current;
         setMeasuring(true);
-        setError(null);
+        clearError();
         try {
             const s = await invoke<Speed>('measure_storage_speed', { area, path: null });
             if (request !== measurementRequest.current) return;
@@ -135,7 +115,7 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
 
     const choose = async () => {
         const request = ++measurementRequest.current;
-        setError(null);
+        clearError();
         const picked = await open({ directory: true, multiple: false, title: `Choose a folder for ${COPY[area].title.toLowerCase()}` }).catch(() => null);
         if (request !== measurementRequest.current) return;
         if (!picked || typeof picked !== 'string') return;
@@ -158,18 +138,12 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
     const apply = async (path: string | null, moveFiles: boolean) => {
         cancelMeasurement();
         setError(null);
-        setMoving(moveFiles ? { done: 0, total: info.used_bytes } : null);
-        try {
-            const next = await invoke<AreaInfo>('set_storage_location', { area, path, moveFiles });
-            onChanged(next);
-            setPending(null);
-            setSpeed(null);
-            setBaseline(null);
-        } catch (e) {
-            setError(String(e));
-        } finally {
-            setMoving(null);
-        }
+        const next = await changeStorageFolder(area, path, moveFiles, info.used_bytes);
+        if (!next) return;
+        onChanged(next);
+        setPending(null);
+        setSpeed(null);
+        setBaseline(null);
     };
 
     const driveLabel = !info.available
@@ -191,10 +165,10 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
             <div className="storage-path-row">
                 <code className="storage-path" title={info.path}>{`\u200E${info.path}\u200E`}</code>
                 <div className="storage-actions">
-                    <button id={`storage-change-${area}`} type="button" className="ghost-btn" data-testid={`storage-change-${area}`} onClick={choose} disabled={!!moving || measuring}>Change…</button>
+                    <button id={`storage-change-${area}`} type="button" className="ghost-btn" data-testid={`storage-change-${area}`} onClick={choose} disabled={change.running || measuring}>Change…</button>
                     <button id={`storage-open-${area}`} type="button" className="ghost-btn" data-testid={`storage-open-${area}`} onClick={() => invoke('open_storage_location', { area }).catch((e) => setError(String(e)))} disabled={!info.available}>Open</button>
                     {info.is_custom && (
-                        <button id={`storage-reset-${area}`} type="button" className="ghost-btn" data-testid={`storage-reset-${area}`} onClick={() => { cancelMeasurement(); setPending({ path: info.default_path, speed: null }); }} disabled={!!moving}>
+                        <button id={`storage-reset-${area}`} type="button" className="ghost-btn" data-testid={`storage-reset-${area}`} onClick={() => { cancelMeasurement(); setPending({ path: info.default_path, speed: null }); }} disabled={change.running}>
                             Use default
                         </button>
                     )}
@@ -228,7 +202,7 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
                     {pending.speed && <SpeedResult area={area} speed={pending.speed} baseline={null} />}
                     <div className="storage-confirm-actions">
                         {info.used_bytes > 0 && (
-                            <button id={`storage-move-${area}`} type="button" className="ghost-btn storage-primary" data-testid={`storage-move-${area}`} onClick={() => apply(pending.path, true)} disabled={!!moving}>
+                            <button id={`storage-move-${area}`} type="button" className="ghost-btn storage-primary" data-testid={`storage-move-${area}`} onClick={() => apply(pending.path, true)} disabled={change.running}>
                                 Move {formatBytes(info.used_bytes)} of files
                             </button>
                         )}
@@ -238,12 +212,12 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
                             type="button"
                             className={`ghost-btn${info.used_bytes > 0 ? '' : ' storage-primary'}`}
                             onClick={() => apply(pending.path, false)}
-                            disabled={!!moving}
+                            disabled={change.running}
                             title="Start using the folder as it is. Files already there are used; nothing is moved."
                         >
                             {info.used_bytes > 0 ? 'Switch without moving' : 'Use this folder'}
                         </button>
-                        <button id={`storage-cancel-${area}`} data-testid={`storage-cancel-${area}`} type="button" className="ghost-btn" onClick={() => { cancelMeasurement(); setPending(null); }} disabled={!!moving}>Cancel</button>
+                        <button id={`storage-cancel-${area}`} data-testid={`storage-cancel-${area}`} type="button" className="ghost-btn" onClick={() => { cancelMeasurement(); setPending(null); }} disabled={change.running}>Cancel</button>
                     </div>
                 </div>
             )}
@@ -259,7 +233,7 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
 
             {!pending && (
                 <div className="storage-speed-block">
-                    <button id={`storage-measure-${area}`} type="button" className="ghost-btn" data-testid={`storage-measure-${area}`} onClick={measure} disabled={measuring || !info.available || !!moving}>
+                    <button id={`storage-measure-${area}`} type="button" className="ghost-btn" data-testid={`storage-measure-${area}`} onClick={measure} disabled={measuring || !info.available || change.running}>
                         {measuring ? <><span className="storage-spinner" /> Measuring…</> : 'Measure speed'}
                     </button>
                     {!speed && !measuring && <span className="storage-hint">Writes and reads a 256 MB test file, then deletes it.</span>}
@@ -267,7 +241,7 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
                 </div>
             )}
 
-            {error && <p id={`storage-error-${area}`} data-testid={`storage-error-${area}`} className="storage-warning storage-warning--error" role="alert">{error}</p>}
+            {(error ?? change.error) && <p id={`storage-error-${area}`} data-testid={`storage-error-${area}`} className="storage-warning storage-warning--error" role="alert">{error ?? change.error}</p>}
         </div>
     );
 }
@@ -276,12 +250,19 @@ export function StorageTab() {
     const [areas, setAreas] = useState<AreaInfo[] | null>(null);
     const [loadError, setLoadError] = useState<string | null>(null);
 
-    const load = useCallback(() => {
-        invoke<AreaInfo[]>('get_storage_locations').then(setAreas).catch((e) => setLoadError(String(e)));
-    }, []);
-    useEffect(load, [load]);
+    // Read again when a move ends, including one started before the tab was left.
+    const modelsChanged = useTask(folderChanges.models).finished;
+    const recordingsChanged = useTask(folderChanges.recordings).finished;
+    useEffect(() => {
+        let current = true;
+        invoke<AreaInfo[]>('get_storage_locations')
+            .then((next) => { if (current) { setAreas(next); setLoadError(null); } })
+            .catch((e) => { if (current) setLoadError(String(e)); });
+        return () => { current = false; };
+    }, [modelsChanged, recordingsChanged]);
 
-    if (loadError) return <p className="storage-warning storage-warning--error">{loadError}</p>;
+    // A failed re-read keeps what is on screen.
+    if (!areas && loadError) return <p className="storage-warning storage-warning--error">{loadError}</p>;
     if (!areas) return <p className="storage-estimate storage-estimate--busy"><span className="storage-spinner" /> Checking folders…</p>;
 
     return (

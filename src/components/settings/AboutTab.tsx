@@ -7,8 +7,7 @@ import { settingsStore } from "../../settings";
 import { log } from "../../utils/log";
 import { alignModelSize, type AlignStatus } from "../AlignSettings";
 import { StorageUsageCard } from "./StorageUsageCard";
-
-const RELEASES_URL = 'https://github.com/Abdullahu5mani/Taurscribe/releases/latest';
+import { RELEASES_URL, UpdatesCard } from "./UpdatesCard";
 
 /** What `get_gpu_report` returns: this build's GPU flavor and the best one for this machine. */
 interface GpuReport {
@@ -206,6 +205,8 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                 </div>
             </div>
 
+            <UpdatesCard />
+
             {/* Hardware & AI Acceleration Card */}
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <div className="about-section-header">
@@ -217,6 +218,14 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                     ) : hw?.cuda_available ? (
                         <span className="about-chip-badge about-chip-badge--cuda" title="NVIDIA CUDA & Tensor Cores active">
                             <span className="about-chip-dot" /> NVIDIA CUDA
+                        </span>
+                    ) : hw?.vulkan_available ? (
+                        <span className="about-chip-badge about-chip-badge--directml" title="Vulkan GPU acceleration active">
+                            <span className="about-chip-dot" /> Vulkan
+                        </span>
+                    ) : hw?.whisper_framework?.includes('ROCm') ? (
+                        <span className="about-chip-badge about-chip-badge--directml" title="AMD ROCm GPU acceleration active">
+                            <span className="about-chip-dot" /> AMD ROCm
                         </span>
                     ) : hw?.directml_available ? (
                         <span className="about-chip-badge about-chip-badge--directml" title="Microsoft DirectML active">

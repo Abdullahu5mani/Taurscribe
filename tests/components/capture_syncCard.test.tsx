@@ -1,10 +1,12 @@
 // Settings › Storage › Sync across computers in a real DOM: the status chip as
 // the backend reports progress, and computer names reaching the rest of the app.
 import "./dom";
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { backend, installBackend } from "./backend";
 
 await installBackend();
+const realDialog = { ...(await import("@tauri-apps/plugin-dialog")) };
+mock.module("@tauri-apps/plugin-dialog", () => ({ ...realDialog, open: async () => "/Users/me/Dropbox/Taurscribe" }));
 const { render, fireEvent, screen, waitFor, cleanup, act } = await import("@testing-library/react");
 const { SyncFolderCard } = await import("../../src/components/settings/SyncFolderCard");
 const { useSyncDevices, originOf, resetSyncDevices } = await import("../../src/utils/syncDevices");
@@ -75,4 +77,28 @@ test("a computer renamed in the card is renamed wherever items say which compute
     await waitFor(() => expect(screen.getByTestId("origin-d-win").textContent).toBe("none"));
     expect(chip()).toBe("Off");
     expect(backend.called("sync_setup_disable")).toHaveLength(1);
+});
+
+const oneClick = { available: true, installed: true, running: true, folder: "/Users/me/Taurscribe Sync", paired: [], nearby: [], requests: [], error: null };
+const changeFolder = async () => {
+    render(<SyncFolderCard />);
+    await waitFor(() => expect(chip()).toBe("Waiting to sync"));
+    await act(async () => { fireEvent.click(screen.getByTestId("sync-change")); await new Promise((r) => setTimeout(r, 30)); });
+};
+
+test("a folder that sync refuses leaves one-click syncing on", async () => {
+    backend.handlers.set("sync_setup_status", () => oneClick);
+    backend.handlers.set("set_meeting_sync", () => { throw "Choose a folder outside Taurscribe's own data folder."; });
+    await changeFolder();
+    expect(screen.getByTestId("sync-set-error").textContent).toContain("outside Taurscribe's own data folder");
+    expect(backend.called("sync_setup_disable")).toHaveLength(0);
+});
+
+test("a folder that sync accepts turns one-click syncing off", async () => {
+    backend.handlers.set("sync_setup_status", () => oneClick);
+    backend.handlers.set("sync_setup_disable", () => ({ ...oneClick, running: false }));
+    backend.handlers.set("set_meeting_sync", ({ folder }: { folder: string }) => (status = { ...status, folder }));
+    await changeFolder();
+    const order = backend.calls.map((c) => c.cmd).filter((c) => c === "set_meeting_sync" || c === "sync_setup_disable");
+    expect(order).toEqual(["set_meeting_sync", "sync_setup_disable"]);
 });
