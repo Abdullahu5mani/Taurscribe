@@ -21,7 +21,9 @@
 //!   computers remove it too and it doesn't come back; an edit made after a
 //!   deletion brings it back.
 //!
-//! Files a sync tool hasn't finished, conflict copies and anything else it
+//! When two computers wrote the same file before seeing each other's, the sync
+//! tool keeps one and renames the other. That conflict copy is moved to
+//! `conflicts/` too. Files a sync tool hasn't finished and anything else it
 //! didn't write are ignored.
 use crate::error::{AppError, AppResult};
 use rusqlite::{params, Connection};
@@ -125,6 +127,31 @@ fn conflict_already_kept(dir: &Path, name: &str, key: &str) -> bool {
     })
 }
 
+/// True for the name a sync tool gives the losing side of `<stem><ext>`:
+/// `.sync-conflict-…` (Syncthing), ` (… conflicted copy …)` (Nextcloud,
+/// Dropbox), `-<computer>` (OneDrive), ` (1)` (Google Drive).
+fn is_conflict_copy(name: &str, stem: &str, ext: &str) -> bool {
+    name.strip_prefix(stem)
+        .and_then(|rest| rest.strip_suffix(ext))
+        .is_some_and(|mark| mark.starts_with(['.', ' ', '(', '-', '_']))
+}
+
+/// Moves a conflict copy, as it is, to `conflicts/<name>-<stamp>-<key>.json`.
+/// `content` fingerprints it: a copy of a version already kept there is
+/// dropped. True when this kept something new.
+fn keep_conflict_copy(root: &Path, name: &str, copy: &Path, content: &str) -> AppResult<bool> {
+    let dir = root.join("conflicts");
+    let key = &content[..content.len().min(16)];
+    if conflict_already_kept(&dir, name, key) {
+        std::fs::remove_file(copy)?;
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&dir)?;
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    std::fs::rename(copy, dir.join(format!("{name}-{stamp}-{key}.json")))?;
+    Ok(true)
+}
+
 /// Writes through a temporary file and renames it into place, so a sync tool
 /// never picks up half a file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
@@ -167,7 +194,7 @@ fn in_transaction<T>(conn: &Connection, body: impl FnOnce(&Connection) -> AppRes
     // Immediate: bodies read the current row before writing it, and a deferred
     // transaction can't take the write lock once another writer has committed.
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let value = body(&*tx)?;
+    let value = body(&tx)?;
     tx.commit()?;
     Ok(value)
 }
@@ -228,9 +255,25 @@ trait SyncCollection {
     /// Undoes `prepare` for an import that was skipped.
     fn discard(&self, _prepared: &Self::Prepared, _local: Option<&Self::Local>) {}
 
-    fn keep_remote_conflict(&self, id: &str, remote: &Self::Remote) -> AppResult<()>;
+    /// False when the folder's version can't be kept whole yet (its recording
+    /// is still arriving): nothing may be written over it this pass.
+    fn keep_remote_conflict(
+        &self,
+        id: &str,
+        remote: &Self::Remote,
+        local: &Self::Local,
+        cached: &Self::Cursor,
+    ) -> AppResult<bool>;
+    /// Before this computer's edit is written over a folder version it has
+    /// already read. False: something there would be lost; wait for the next pass.
+    fn may_write_over(&self, _remote: &Self::Remote, _local: &Self::Local, _cached: &Self::Cursor) -> AppResult<bool> {
+        Ok(true)
+    }
     fn keep_local_conflict(&self, id: &str, local: &Self::Local) -> AppResult<()>;
-    fn remove_local(&self, conn: &Connection, id: &str, local: &Self::Local) -> AppResult<i64>;
+    /// Deletes the item and its cursor in one transaction, unless its
+    /// fingerprint is no longer `local_fp` (edited since the pass read it):
+    /// then nothing is removed and `None` comes back.
+    fn remove_local(&self, conn: &Connection, id: &str, local: &Self::Local, local_fp: &str) -> AppResult<Option<i64>>;
 
     fn on_quiet(
         &mut self,
@@ -296,11 +339,12 @@ fn remove_unchanged<C: SyncCollection>(
     item: &C::Local,
     local_fp: &str,
 ) -> AppResult<()> {
-    if col.current_local_fp(conn, id)? != local_fp {
-        return Ok(());
+    // The check and the delete share one transaction, so an edit can't
+    // commit between them and be deleted with the item.
+    match col.remove_local(conn, id, item, local_fp)? {
+        Some(row) => col.on_removed(row),
+        None => log::info!("[SYNC] {}{id} changed during the pass; it syncs next time", C::LABEL),
     }
-    let row = col.remove_local(conn, id, item)?;
-    col.on_removed(row);
     Ok(())
 }
 
@@ -350,13 +394,26 @@ fn reconcile<C: SyncCollection>(
                             let remote_changed = rh != col.stored_remote(saved);
                             match (local_changed, remote_changed) {
                                 (true, true) => {
-                                    col.keep_remote_conflict(&id, doc)?;
+                                    if !col.keep_remote_conflict(&id, doc, item, saved)? {
+                                        log::info!(
+                                            "[SYNC] {}{id}: waiting for the folder's version to arrive whole",
+                                            C::LABEL
+                                        );
+                                        return Ok(());
+                                    }
                                     col.on_conflict();
                                     let next = col.write_out(&id, item, Some(doc), Some(saved))?;
                                     in_transaction(conn, |tx| col.save_cursor(tx, &id, &next))?;
                                     col.on_exported();
                                 }
                                 (true, false) => {
+                                    if !col.may_write_over(doc, item, saved)? {
+                                        log::info!(
+                                            "[SYNC] {}{id}: waiting for the folder's version to arrive whole",
+                                            C::LABEL
+                                        );
+                                        return Ok(());
+                                    }
                                     let next = col.write_out(&id, item, Some(doc), Some(saved))?;
                                     in_transaction(conn, |tx| col.save_cursor(tx, &id, &next))?;
                                     col.on_exported();
@@ -656,21 +713,22 @@ pub fn restore_synced(meeting_ids: Vec<i64>, dictations_added: usize) -> PassRep
 #[path = "meeting_sync_runtime.rs"]
 pub(crate) mod runtime;
 pub use runtime::{
-    get_meeting_sync, rename_sync_device, request_sync, set_meeting_sync, set_sync_device_color,
-    start_background_sync, sync_meetings_now, use_folder, SyncStatus,
+    get_meeting_sync, rename_sync_device, request_sync, set_meeting_sync, set_sync_device_color, start_background_sync,
+    sync_meetings_now, use_folder, SyncStatus,
 };
 
 #[path = "meeting_sync_meetings.rs"]
 mod meetings;
-pub use meetings::{AudioRef, BookmarkDoc, Bundle, MeetingDoc, TurnDoc, WordsDoc};
 #[cfg(test)]
 use meetings::{local_doc_for_hash, read_local, sync_meetings_from};
+pub use meetings::{AudioRef, BookmarkDoc, Bundle, MeetingDoc, TurnDoc, WordsDoc};
 
 #[path = "meeting_sync_devices.rs"]
 mod devices;
 #[path = "meeting_sync_dictations.rs"]
 mod dictations;
 pub use devices::{this_device, DeviceInfo};
+pub(crate) use dictations::is_sync_id;
 
 #[cfg(test)]
 #[path = "meeting_sync_tests.rs"]

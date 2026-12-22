@@ -39,8 +39,8 @@ mod helper;
 
 pub use helper::stop;
 use helper::{
-    api, asset, binary, ensure_installed_and_started, load, running, start, stop_async, update_config, FOLDER_ID,
-    HelperConfig,
+    api, asset, binary, ensure_installed_and_started, load, running, start, stop_async, stop_generation, update_config,
+    HelperConfig, FOLDER_ID,
 };
 
 #[cfg(test)]
@@ -49,15 +49,70 @@ use helper::{
     stop_with, update_config_in, HelperState, Running, HELPER, VERSION,
 };
 
+/// Tests that start, stop or replace the process-wide helper take this first,
+/// so one test's stop() can't end another's helper.
+#[cfg(test)]
+pub(crate) static HELPER_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+/// Lets tests elsewhere in the crate put a stand-in process in the helper slot.
+#[cfg(test)]
+pub(crate) mod test_helper {
+    use super::*;
+
+    pub(crate) fn set_running(child: std::process::Child) {
+        *HELPER.lock_or_recover() = Some(HelperState::Running(Running {
+            child,
+            port: 0,
+            api_key: "test".into(),
+            my_id: "TEST-ID".into(),
+        }));
+    }
+
+    pub(crate) fn running_port() -> Option<u16> {
+        running().map(|(port, _, _)| port)
+    }
+
+    pub(crate) fn is_recorded() -> bool {
+        HELPER.lock_or_recover().is_some()
+    }
+
+    pub(crate) async fn enable_with_folder(
+        folder: &Path,
+        start_helper: impl std::future::Future<Output = AppResult<()>>,
+        save_enabled: impl FnOnce() -> AppResult<()>,
+    ) -> AppResult<()> {
+        super::enable_with_folder(folder, start_helper, |_| Ok(()), save_enabled).await
+    }
+}
+
 /// The folder synced between computers when Taurscribe sets it up.
 pub fn default_folder() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join("Taurscribe Sync"))
 }
 
+/// A Syncthing device ID as Syncthing writes it: 56 base32 characters, or
+/// those in eight dash-separated groups of seven. IDs go into REST paths and
+/// queries, so nothing else (no '/', '.', '?', '#', '&' or spaces) is allowed.
+pub(crate) fn is_valid_device_id(id: &str) -> bool {
+    let base32 = |c: char| c.is_ascii_uppercase() || ('2'..='7').contains(&c);
+    match id.len() {
+        56 => id.chars().all(base32),
+        63 => id.split('-').count() == 8 && id.split('-').all(|g| g.len() == 7 && g.chars().all(base32)),
+        _ => false,
+    }
+}
+
+fn check_device_id(id: &str) -> AppResult<()> {
+    if is_valid_device_id(id) {
+        Ok(())
+    } else {
+        Err("That isn't a Syncthing device ID.".into())
+    }
+}
 
 // ── Finding each other ───────────────────────────────────────────────────────
 
-mod beacon {
+pub(crate) mod beacon {
     use super::*;
 
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -71,11 +126,13 @@ mod beacon {
 
     pub fn parse(bytes: &[u8]) -> Option<Hello> {
         let hello: Hello = serde_json::from_slice(bytes).ok()?;
-        (hello.taurscribe == 1 && hello.st.len() >= 50 && hello.st.len() <= 70 && !hello.name.trim().is_empty())
-            .then_some(hello)
+        (hello.taurscribe == 1 && is_valid_device_id(&hello.st) && !hello.name.trim().is_empty()).then_some(hello)
     }
 
     static SEEN: Mutex<Option<HashMap<String, (Hello, Instant)>>> = Mutex::new(None);
+    /// At most this many computers are remembered, so a flood of hellos on
+    /// the network can't grow the list without end.
+    const SEEN_MAX: usize = 64;
     /// A beacon thread is running. Cleared when it stops (sync turned off),
     /// so turning sync on again starts a new one, but never two at once.
     static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -93,15 +150,24 @@ mod beacon {
         if hello.st == my_id {
             return;
         }
-        SEEN.lock_or_recover()
-            .get_or_insert_with(HashMap::new)
-            .insert(hello.st.clone(), (hello, Instant::now()));
+        let mut seen = SEEN.lock_or_recover();
+        let map = seen.get_or_insert_with(HashMap::new);
+        map.retain(|_, (_, at)| at.elapsed() < NEARBY_FOR);
+        if map.len() >= SEEN_MAX && !map.contains_key(&hello.st) {
+            return;
+        }
+        map.insert(hello.st.clone(), (hello, Instant::now()));
     }
 
     /// Whether this call may start the beacon thread: none is running.
     pub(super) fn claim_start() -> bool {
         RUNNING
-            .compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
             .is_ok()
     }
 
@@ -132,19 +198,33 @@ mod beacon {
         })
         .unwrap_or_default();
         std::thread::spawn(move || {
+            /// Gives the claim back however the thread ends (a panic included),
+            /// so discovery can start again; only while this thread holds it.
+            struct Claim {
+                held: bool,
+            }
+            impl Drop for Claim {
+                fn drop(&mut self) {
+                    if self.held {
+                        finished();
+                    }
+                }
+            }
+            let mut claim = Claim { held: true };
             let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", port)) else {
                 log::warn!("[SYNC] Couldn't listen for nearby computers on port {port}");
-                finished();
                 return;
             };
             let _ = socket.set_broadcast(true);
             let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
-            let mut last = Instant::now() - BEACON_EVERY;
+            // None: say hello at once. (Subtracting from Instant::now() panics
+            // when the computer started less than BEACON_EVERY ago.)
+            let mut last: Option<Instant> = None;
             let mut buf = [0u8; 2048];
             loop {
                 while running().is_some() {
-                    if last.elapsed() >= BEACON_EVERY {
-                        last = Instant::now();
+                    if last.is_none_or(|t| t.elapsed() >= BEACON_EVERY) {
+                        last = Some(Instant::now());
                         if port != 0 {
                             let _ = socket.send_to(&hello, ("255.255.255.255", port));
                         }
@@ -155,6 +235,7 @@ mod beacon {
                         }
                     }
                 }
+                claim.held = false;
                 finished();
                 // Sync was turned on again while this loop was ending: that
                 // start saw this beacon still claimed and didn't start one,
@@ -162,10 +243,15 @@ mod beacon {
                 if running().is_none() || !claim_start() {
                     break;
                 }
+                claim.held = true;
             }
         });
         true
     }
+
+    /// Tests that use the shared nearby list take this first.
+    #[cfg(test)]
+    pub(crate) static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     #[cfg(test)]
     pub fn reset() {
@@ -445,7 +531,8 @@ fn peer_lock() -> &'static tokio::sync::Mutex<()> {
 async fn add_peer(id: &str, name: &str) -> AppResult<()> {
     let _peer_guard = peer_lock().lock().await;
     let (port, key, my_id) = running().ok_or("Syncing isn't running.")?;
-    if id == my_id || id.len() < 50 {
+    check_device_id(id)?;
+    if id == my_id {
         return Err("That isn't another computer.".into());
     }
     api(
@@ -492,6 +579,7 @@ async fn enable_with_folder<F>(
 where
     F: FnOnce(&Path) -> AppResult<()> + Send + 'static,
 {
+    let generation = stop_generation();
     start_helper.await?;
     // Pointing sync at the folder waits for a running pass; keep that off the async workers.
     let owned = folder.to_path_buf();
@@ -502,6 +590,10 @@ where
     if let Err(e) = used {
         stop_async().await;
         return Err(e);
+    }
+    // Turned off (or the app quit) while this was starting: stay off.
+    if stop_generation() != generation {
+        return Err("Syncing was turned off before it finished starting.".into());
     }
     if let Err(e) = save_enabled() {
         stop_async().await;
@@ -516,14 +608,36 @@ where
 pub async fn sync_setup_enable(app: AppHandle) -> AppResult<SetupStatus> {
     let _ = APP.set(app.clone());
     let folder = default_folder().ok_or("Couldn't find your home folder.")?;
+    let generation = stop_generation();
     enable_with_folder(
         &folder,
         ensure_installed_and_started(&app, &folder),
         crate::meeting_sync::use_folder,
-        || update_config(|c| c.enabled = true).map(|_| ()),
+        // Checked again under the config lock: a stop that lands after the
+        // check above leaves this off (and sync_setup_disable saves off after it stops).
+        move || update_config(|c| c.enabled = stop_generation() == generation).map(|_| ()),
     )
     .await?;
     Ok(status().await)
+}
+
+/// Syncing was pointed at `folder` by hand. One-click syncing only shares its
+/// own folder, so pointing elsewhere stops the helper and turns it off;
+/// otherwise it would go on syncing the old folder while Settings shows its
+/// computers as up to date. Blocking: call off the async workers.
+pub(crate) fn folder_chosen(folder: &Path) -> AppResult<()> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if default_folder().is_some_and(|d| canon(&d) == canon(folder)) {
+        return Ok(());
+    }
+    // Only while one-click syncing is on (the helper runs only then).
+    if !load().enabled {
+        return Ok(());
+    }
+    log::info!("[SYNC] Sync folder changed by hand; turning one-click syncing off");
+    stop();
+    update_config(|config| config.enabled = false)?;
+    Ok(())
 }
 
 /// Stops the helper and turns one-click syncing off. The folder and the
@@ -558,6 +672,7 @@ pub async fn sync_setup_accept(id: String, name: String) -> AppResult<SetupStatu
 /// back-off: pausing and resuming a device drops its wait and dials it.
 /// Waits up to 10 s for it to connect.
 async fn redial(port: u16, key: &str, id: &str) -> AppResult<bool> {
+    check_device_id(id)?;
     let connected = |c: &serde_json::Value| c["connections"][id]["connected"].as_bool() == Some(true);
     let now = api(port, key, reqwest::Method::GET, "/rest/system/connections", None).await?;
     if connected(&now) {
@@ -627,6 +742,7 @@ pub async fn sync_setup_refresh() -> AppResult<SetupStatus> {
 /// Turn down a request; it isn't shown again.
 #[tauri::command]
 pub async fn sync_setup_ignore(id: String) -> AppResult<SetupStatus> {
+    check_device_id(&id)?;
     update_config(|config| {
         if !config.ignored.contains(&id) {
             config.ignored.push(id);
@@ -719,6 +835,7 @@ mod tests {
 
     #[test]
     fn hellos_from_other_taurscribes_are_listed_and_others_ignored() {
+        let _serial = beacon::TEST_SERIAL.lock_or_recover();
         beacon::reset();
         let id = |c: char| std::iter::repeat_n(c, 56).collect::<String>();
         let hello =
@@ -808,7 +925,7 @@ mod tests {
     fn pair_requests_leave_out_paired_and_turned_down_computers() {
         let id = |c: char| std::iter::repeat_n(c, 56).collect::<String>();
         let pending = serde_json::json!({
-            id('A'): { "name": "Abdullah's MacBook Air", "address": "10.0.0.72:22000" },
+            id('A'): { "name": "Sam's MacBook Air", "address": "192.168.1.20:22000" },
             id('B'): { "name": "Already paired" },
             id('C'): { "name": "Turned down" },
             id('D'): { "name": "" },
@@ -830,7 +947,7 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("Abdullah's MacBook Air".to_string(), String::new()),
+                ("Sam's MacBook Air".to_string(), String::new()),
                 ("Windows laptop".to_string(), "windows".to_string()),
             ]
         );
@@ -1103,8 +1220,9 @@ mod tests {
 mod helper_lifecycle_tests {
     use super::*;
 
-    /// These tests share the process-wide HELPER and beacon flag.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    /// These tests share the process-wide HELPER and beacon flag (and so do
+    /// tests elsewhere that stop the helper).
+    use super::HELPER_TEST_SERIAL as SERIAL;
 
     #[cfg(unix)]
     fn spawn_dummy_child() -> std::process::Child {
@@ -1180,7 +1298,8 @@ mod helper_lifecycle_tests {
                 let mut buf = [0u8; 4096];
                 let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = conn.read(&mut buf);
-                let _ = conn.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = conn
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
         });
         port
@@ -1209,7 +1328,10 @@ mod helper_lifecycle_tests {
         assert!(HELPER.lock_or_recover().is_none());
         #[cfg(unix)]
         {
-            let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
+            let alive = std::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .unwrap();
             assert!(!alive.success(), "the helper process is still running");
         }
         let _ = pid;
@@ -1227,7 +1349,10 @@ mod helper_lifecycle_tests {
         assert!(running().is_none());
         #[cfg(unix)]
         {
-            let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
+            let alive = std::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .unwrap();
             assert!(!alive.success(), "the helper process is still running");
         }
         let _ = pid;
@@ -1244,7 +1369,10 @@ mod helper_lifecycle_tests {
         assert!(HELPER.lock_or_recover().is_none());
         #[cfg(unix)]
         {
-            let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
+            let alive = std::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .unwrap();
             assert!(!alive.success(), "Starting child process was not reaped by stop()");
         }
         let _ = pid;
@@ -1307,7 +1435,11 @@ mod helper_lifecycle_tests {
         let (r1, r2) = rt.block_on(async { tokio::join!(make_start(), make_start()) });
         assert!(r1.is_ok());
         assert!(r2.is_ok());
-        assert_eq!(spawns.load(Ordering::SeqCst), 1, "concurrent starts spawned more than one helper");
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "concurrent starts spawned more than one helper"
+        );
         assert!(running().is_some());
         stop();
         assert!(running().is_none());
@@ -1335,11 +1467,17 @@ mod helper_lifecycle_tests {
             || update_config_in(&dir, |c| c.enabled = true).map(|_| ()),
         ));
         assert!(res.is_err());
-        assert!(!load_in(&dir).enabled, "config.enabled must not be persisted when use_folder fails");
+        assert!(
+            !load_in(&dir).enabled,
+            "config.enabled must not be persisted when use_folder fails"
+        );
         assert!(running().is_none(), "helper must be stopped when use_folder fails");
         #[cfg(unix)]
         {
-            let alive = std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).status().unwrap();
+            let alive = std::process::Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .unwrap();
             assert!(!alive.success(), "helper process must be killed when use_folder fails");
         }
         let _ = pid;

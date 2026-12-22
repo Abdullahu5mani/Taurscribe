@@ -214,6 +214,12 @@ fn edit_device(
     change(&mut edited);
     edited.updated_at = chrono::Utc::now().to_rfc3339();
     write_atomic(&path, &serde_json::to_vec_pretty(&edited)?)?;
-    upsert_device(conn, &edited.id, &edited.name, &edited.platform, edited.color.as_deref())?;
+    upsert_device(
+        conn,
+        &edited.id,
+        &edited.name,
+        &edited.platform,
+        edited.color.as_deref(),
+    )?;
     Ok(())
 }

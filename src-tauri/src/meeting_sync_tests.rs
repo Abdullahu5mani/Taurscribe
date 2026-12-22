@@ -277,8 +277,7 @@ fn unreadable_half_synced_and_conflict_copy_files_are_skipped_without_failing() 
     let d1_path = dict_dir.join(format!("{d1_id}.json"));
     let d2_path = dict_dir.join(format!("{d2_id}.json"));
     std::fs::write(&d1_path, broken_bytes).unwrap();
-    let mut d2_bundle: dictations::DictationBundle =
-        serde_json::from_slice(&std::fs::read(&d2_path).unwrap()).unwrap();
+    let mut d2_bundle: dictations::DictationBundle = serde_json::from_slice(&std::fs::read(&d2_path).unwrap()).unwrap();
     d2_bundle.schema_version = 99;
     let d2_bytes = serde_json::to_vec(&d2_bundle).unwrap();
     std::fs::write(&d2_path, &d2_bytes).unwrap();
@@ -287,7 +286,10 @@ fn unreadable_half_synced_and_conflict_copy_files_are_skipped_without_failing() 
     set_dictation(&b, "Dict broken", "Dict broken (local)");
     crate::commands::meetings::delete_meeting_internal(&b.conn, b.id("m2")).unwrap();
     b.conn
-        .execute("DELETE FROM transcriptions WHERE id=?1", [dictation_id(&b, "Dict future")])
+        .execute(
+            "DELETE FROM transcriptions WHERE id=?1",
+            [dictation_id(&b, "Dict future")],
+        )
         .unwrap();
 
     let r = b.sync(&shared);
@@ -710,8 +712,12 @@ fn archiving_reaches_the_other_computer_and_unarchiving_follows() {
     b.sync(&shared);
     let archived = |d: &Device| -> (i64, i64) {
         (
-            d.conn.query_row("SELECT archived FROM meetings", [], |r| r.get(0)).unwrap(),
-            d.conn.query_row("SELECT archived FROM transcriptions", [], |r| r.get(0)).unwrap(),
+            d.conn
+                .query_row("SELECT archived FROM meetings", [], |r| r.get(0))
+                .unwrap(),
+            d.conn
+                .query_row("SELECT archived FROM transcriptions", [], |r| r.get(0))
+                .unwrap(),
         )
     };
     assert_eq!(archived(&b), (0, 0));
@@ -771,10 +777,7 @@ fn a_finished_pass_exports_imports_keeps_the_local_edit_tombstones_and_restores(
         "{pass:?}"
     );
     assert!(pass.problems.is_empty(), "{:?}", pass.problems);
-    assert_eq!(
-        b.titles(),
-        ["Back (edited)", "Both (B)", "Only local", "Only remote"]
-    );
+    assert_eq!(b.titles(), ["Back (edited)", "Both (B)", "Only local", "Only remote"]);
     assert!(!shared.join("meetings/back/deleted.json").exists());
     assert!(shared.join("meetings/back/meeting.json").is_file());
     assert!(shared.join("meetings/doomed/deleted.json").is_file());
@@ -786,7 +789,10 @@ fn a_finished_pass_exports_imports_keeps_the_local_edit_tombstones_and_restores(
 
     // The deletion does not return; the later edit does, on the computer that deleted it.
     let back = a.sync(&shared);
-    assert_eq!((back.imported, back.updated, back.exported, back.conflicts), (2, 1, 0, 0));
+    assert_eq!(
+        (back.imported, back.updated, back.exported, back.conflicts),
+        (2, 1, 0, 0)
+    );
     assert_eq!(a.titles(), b.titles());
     assert_eq!(
         serde_json::from_slice::<Bundle>(&std::fs::read(shared.join("meetings/both/meeting.json")).unwrap())
@@ -801,13 +807,17 @@ fn a_finished_pass_exports_imports_keeps_the_local_edit_tombstones_and_restores(
 
 fn sync_id_of(d: &Device, text: &str) -> String {
     d.conn
-        .query_row("SELECT sync_id FROM transcriptions WHERE transcript=?1", [text], |r| r.get(0))
+        .query_row("SELECT sync_id FROM transcriptions WHERE transcript=?1", [text], |r| {
+            r.get(0)
+        })
         .unwrap()
 }
 
 fn dictation_id(d: &Device, text: &str) -> i64 {
     d.conn
-        .query_row("SELECT id FROM transcriptions WHERE transcript=?1", [text], |r| r.get(0))
+        .query_row("SELECT id FROM transcriptions WHERE transcript=?1", [text], |r| {
+            r.get(0)
+        })
         .unwrap()
 }
 
@@ -845,24 +855,25 @@ fn a_finished_dictation_pass_exports_imports_keeps_the_local_edit_tombstones_and
 
     let pass = b.sync(&shared);
     assert_eq!(
-        (pass.dictations_sent, pass.dictations_received, pass.dictations_removed, pass.conflicts),
+        (
+            pass.dictations_sent,
+            pass.dictations_received,
+            pass.dictations_removed,
+            pass.conflicts
+        ),
         (3, 1, 1, 1),
         "{pass:?}"
     );
     assert!(pass.problems.is_empty(), "{:?}", pass.problems);
     let texts = |d: &Device| -> Vec<String> { dictations(d).into_iter().map(|(t, _)| t).collect() };
-    assert_eq!(
-        texts(&b),
-        ["Back (edited)", "Both (B)", "Only local", "Only remote"]
-    );
+    assert_eq!(texts(&b), ["Back (edited)", "Both (B)", "Only local", "Only remote"]);
     assert!(shared.join(format!("dictations/{back_sync}.json")).is_file());
     assert!(!shared.join(format!("dictations/{back_sync}.deleted.json")).exists());
     assert!(shared.join(format!("dictations/{doomed_sync}.deleted.json")).is_file());
     let kept: Vec<_> = std::fs::read_dir(shared.join("conflicts")).unwrap().flatten().collect();
     assert_eq!(kept.len(), 1);
     assert!(kept[0].file_name().to_string_lossy().starts_with("dictation-"));
-    let saved: dictations::DictationBundle =
-        serde_json::from_slice(&std::fs::read(kept[0].path()).unwrap()).unwrap();
+    let saved: dictations::DictationBundle = serde_json::from_slice(&std::fs::read(kept[0].path()).unwrap()).unwrap();
     assert_eq!(saved.dictation.transcript, "Both (A)");
 
     let back = a.sync(&shared);
@@ -875,7 +886,9 @@ fn a_finished_dictation_pass_exports_imports_keeps_the_local_edit_tombstones_and
 /// Tests that open the unit-test app database share it with other modules'
 /// tests (backup, history, meeting list), so they share one lock too.
 fn app_db_lock() -> std::sync::MutexGuard<'static, ()> {
-    crate::test_profile::app_db_lock().lock().unwrap_or_else(|e| e.into_inner())
+    crate::test_profile::app_db_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn reset_app_rows(conn: &Connection) {
@@ -916,8 +929,10 @@ fn sync_hashes(conn: &Connection) -> Vec<(String, String, String)> {
 }
 
 fn app_title(conn: &Connection, session: &str) -> String {
-    conn.query_row("SELECT title FROM meetings WHERE session_id=?1", [session], |r| r.get(0))
-        .unwrap()
+    conn.query_row("SELECT title FROM meetings WHERE session_id=?1", [session], |r| {
+        r.get(0)
+    })
+    .unwrap()
 }
 
 /// A switch that returns has dropped the previous folder's hashes. The pass
@@ -962,11 +977,20 @@ fn completed_switch(switch_to: impl FnOnce(&Path)) {
     let report = sync_pass(&conn, &new, true, &recordings).unwrap();
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     assert_eq!(
-        (report.exported, report.imported, report.updated, report.conflicts, report.removed),
+        (
+            report.exported,
+            report.imported,
+            report.updated,
+            report.conflicts,
+            report.removed
+        ),
         (1, 1, 1, 1, 0),
         "{report:?}"
     );
-    assert_eq!(report.dictations_sent + report.dictations_received + report.dictations_removed, 0);
+    assert_eq!(
+        report.dictations_sent + report.dictations_received + report.dictations_removed,
+        0
+    );
     let exported: Bundle =
         serde_json::from_slice(&std::fs::read(new.join("meetings/only-local/meeting.json")).unwrap()).unwrap();
     assert_eq!(exported.meeting.title, "Only local");
@@ -991,11 +1015,9 @@ fn completed_switch(switch_to: impl FnOnce(&Path)) {
 #[test]
 fn set_meeting_sync_exports_into_the_new_folder_without_reusing_hashes() {
     completed_switch(|folder| {
-        let status = tauri::async_runtime::block_on(set_meeting_sync(
-            Some(folder.to_string_lossy().into_owned()),
-            true,
-        ))
-        .unwrap();
+        let status =
+            tauri::async_runtime::block_on(set_meeting_sync(Some(folder.to_string_lossy().into_owned()), true))
+                .unwrap();
         assert_eq!(status.folder.as_deref(), Some(folder.to_str().unwrap()));
     });
 }
@@ -1027,11 +1049,9 @@ fn set_meeting_sync_rejects_a_missing_or_unwritable_folder_before_clearing_state
     assert_eq!(hashes.len(), 1);
 
     let missing = scratch.join("missing");
-    let missing_err = tauri::async_runtime::block_on(set_meeting_sync(
-        Some(missing.to_string_lossy().into_owned()),
-        true,
-    ))
-    .unwrap_err();
+    let missing_err =
+        tauri::async_runtime::block_on(set_meeting_sync(Some(missing.to_string_lossy().into_owned()), true))
+            .unwrap_err();
     assert_eq!(missing_err, "Choose an existing folder to sync with.");
     assert_eq!(sync_hashes(&conn), hashes);
     assert_eq!(load_config(), config);
@@ -1043,11 +1063,8 @@ fn set_meeting_sync_rejects_a_missing_or_unwritable_folder_before_clearing_state
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
         let denied = std::fs::write(locked.join("expect-write"), b"ok").unwrap_err();
-        let err = tauri::async_runtime::block_on(set_meeting_sync(
-            Some(locked.to_string_lossy().into_owned()),
-            true,
-        ))
-        .unwrap_err();
+        let err = tauri::async_runtime::block_on(set_meeting_sync(Some(locked.to_string_lossy().into_owned()), true))
+            .unwrap_err();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(err, format!("Taurscribe can't write to that folder: {denied}"));
         assert_eq!(sync_hashes(&conn), hashes);
@@ -1079,8 +1096,7 @@ fn untracked_dictation_collision_saves_local_conflict_copy_before_importing() {
     let kept: Vec<_> = std::fs::read_dir(shared.join("conflicts")).unwrap().flatten().collect();
     assert_eq!(kept.len(), 1);
     assert!(kept[0].file_name().to_string_lossy().starts_with("dictation-"));
-    let saved: dictations::DictationBundle =
-        serde_json::from_slice(&std::fs::read(kept[0].path()).unwrap()).unwrap();
+    let saved: dictations::DictationBundle = serde_json::from_slice(&std::fs::read(kept[0].path()).unwrap()).unwrap();
     assert_eq!(saved.dictation.transcript, "Local edit");
     assert!(quiet(&b.sync(&shared)));
     std::fs::remove_dir_all(root).unwrap();
@@ -1130,8 +1146,15 @@ fn late_arriving_audio_preserves_speaker_merges_and_turns() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(merges, 1, "attaching late audio must preserve speaker merge undo history");
-    assert_eq!(turn_ids(&b.conn), before_turns, "attaching late audio must not rewrite turns");
+    assert_eq!(
+        merges, 1,
+        "attaching late audio must preserve speaker merge undo history"
+    );
+    assert_eq!(
+        turn_ids(&b.conn),
+        before_turns,
+        "attaching late audio must not rewrite turns"
+    );
     assert!(quiet(&b.sync(&shared)));
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1187,11 +1210,8 @@ fn set_meeting_sync_returns_devices_and_use_folder_clears_stale_status() {
     std::fs::create_dir_all(&old).unwrap();
     std::fs::create_dir_all(&new).unwrap();
 
-    let status = tauri::async_runtime::block_on(set_meeting_sync(
-        Some(old.to_string_lossy().into_owned()),
-        true,
-    ))
-    .unwrap();
+    let status =
+        tauri::async_runtime::block_on(set_meeting_sync(Some(old.to_string_lossy().into_owned()), true)).unwrap();
     assert!(!status.devices.is_empty(), "set_meeting_sync must populate devices");
     assert_eq!(status.devices[0].id, this_device().id);
 
@@ -1222,11 +1242,7 @@ fn concurrent_device_rename_and_color_preserve_both_edits() {
     std::fs::create_dir_all(&shared).unwrap();
 
     let me = this_device();
-    tauri::async_runtime::block_on(set_meeting_sync(
-        Some(shared.to_string_lossy().into_owned()),
-        true,
-    ))
-    .unwrap();
+    tauri::async_runtime::block_on(set_meeting_sync(Some(shared.to_string_lossy().into_owned()), true)).unwrap();
     runtime::run_pass(None);
 
     for i in 0..8 {
@@ -1238,9 +1254,7 @@ fn concurrent_device_rename_and_color_preserve_both_edits() {
         let color_clone = color.clone();
         std::thread::scope(|s| {
             let t1 = s.spawn(move || tauri::async_runtime::block_on(rename_sync_device(id_a, name_clone)));
-            let t2 = s.spawn(move || {
-                tauri::async_runtime::block_on(set_sync_device_color(id_b, Some(color_clone)))
-            });
+            let t2 = s.spawn(move || tauri::async_runtime::block_on(set_sync_device_color(id_b, Some(color_clone))));
             t1.join().unwrap().unwrap();
             t2.join().unwrap().unwrap();
         });
@@ -1310,7 +1324,10 @@ fn run_pass_finishes_pending_folder_switch_and_stale_marker_keeps_cursors() {
     assert_eq!(load_config().folder.as_deref(), Some(new.to_str().unwrap()));
     assert_eq!(status.folder.as_deref(), Some(new.to_str().unwrap()));
     assert!(new.join("meetings/m1/meeting.json").is_file());
-    assert!(!old.join("conflicts").exists(), "run_pass must not sync against old folder");
+    assert!(
+        !old.join("conflicts").exists(),
+        "run_pass must not sync against old folder"
+    );
     assert_eq!(app_title(&conn, "m1"), "Local title");
     let hashes = sync_hashes(&conn);
     assert_eq!(hashes.len(), 1);
@@ -1363,8 +1380,11 @@ fn turning_sync_off_and_on_again_keeps_what_was_synced() {
     tauri::async_runtime::block_on(set_meeting_sync(None, true)).unwrap();
     assert_eq!(sync_hashes(&conn), hashes, "turning sync off keeps the cursors");
     // While off: an edit, and a deletion.
-    conn.execute("UPDATE meetings SET title='Edited while off' WHERE session_id='kept'", [])
-        .unwrap();
+    conn.execute(
+        "UPDATE meetings SET title='Edited while off' WHERE session_id='kept'",
+        [],
+    )
+    .unwrap();
     let gone: i64 = conn
         .query_row("SELECT id FROM meetings WHERE session_id='deleted'", [], |r| r.get(0))
         .unwrap();
@@ -1381,7 +1401,9 @@ fn turning_sync_off_and_on_again_keeps_what_was_synced() {
     // The deletion reaches the folder instead of the meeting coming back.
     assert!(shared.join("meetings/deleted/deleted.json").is_file());
     let back: i64 = conn
-        .query_row("SELECT count(*) FROM meetings WHERE session_id='deleted'", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM meetings WHERE session_id='deleted'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(back, 0);
     assert!(!shared.join("conflicts").exists());
@@ -1420,7 +1442,11 @@ fn taking_the_folders_version_without_a_cursor_keeps_this_computers_recording() 
     assert_eq!((r.conflicts, r.updated), (1, 1), "{r:?}");
     assert_eq!(b.titles(), ["From A"]);
     assert_eq!(std::fs::read(b.audio("m1").unwrap()).unwrap(), b"recording made on A");
-    assert_eq!(std::fs::read(&mine).unwrap(), b"recording made on B", "B's own recording stays");
+    assert_eq!(
+        std::fs::read(&mine).unwrap(),
+        b"recording made on B",
+        "B's own recording stays"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1459,7 +1485,10 @@ fn an_edit_made_during_a_pass_is_not_replaced_or_deleted() {
     let mut report = PassReport::default();
     sync_meetings_from(&b.conn, &shared, true, &b.recordings, &me(&b), &mut report, before).unwrap();
     assert_eq!((report.updated, report.removed), (0, 0), "{report:?}");
-    assert_eq!(b.titles(), ["Planning (B, during the pass)", "Review (B, during the pass)"]);
+    assert_eq!(
+        b.titles(),
+        ["Planning (B, during the pass)", "Review (B, during the pass)"]
+    );
 
     // The next pass sees the edits: they win, and A's version is kept.
     let r = b.sync(&shared);
@@ -1477,7 +1506,10 @@ fn a_dictation_deleted_elsewhere_takes_its_review_recording_with_it() {
     add_dictation(&a, "Note to self");
     a.sync(&shared);
     b.sync(&shared);
-    let wav = b.recordings.join("audio").join(format!("dictation_{:032x}.wav", rand::random::<u128>()));
+    let wav = b
+        .recordings
+        .join("audio")
+        .join(format!("dictation_{:032x}.wav", rand::random::<u128>()));
     std::fs::write(&wav, b"RIFF review copy").unwrap();
     b.conn
         .execute(
@@ -1510,5 +1542,434 @@ fn a_dictation_saved_without_a_sync_id_mid_pass_does_not_stop_the_pass() {
         .unwrap();
     let local = dictations::read_local(&a.conn, None, "dev-a").unwrap();
     assert_eq!(local.len(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A meeting on both computers whose recording A then replaced; B's folder has
+/// A's meeting.json but still the old recording. Returns the bundle folder.
+fn replaced_recording_still_arriving(root: &Path, a: &Device, b: &Device) -> PathBuf {
+    let shared = root.join("shared");
+    a.add("m1", "Planning", Some(b"OLD bytes"));
+    a.sync(&shared);
+    b.sync(&shared);
+    let trimmed = a.recordings.join("audio").join("m1-trimmed.webm");
+    std::fs::write(&trimmed, b"NEW trimmed bytes").unwrap();
+    a.conn
+        .execute(
+            "UPDATE meetings SET audio_path=?1, title='Planning (A)' WHERE session_id='m1'",
+            [trimmed.to_string_lossy()],
+        )
+        .unwrap();
+    a.sync(&shared);
+    let bundle = std::fs::read_dir(shared.join("meetings"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(bundle.join("audio.webm"), b"OLD bytes").unwrap();
+    bundle
+}
+
+fn recording(d: &Device) -> Vec<u8> {
+    std::fs::read(d.audio("m1").unwrap()).unwrap()
+}
+
+#[test]
+fn a_conflict_waits_for_the_other_recording_instead_of_losing_it() {
+    let root = folder("conflict-audio-arriving");
+    let shared = root.join("shared");
+    let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    let bundle = replaced_recording_still_arriving(&root, &a, &b);
+    b.set_title("m1", "Planning (B)");
+    for _ in 0..2 {
+        let r = b.sync(&shared);
+        assert_eq!((r.exported, r.conflicts), (0, 0), "{r:?}");
+    }
+    assert_eq!(b.titles(), ["Planning (B)"]);
+
+    // It arrives: B's version goes out and A's recording is under conflicts/.
+    std::fs::write(bundle.join("audio.webm"), b"NEW trimmed bytes").unwrap();
+    let r = b.sync(&shared);
+    assert_eq!((r.exported, r.conflicts), (1, 1), "{r:?}");
+    let kept = std::fs::read_dir(shared.join("conflicts"))
+        .unwrap()
+        .flatten()
+        .any(|e| std::fs::read(e.path()).unwrap() == b"NEW trimmed bytes");
+    assert!(kept);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_edit_made_before_the_new_recording_arrives_does_not_put_the_old_one_back() {
+    let root = folder("edit-audio-arriving");
+    let shared = root.join("shared");
+    let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    let bundle = replaced_recording_still_arriving(&root, &a, &b);
+    b.sync(&shared); // A's title comes in; its recording isn't here yet.
+    assert_eq!(b.titles(), ["Planning (A)"]);
+    b.set_title("m1", "Planning (B)");
+    let r = b.sync(&shared);
+    assert_eq!((r.exported, r.conflicts), (1, 0), "{r:?}");
+    std::fs::write(bundle.join("audio.webm"), b"NEW trimmed bytes").unwrap();
+    a.sync(&shared);
+    b.sync(&shared);
+    assert_eq!(
+        (recording(&a), recording(&b)),
+        (b"NEW trimmed bytes".to_vec(), b"NEW trimmed bytes".to_vec())
+    );
+    assert_eq!(
+        (a.titles(), b.titles()),
+        (vec!["Planning (B)".to_string()], vec!["Planning (B)".to_string()])
+    );
+    assert!(quiet(&a.sync(&shared)) && quiet(&b.sync(&shared)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn kept_conflicts(folder: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder.join("conflicts")) else {
+        return Vec::new();
+    };
+    entries.flatten().map(|e| e.path()).collect()
+}
+
+#[test]
+fn an_edit_a_sync_tool_set_aside_as_a_conflict_copy_is_kept_and_counted() {
+    for copy_name in [
+        "meeting.sync-conflict-20261120-101500-ABCDEFG.json",
+        "meeting (conflicted copy 2026-11-20 101500).json",
+        "meeting-DESKTOP-7Q2.json",
+    ] {
+        let root = folder("tool-conflict");
+        let (fa, fb) = (root.join("shared"), root.join("shared-b"));
+        let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+        a.add("m1", "Meeting", Some(b"OggS recording"));
+        a.sync(&fa);
+        copy_tree(&fa, &fb);
+        b.sync(&fb);
+        a.set_title("m1", "Budget review (named on A)");
+        a.sync(&fa);
+        b.conn
+            .execute("UPDATE meetings SET summary='Written on B'", [])
+            .unwrap();
+        b.sync(&fb);
+
+        // The sync tool on A: B's file wins, A's is set aside beside it, and so
+        // is a recording it made the same way.
+        let bundle = fa.join("meetings/m1");
+        std::fs::rename(bundle.join("meeting.json"), bundle.join(copy_name)).unwrap();
+        std::fs::copy(fb.join("meetings/m1/meeting.json"), bundle.join("meeting.json")).unwrap();
+        let other = bundle.join("audio.sync-conflict-20261120-101500-ABCDEFG.webm");
+        std::fs::write(&other, b"OggS another take").unwrap();
+
+        let r = a.sync(&fa);
+        assert_eq!((r.conflicts, &r.problems), (1, &Vec::new()), "{copy_name}");
+        assert!(!bundle.join(copy_name).exists() && !other.exists());
+        let kept = kept_conflicts(&fa);
+        assert!(
+            kept.iter().any(|p| std::fs::read_to_string(p)
+                .unwrap_or_default()
+                .contains("Budget review (named on A)")),
+            "{kept:?}"
+        );
+        assert!(
+            kept.iter().any(|p| std::fs::read(p).unwrap() == b"OggS another take"),
+            "{kept:?}"
+        );
+        assert_eq!(a.titles(), ["Meeting"]);
+        // Counted once; nothing more happens on later passes.
+        assert_eq!(a.sync(&fa).conflicts, 0);
+        assert_eq!(kept_conflicts(&fa).len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn a_conflict_copy_waits_for_its_meeting_and_one_of_a_deleted_meeting_is_kept() {
+    let root = folder("tool-conflict-deleted");
+    let shared = root.join("shared");
+    let a = Device::new(&root, "a");
+    a.add("m1", "Meeting", None);
+    a.sync(&shared);
+    let bundle = shared.join("meetings/m1");
+    let copy = bundle.join("meeting.sync-conflict-20261120-101500-ABCDEFG.json");
+    // Mid-sync: the meeting file is gone for a moment. Nothing is touched.
+    std::fs::rename(bundle.join("meeting.json"), &copy).unwrap();
+    let r = a.sync(&shared);
+    assert!(quiet(&r) && copy.is_file(), "{r:?}");
+    // Deleted elsewhere: the other computer's edit is still kept.
+    let tombstone = Tombstone {
+        schema_version: SCHEMA_VERSION,
+        session_id: "m1".into(),
+        deleted_at: "2026-11-20T10:15:00Z".into(),
+        device: "b".into(),
+    };
+    std::fs::write(bundle.join("deleted.json"), serde_json::to_vec(&tombstone).unwrap()).unwrap();
+    let r = a.sync(&shared);
+    assert_eq!((r.conflicts, r.removed), (1, 1));
+    assert_eq!(kept_conflicts(&shared).len(), 1);
+    assert!(!copy.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_dictation_edit_set_aside_as_a_conflict_copy_is_kept_and_counted() {
+    let root = folder("tool-conflict-dictation");
+    let (fa, fb) = (root.join("shared"), root.join("shared-b"));
+    let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    add_dictation(&a, "Draft");
+    a.sync(&fa);
+    copy_tree(&fa, &fb);
+    b.sync(&fb);
+    set_dictation(&a, "Draft", "Draft (A)");
+    a.sync(&fa);
+    set_dictation(&b, "Draft", "Draft (B)");
+    b.sync(&fb);
+
+    let id = sync_id_of(&a, "Draft (A)");
+    let file = |folder: &Path, mark: &str| folder.join("dictations").join(format!("{id}{mark}.json"));
+    let copy = file(&fa, " (Sam's conflicted copy 2026-11-20)");
+    std::fs::rename(file(&fa, ""), &copy).unwrap();
+    std::fs::copy(file(&fb, ""), file(&fa, "")).unwrap();
+
+    let r = a.sync(&fa);
+    assert_eq!((r.conflicts, r.dictations_received), (1, 1));
+    assert!(!copy.exists());
+    let kept = kept_conflicts(&fa);
+    assert_eq!(kept.len(), 1);
+    assert!(std::fs::read_to_string(&kept[0]).unwrap().contains("Draft (A)"));
+    assert!(quiet(&a.sync(&fa)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn dictation_file(folder: &Path, suffix: &str) -> Option<PathBuf> {
+    std::fs::read_dir(folder.join("dictations"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            name.ends_with(suffix) && (suffix != ".json" || !name.ends_with(".deleted.json"))
+        })
+}
+
+#[test]
+fn a_deleted_dictation_stays_deleted_when_its_file_goes_before_the_marker_arrives() {
+    let root = folder("dictation-order");
+    let (fa, fb) = (root.join("shared"), root.join("shared-b"));
+    let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    let id = add_dictation(&a, "Private note");
+    a.sync(&fa);
+    copy_tree(&fa, &fb);
+    b.sync(&fb);
+    a.conn.execute("DELETE FROM transcriptions WHERE id=?1", [id]).unwrap();
+    a.sync(&fa);
+    let marker = dictation_file(&fa, ".deleted.json").unwrap();
+
+    // On B the removal has arrived, the marker hasn't yet.
+    std::fs::remove_file(dictation_file(&fb, ".json").unwrap()).unwrap();
+    assert!(quiet(&b.sync(&fb)));
+    assert!(
+        dictation_file(&fb, ".json").is_none(),
+        "the removed entry was written back"
+    );
+    std::fs::copy(&marker, fb.join("dictations").join(marker.file_name().unwrap())).unwrap();
+    assert_eq!(b.sync(&fb).dictations_removed, 1);
+    assert!(dictations(&b).is_empty());
+    assert!(dictation_file(&fb, ".json").is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_dictation_file_lost_without_a_marker_is_written_back_after_a_wait() {
+    let root = folder("dictation-lost");
+    let shared = root.join("shared");
+    let a = Device::new(&root, "a");
+    add_dictation(&a, "Keep me");
+    a.sync(&shared);
+    std::fs::remove_file(dictation_file(&shared, ".json").unwrap()).unwrap();
+    assert!(quiet(&a.sync(&shared)));
+    assert!(quiet(&a.sync(&shared)));
+    a.conn
+        .execute(
+            "UPDATE dictation_sync_state SET missing_since = missing_since - 3600",
+            [],
+        )
+        .unwrap();
+    assert_eq!(a.sync(&shared).dictations_sent, 1);
+    assert!(dictation_file(&shared, ".json").is_some());
+
+    // An edit made here meanwhile doesn't wait.
+    std::fs::remove_file(dictation_file(&shared, ".json").unwrap()).unwrap();
+    set_dictation(&a, "Keep me", "Keep me, edited");
+    assert_eq!(a.sync(&shared).dictations_sent, 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn renaming_on_a_transcripts_only_computer_keeps_the_other_computers_word_timing() {
+    let root = folder("words-kept");
+    let shared = root.join("shared");
+    let a = Device::new(&root, "a");
+    let mut b = Device::new(&root, "b");
+    b.include_audio = false;
+    let id = a.add("m1", "Planning", Some(b"OggS recording"));
+    let key = crate::commands::align::audio_key(&a.audio("m1").unwrap()).unwrap();
+    a.conn
+        .execute(
+            "INSERT INTO meeting_word_timings(turn_id,text,start_ms,end_ms,audio_key,language,words)
+             SELECT id,text,start_ms,end_ms,?2,'en','[{\"w\":1}]' FROM meeting_turns WHERE meeting_id=?1 AND start_ms=0",
+            params![id, key],
+        )
+        .unwrap();
+    a.sync(&shared);
+    b.sync(&shared);
+    b.set_title("m1", "Planning (renamed on B)");
+    b.sync(&shared);
+    assert_eq!(a.sync(&shared).updated, 1);
+    assert_eq!(a.titles(), ["Planning (renamed on B)"]);
+    let timed = |d: &Device| -> i64 {
+        d.conn
+            .query_row(
+                "SELECT count(*) FROM meeting_word_timings w JOIN meeting_turns t ON t.id=w.turn_id
+                 WHERE t.text='Hello there.' AND w.words='[{\"w\":1}]'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(timed(&a), 1);
+    assert!(quiet(&a.sync(&shared)) && quiet(&b.sync(&shared)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_trim_made_on_another_computer_keeps_an_imported_video_in_step() {
+    let root = folder("trim-video");
+    let shared = root.join("shared");
+    let (a, b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    let id = a.add("m1", "Demo", None);
+    // Ten seconds of real audio, old enough to be copied as it is.
+    let wav = a.recordings.join("audio").join("m1.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&wav, spec).unwrap();
+    (0..160_000).for_each(|i| writer.write_sample(((i % 80) * 200) as i16).unwrap());
+    writer.finalize().unwrap();
+    let old = |path: &Path| {
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    old(&wav);
+    let video = r#"[{"path":"/videos/demo.mp4","name":"demo.mp4","duration_ms":10000,"offset_ms":0}]"#;
+    a.conn
+        .execute(
+            "UPDATE meetings SET audio_path=?2, duration_ms=10000, recording_sources=?3 WHERE id=?1",
+            params![id, wav.to_string_lossy(), video],
+        )
+        .unwrap();
+    a.conn
+        .execute(
+            "UPDATE meeting_turns SET start_ms=5000, end_ms=6500 WHERE text='Ship Friday.'",
+            [],
+        )
+        .unwrap();
+    a.conn.execute("DELETE FROM meeting_bookmarks", []).unwrap();
+    a.sync(&shared);
+    b.sync(&shared);
+
+    crate::commands::meeting_trim::trim_in(&b.conn, &b.recordings.join("audio"), b.id("m1"), 3000, 9000).unwrap();
+    old(Path::new(&b.audio("m1").unwrap()));
+    b.sync(&shared);
+    assert_eq!(a.sync(&shared).updated, 1);
+    let (start, sources): (i64, String) = a
+        .conn
+        .query_row(
+            "SELECT t.start_ms, m.recording_sources FROM meetings m JOIN meeting_turns t ON t.meeting_id=m.id
+             WHERE t.text='Ship Friday.'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let sources: Vec<crate::recording_import::RecordingSource> = serde_json::from_str(&sources).unwrap();
+    assert_eq!((start, sources[0].offset_ms), (2000, -3000));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn how_far_a_meetings_start_moved_is_read_from_the_lines_left_whole() {
+    let turn = |text: &str, start_ms: i64, end_ms: i64| TurnDoc {
+        speaker_id: "you".into(),
+        speaker_name: "You".into(),
+        start_ms,
+        end_ms,
+        channel: 0,
+        text: text.into(),
+        words: None,
+    };
+    let root = folder("shift");
+    let a = Device::new(&root, "a");
+    a.add("m1", "Demo", None);
+    let mut before = read_local(&a.conn, None, "dev-a").unwrap()["m1"].doc.clone();
+    before.bookmarks.clear();
+    before.duration_ms = 10_000;
+    before.turns = vec![
+        turn("Yes.", 2_000, 5_000),
+        turn("Yes.", 6_000, 7_000),
+        turn("Done.", 8_000, 8_500),
+    ];
+    // Start cut by 3 s and end by 1 s: the first line lost its beginning.
+    let mut after = before.clone();
+    after.duration_ms = 6_000;
+    after.turns = vec![
+        turn("Yes.", 0, 2_000),
+        turn("Yes.", 3_000, 4_000),
+        turn("Done.", 5_000, 5_500),
+    ];
+    let start_shift = super::meetings::start_shift;
+    assert_eq!(start_shift(&before, &after), Some(3_000));
+    // The other way round, the trimmed start comes back.
+    assert_eq!(start_shift(&after, &before), Some(-3_000));
+    // A bookmark says so even when the transcript was redone as well.
+    let mark = |at_ms| BookmarkDoc {
+        id: "mark-1".into(),
+        at_ms,
+        label: String::new(),
+        created_at: "2026-11-17T10:00:00Z".into(),
+    };
+    let (mut marked, mut redone) = (before.clone(), after.clone());
+    marked.bookmarks = vec![mark(9_000)];
+    redone.bookmarks = vec![mark(6_000)];
+    redone.turns = vec![turn("Something else.", 0, 100)];
+    assert_eq!(start_shift(&marked, &redone), Some(3_000));
+    // Only the end cut.
+    let mut shorter = before.clone();
+    shorter.duration_ms = 9_000;
+    assert_eq!(start_shift(&before, &shorter), Some(0));
+    // A new transcript of the same length, or nothing in common, moves nothing.
+    assert_eq!(start_shift(&before, &before), None);
+    shorter.turns = vec![turn("Something else.", 0, 100)];
+    assert_eq!(start_shift(&before, &shorter), None);
     std::fs::remove_dir_all(root).unwrap();
 }

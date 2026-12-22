@@ -208,9 +208,12 @@ fn write_network_settings(home: &Path, port: u16) -> AppResult<()> {
     let path = home.join("config.xml");
     let xml = std::fs::read_to_string(&path)?;
     match with_network_settings(&xml, port) {
-        Some(updated) if updated != xml => crate::storage::write_atomic(&path, updated.as_bytes())?,
+        // Syncthing keeps this file owner-only: it holds the API key.
+        Some(updated) if updated != xml => crate::storage::write_atomic_private(&path, updated.as_bytes())?,
         Some(_) => {}
-        None => log::warn!("[SYNC] Syncthing's config.xml looks different than expected; setting its ports after it starts"),
+        None => {
+            log::warn!("[SYNC] Syncthing's config.xml looks different than expected; setting its ports after it starts")
+        }
     }
     Ok(())
 }
@@ -219,9 +222,7 @@ fn write_network_settings(home: &Path, port: u16) -> AppResult<()> {
 /// user's own Syncthing setup may export. Ours is started without them, so it
 /// can't pick up that setup's folders, keys or addresses.
 fn is_syncthing_env(name: &str) -> bool {
-    name.len() > 2
-        && name.starts_with("ST")
-        && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    name.len() > 2 && name.starts_with("ST") && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
@@ -233,7 +234,8 @@ fn lifecycle_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 fn http_client() -> &'static reqwest::Client {
-    HTTP_CLIENT.get_or_init(reqwest::Client::new)
+    // Only ever 127.0.0.1: a proxy must never see the API key.
+    HTTP_CLIENT.get_or_init(|| reqwest::Client::builder().no_proxy().build().unwrap_or_default())
 }
 
 /// The download runs while the lifecycle lock is held, so a stalled
@@ -263,7 +265,8 @@ pub(super) fn load() -> HelperConfig {
 pub(super) fn save_in(dir: &Path, config: &HelperConfig) -> AppResult<()> {
     std::fs::create_dir_all(dir)?;
     let bytes = serde_json::to_vec_pretty(config)?;
-    crate::storage::write_atomic(&dir.join("taurscribe.json"), &bytes)?;
+    // Holds the helper's API key: this user only.
+    crate::storage::write_atomic_private(&dir.join("taurscribe.json"), &bytes)?;
     Ok(())
 }
 
@@ -355,6 +358,7 @@ async fn download_locked(app: &AppHandle) -> AppResult<()> {
 }
 
 pub(super) async fn ensure_installed_and_started(app: &AppHandle, folder: &Path) -> AppResult<()> {
+    let generation = stop_generation();
     let _lifecycle = lifecycle_lock().lock().await;
     if !binary()?.is_file() {
         download_locked(app).await?;
@@ -362,7 +366,7 @@ pub(super) async fn ensure_installed_and_started(app: &AppHandle, folder: &Path)
     if running().is_some() {
         return Ok(());
     }
-    start_locked(folder).await
+    start_locked(folder, generation).await
 }
 
 // ── The helper process ───────────────────────────────────────────────────────
@@ -396,6 +400,17 @@ impl HelperState {
 }
 
 pub(super) static HELPER: Mutex<Option<HelperState>> = Mutex::new(None);
+
+/// Advanced by every stop (under the HELPER lock). A start that began before
+/// a stop sees it changed and doesn't leave a helper running: turning syncing
+/// off or quitting mid-download wins over the start it interrupted.
+static STOP_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn stop_generation() -> u64 {
+    STOP_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+const STOPPED_WHILE_STARTING: &str = "Syncthing was stopped before it finished starting.";
 
 fn free_port() -> AppResult<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
@@ -490,7 +505,10 @@ pub(super) async fn api(
         .await
         .map_err(|e| format!("Syncthing isn't answering: {e}"))?;
     let status = res.status();
-    let text = res.text().await.map_err(|e| format!("Syncthing isn't answering: {e}"))?;
+    let text = res
+        .text()
+        .await
+        .map_err(|e| format!("Syncthing isn't answering: {e}"))?;
     if !status.is_success() {
         return Err(format!("Syncthing said {status}: {text}").into());
     }
@@ -506,8 +524,18 @@ fn parse_reply(text: &str) -> AppResult<serde_json::Value> {
 }
 
 pub(super) fn running() -> Option<(u16, String, String)> {
-    match HELPER.lock_or_recover().as_ref() {
-        Some(HelperState::Running(r)) => Some((r.port, r.api_key.clone(), r.my_id.clone())),
+    let mut guard = HELPER.lock_or_recover();
+    match guard.as_mut() {
+        Some(HelperState::Running(r)) => {
+            // Crashed or killed from outside: reap it and say so, so the next
+            // start runs a new one and nothing calls its port with our key.
+            if let Ok(Some(status)) = r.child.try_wait() {
+                log::warn!("[SYNC] Syncthing stopped on its own ({status})");
+                *guard = None;
+                return None;
+            }
+            Some((r.port, r.api_key.clone(), r.my_id.clone()))
+        }
         _ => None,
     }
 }
@@ -550,10 +578,12 @@ where
 
 /// Starts the helper (if installed and on) and makes sure its settings are ours.
 pub(super) async fn start(folder: &Path) -> AppResult<()> {
-    run_serialized_start(|| start_locked(folder)).await
+    let generation = stop_generation();
+    run_serialized_start(|| start_locked(folder, generation)).await
 }
 
-async fn start_locked(folder: &Path) -> AppResult<()> {
+/// `generation`: `stop_generation()` when the start was asked for.
+async fn start_locked(folder: &Path, generation: u64) -> AppResult<()> {
     let bin = binary()?;
     if !bin.is_file() {
         return Err("Syncthing isn't installed yet.".into());
@@ -599,18 +629,31 @@ async fn start_locked(folder: &Path) -> AppResult<()> {
     if config.sync_port != 0 {
         write_network_settings(&home, config.sync_port)?;
     }
+    if stop_generation() != generation {
+        return Err(STOPPED_WHILE_STARTING.into());
+    }
     let port = free_port()?;
-    let child = command(&bin)
+    let mut child = command(&bin)
         .arg("serve")
         .arg(format!("--home={}", home.display()))
         .args(["--no-browser", "--no-restart", "--no-upgrade"])
         .arg(format!("--gui-address=127.0.0.1:{port}"))
-        .arg(format!("--gui-apikey={}", config.api_key))
+        // In the environment, not the arguments, which any user can list.
+        .env("STGUIAPIKEY", &config.api_key)
         .arg(format!("--log-file={}", home.join("syncthing.log").display()))
         .spawn()?;
     let child_pid = child.id();
     let key = config.api_key.clone();
-    *HELPER.lock_or_recover() = Some(HelperState::Starting(child));
+    {
+        let mut guard = HELPER.lock_or_recover();
+        if stop_generation() != generation {
+            drop(guard);
+            let _ = child.kill();
+            let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+            return Err(STOPPED_WHILE_STARTING.into());
+        }
+        *guard = Some(HelperState::Starting(child));
+    }
     // Wait for it to answer.
     let mut my_id = String::new();
     for _ in 0..60 {
@@ -673,7 +716,14 @@ pub(super) async fn finish_starting(
     Ok(())
 }
 
-pub(super) async fn configure(port: u16, key: &str, my_id: &str, name: &str, folder: &Path, config: &HelperConfig) -> AppResult<()> {
+pub(super) async fn configure(
+    port: u16,
+    key: &str,
+    my_id: &str,
+    name: &str,
+    folder: &Path,
+    config: &HelperConfig,
+) -> AppResult<()> {
     // Private, quiet and ours to update, on ports a user's own Syncthing
     // doesn't use.
     let mut options = serde_json::json!({
@@ -683,7 +733,8 @@ pub(super) async fn configure(port: u16, key: &str, my_id: &str, name: &str, fol
         "autoUpgradeIntervalH": 0
     });
     if config.sync_port != 0 {
-        if let (Some(o), serde_json::Value::Object(net)) = (options.as_object_mut(), network_options(config.sync_port)) {
+        if let (Some(o), serde_json::Value::Object(net)) = (options.as_object_mut(), network_options(config.sync_port))
+        {
             o.extend(net);
         }
     }
@@ -720,7 +771,11 @@ pub(super) async fn configure(port: u16, key: &str, my_id: &str, name: &str, fol
 }
 
 pub(super) fn stop_with(reap: impl FnOnce(Child)) {
-    let state = HELPER.lock_or_recover().take();
+    let state = {
+        let mut guard = HELPER.lock_or_recover();
+        STOP_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        guard.take()
+    };
     if let Some(state) = state {
         reap(state.into_child());
     }
@@ -747,7 +802,16 @@ mod port_tests {
 
     #[test]
     fn a_new_helper_never_picks_a_port_a_syncthing_uses_by_default() {
-        for p in [0, 22000, 21027, 8384, 22067, 22070, LOCAL_DISCOVERY_PORT, crate::sync_setup::BEACON_PORT] {
+        for p in [
+            0,
+            22000,
+            21027,
+            8384,
+            22067,
+            22070,
+            LOCAL_DISCOVERY_PORT,
+            crate::sync_setup::BEACON_PORT,
+        ] {
             assert_eq!(choose_sync_port(p, |_| true, []), None, "{p}");
         }
         // Upgrading from a config without a port (0) or a helper on 22000.
@@ -759,7 +823,10 @@ mod port_tests {
     fn the_chosen_port_is_kept_while_free_and_replaced_when_taken() {
         assert_eq!(choose_sync_port(22500, |_| true, [22600]), Some(22500));
         // Something else took it: the next free candidate.
-        assert_eq!(choose_sync_port(22500, |p| p != 22500 && p != 22600, [22600, 22700]), Some(22700));
+        assert_eq!(
+            choose_sync_port(22500, |p| p != 22500 && p != 22600, [22600, 22700]),
+            Some(22700)
+        );
         assert_eq!(choose_sync_port(22500, |_| false, [22600]), None);
     }
 
@@ -833,7 +900,10 @@ mod port_tests {
     #[test]
     fn an_unexpected_config_is_left_for_the_rest_api() {
         assert_eq!(with_network_settings("", 22345), None);
-        let no_mc = GENERATED.replace("        <localAnnounceMCAddr>[ff12::8384]:21027</localAnnounceMCAddr>\n", "");
+        let no_mc = GENERATED.replace(
+            "        <localAnnounceMCAddr>[ff12::8384]:21027</localAnnounceMCAddr>\n",
+            "",
+        );
         assert_eq!(with_network_settings(&no_mc, 22345), None);
         // listenAddress outside <options> isn't ours to change.
         let outside = "<configuration>\n<listenAddress>default</listenAddress>\n</configuration>\n";
@@ -851,7 +921,10 @@ mod port_tests {
         // A file it doesn't understand is left as it is.
         std::fs::write(home.join("config.xml"), "<configuration/>").unwrap();
         write_network_settings(&home, 22345).unwrap();
-        assert_eq!(std::fs::read_to_string(home.join("config.xml")).unwrap(), "<configuration/>");
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.xml")).unwrap(),
+            "<configuration/>"
+        );
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -876,7 +949,15 @@ mod port_tests {
 
     #[test]
     fn only_syncthings_own_variables_are_kept_from_the_helper() {
-        for name in ["STHOMEDIR", "STCONFDIR", "STDATADIR", "STGUIAPIKEY", "STGUIADDRESS", "STMONITORED", "STNOUPGRADE"] {
+        for name in [
+            "STHOMEDIR",
+            "STCONFDIR",
+            "STDATADIR",
+            "STGUIAPIKEY",
+            "STGUIADDRESS",
+            "STMONITORED",
+            "STNOUPGRADE",
+        ] {
             assert!(is_syncthing_env(name), "{name}");
         }
         for name in ["ST", "STEAM_RUNTIME", "PATH", "HOME", "Stuff", "TEST_STHOMEDIR"] {
@@ -901,8 +982,10 @@ mod reply_tests {
     fn save_in_writes_atomically_and_keeps_existing_config_on_error() {
         let dir = std::env::temp_dir().join(format!("taurscribe-st-cfg-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut initial = HelperConfig::default();
-        initial.enabled = true;
+        let mut initial = HelperConfig {
+            enabled: true,
+            ..Default::default()
+        };
         initial.paired.insert("PEER-1".into(), "Desk Mac".into());
         save_in(&dir, &initial).unwrap();
         let entries: Vec<_> = std::fs::read_dir(&dir)

@@ -226,7 +226,11 @@ fn apply_sync_config(folder: Option<String>, include_audio: Option<bool>) -> App
     let include_audio = include_audio.unwrap_or(previous.include_audio);
     let folder_changed = previous.folder != folder;
     if folder_changed {
-        switch_sync_folder(&crate::commands::meetings::open_connection()?, folder.clone(), include_audio)?;
+        switch_sync_folder(
+            &crate::commands::meetings::open_connection()?,
+            folder.clone(),
+            include_audio,
+        )?;
     } else {
         save_config(&SyncConfig {
             folder: folder.clone(),
@@ -255,15 +259,30 @@ pub async fn set_meeting_sync(folder: Option<String>, include_audio: bool) -> Ap
             if !path.is_absolute() || !path.is_dir() {
                 return Err(AppError::from("Choose an existing folder to sync with."));
             }
-            let data = crate::storage::app_data_root()?;
-            if path.starts_with(&data) || data.starts_with(path) {
-                return Err("Choose a folder outside Taurscribe's own data folder.".into());
+            // Compared as resolved paths: a link, `..` or /var vs /private/var
+            // must not get the live database or recordings folder synced.
+            let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let chosen = canon(path);
+            let mut own = vec![crate::storage::app_data_root()?];
+            for area in [crate::storage::Area::Recordings, crate::storage::Area::Models] {
+                if let Ok(dir) = crate::storage::current_dir(area) {
+                    own.push(dir);
+                }
+            }
+            for data in own.iter().map(|d| canon(d)) {
+                if chosen.starts_with(&data) || data.starts_with(&chosen) {
+                    return Err("Choose a folder outside Taurscribe's own data folder.".into());
+                }
             }
             let probe = path.join(format!(".taurscribe-write-test-{:08x}", rand::random::<u32>()));
             std::fs::write(&probe, b"ok").map_err(|e| format!("Taurscribe can't write to that folder: {e}"))?;
             let _ = std::fs::remove_file(probe);
         }
-        apply_sync_config(folder, Some(include_audio))
+        let status = apply_sync_config(folder.clone(), Some(include_audio))?;
+        if let Some(f) = &folder {
+            crate::sync_setup::folder_chosen(Path::new(f))?;
+        }
+        Ok(status)
     })
     .await?
 }

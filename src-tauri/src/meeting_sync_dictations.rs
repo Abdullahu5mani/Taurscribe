@@ -45,6 +45,11 @@ fn ensure_schema(conn: &Connection) -> AppResult<()> {
             remote_hash TEXT NOT NULL
         );",
     )?;
+    // When an entry's file was first found gone with no deletion marker.
+    crate::commands::meetings::add_column(
+        conn,
+        "ALTER TABLE dictation_sync_state ADD COLUMN missing_since INTEGER",
+    )?;
     // Every entry gets an id that's the same on every computer.
     conn.execute(
         "UPDATE transcriptions SET sync_id = lower(hex(randomblob(16))) WHERE sync_id IS NULL",
@@ -61,7 +66,11 @@ const COLUMNS: &str =
     "id,sync_id,created_at,transcript,engine,duration_ms,grammar_llm_used,processing_time_ms,model_id,
     audio_source,kind,import_method,original_transcript,cleaned_transcript,profile_name,display_name,origin_device,archived";
 
-pub(super) fn read_local(conn: &Connection, only: Option<&str>, me: &str) -> AppResult<BTreeMap<String, (i64, DictationDoc)>> {
+pub(super) fn read_local(
+    conn: &Connection,
+    only: Option<&str>,
+    me: &str,
+) -> AppResult<BTreeMap<String, (i64, DictationDoc)>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM transcriptions WHERE sync_id IS NOT NULL AND (?1 IS NULL OR sync_id=?1)"
     ))?;
@@ -91,10 +100,31 @@ pub(super) fn read_local(conn: &Connection, only: Option<&str>, me: &str) -> App
             ),
         ))
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let rows: BTreeMap<String, (i64, DictationDoc)> = rows.collect::<Result<_, _>>()?;
+    // An id that can't name a file here (say, from a crafted backup) isn't synced.
+    Ok(rows
+        .into_iter()
+        .filter(|(sync_id, (id, _))| {
+            let ok = is_sync_id(sync_id);
+            if !ok {
+                log::warn!("[SYNC] Transcript #{id} has an unusable sync id; it isn't synced");
+            }
+            ok
+        })
+        .collect())
+}
+
+/// File names come from the sync id, so only one this module makes may name a file.
+fn check_sync_id(sync_id: &str) -> AppResult<()> {
+    if is_sync_id(sync_id) {
+        Ok(())
+    } else {
+        Err(format!("{sync_id:?} isn't a sync id").into())
+    }
 }
 
 fn write(root: &Path, sync_id: &str, doc: &DictationDoc, device: &str) -> AppResult<String> {
+    check_sync_id(sync_id)?;
     let bundle = DictationBundle {
         schema_version: SCHEMA_VERSION,
         sync_id: sync_id.to_string(),
@@ -112,6 +142,7 @@ fn write(root: &Path, sync_id: &str, doc: &DictationDoc, device: &str) -> AppRes
 }
 
 fn tombstone(root: &Path, sync_id: &str, device: &str) -> AppResult<()> {
+    check_sync_id(sync_id)?;
     let dir = root.join("dictations");
     let t = Tombstone {
         schema_version: SCHEMA_VERSION,
@@ -172,18 +203,78 @@ fn apply_row(conn: &Connection, sync_id: &str, doc: &DictationDoc, existing: Opt
     }
 }
 
-fn is_sync_id(id: &str) -> bool {
+pub(crate) fn is_sync_id(id: &str) -> bool {
     id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn read_folder(root: &Path, problems: &mut Vec<String>) -> BTreeMap<String, RemoteDoc<DictationBundle>> {
+/// The entry a sync tool's temporary file is for: Syncthing writes
+/// `.syncthing.<name>.tmp` (`~syncthing~<name>.tmp` on Windows) and renames it
+/// into place when it has all of it.
+fn in_flight_id(name: &str) -> Option<&str> {
+    let inner = name
+        .strip_prefix(".syncthing.")
+        .or_else(|| name.strip_prefix("~syncthing~"))?
+        .strip_suffix(".tmp")?;
+    let id = inner
+        .strip_suffix(".deleted.json")
+        .or_else(|| inner.strip_suffix(".json"))?;
+    is_sync_id(id).then_some(id)
+}
+
+/// Moves a sync tool's conflict copy of an entry to `conflicts/`. `current` is
+/// the version that won (none for a deleted entry). True when something it
+/// doesn't have was kept.
+fn keep_copy(root: &Path, sync_id: &str, path: &Path, current: Option<&DictationDoc>) -> AppResult<bool> {
+    // Anything that isn't a whole version of this entry stays where it is.
+    let Some(copy) = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<DictationBundle>(&b).ok())
+        .filter(|c| c.schema_version <= SCHEMA_VERSION && c.sync_id == sync_id)
+    else {
+        return Ok(false);
+    };
+    let content = hash(&copy.dictation)?;
+    let new = keep_conflict_copy(root, &format!("dictation-{sync_id}"), path, &content)?;
+    let differs = match current {
+        Some(doc) => hash(doc)? != content,
+        None => true,
+    };
+    Ok(new && differs)
+}
+
+fn read_folder(
+    root: &Path,
+    problems: &mut Vec<String>,
+    conflicts: &mut usize,
+) -> BTreeMap<String, RemoteDoc<DictationBundle>> {
     let mut out = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(root.join("dictations")) else {
         return out;
     };
+    let mut copies = Vec::new();
+    // Entries a sync tool is still writing (a deletion arrives as two files):
+    // left alone until it has finished, so a removed entry isn't written back.
+    let mut in_flight = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(id) = in_flight_id(&name) {
+            in_flight.push(id.to_string());
+            continue;
+        }
         if name.starts_with('.') {
+            continue;
+        }
+        // A link could point anywhere outside the folder: never followed.
+        let is_link = entry.file_type().map_or(true, |t| !t.is_file());
+        if is_link {
+            if let Some(id) = name
+                .strip_suffix(".deleted.json")
+                .or_else(|| name.strip_suffix(".json"))
+                .filter(|id| is_sync_id(id))
+            {
+                problems.push(format!("dictations/{name}: not a regular file; left alone"));
+                out.insert(id.to_string(), RemoteDoc::Skip);
+            }
             continue;
         }
         if let Some(id) = name.strip_suffix(".deleted.json") {
@@ -200,8 +291,14 @@ fn read_folder(root: &Path, problems: &mut Vec<String>) -> BTreeMap<String, Remo
                 _ => {}
             }
         } else if let Some(id) = name.strip_suffix(".json") {
-            // Only names this module writes: a 32-hex id. Conflict copies don't match.
+            // Only names this module writes: a 32-hex id.
             if !is_sync_id(id) {
+                if let Some(owner) = name
+                    .get(..32)
+                    .filter(|o| is_sync_id(o) && is_conflict_copy(&name, o, ".json"))
+                {
+                    copies.push((owner.to_string(), entry.path()));
+                }
                 continue;
             }
             match std::fs::read(entry.path())
@@ -226,15 +323,83 @@ fn read_folder(root: &Path, problems: &mut Vec<String>) -> BTreeMap<String, Remo
             }
         }
     }
+    for id in in_flight {
+        out.insert(id, RemoteDoc::Skip);
+    }
+    // Only once the entry itself is whole: until then the sync tool isn't done.
+    for (id, path) in copies {
+        let current = match out.get(&id) {
+            Some(RemoteDoc::Here(bundle)) => Some(&bundle.dictation),
+            Some(RemoteDoc::Gone) => None,
+            _ => continue,
+        };
+        match keep_copy(root, &id, &path, current) {
+            Ok(true) => *conflicts += 1,
+            Ok(false) => {}
+            Err(e) => problems.push(format!("dictations: couldn't move a conflict copy ({e})")),
+        }
+    }
     out
 }
 
 fn save(conn: &Connection, sync_id: &str, local: &str, remote: &str) -> AppResult<()> {
     conn.execute(
         "INSERT INTO dictation_sync_state(sync_id,local_hash,remote_hash) VALUES(?1,?2,?3)
-         ON CONFLICT(sync_id) DO UPDATE SET local_hash=?2, remote_hash=?3",
+         ON CONFLICT(sync_id) DO UPDATE SET local_hash=?2, remote_hash=?3, missing_since=NULL",
         params![sync_id, local, remote],
     )?;
+    Ok(())
+}
+
+/// How long a synced entry's file may be gone, with no deletion marker, before
+/// it is written back.
+const MARKER_WAIT_SECS: i64 = 10 * 60;
+
+/// A sync tool may remove an entry's file before it delivers the deletion
+/// marker. Until the marker has had time to arrive, the entry is left alone.
+fn await_markers(
+    conn: &Connection,
+    local: &BTreeMap<String, (i64, DictationDoc)>,
+    state: &HashMap<String, (String, String)>,
+    remote: &mut BTreeMap<String, RemoteDoc<DictationBundle>>,
+    now: i64,
+) -> AppResult<()> {
+    let waiting: HashMap<String, i64> = {
+        let mut stmt =
+            conn.prepare("SELECT sync_id,missing_since FROM dictation_sync_state WHERE missing_since IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let mark = |id: &str, since: Option<i64>| {
+        conn.execute(
+            "UPDATE dictation_sync_state SET missing_since=?2 WHERE sync_id=?1",
+            params![id, since],
+        )
+    };
+    for (id, (synced, _)) in state {
+        if remote.contains_key(id) {
+            if waiting.contains_key(id) {
+                mark(id, None)?;
+            }
+            continue;
+        }
+        // Edited here since (an edit outlives a deletion) or deleted here too:
+        // nothing to wait for.
+        let Some((_, doc)) = local.get(id) else { continue };
+        if hash(doc)? != *synced {
+            continue;
+        }
+        let since = match waiting.get(id) {
+            Some(&since) => since,
+            None => {
+                mark(id, Some(now))?;
+                now
+            }
+        };
+        if now - since < MARKER_WAIT_SECS {
+            remote.insert(id.clone(), RemoteDoc::Skip);
+        }
+    }
     Ok(())
 }
 
@@ -348,11 +513,20 @@ impl SyncCollection for DictationsSync<'_> {
         Ok((row, (saved_local, saved_remote)))
     }
 
-    fn keep_remote_conflict(&self, id: &str, remote: &Self::Remote) -> AppResult<()> {
-        keep_conflict_file(self.root, &format!("dictation-{id}"), &hash(&remote.dictation)?, remote)
+    fn keep_remote_conflict(
+        &self,
+        id: &str,
+        remote: &Self::Remote,
+        _local: &Self::Local,
+        _cached: &Self::Cursor,
+    ) -> AppResult<bool> {
+        check_sync_id(id)?;
+        keep_conflict_file(self.root, &format!("dictation-{id}"), &hash(&remote.dictation)?, remote)?;
+        Ok(true)
     }
 
     fn keep_local_conflict(&self, id: &str, local: &Self::Local) -> AppResult<()> {
+        check_sync_id(id)?;
         keep_conflict_file(
             self.root,
             &format!("dictation-{id}"),
@@ -367,12 +541,22 @@ impl SyncCollection for DictationsSync<'_> {
         )
     }
 
-    fn remove_local(&self, conn: &Connection, id: &str, local: &Self::Local) -> AppResult<i64> {
+    fn remove_local(&self, conn: &Connection, id: &str, local: &Self::Local, local_fp: &str) -> AppResult<Option<i64>> {
         // The normal delete, so the dictation's review recording goes too.
         let audio = self.recordings.join("audio");
-        crate::commands::history::delete_history_entry(conn, local.0, || Ok(audio))?;
-        in_transaction(conn, |tx| forget(tx, id))?;
-        Ok(local.0)
+        let removed = crate::commands::history::delete_history_entry_if(
+            conn,
+            local.0,
+            || Ok(audio),
+            |tx| {
+                if local_hash(tx, id, &self.me.id)? != local_fp {
+                    return Ok(false);
+                }
+                forget(tx, id)?;
+                Ok(true)
+            },
+        )?;
+        Ok(removed.then_some(local.0))
     }
 
     fn on_exported(&mut self) {
@@ -413,7 +597,8 @@ pub(super) fn sync_dictations(
         rows.collect::<Result<_, _>>()?
     };
     let local = read_local(conn, None, &me.id)?;
-    let remote = read_folder(root, &mut report.problems);
+    let mut remote = read_folder(root, &mut report.problems, &mut report.conflicts);
+    await_markers(conn, &local, &state, &mut remote, chrono::Utc::now().timestamp())?;
     let mut collection = DictationsSync {
         root,
         recordings,

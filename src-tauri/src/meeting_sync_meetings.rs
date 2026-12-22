@@ -154,16 +154,99 @@ fn file_key(path: &Path) -> Option<String> {
     Some(format!("{}:{}:{modified}", path.display(), meta.len()))
 }
 
+/// `audio.<ext>`, the only recording name a bundle may use: nothing that
+/// could reach outside its folder (a Windows `C:` prefix, an NTFS `:stream`).
+fn valid_audio_name(name: &str) -> bool {
+    name.strip_prefix("audio.")
+        .is_some_and(|ext| (1..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// A path in the sync folder that is a link, which could point anywhere.
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// A meeting's folder must be a real folder, not a link to somewhere else.
+fn check_bundle_dir(dir: &Path) -> AppResult<()> {
+    if is_link(dir) {
+        return Err(format!("{} is a link; left alone", dir.display()).into());
+    }
+    Ok(())
+}
+
 fn remove_stale_audio(dir: &Path, keep: Option<&AudioRef>) {
+    if is_link(dir) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("audio.") && keep.is_none_or(|a| a.file != name) {
+        // Never a sync tool's conflict copy: it may be the only copy of a recording.
+        if valid_audio_name(&name) && keep.is_none_or(|a| a.file != name) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// How far a meeting's start moved between two versions of it: positive when
+/// the start was trimmed off. None when nothing tells.
+pub(super) fn start_shift(old: &MeetingDoc, new: &MeetingDoc) -> Option<i64> {
+    // A bookmark keeps its id and only a trim moves it, so it says exactly.
+    let marked = new.bookmarks.iter().find_map(|mark| {
+        let before = old.bookmarks.iter().find(|b| b.id == mark.id)?;
+        Some(before.at_ms - mark.at_ms)
+    });
+    if marked.is_some() {
+        return marked;
+    }
+    // Otherwise the lines that are still whole (one cut at an edge got shorter):
+    // the move most of them agree on, among those the change of length allows.
+    let cut = old.duration_ms - new.duration_ms;
+    if cut == 0 {
+        return None;
+    }
+    let possible = cut.min(0)..=cut.max(0);
+    let mut votes: BTreeMap<i64, usize> = BTreeMap::new();
+    for turn in &new.turns {
+        for before in &old.turns {
+            let by = before.start_ms - turn.start_ms;
+            if before.text == turn.text
+                && before.channel == turn.channel
+                && before.end_ms - before.start_ms == turn.end_ms - turn.start_ms
+                && possible.contains(&by)
+            {
+                *votes.entry(by).or_default() += 1;
+            }
+        }
+    }
+    let most = *votes.values().max()?;
+    let mut leaders = votes.into_iter().filter(|(_, n)| *n == most).map(|(by, _)| by);
+    leaders.next().filter(|_| leaders.next().is_none())
+}
+
+/// Imported videos aren't trimmed or synced: the player finds its place in them
+/// by where each starts on this meeting's timeline, so that moves with the start.
+fn shift_sources(conn: &Connection, meeting_id: i64, by: i64) -> AppResult<()> {
+    let stored: Option<String> = conn.query_row(
+        "SELECT recording_sources FROM meetings WHERE id=?1",
+        [meeting_id],
+        |r| r.get(0),
+    )?;
+    let Some(mut sources) =
+        stored.and_then(|s| serde_json::from_str::<Vec<crate::recording_import::RecordingSource>>(&s).ok())
+    else {
+        return Ok(());
+    };
+    for source in &mut sources {
+        source.offset_ms -= by;
+    }
+    conn.execute(
+        "UPDATE meetings SET recording_sources=?2 WHERE id=?1",
+        params![meeting_id, serde_json::to_string(&sources)?],
+    )?;
+    Ok(())
 }
 
 /// The key Align stored word timings under for this recording.
@@ -193,6 +276,27 @@ struct State {
     remote_hash: String,
     audio_key: Option<String>,
     audio_sha: Option<String>,
+}
+
+/// The folder's recording is one this computer hasn't taken yet.
+fn audio_not_taken(bundle: &Bundle, cached: &State) -> bool {
+    bundle
+        .meeting
+        .audio
+        .as_ref()
+        .is_some_and(|a| cached.audio_sha.as_deref() != Some(a.sha256.as_str()))
+}
+
+/// Whether the folder's recording stays when this computer writes its edit: the
+/// folder's version is the one already read here, its recording isn't here yet,
+/// and this computer's own recording (`local`) hasn't changed since.
+fn keeps_folder_audio(local: &AudioRef, previous: Option<&Bundle>, cached: Option<&State>) -> AppResult<bool> {
+    let (Some(previous), Some(cached)) = (previous, cached) else {
+        return Ok(false);
+    };
+    Ok(audio_not_taken(previous, cached)
+        && cached.audio_sha.as_deref() == Some(local.sha256.as_str())
+        && fingerprint(&previous.meeting)? == cached.remote_hash)
 }
 
 fn load_state(conn: &Connection) -> AppResult<HashMap<String, State>> {
@@ -391,6 +495,80 @@ struct FolderMeeting {
 struct FolderScan {
     docs: BTreeMap<String, RemoteDoc<FolderMeeting>>,
     skipped_dirs: BTreeSet<String>,
+    /// Folders with neither meeting.json nor deleted.json: a sync tool is
+    /// usually between removing one and delivering the other (a deletion
+    /// arrives as two files). Synced meetings there wait for the next pass
+    /// instead of being written back as if never deleted.
+    incomplete_dirs: BTreeSet<String>,
+    /// Meetings whose losing version was moved to `conflicts/` just now.
+    conflicts: usize,
+}
+
+/// The extension when `name` is a sync tool's conflict copy of a bundle's recording.
+fn audio_conflict_copy(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    let known = ["webm", "wav", "ogg", "opus", "m4a", "mp3", "mp4", "flac"].contains(&ext);
+    (known && is_conflict_copy(stem, "audio", "")).then_some(ext)
+}
+
+/// Moves the conflict copies a sync tool left in a bundle to `conflicts/`.
+/// `current` is the version that won (none for a deleted meeting). True when
+/// something it doesn't have was kept.
+fn keep_bundle_conflicts(
+    root: &Path,
+    dir: &Path,
+    session_id: &str,
+    current: Option<&MeetingDoc>,
+    problems: &mut Vec<String>,
+) -> bool {
+    let name = bundle_dir_name(session_id);
+    let mut lost = false;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let kept = (|| -> AppResult<bool> {
+            if is_conflict_copy(&file, "meeting", ".json") {
+                // Anything that isn't a whole version of this meeting stays where it is.
+                let Some(copy) = std::fs::read(entry.path())
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Bundle>(&b).ok())
+                    .filter(|c| c.schema_version <= SCHEMA_VERSION && c.session_id == session_id)
+                else {
+                    return Ok(false);
+                };
+                let content = fingerprint(&copy.meeting)?;
+                let new = keep_conflict_copy(root, &name, &entry.path(), &content)?;
+                let differs = match current {
+                    Some(doc) => fingerprint(doc)? != content,
+                    None => true,
+                };
+                return Ok(new && differs);
+            }
+            let Some(ext) = audio_conflict_copy(&file) else {
+                return Ok(false);
+            };
+            let sha = sha256_file(&entry.path())?;
+            let dest = root
+                .join("conflicts")
+                .join(format!("{name}-{}.{ext}", &sha[..sha.len().min(16)]));
+            if dest.exists() {
+                std::fs::remove_file(entry.path())?;
+                return Ok(false);
+            }
+            std::fs::create_dir_all(root.join("conflicts"))?;
+            std::fs::rename(entry.path(), dest)?;
+            Ok(current
+                .and_then(|doc| doc.audio.as_ref())
+                .is_none_or(|a| a.sha256 != sha))
+        })();
+        match kept {
+            Ok(kept) => lost |= kept,
+            Err(e) => problems.push(format!("{name}/{file}: couldn't move it to conflicts ({e})")),
+        }
+    }
+    lost
 }
 
 /// Every bundle in the folder. Unreadable or newer-schema ones are reported and
@@ -398,18 +576,38 @@ struct FolderScan {
 fn read_folder(root: &Path, problems: &mut Vec<String>) -> FolderScan {
     let mut docs = BTreeMap::new();
     let mut skipped_dirs = BTreeSet::new();
+    let mut incomplete_dirs = BTreeSet::new();
+    let mut conflicts = 0;
     let Ok(entries) = std::fs::read_dir(root.join("meetings")) else {
-        return FolderScan { docs, skipped_dirs };
+        return FolderScan {
+            docs,
+            skipped_dirs,
+            incomplete_dirs,
+            conflicts,
+        };
     };
     for entry in entries.flatten() {
         let dir = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !dir.is_dir() || name.starts_with('.') {
+        if name.starts_with('.') {
+            continue;
+        }
+        // Links are never followed: they could point outside the sync folder.
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            problems.push(format!("{name}: a link, not a folder; left alone"));
+            skipped_dirs.insert(name);
+            continue;
+        }
+        if !kind.is_dir() {
             continue;
         }
         let meeting = dir.join(MEETING_FILE);
         let deleted = dir.join(DELETED_FILE);
-        if meeting.is_file() {
+        if is_link(&meeting) || is_link(&deleted) {
+            problems.push(format!("{name}: its meeting files are links; left alone"));
+            skipped_dirs.insert(name);
+        } else if meeting.is_file() {
             match std::fs::read(&meeting)
                 .map_err(|e| e.to_string())
                 .and_then(|b| serde_json::from_slice::<Bundle>(&b).map_err(|e| e.to_string()))
@@ -426,6 +624,9 @@ fn read_folder(root: &Path, problems: &mut Vec<String>) -> FolderScan {
                     skipped_dirs.insert(name);
                 }
                 Ok(bundle) => {
+                    if keep_bundle_conflicts(root, &dir, &bundle.session_id, Some(&bundle.meeting), problems) {
+                        conflicts += 1;
+                    }
                     docs.insert(
                         bundle.session_id.clone(),
                         RemoteDoc::Here(FolderMeeting { dir, bundle }),
@@ -443,15 +644,25 @@ fn read_folder(root: &Path, problems: &mut Vec<String>) -> FolderScan {
                 .and_then(|b| serde_json::from_slice::<Tombstone>(&b).ok())
             {
                 Some(t) if bundle_dir_name(&t.session_id) == name => {
+                    if keep_bundle_conflicts(root, &dir, &t.session_id, None, problems) {
+                        conflicts += 1;
+                    }
                     docs.insert(t.session_id, RemoteDoc::Gone);
                 }
                 _ => {
                     skipped_dirs.insert(name);
                 }
             }
+        } else {
+            incomplete_dirs.insert(name);
         }
     }
-    FolderScan { docs, skipped_dirs }
+    FolderScan {
+        docs,
+        skipped_dirs,
+        incomplete_dirs,
+        conflicts,
+    }
 }
 
 // ── Writing & applying ───────────────────────────────────────────────────────
@@ -479,6 +690,7 @@ impl Pass<'_> {
         previous: Option<&Bundle>,
     ) -> AppResult<State> {
         let dir = self.root.join("meetings").join(bundle_dir_name(session_id));
+        check_bundle_dir(&dir)?;
         let mut doc = local.doc.clone();
         let mut audio_key = None;
         let mut audio_sha = None;
@@ -488,6 +700,14 @@ impl Pass<'_> {
             .filter(|p| self.include_audio && !fresh_wav(p))
             .and_then(|p| local_audio_ref(p, cached).map(|r| (p, r)))
         {
+            // This computer has read the folder's version but not its (newer)
+            // recording, which is still arriving. Only the other edits go out;
+            // the recording is attached once it is here (`on_quiet`).
+            Some((_, (audio, key))) if keeps_folder_audio(&audio, previous, cached)? => {
+                audio_key = Some(key);
+                audio_sha = Some(audio.sha256);
+                doc.audio = previous.and_then(|b| b.meeting.audio.clone());
+            }
             Some((path, (audio, key))) => {
                 let target = dir.join(&audio.file);
                 let current = previous.and_then(|b| b.meeting.audio.as_ref());
@@ -524,6 +744,7 @@ impl Pass<'_> {
         let dir = dir
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.root.join("meetings").join(bundle_dir_name(session_id)));
+        check_bundle_dir(&dir)?;
         let tombstone = Tombstone {
             schema_version: SCHEMA_VERSION,
             session_id: session_id.to_string(),
@@ -546,11 +767,13 @@ impl Pass<'_> {
     /// copying it; then the meeting comes in without it and gets it later.
     fn bundle_audio(&self, dir: &Path, bundle: &Bundle) -> Option<PathBuf> {
         let audio = bundle.meeting.audio.as_ref().filter(|_| self.include_audio)?;
-        if audio.file.contains(['/', '\\']) || audio.file.starts_with('.') {
+        if !valid_audio_name(&audio.file) || is_link(dir) {
             return None;
         }
         let path = dir.join(&audio.file);
-        (std::fs::metadata(&path).ok()?.len() == audio.size).then_some(path)
+        // Not followed through a link: only a real file in the bundle counts.
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        (meta.file_type().is_file() && meta.len() == audio.size).then_some(path)
     }
 
     /// Copies the bundle's recording into this computer's recordings folder.
@@ -570,10 +793,11 @@ impl Pass<'_> {
             return Ok(None);
         }
         let ext = audio.file.rsplit('.').next().unwrap_or("audio");
-        let target = self
-            .recordings
-            .join("audio")
-            .join(format!("synced_{}.{ext}", bundle_dir_name(&bundle.session_id)));
+        let sha_tag = &actual_sha[..actual_sha.len().min(12)];
+        let target = self.recordings.join("audio").join(format!(
+            "synced_{}_{sha_tag}.{ext}",
+            bundle_dir_name(&bundle.session_id)
+        ));
         copy_atomic(&source, &target)?;
         let key = file_key(&target);
         Ok(Some((
@@ -636,7 +860,11 @@ impl Pass<'_> {
             (Some(old), Some(new)) if &old != new && cached.is_some() => Some(old),
             _ => None,
         };
-        Ok(StagedMeeting { audio_path, state, retire })
+        Ok(StagedMeeting {
+            audio_path,
+            state,
+            retire,
+        })
     }
 
     /// Attaches newly arrived audio to an unchanged meeting without disturbing
@@ -654,7 +882,8 @@ impl Pass<'_> {
         if let Some(key) = super_audio_key(audio_path) {
             let turn_ids: Vec<i64> = {
                 let mut stmt = tx.prepare("SELECT id FROM meeting_turns WHERE meeting_id=?1 ORDER BY start_ms,id")?;
-                let ids = stmt.query_map([meeting_id], |r| r.get(0))?
+                let ids = stmt
+                    .query_map([meeting_id], |r| r.get(0))?
                     .collect::<Result<Vec<i64>, _>>()?;
                 ids
             };
@@ -702,7 +931,8 @@ impl Pass<'_> {
                         doc.title,
                         doc.platform,
                         doc.app_name,
-                        doc.url,
+                        // Only a web link; see web_link_or_empty.
+                        crate::commands::meetings::web_link_or_empty(&doc.url),
                         doc.created_at,
                         doc.duration_ms,
                         audio_text,
@@ -720,6 +950,9 @@ impl Pass<'_> {
                 )?;
                 // Undo history and clip choices refer to the turns being replaced.
                 tx.execute("DELETE FROM meeting_speaker_merges WHERE meeting_id=?1", [local.id])?;
+                if let Some(by) = start_shift(&local.doc, doc).filter(|by| *by != 0) {
+                    shift_sources(tx, local.id, by)?;
+                }
                 local.id
             }
             None => {
@@ -732,7 +965,8 @@ impl Pass<'_> {
                         doc.title,
                         doc.platform,
                         doc.app_name,
-                        doc.url,
+                        // Only a web link; see web_link_or_empty.
+                        crate::commands::meetings::web_link_or_empty(&doc.url),
                         doc.created_at,
                         doc.duration_ms,
                         audio_text,
@@ -762,6 +996,28 @@ impl Pass<'_> {
                 clips.entry(speaker).or_insert((snippet, candidates));
             }
         }
+        // Word timing refined here stays on the lines that didn't change: a
+        // computer without the recording sends them back with none.
+        let mut refined: HashMap<(String, i64, i64, String), WordsDoc> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT a.text,a.start_ms,a.end_ms,a.audio_key,a.language,a.words
+                 FROM meeting_turns t JOIN meeting_word_timings a ON a.turn_id=t.id WHERE t.meeting_id=?1",
+            )?;
+            let rows = stmt.query_map([id], |r| {
+                Ok((
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?),
+                    WordsDoc {
+                        language: r.get(4)?,
+                        words: r.get(5)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (line, words) = row?;
+                refined.insert(line, words);
+            }
+        }
         tx.execute(
             "DELETE FROM meeting_word_timings WHERE turn_id IN (SELECT id FROM meeting_turns WHERE meeting_id=?1)",
             [id],
@@ -777,7 +1033,11 @@ impl Pass<'_> {
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![id, turn.speaker_id, turn.speaker_name, turn.start_ms, turn.end_ms, turn.channel, turn.text, snippet, candidates],
             )?;
-            if let (Some(words), Some(key)) = (&turn.words, &words_key) {
+            let words = words_key.as_ref().and_then(|key| {
+                let line = (turn.text.clone(), turn.start_ms, turn.end_ms, key.clone());
+                Some((turn.words.as_ref().or_else(|| refined.get(&line))?, key))
+            });
+            if let Some((words, key)) = words {
                 tx.execute(
                     "INSERT OR REPLACE INTO meeting_word_timings(turn_id,text,start_ms,end_ms,audio_key,language,words)
                      VALUES(?1,?2,?3,?4,?5,?6,?7)",
@@ -814,6 +1074,41 @@ struct MeetingsSync<'a> {
     pass: Pass<'a>,
     me: &'a DeviceInfo,
     report: &'a mut PassReport,
+}
+
+impl MeetingsSync<'_> {
+    /// Copies the folder's recording into conflicts/ when this computer is
+    /// about to write a different one over it. False when they differ but the
+    /// folder's recording hasn't fully arrived, so it can't be kept yet.
+    fn keep_remote_audio(&self, remote: &FolderMeeting, local: &Local, cached: Option<&State>) -> AppResult<bool> {
+        let Some(remote_audio) = remote.bundle.meeting.audio.as_ref() else {
+            return Ok(true);
+        };
+        let local_sha = local
+            .audio_path
+            .as_deref()
+            .filter(|p| self.pass.include_audio && !fresh_wav(p))
+            .and_then(|p| local_audio_ref(p, cached))
+            .map(|(a, _)| a.sha256);
+        if !local_sha.as_deref().is_some_and(|sha| sha != remote_audio.sha256) {
+            return Ok(true);
+        }
+        let Some(source) = self.pass.bundle_audio(&remote.dir, &remote.bundle) else {
+            return Ok(false);
+        };
+        let name = bundle_dir_name(&remote.bundle.session_id);
+        let key = &remote_audio.sha256[..remote_audio.sha256.len().min(16)];
+        let ext = remote_audio.file.rsplit('.').next().unwrap_or("audio");
+        let dest = self.pass.root.join("conflicts").join(format!("{name}-{key}.{ext}"));
+        if !dest.exists() {
+            // The size can match while the old bytes are still there.
+            if !sha256_file(&source).is_ok_and(|sha| sha == remote_audio.sha256) {
+                return Ok(false);
+            }
+            copy_atomic(&source, &dest)?;
+        }
+        Ok(true)
+    }
 }
 
 impl SyncCollection for MeetingsSync<'_> {
@@ -879,6 +1174,13 @@ impl SyncCollection for MeetingsSync<'_> {
         _local_fp: &str,
         _remote_fp: &str,
     ) -> AppResult<()> {
+        // Same meeting, but the folder may hold a different recording than
+        // this computer's: writing ours over it would lose that one, so it's
+        // kept under conflicts/ first (and the bundle waits until it's all there).
+        if !self.keep_remote_audio(remote, local, None)? {
+            log::info!("[SYNC] {id}: waiting for the folder's recording before adopting it");
+            return Ok(());
+        }
         let saved = self.pass.write_bundle(id, local, None, Some(&remote.bundle))?;
         in_transaction(conn, |tx| save_state(tx, id, &saved))
     }
@@ -910,7 +1212,7 @@ impl SyncCollection for MeetingsSync<'_> {
 
     fn cleanup(&self, prepared: &Self::Prepared) {
         if let Some(old) = &prepared.retire {
-            let _ = std::fs::remove_file(old);
+            crate::commands::meetings::remove_owned_file(std::path::Path::new(old));
         }
     }
 
@@ -925,8 +1227,34 @@ impl SyncCollection for MeetingsSync<'_> {
         }
     }
 
-    fn keep_remote_conflict(&self, _id: &str, remote: &Self::Remote) -> AppResult<()> {
-        self.pass.keep_conflict(&remote.bundle)
+    fn keep_remote_conflict(
+        &self,
+        _id: &str,
+        remote: &Self::Remote,
+        local: &Self::Local,
+        cached: &Self::Cursor,
+    ) -> AppResult<bool> {
+        // A recording this computer already had isn't worth waiting for.
+        if !self.keep_remote_audio(remote, local, Some(cached))? && audio_not_taken(&remote.bundle, cached) {
+            return Ok(false);
+        }
+        self.pass.keep_conflict(&remote.bundle)?;
+        Ok(true)
+    }
+
+    fn may_write_over(&self, remote: &Self::Remote, local: &Self::Local, cached: &Self::Cursor) -> AppResult<bool> {
+        if !audio_not_taken(&remote.bundle, cached) {
+            return Ok(true);
+        }
+        // Unchanged here: `write_bundle` leaves the folder's recording in place.
+        let local_audio = local
+            .audio_path
+            .as_deref()
+            .and_then(|p| local_audio_ref(p, Some(cached)));
+        if local_audio.is_none_or(|(a, _)| cached.audio_sha.as_deref() == Some(a.sha256.as_str())) {
+            return Ok(true);
+        }
+        self.keep_remote_audio(remote, local, Some(cached))
     }
 
     fn keep_local_conflict(&self, id: &str, local: &Self::Local) -> AppResult<()> {
@@ -939,10 +1267,15 @@ impl SyncCollection for MeetingsSync<'_> {
         })
     }
 
-    fn remove_local(&self, conn: &Connection, id: &str, local: &Self::Local) -> AppResult<i64> {
-        crate::commands::meetings::delete_meeting_internal(conn, local.id)?;
-        in_transaction(conn, |tx| forget_state(tx, id))?;
-        Ok(local.id)
+    fn remove_local(&self, conn: &Connection, id: &str, local: &Self::Local, local_fp: &str) -> AppResult<Option<i64>> {
+        let removed = crate::commands::meetings::delete_meeting_internal_if(conn, local.id, |tx| {
+            if local_hash_of(tx, id, &self.me.id)? != local_fp {
+                return Ok(false);
+            }
+            forget_state(tx, id)?;
+            Ok(true)
+        })?;
+        Ok(removed.then_some(local.id))
     }
 
     fn on_quiet(
@@ -963,14 +1296,38 @@ impl SyncCollection for MeetingsSync<'_> {
         {
             if let Some((audio_path, mut audio_state)) = self.pass.take_audio(&remote.dir, &remote.bundle)? {
                 let retire = local.audio_path.as_ref().filter(|old| *old != &audio_path).cloned();
-                in_transaction(conn, |tx| {
-                    self.pass.attach_audio(tx, local.id, &remote.bundle.meeting, &audio_path)?;
+                let attached = in_transaction(conn, |tx| {
+                    // Edited here since the pass read it: attaching now would
+                    // fold that edit into the cursor and it would never go out.
+                    if local_hash_of(tx, id, &self.me.id)? != cursor.local_hash {
+                        return Ok(false);
+                    }
+                    self.pass
+                        .attach_audio(tx, local.id, &remote.bundle.meeting, &audio_path)?;
                     audio_state.local_hash = local_hash_of(tx, id, &self.me.id)?;
                     audio_state.remote_hash = cursor.remote_hash.clone();
-                    save_state(tx, id, &audio_state)
-                })?;
+                    save_state(tx, id, &audio_state)?;
+                    Ok(true)
+                });
+                let discard_copy = || {
+                    if local.audio_path.as_ref() != Some(&audio_path) {
+                        let _ = std::fs::remove_file(&audio_path);
+                    }
+                };
+                match attached {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log::info!("[SYNC] {id} changed during the pass; its recording comes in next time");
+                        discard_copy();
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        discard_copy();
+                        return Err(e);
+                    }
+                }
                 if let Some(old) = retire {
-                    let _ = std::fs::remove_file(old);
+                    crate::commands::meetings::remove_owned_file(std::path::Path::new(&old));
                 }
                 self.report.changed_ids.push(local.id);
             }
@@ -1043,11 +1400,18 @@ pub(super) fn sync_meetings_from(
     std::fs::create_dir_all(root.join("meetings"))?;
     let state = load_state(conn)?;
     let mut scan = read_folder(root, &mut report.problems);
+    report.conflicts += scan.conflicts;
     if !scan.skipped_dirs.is_empty() {
         for id in local.keys().chain(state.keys()) {
             if scan.skipped_dirs.contains(&bundle_dir_name(id)) {
                 scan.docs.insert(id.clone(), RemoteDoc::Skip);
             }
+        }
+    }
+    // Only meetings synced before: a new one here is still written out.
+    for id in state.keys() {
+        if scan.incomplete_dirs.contains(&bundle_dir_name(id)) {
+            scan.docs.entry(id.clone()).or_insert(RemoteDoc::Skip);
         }
     }
     let mut collection = MeetingsSync {
