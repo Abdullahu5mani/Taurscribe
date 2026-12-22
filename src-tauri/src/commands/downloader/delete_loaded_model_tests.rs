@@ -24,8 +24,11 @@ fn a_loaded_speech_model_is_recognised_by_its_catalog_id() {
     assert!(!speech_model_loaded(&state, "cohere-transcribe-2.0-nano"));
     state.whisper_status.lock().unwrap().model = None;
 
-    *state.cohere_status.lock().unwrap() =
-        GgufStatus { loaded: true, model_id: Some("cohere-transcribe-2.0-nano".into()), backend: String::new() };
+    *state.cohere_status.lock().unwrap() = GgufStatus {
+        loaded: true,
+        model_id: Some("cohere-transcribe-2.0-nano".into()),
+        backend: String::new(),
+    };
     assert!(speech_model_loaded(&state, "cohere-transcribe-2.0-nano"));
     assert!(!speech_model_loaded(&state, "cohere-transcribe-2.0"));
     // A selected but unloaded model holds no weights.
@@ -47,7 +50,9 @@ fn every_speech_model_is_gated_but_other_models_are_not() {
     let src = include_str!("../downloader.rs");
     let from = src.find("pub async fn delete_model(").unwrap();
     let body = &src[from..];
-    let gate = body.find("let _asr_gate = if is_speech_model(&model_id)").expect("gate for every speech model");
+    let gate = body
+        .find("let _asr_gate = if is_speech_model(&model_id)")
+        .expect("gate for every speech model");
     let loaded = body.find("if speech_model_loaded(&state, &model_id)").unwrap();
     assert!(gate < loaded, "the gate is taken before the loaded check");
 }

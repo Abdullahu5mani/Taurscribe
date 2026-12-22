@@ -1,5 +1,5 @@
-use crate::lock::Recover as _;
 use super::super::model_registry::ModelConfig;
+use crate::lock::Recover as _;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -157,6 +157,9 @@ pub(super) fn publish_staged_files(
         Ok(())
     })();
     if result.is_err() {
+        // Every file is put back, even after one can't be: stopping at the
+        // first would leave a mix of old and new files.
+        let mut restore_errors: Vec<String> = Vec::new();
         for (target, previous) in installed.into_iter().rev() {
             if target.is_dir() {
                 let _ = std::fs::remove_dir_all(&target);
@@ -164,14 +167,17 @@ pub(super) fn publish_staged_files(
                 let _ = std::fs::remove_file(&target);
             }
             if let Some(previous) = previous {
-                std::fs::rename(&previous, &target).map_err(|e| {
-                    format!(
+                if let Err(e) = std::fs::rename(&previous, &target) {
+                    restore_errors.push(format!(
                         "Could not restore {}: {e}; previous copy retained at {}",
                         target.display(),
                         previous.display()
-                    )
-                })?;
+                    ));
+                }
             }
+        }
+        if !restore_errors.is_empty() {
+            return Err(restore_errors.join("; "));
         }
     }
     if result.is_ok() {

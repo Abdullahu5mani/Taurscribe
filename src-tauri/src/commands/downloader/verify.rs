@@ -56,7 +56,11 @@ fn update_store_at(path: &std::path::Path, change: impl FnOnce(&mut VerifiedStor
     let mut store = read_store(path);
     change(&mut store);
     if let Ok(json) = serde_json::to_string_pretty(&store) {
-        let _ = std::fs::write(path, json);
+        // Whole or not at all: a status poll reading a half-written file
+        // would see no receipts (and CoreML bundles can't be checked again).
+        if let Err(e) = crate::storage::write_atomic(path, json.as_bytes()) {
+            log::warn!("[DOWNLOAD] Could not save {}: {e}", path.display());
+        }
     }
 }
 
@@ -146,7 +150,10 @@ pub(super) fn remember_failed(id: &str, active: &[&ModelFile], base_dir: &std::p
 
 /// Verify an existing installation against the registry without downloading it
 /// again. This migrates models installed before verified.json receipts existed.
-pub(super) fn verify_installed_model_files(active: &[&ModelFile], base_dir: &std::path::Path) -> Result<String, String> {
+pub(super) fn verify_installed_model_files(
+    active: &[&ModelFile],
+    base_dir: &std::path::Path,
+) -> Result<String, String> {
     use sha2::{Digest, Sha256};
 
     let mut fingerprint_parts = Vec::with_capacity(active.len());

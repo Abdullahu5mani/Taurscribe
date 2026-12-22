@@ -20,15 +20,15 @@ pub use staging::{
     models_moving, scan_and_clean_stale_downloads, ModelsMoveGuard,
 };
 
+use super::model_registry::{get_model_config, ModelConfig};
 use staging::{
     begin_finish_cancel_flag, cancel_flags, delete_model_files, lock_file_path, register_cancel_flag,
     remove_download_lock, unregister_cancel_flag, write_download_lock,
 };
-use super::model_registry::{get_model_config, ModelConfig};
 use transfer::download_model_inner;
 use verify::{
-    active_files, active_fingerprint, failed_recently, fingerprint_is_empty, installed_files,
-    load_verified_store, remember_failed, update_verified_store, verify_installed_model_files, VerifiedEntry,
+    active_files, active_fingerprint, failed_recently, fingerprint_is_empty, installed_files, load_verified_store,
+    remember_failed, update_verified_store, verify_installed_model_files, VerifiedEntry,
 };
 
 #[cfg(test)]
@@ -194,7 +194,24 @@ pub async fn download_model(app: AppHandle, model_id: String, request_id: Option
     get_model_config(&model_id).ok_or_else(|| format!("Unknown model ID: {model_id}"))?;
     let cancel_flag = register_cancel_flag(&model_id, request_id.as_deref())?;
     write_download_lock(&model_id);
-    let result = download_model_inner(&app, &model_id, &cancel_flag, request_id.as_deref()).await;
+    // Hashing, unzipping and copying multi-GB files are blocking work: on an
+    // async worker they stalled other commands for the length of a download
+    // (audit F17). The whole download runs on a blocking-pool thread, which
+    // drives its own network I/O through the runtime.
+    let result = {
+        let (app, model_id, cancel_flag, request_id) =
+            (app.clone(), model_id.clone(), cancel_flag.clone(), request_id.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            tauri::async_runtime::block_on(download_model_inner(
+                &app,
+                &model_id,
+                &cancel_flag,
+                request_id.as_deref(),
+            ))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("The download stopped unexpectedly: {e}")))
+    };
     crate::state::invalidate_downloaded_models();
     let cancelled = begin_finish_cancel_flag(&model_id, &cancel_flag);
     remove_download_lock(&model_id);
@@ -291,9 +308,14 @@ fn speech_model_loaded(state: &crate::state::AudioState, model_id: &str) -> bool
 
 #[tauri::command]
 pub async fn delete_model(app: AppHandle, model_id: String) -> Result<CommandResult<String>, String> {
-    // A NuExtract job maps the weight file until inference finishes.
+    // An action-item job maps the weight file until inference finishes.
     use tauri::Manager as _;
-    let _nu_operation = if model_id == crate::action_extraction::MODEL_ID {
+    let _nu_operation = if [
+        crate::action_extraction::MODEL_ID,
+        crate::action_extraction::OLD_MODEL_ID,
+    ]
+    .contains(&model_id.as_str())
+    {
         Some(
             app.state::<crate::state::AudioState>()
                 .begin_exclusive_model_operation()?,
@@ -436,7 +458,19 @@ pub async fn delete_model(app: AppHandle, model_id: String) -> Result<CommandRes
     }
 
     if config.subdirectory.is_some() && base_dir.exists() {
-        std::fs::remove_dir(&base_dir).map_err(|e| format!("Could not delete {}: {e}", base_dir.display()))?;
+        // Finder and Explorer leave their own files in a folder that was
+        // opened; those go too. Anything else keeps the folder, and the model
+        // still counts as deleted (its files are gone).
+        for junk in [".DS_Store", "Thumbs.db", "desktop.ini"] {
+            let _ = std::fs::remove_file(base_dir.join(junk));
+        }
+        match std::fs::remove_dir(&base_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                log::warn!("[DOWNLOAD] Left {}: it holds other files", base_dir.display());
+            }
+            Err(e) => return Err(format!("Could not delete {}: {e}", base_dir.display())),
+        }
     }
 
     // Verification of other models is independent, including shared encoders.
@@ -473,3 +507,24 @@ mod download_integrity_tests;
 #[cfg(test)]
 #[path = "downloader/delete_loaded_model_tests.rs"]
 mod delete_loaded_model_tests;
+
+#[cfg(test)]
+mod blocking_download_tests {
+    /// The download runs as `download_model` runs it: a blocking-pool thread
+    /// drives async work through the app's runtime (audit F17). This must not
+    /// panic with "Cannot start a runtime from within a runtime".
+    #[test]
+    fn async_work_can_be_driven_from_a_blocking_pool_thread() {
+        let answer = tauri::async_runtime::block_on(async {
+            tauri::async_runtime::spawn_blocking(|| {
+                tauri::async_runtime::block_on(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    7
+                })
+            })
+            .await
+            .unwrap()
+        });
+        assert_eq!(answer, 7);
+    }
+}

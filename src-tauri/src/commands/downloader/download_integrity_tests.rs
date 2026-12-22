@@ -98,8 +98,7 @@ fn archives_require_matching_bytes_and_old_directory_receipts_are_not_trusted() 
         sha1: "expected-archive-hash",
     };
     assert!(verify_installed_model_files(&[&file], &root).is_err());
-    let legacy: VerifiedEntry =
-        serde_json::from_str(r#"{"fingerprint":"hash","verified_at":"yesterday"}"#).unwrap();
+    let legacy: VerifiedEntry = serde_json::from_str(r#"{"fingerprint":"hash","verified_at":"yesterday"}"#).unwrap();
     assert!(!legacy.archive_hashes_checked);
     std::fs::remove_dir_all(root).unwrap();
 }

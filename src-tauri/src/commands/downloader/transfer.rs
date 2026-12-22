@@ -1,20 +1,17 @@
-use super::download_error_and_cleanup;
 use super::super::model_registry::{get_model_config, ModelConfig};
+use super::download_error_and_cleanup;
 use super::staging::{
-    begin_finish_cancel_flag, clean_download_staging, copy_cancellable, delete_model_files,
-    download_staging_dir, progress_due, publish_staged_files, verify_archive_hash, StagedDownload,
+    begin_finish_cancel_flag, clean_download_staging, copy_cancellable, delete_model_files, download_staging_dir,
+    progress_due, publish_staged_files, verify_archive_hash, StagedDownload,
 };
-use super::verify::{
-    active_files, active_fingerprint, fingerprint_is_empty, update_verified_store,
-    VerifiedEntry,
-};
+use super::verify::{active_files, active_fingerprint, fingerprint_is_empty, update_verified_store, VerifiedEntry};
 use futures_util::StreamExt;
 use reqwest::Client;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::time::Duration;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use zip::ZipArchive;
 
@@ -137,15 +134,12 @@ async fn resolve_expected_hash(
         return Ok(pinned_sha.to_string());
     }
     if is_hf_repo {
-        return fetch_hf_sha
-            .await
-            .filter(|hash| !hash.is_empty())
-            .ok_or_else(|| {
-                fail(&format!(
-                    "Download failed — could not fetch verification hash for {}",
-                    filename
-                ))
-            });
+        return fetch_hf_sha.await.filter(|hash| !hash.is_empty()).ok_or_else(|| {
+            fail(&format!(
+                "Download failed — could not fetch verification hash for {}",
+                filename
+            ))
+        });
     }
     Ok(String::new())
 }

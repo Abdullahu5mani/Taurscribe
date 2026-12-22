@@ -1,6 +1,6 @@
 use super::*;
-use std::io::Write;
 use crate::commands::model_registry::ModelFile;
+use std::io::Write;
 
 #[test]
 fn a_whisper_model_without_its_encoder_is_installed_and_an_encoder_alone_is_not() {
