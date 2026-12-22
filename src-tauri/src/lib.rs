@@ -62,6 +62,7 @@ pub mod platform_tuning;
 pub mod recording_import;
 pub mod recording_recovery;
 pub mod speaker_embedding;
+mod spoken_amounts;
 mod state;
 pub mod storage;
 pub mod sync_setup;
