@@ -55,6 +55,7 @@ export interface DetailCommands {
 
 export interface MeetingJump {
   nonce: number;
+  meetingId: number;
   ms: number | null;
   fromFocus: boolean;
 }
@@ -81,6 +82,8 @@ interface MeetingDetailProps {
   onOpenModelSettings?: () => void;
   onOpenActionModelSettings?: () => void;
   jump: MeetingJump | null;
+  /** The jump was made: it must not play again if this page is rebuilt. */
+  onJumpHandled: (nonce: number) => void;
   moreAnchorRef: React.RefObject<HTMLButtonElement | null>;
   detailMenuOpen: boolean;
   onOpenDetailMenu: () => void;
@@ -91,12 +94,12 @@ interface MeetingDetailProps {
   commandsRef: React.MutableRefObject<DetailCommands | null>;
 }
 
-export function meetingSummaryText(meeting: MeetingDetailRecord, items: ActionItem[]) {
+export function meetingSummaryText(meeting: MeetingDetailRecord, items: ActionItem[], who: (name: string) => string = name => name) {
   return [
     meeting.title,
     ...(meeting.summary.length ? ["", "Summary", ...meeting.summary.map(point => `- ${point}`)] : []),
     ...(items.length ? ["", "Action items", ...items.map(item =>
-      `- [${item.status === "done" ? "x" : " "}] ${item.assignee && item.assignee !== "Unassigned" ? `${item.assignee}: ` : ""}${item.task}`)] : []),
+      `- [${item.status === "done" ? "x" : " "}] ${item.assignee && item.assignee !== "Unassigned" ? `${who(item.assignee)}: ` : ""}${item.task}`)] : []),
   ].join("\n");
 }
 
@@ -111,11 +114,12 @@ export function MeetingDetail(props: MeetingDetailProps) {
   const {
     meetingId, isVisible, refreshKey, useGpu, isRecording, importBlocked, speechModels, meetingModelId, recommendedModelId, onChooseModel,
     toolbarError, onToolbarError, onMeetingsChanged, onReloadIfCurrent, onBack, onDelete,
-    onImportProcessingChange, onOpenModelSettings, onOpenActionModelSettings, jump, moreAnchorRef,
+    onImportProcessingChange, onOpenModelSettings, onOpenActionModelSettings, jump, onJumpHandled, moreAnchorRef,
     detailMenuOpen, onOpenDetailMenu, onCopyTranscript, onExport, onCopyText, snapshotRef, commandsRef,
   } = props;
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingDetailRecord | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [boundId, setBoundId] = useState(meetingId);
   const [actionItems, setActionItems] = useState<ActionItem[]>([]);
   const [editingTitle, setEditingTitle] = useState("");
@@ -176,6 +180,7 @@ export function MeetingDetail(props: MeetingDetailProps) {
       audioRef.current.stopPair();
     }
     try {
+      setLoadError("");
       const detail = await invoke<MeetingDetailRecord>("get_meeting_detail", { meetingId: id });
       if (request !== detailRequestRef.current || idRef.current !== id) return;
       const savedDuringRead = savedTitles.current.get(id);
@@ -187,7 +192,10 @@ export function MeetingDetail(props: MeetingDetailProps) {
       if (!refreshing) audioRef.current.clearFailed();
       setEditingTitle(titleDraft.current ?? titleRequests.current.get(id)?.title ?? detail.title);
     } catch (err) {
-      if (request === detailRequestRef.current) log.error("Failed to load meeting detail:", err);
+      if (request === detailRequestRef.current) {
+        log.error("Failed to load meeting detail:", err);
+        setLoadError(String(err));
+      }
     } finally {
       if (request === detailRequestRef.current) setLoadingDetail(false);
     }
@@ -264,6 +272,11 @@ export function MeetingDetail(props: MeetingDetailProps) {
   const myName = useMyName();
   const who = (speaker: string) => shownName(speaker, myName);
   const meetingSpeakers = useMemo(() => Array.from(new Map((record?.turns ?? []).map(turn => [turn.speaker_id, turn])).values()), [record?.turns]);
+  // Real speakers only, as in the legend and the Speakers tab: "Background noise" is not a speaker.
+  // The stored count (until the turns load) still includes it.
+  const realSpeakerCount = record?.turns?.length
+    ? meetingSpeakers.filter(person => person.speaker_id !== "background").length
+    : record?.speaker_count ?? 0;
   const speakerStats = useMemo(() => {
     const stats = new Map<string, SpeakerStat>();
     let next = 0, total = 0;
@@ -289,12 +302,12 @@ export function MeetingDetail(props: MeetingDetailProps) {
   const visibleBlocks = useMemo(() => {
     const q = transcriptQuery.trim().toLowerCase();
     const all = blocks.map((block, index) => ({ block, index })).filter(({ block }) => !hideBackground || block.speaker_id !== "background");
-    return q ? all.filter(({ block }) => block.text.toLowerCase().includes(q) || block.speaker_name.toLowerCase().includes(q)) : all;
-  }, [blocks, transcriptQuery, hideBackground]);
+    return q ? all.filter(({ block }) => [block.text, block.speaker_name, shownName(block.speaker_name, myName)].some(field => field.toLowerCase().includes(q))) : all;
+  }, [blocks, transcriptQuery, hideBackground, myName]);
 
   const titleSuggestion = useMeetingTitleSuggestion(meetingId, useGpu);
   const suggestionShown = titleSuggestion.suggestion.status !== "idle";
-  const suggestionPresence = usePresence(suggestionShown, 220);
+  const suggestionPresence = usePresence(suggestionShown);
   const lastSuggestion = useRef(titleSuggestion.suggestion);
   if (suggestionShown) lastSuggestion.current = titleSuggestion.suggestion;
   const shownSuggestion = suggestionShown ? titleSuggestion.suggestion : lastSuggestion.current;
@@ -387,6 +400,8 @@ export function MeetingDetail(props: MeetingDetailProps) {
     if (!jump || !record || jumpHandled.current === jump.nonce) return;
     jumpHandled.current = jump.nonce;
     applyJump.current(jump);
+    onJumpHandled(jump.nonce);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- applies each jump once, when its meeting is loaded
   }, [jump, record]);
 
   const shortcutHandler = useRef<(e: KeyboardEvent) => void>(() => {});
@@ -405,7 +420,8 @@ export function MeetingDetail(props: MeetingDetailProps) {
     if (!playable) return;
     e.preventDefault();
     if (action === "toggle") handleToggleFullAudio();
-    else handleScrubAudio(Math.min(Math.max(0, audioCurrentTime + (action === "forward" ? 10 : -10)), audioDuration || audioCurrentTime));
+    // Before the first play the player has no length yet: the meeting's stands in.
+    else handleScrubAudio(Math.min(Math.max(0, audioCurrentTime + (action === "forward" ? 10 : -10)), audioDuration || record.duration_ms / 1000));
   };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => shortcutHandler.current(e);
@@ -416,7 +432,13 @@ export function MeetingDetail(props: MeetingDetailProps) {
 
   const handleSaveTitle = async (chosen?: string) => {
     const typed = chosen ?? editingTitle;
-    if (!record || !typed.trim()) return;
+    if (!record) return;
+    if (!typed.trim()) {
+      // A meeting can't be untitled: put the saved (or saving) title back.
+      titleDraft.current = null;
+      setEditingTitle(titleRequests.current.get(record.id)?.title ?? record.title);
+      return;
+    }
     const id = record.id;
     const newTitle = typed.trim();
     if (chosen !== undefined) { titleDraft.current = newTitle; setEditingTitle(newTitle); }
@@ -518,14 +540,15 @@ export function MeetingDetail(props: MeetingDetailProps) {
     } finally { speakerMutation.current = false; if (alive.current) setSpeakerBusy(false); }
   };
 
-  const fileSpeakerUnderBackground = async (speakerId: string) => {
+  /** The naming dialog's merges: a failure is thrown, so the dialog stays on that speaker and says why. */
+  const mergeFromNaming = async (speakerId: string, intoSpeakerId: string) => {
     if (!record) return;
     if (speakerMutation.current) throw new Error("Speakers are still being updated. Try again in a moment.");
     const id = record.id;
     speakerMutation.current = true;
     setSpeakerBusy(true);
     try {
-      await invoke("merge_meeting_speakers", { meetingId: id, fromSpeakerId: speakerId, intoSpeakerId: "background" });
+      await invoke("merge_meeting_speakers", { meetingId: id, fromSpeakerId: speakerId, intoSpeakerId });
       if (alive.current && idRef.current === id) await loadMeetingDetail();
       else onReloadIfCurrent(id);
       onMeetingsChanged();
@@ -546,10 +569,22 @@ export function MeetingDetail(props: MeetingDetailProps) {
 
   const holdScroll = () => { manualScrollUntil.current = Date.now() + 5000; scrolledBlock.current = -1; };
   if (!record) {
+    const failed = !loadingDetail && !!loadError;
     return (
       <div className="meeting-detail-card" onPointerDown={holdScroll} onWheel={holdScroll} onTouchMove={holdScroll}>
+        {failed && <div className="detail-top-row">
+          <button id="meetings-detail-back-btn" data-testid="meetings-detail-back-btn" type="button" className="detail-back-btn" onClick={onBack} title="Back to all meetings">
+            <IconChevronDown style={{ transform: "rotate(90deg)" }} size={13} /><span>Meetings</span>
+          </button>
+        </div>}
+        {toolbarError && <p id="meetings-toolbar-error" data-testid="meetings-toolbar-error" className="detail-toolbar-error" role="alert">{toolbarError}</p>}
         <div className="meeting-detail-empty">
-          {loadingDetail && isVisible ? "Loading meeting transcript..." : <>
+          {loadingDetail && isVisible ? "Loading meeting transcript..." : failed ? <>
+            <IconVideo size={36} style={{ opacity: 0.2 }} />
+            <h4>Couldn't open this meeting</h4>
+            <p id="meeting-detail-load-error" data-testid="meeting-detail-load-error" role="alert" style={{ fontSize: "12px", maxWidth: "260px" }}>{loadError}</p>
+            <button id="meetings-detail-retry" data-testid="meetings-detail-retry" type="button" className="turn-clip-btn" onClick={() => void loadMeetingDetail()}>Try again</button>
+          </> : <>
             <IconVideo size={36} style={{ opacity: 0.2 }} />
             <h4>Select a meeting to view transcript</h4>
             <p style={{ fontSize: "12px", maxWidth: "260px" }}>
@@ -574,11 +609,11 @@ export function MeetingDetail(props: MeetingDetailProps) {
         knownNames={meetingSpeakers.map(person => person.speaker_name)}
         people={meetingSpeakers.map(person => ({ speaker_id: person.speaker_id, name: person.speaker_name }))}
         onRename={(speakerId, name, oneOff) => renameSpeakers([{ speakerId, name, oneOff }])}
-        onMerge={mergeSpeakers}
-        onBackground={fileSpeakerUnderBackground}
+        onMerge={mergeFromNaming}
+        onBackground={speakerId => mergeFromNaming(speakerId, "background")}
         onClose={() => setSpeakerNaming(null)} />}</Presence>
       <div className="detail-top-row">
-        <button id="meetings-detail-back-btn" data-testid="meetings-detail-back-btn" type="button" className="detail-back-btn" onClick={onBack} title="Back to all meetings">
+        <button id="meetings-detail-open-back-btn" data-testid="meetings-detail-back-btn" type="button" className="detail-back-btn" onClick={onBack} title="Back to all meetings">
           <IconChevronDown style={{ transform: "rotate(90deg)" }} size={13} />
           <span>Meetings</span>
         </button>
@@ -605,7 +640,7 @@ export function MeetingDetail(props: MeetingDetailProps) {
               {titleSuggestion.available && (
                 <button id="meetings-suggest-title-btn" data-testid="meetings-suggest-title-btn" type="button" className="detail-tool-btn"
                   disabled={titleSuggestion.suggestion.status === "busy" || isRecording || importBlocked} onClick={() => void titleSuggestion.suggest()}
-                  title="Let NuExtract suggest a name from the transcript">
+                  title="Let Taurscribe Actions suggest a name from the transcript">
                   <IconEdit size={13} aria-hidden="true" />
                   <span>{titleSuggestion.suggestion.status === "busy" ? "Naming…" : "Suggest name"}</span>
                 </button>
@@ -646,11 +681,11 @@ export function MeetingDetail(props: MeetingDetailProps) {
               </div>
             </div>
           )}
-          {toolbarError && <p id="meetings-toolbar-error" data-testid="meetings-toolbar-error" className="detail-toolbar-error" role="alert">{toolbarError}</p>}
+          {toolbarError && <p id="meetings-detail-toolbar-error" data-testid="meetings-toolbar-error" className="detail-toolbar-error" role="alert">{toolbarError}</p>}
           <div className="detail-meta-row">
             <span className="detail-meta-item detail-meta-platform" style={{ "--platform": getPlatformColor(selected.platform) } as React.CSSProperties}>
               <i aria-hidden="true" />
-              {selected.url ? (
+              {isWebUrl(selected.url) ? (
                 <a href={selected.url} target="_blank" rel="noopener noreferrer" className="detail-platform-url-link" title={selected.url}>
                   {platformLabel(selected.platform)}
                   <IconExternalLink size={11} />
@@ -660,7 +695,7 @@ export function MeetingDetail(props: MeetingDetailProps) {
             <span className="detail-meta-item">{new Date(selected.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" })}, {new Date(selected.created_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}</span>
             <span className="detail-meta-item">{formatDurationMs(selected.duration_ms)}</span>
             <DeviceChip origin={selected.origin_device} className="detail-meta-item" />
-            <span className="detail-meta-item">{selected.speaker_count} {selected.speaker_count === 1 ? "speaker" : "speakers"}</span>
+            <span className="detail-meta-item">{realSpeakerCount} {realSpeakerCount === 1 ? "speaker" : "speakers"}</span>
             {transcriptionLabel(selected)}
             <MeetingTags key={`tags-${selected.id}`} meetingId={selected.id} onChanged={() => { void onMeetingsChanged(); }} />
           </div>
@@ -690,6 +725,9 @@ export function MeetingDetail(props: MeetingDetailProps) {
         )}
         <div ref={detailTabsRef} id="meetings-detail-tablist" data-testid="meetings-detail-tablist" className={`meeting-detail-tabs${tabIndicator.ready ? " meeting-detail-tabs--sliding" : ""}`} role="tablist" aria-label="Meeting view" onKeyDown={e => {
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+          // Not from a field inside (the transcript search): there these keys move the caret.
+          const target = e.target as HTMLElement | null;
+          if (target && (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable)) return;
           e.preventDefault();
           const views = ["summary", "transcript", "speakers"] as const;
           const current = Math.max(0, views.indexOf(detailView as typeof views[number]));
@@ -697,7 +735,7 @@ export function MeetingDetail(props: MeetingDetailProps) {
           showDetailView(views[next]);
           if (typeof document !== "undefined") document.getElementById(`meetings-tab-${views[next]}`)?.focus();
         }}>
-          <span className="meeting-tab-indicator" aria-hidden="true" style={{ transform: `translateX(${tabIndicator.left}px)`, width: tabIndicator.width, opacity: tabIndicator.ready && detailView !== "tools" ? 1 : 0 }} />
+          <span className="meeting-tab-indicator" aria-hidden="true" style={{ transform: `translate(${tabIndicator.left}px, ${tabIndicator.bottom - 1}px) scaleX(${tabIndicator.width / 100})`, opacity: tabIndicator.ready && detailView !== "tools" ? 1 : 0 }} />
           {(["summary", "transcript", "speakers"] as const).map(view => <button type="button" role="tab" key={view} id={`meetings-tab-${view}`} data-testid={`meetings-tab-${view}`} aria-controls={`meetings-panel-${view}`} aria-selected={detailView === view} tabIndex={detailView === view || (detailView === "tools" && view === "summary") ? 0 : -1} onClick={() => showDetailView(view)}>
             {view === "summary" ? "Summary" : view === "transcript" ? "Transcript" : `Speakers · ${meetingSpeakers.filter(person => person.speaker_id !== "background").length}`}
           </button>)}
@@ -770,6 +808,17 @@ function getPlatformColor(platform: string) {
 }
 function platformLabel(platform: string) {
   return getPlatformMeta(platform).label;
+}
+/** Only http(s) meeting links are clickable: a synced or imported URL could
+ *  carry `javascript:`, `file:` or an OS protocol handler. */
+function isWebUrl(url: string | null | undefined): url is string {
+  if (!url) return false;
+  try {
+    const { protocol } = new URL(url);
+    return protocol === "https:" || protocol === "http:";
+  } catch {
+    return false;
+  }
 }
 
 function transcriptionLabel(selected: MeetingDetailRecord) {

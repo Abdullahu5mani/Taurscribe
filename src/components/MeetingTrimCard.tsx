@@ -69,7 +69,8 @@ export function MeetingTrimCard({ meetingId, durationMs, turns, positionMs, disa
     useEffect(() => { setDone(""); }, [meetingId]);
 
     const start = parseClock(startText), end = parseClock(endText);
-    const keepEnd = end === null ? null : Math.min(end, durationMs);
+    // The box shows whole seconds: left at the full length, it keeps the last part second too.
+    const keepEnd = end === null ? null : end === parseClock(clockOf(durationMs)) ? durationMs : Math.min(end, durationMs);
     const problem = start === null || end === null ? "Use a time like 1:05 or 1:02:30."
         : keepEnd! - start < 1_000 ? "Keep at least a second." : null;
     const changes = !problem && start !== null && keepEnd !== null && (start > 0 || keepEnd < durationMs);
@@ -81,7 +82,7 @@ export function MeetingTrimCard({ meetingId, durationMs, turns, positionMs, disa
             start! > 0 && `${formatDurationMs(start!)} from the start`,
             keepEnd! < durationMs && `${formatDurationMs(durationMs - keepEnd!)} from the end`,
         ].filter(Boolean);
-        return `Removes ${parts.join(" and ")}${lost ? `; ${lost} transcript line${lost === 1 ? "" : "s"} go with it` : ""}.`;
+        return `Removes ${parts.join(" and ")}${lost ? `; ${lost} transcript line${lost === 1 ? " goes" : "s go"} with it` : ""}.`;
     };
 
     const trim = async () => {
@@ -129,7 +130,7 @@ export function MeetingTrimCard({ meetingId, durationMs, turns, positionMs, disa
                 )}
                 <span className="meeting-trim-of">of {clockOf(durationMs)}</span>
             </div>
-            <p className={`meeting-trim-summary${problem ? " meeting-trim-summary--warn" : ""}`} data-testid="meeting-trim-summary" role="status">
+            <p id="meeting-trim-summary" className={`meeting-trim-summary${problem ? " meeting-trim-summary--warn" : ""}`} data-testid="meeting-trim-summary" role="status">
                 {problem ?? (changes ? removedText() : "Change a time to trim.")}
             </p>
             <div className="meeting-speaker-tools">
@@ -142,7 +143,7 @@ export function MeetingTrimCard({ meetingId, durationMs, turns, positionMs, disa
                     <button type="button" className="turn-clip-btn" id="meeting-trim-cancel" data-testid="meeting-trim-cancel" onClick={() => setConfirming(false)}>Cancel</button>
                 </>}
             </div>
-            {error && <p className="meeting-trim-error" role="alert">{error}</p>}
+            {error && <p id="meeting-trim-error" data-testid="meeting-trim-error" className="meeting-trim-error" role="alert">{error}</p>}
             {done && !error && <p className="meeting-trim-done" data-testid="meeting-trim-done">{done}</p>}
         </div>
     );

@@ -8,6 +8,7 @@ import { TranscriptPassage, type AssignForm, type PassageActions } from "./Trans
 import { highlightMatches } from "./MeetingsPanelParts";
 import { MEETING_KEYS } from "./settings/types";
 import { settingsStore } from "../settings";
+import { useHoldViews } from "../hooks/useWindowParked";
 import type { DiarizedTurn, MeetingDetailRecord } from "../types/meetings";
 import { conversationBlocks, spokenAt, wordAt, wordsForTurn } from "../utils/meetingTimeline";
 
@@ -15,6 +16,7 @@ type ConversationBlock = ReturnType<typeof conversationBlocks>[number];
 import { clipFileName, clipPathHeader, renderClipVideo } from "../utils/clipVideo";
 import { formatSeconds } from "../utils/formatTime";
 import { copyText as copyToClipboard } from "../utils/clipboard";
+import { shownName } from "../utils/myName";
 
 const NO_WORDS: never[] = [];
 /** Passages per `.turns-chunk`: off-screen chunks skip style and layout
@@ -74,6 +76,7 @@ export function MeetingDetailTranscriptTab({
   const clipAbort = useRef<AbortController | null>(null);
   const [passageMenu, setPassageMenu] = useState<{ index: number; x: number; y: number; wordMs: number | null; selected: string; clipOnly?: boolean } | null>(null);
   const [copiedTurn, setCopiedTurn] = useState<number | null>(null);
+  useHoldViews(!!clipJob || exportingExcerpt);
   const meetingIdRef = useRef(meeting.id);
   meetingIdRef.current = meeting.id;
 
@@ -87,6 +90,11 @@ export function MeetingDetailTranscriptTab({
   }, [meeting.id, isVisible]);
 
   useEffect(() => () => { clipAbort.current?.abort(); }, []);
+
+  // The same meeting can come back with fewer passages (speaker merge, trim,
+  // sync refresh): drop a selection that now points past the end.
+  if (excerptRange && Math.max(...excerptRange) >= blocks.length) setExcerptRange(null);
+  if (assignBlock !== null && assignBlock >= blocks.length) setAssignBlock(null);
 
   const activeBlock = blocks.findIndex(t => spokenAt(t.intervals, audioCurrentTime));
   const activeSilenceBefore = !transcriptQuery.trim() ? blocks.findIndex((block, index) => index > 0
@@ -174,7 +182,7 @@ export function MeetingDetailTranscriptTab({
     try {
       const { save } = await import("@tauri-apps/plugin-dialog");
       const path = await save({ title: "Export audio and transcript excerpt", defaultPath: "meeting-excerpt.zip", filters: [{ name: "Audio and transcript ZIP", extensions: ["zip"] }] });
-      if (path) await invoke("export_meeting_excerpt", { meetingId: id, startMs, endMs, path });
+      if (path) await invoke("export_meeting_excerpt", { meetingId: id, startMs, endMs, path, myName: myName || undefined });
     } catch (e) { onToolbarError(id, String(e)); }
     finally { excerptBusy.current = false; setExportingExcerpt(false); }
   };
@@ -186,12 +194,13 @@ export function MeetingDetailTranscriptTab({
     const startMs = Math.max(0, block.start_ms), endMs = Math.min(meeting.duration_ms, block.end_ms);
     if (endMs <= startMs) return;
     const ext = kind === "audio" ? "wav" : "mp4";
+    const speaker = shownName(block.speaker_name, myName);
     onToolbarError(id, ""); setClipSaved(null);
     const abort = new AbortController(); clipAbort.current = abort;
     try {
       const { save } = await import("@tauri-apps/plugin-dialog");
       const path = await save({
-        title: kind === "audio" ? "Save audio clip" : "Save video clip", defaultPath: clipFileName(block.speaker_name, startMs, ext),
+        title: kind === "audio" ? "Save audio clip" : "Save video clip", defaultPath: clipFileName(speaker, startMs, ext),
         filters: [{ name: kind === "audio" ? "WAV audio" : "MP4 video", extensions: [ext] }],
       });
       if (!path) return;
@@ -200,7 +209,7 @@ export function MeetingDetailTranscriptTab({
       if (kind === "audio") await invoke("export_meeting_clip_audio", { meetingId: id, startMs, endMs, path });
       else {
         const wav = await invoke<ArrayBuffer>("meeting_clip_audio", { meetingId: id, startMs, endMs });
-        const mp4 = await renderClipVideo({ speaker: block.speaker_name, title: meeting.title, startMs, endMs, words: blockWords[index] ?? [] }, wav,
+        const mp4 = await renderClipVideo({ speaker, title: meeting.title, startMs, endMs, words: blockWords[index] ?? [] }, wav,
           progress => setClipJob(job => job && { ...job, progress }), abort.signal);
         await invoke("save_meeting_clip_video", mp4, { headers: { "x-clip-path": clipPathHeader(path) } });
       }
@@ -216,7 +225,7 @@ export function MeetingDetailTranscriptTab({
       const store = await settingsStore();
       includeSpeaker = (await store.get<boolean>(MEETING_KEYS.copySpeakerLabel)) ?? true;
     } catch { /* Keep the default speaker-labeled format if preferences are unavailable. */ }
-    const copied = includeSpeaker ? `${speaker} : ${JSON.stringify(text)}` : text;
+    const copied = includeSpeaker ? `${speaker} : "${text}"` : text;
     try {
       await copyToClipboard(copied);
       onToolbarError(meeting.id, "");
@@ -297,7 +306,7 @@ export function MeetingDetailTranscriptTab({
       {passageMenu && blocks[passageMenu.index] && <PassageMenuItems
         block={blocks[passageMenu.index]} menu={passageMenu} passageAudio={playable} clipJob={!!clipJob} assignBusy={speakerBusy}
         onClose={() => setPassageMenu(null)} onPlay={ms => onPlayFrom(ms / 1000)} onCopyText={text => onCopyText(text, "selection")}
-        onCopyPassage={() => { if (passageMenu) void copyTurn(blocks[passageMenu.index].speaker_name, blocks[passageMenu.index].text, passageMenu.index); }}
+        onCopyPassage={() => { if (passageMenu) void copyTurn(shownName(blocks[passageMenu.index].speaker_name, myName), blocks[passageMenu.index].text, passageMenu.index); }}
         onClip={kind => { if (passageMenu) void saveClip(passageMenu.index, kind); }}
         onAssign={() => { if (passageMenu) { setAssignBlock(passageMenu.index); setAssignPerson(""); setAssignName(""); setAssignAll(false); } }}
         onSpeakers={onShowSpeakers} />}

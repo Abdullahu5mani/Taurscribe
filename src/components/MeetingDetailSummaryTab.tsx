@@ -38,6 +38,9 @@ export function MeetingDetailSummaryTab({
   const actionSaving = useRef(false);
   const meetingIdRef = useRef(meeting.id);
   meetingIdRef.current = meeting.id;
+  // The saved list as last loaded: a sync can replace it while a toggle saves.
+  const savedActionItemsRef = useRef(meeting.action_items);
+  savedActionItemsRef.current = meeting.action_items;
 
   useEffect(() => {
     setActionError("");
@@ -45,7 +48,7 @@ export function MeetingDetailSummaryTab({
 
   const summarySuggestion = useNuExtractSuggestion<string[]>("summarize_meeting", meeting.id, useGpu);
   const summaryShown = summarySuggestion.suggestion.status !== "idle";
-  const summaryPresence = usePresence(summaryShown, 220);
+  const summaryPresence = usePresence(summaryShown);
   const lastSummary = useRef<Suggestion<string[]>>(summarySuggestion.suggestion);
   if (summaryShown) lastSummary.current = summarySuggestion.suggestion;
   const shownSummary = summaryShown ? summarySuggestion.suggestion : lastSummary.current;
@@ -78,7 +81,8 @@ export function MeetingDetailSummaryTab({
       onActionItemsChange(id, next, true);
     } catch (error) {
       if (meetingIdRef.current === id) {
-        onActionItemsChange(id, previous, false);
+        // Back to what is saved now, not the list from before the save started.
+        onActionItemsChange(id, savedActionItemsRef.current, false);
         setActionError(`Could not save: ${String(error)}`);
       }
     } finally {
@@ -106,7 +110,7 @@ export function MeetingDetailSummaryTab({
         {summarySuggestion.available && (
           <button type="button" className="meeting-action-draft-link meeting-summary-write" id="meetings-write-summary-btn" data-testid="meetings-write-summary-btn"
             disabled={summarySuggestion.suggestion.status === "busy" || isRecording || importBlocked} onClick={() => void summarySuggestion.suggest()}>
-            {summarySuggestion.suggestion.status === "busy" ? "Writing…" : meeting.summary.length ? "Rewrite with NuExtract" : "Write with NuExtract"}
+            {summarySuggestion.suggestion.status === "busy" ? "Writing…" : meeting.summary.length ? "Rewrite summary" : "Write summary"}
           </button>
         )}
       </div>
@@ -126,7 +130,7 @@ export function MeetingDetailSummaryTab({
                   <button type="button" className="meeting-title-suggestion-link" id="meeting-summary-dismiss" data-testid="meeting-summary-dismiss" onClick={summarySuggestion.dismiss}>Dismiss</button>
                 </div>
               </> : shownSummary.status === "error" ? <>
-                <div className="meeting-suggestion-error-row" role="alert">
+                <div id="meeting-suggestion-error" data-testid="meeting-suggestion-error" className="meeting-suggestion-error-row" role="alert">
                   <span className="meeting-title-suggestion-error" title={shownSummary.message}>{shownSummary.message}</span>
                   <button type="button" className="meeting-title-suggestion-link" id="meeting-summary-close" data-testid="meeting-summary-close" onClick={summarySuggestion.dismiss}>Dismiss</button>
                 </div>
@@ -164,7 +168,8 @@ export function MeetingDetailSummaryTab({
           ))}
         </ul>
       ) : <p className="meeting-summary-empty">No action items yet.</p>}
-      <MeetingBookmarks key={`bookmarks-${meeting.id}`} meetingId={meeting.id} currentMs={audioCurrentTime * 1000} canPlay={playable} onSeek={onSeekBookmark} onMarksChange={onBookmarkMarksChange} />
+      {/* Keyed by length too: a trim moves every bookmark, so they are read again. */}
+      <MeetingBookmarks key={`bookmarks-${meeting.id}-${meeting.duration_ms}`} meetingId={meeting.id} currentMs={audioCurrentTime * 1000} canPlay={playable} onSeek={onSeekBookmark} onMarksChange={onBookmarkMarksChange} />
     </section>
   );
 }

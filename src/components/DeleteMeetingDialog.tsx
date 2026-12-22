@@ -1,9 +1,10 @@
-import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { IconTrash } from "./Icons";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { formatDurationMs } from "../utils/formatTime";
 import "./DeleteMeetingDialog.css";
 import { leavingClass, useLeaving } from "./Presence";
+import { useSyncDevices } from "../utils/syncDevices";
 
 interface DeleteMeetingDialogProps {
   title: string;
@@ -23,16 +24,8 @@ interface DeleteMeetingDialogProps {
  */
 export function DeleteMeetingDialog({ title, createdAt, durationMs, busy, error, onConfirm, onCancel }: DeleteMeetingDialogProps) {
     const leaving = useLeaving();
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || busy) return;
-      event.preventDefault();
-      onCancel();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [busy, onCancel]);
+  const dialog = useDialogFocus(() => { if (!busy) onCancel(); });
+  const syncing = useSyncDevices().enabled;
 
   const when = new Date(createdAt);
   const date = Number.isNaN(when.getTime())
@@ -43,17 +36,17 @@ export function DeleteMeetingDialog({ title, createdAt, durationMs, busy, error,
   // would otherwise frame a fixed overlay inside it.
   const content = (
     <div className={`delete-meeting-overlay${leavingClass(leaving)}`} data-testid="meetings-delete-dialog-backdrop" onMouseDown={e => { if (e.target === e.currentTarget && !busy) onCancel(); }}>
-      <div className="delete-meeting-modal" role="alertdialog" aria-modal="true" aria-labelledby="meetings-delete-dialog-title" aria-describedby="meetings-delete-dialog-desc" data-testid="meetings-delete-dialog">
+      <div id="meetings-delete-dialog" ref={dialog} className="delete-meeting-modal" role="alertdialog" aria-modal="true" aria-labelledby="meetings-delete-dialog-title" aria-describedby="meetings-delete-dialog-desc" data-testid="meetings-delete-dialog">
         <div className="delete-meeting-icon" aria-hidden="true"><IconTrash size={18} /></div>
         <h2 id="meetings-delete-dialog-title">Delete this meeting?</h2>
         <div className="delete-meeting-target">
           <strong data-testid="meetings-delete-dialog-name">{title || "Untitled meeting"}</strong>
           <span>{[date, formatDurationMs(durationMs)].filter(Boolean).join(" · ")}</span>
         </div>
-        <p id="meetings-delete-dialog-desc">Its recording, transcript, summary and bookmarks are deleted permanently. This can't be undone.</p>
-        {error && <p className="delete-meeting-error" role="alert" data-testid="meetings-delete-dialog-error">Couldn't delete this meeting: {error}</p>}
+        <p id="meetings-delete-dialog-desc">Its recording, transcript, summary and bookmarks are deleted permanently.{syncing && " It is also deleted from your other synced computers."} This can't be undone.</p>
+        {error && <p id="meetings-delete-dialog-error" className="delete-meeting-error" role="alert" data-testid="meetings-delete-dialog-error">Couldn't delete this meeting: {error}</p>}
         <div className="delete-meeting-actions">
-          <button id="meetings-delete-cancel-btn" data-testid="meetings-delete-cancel-btn" type="button" className="delete-meeting-cancel" autoFocus disabled={busy} onClick={onCancel}>Cancel</button>
+          <button id="meetings-delete-cancel-btn" data-testid="meetings-delete-cancel-btn" type="button" className="delete-meeting-cancel" data-autofocus disabled={busy} onClick={onCancel}>Cancel</button>
           <button id="meetings-delete-confirm-btn" data-testid="meetings-delete-confirm-btn" type="button" className="delete-meeting-confirm" disabled={busy} onClick={onConfirm}>
             {busy ? "Deleting…" : "Delete meeting"}
           </button>

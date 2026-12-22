@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { ActionItem } from "../types/meetings";
 import { useMyName } from "../utils/myName";
+import { leavingClass, useLeaving } from "./Presence";
 
 export interface OwedItem { meeting_id: number; meeting_title: string; meeting_created_at: string; item: ActionItem }
 
@@ -9,12 +10,14 @@ const clock = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms 
 const day = (iso: string) => { const d = new Date(iso); return isNaN(d.getTime()) ? "" : d.toLocaleDateString(undefined, { month: "short", day: "numeric" }); };
 
 /** Everything assigned to you, across all meetings: open first, then done. */
-export function MyTasks({ onOpen, onClose }: { onOpen: (meetingId: number, ms?: number) => void; onClose: () => void }) {
+export function MyTasks({ onOpen, onClose, onChanged }: { onOpen: (meetingId: number, ms?: number) => void; onClose: () => void; onChanged?: (meetingId: number) => void }) {
   const myName = useMyName();
+  const leaving = useLeaving();
   const [items, setItems] = useState<OwedItem[] | null>(null);
+  const [unread, setUnread] = useState(false);
   const [error, setError] = useState(""), [showDone, setShowDone] = useState(false), [busy, setBusy] = useState<string | null>(null);
 
-  const load = () => invoke<OwedItem[]>("list_my_action_items", { myName: myName || null }).then(list => setItems(list ?? [])).catch(e => { setItems([]); setError(String(e)); });
+  const load = () => invoke<OwedItem[]>("list_my_action_items", { myName: myName || null }).then(list => { setItems(list ?? []); setUnread(false); setError(""); }).catch(e => { setItems([]); setUnread(true); setError(String(e)); });
   // eslint-disable-next-line react-hooks/exhaustive-deps -- reloads when your name changes
   useEffect(() => { void load(); }, [myName]);
 
@@ -26,6 +29,7 @@ export function MyTasks({ onOpen, onClose }: { onOpen: (meetingId: number, ms?: 
     try {
       await invoke("set_action_item_status", { meetingId: o.meeting_id, itemId: o.item.id, status });
       setItems(old => old?.map(x => x === o ? { ...x, item: { ...x.item, status } } : x) ?? old);
+      onChanged?.(o.meeting_id);
     } catch (e) { setError(String(e)); }
     finally { setBusy(null); }
   };
@@ -47,21 +51,22 @@ export function MyTasks({ onOpen, onClose }: { onOpen: (meetingId: number, ms?: 
     </li>;
   };
 
-  return <section className="meeting-processing-card my-tasks" id="my-tasks" data-testid="my-tasks" aria-label="Your action items">
+  return <section className={`meeting-processing-card my-tasks${leavingClass(leaving)}`} id="my-tasks" data-testid="my-tasks" aria-label="Your action items">
     <div className="meeting-processing-body">
       <div className="meeting-processing-top-row">
         <span className="meeting-processing-label">What you owe</span>
-        <span className="meeting-processing-elapsed">{items ? `${open.length} open` : ""}</span>
+        <span className="meeting-processing-elapsed">{items && !unread ? `${open.length} open` : ""}</span>
         <button type="button" className="accessibility-banner-dismiss" id="my-tasks-close" data-testid="my-tasks-close" aria-label="Close" onClick={onClose}>✕</button>
       </div>
       {items === null ? <p className="bulk-names-muted">Loading…</p>
+        : unread ? <p className="bulk-names-muted">Couldn't read your action items. Close this and open it again to retry.</p>
         : !items.length ? <p className="bulk-names-muted">Nothing is assigned to you yet. Add action items in a meeting, or name yourself "You" (the Me button) or set Your name in Settings so tasks find you.</p>
         : <>
           {open.length ? <ul className="my-tasks-list">{open.map(row)}</ul> : <p className="bulk-names-muted">All done.</p>}
           {done.length > 0 && <button type="button" className="meeting-action-draft-link my-tasks-done-toggle" id="my-tasks-show-done" data-testid="my-tasks-show-done" onClick={() => setShowDone(v => !v)}>{showDone ? "Hide" : "Show"} {done.length} done</button>}
           {showDone && <ul className="my-tasks-list">{done.map(row)}</ul>}
         </>}
-      {error && <p className="detail-toolbar-error" role="alert">{error}</p>}
+      {error && <p id="my-tasks-error" data-testid="my-tasks-error" className="detail-toolbar-error" role="alert">{error}</p>}
     </div>
   </section>;
 }

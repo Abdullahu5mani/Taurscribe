@@ -32,3 +32,18 @@ test("invalid limit never persists",async()=>{
  nodes(h.handle.current).find(n=>n.type==="input").props.onChange({target:{value:"-1"}});await h.settle();
  await button(h.handle.current,"Save limit").props.onClick();await h.settle();expect(writes).toEqual([]);expect(text(h.handle.current)).toContain("positive whole number");
 });
+
+test("the duplicate check counts one of something in the singular",async()=>{
+ report={groups:[{kind:"identical_recording",meeting_ids:[1,2]}],checked_meetings:1,unavailable_audio:1};
+ const h=renderHook(()=>MeetingHistoryControls({count:1,onSelect:()=>{}}));await h.settle();
+ expect(text(h.handle.current)).toContain("1 meeting ");expect(text(h.handle.current)).not.toContain("1 meetings");
+ await button(h.handle.current,"Check duplicates").props.onClick();await h.settle();
+ const shown=text(h.handle.current).replace(/\s+/g," ");
+ expect(shown).toContain("1 duplicate candidate · 1 meeting checked.");
+ expect(shown).toContain("1 recording unavailable; its transcript was still checked.");
+ report={groups:[],checked_meetings:3,unavailable_audio:2};
+ await button(h.handle.current,"Check duplicates").props.onClick();await h.settle();
+ const many=text(h.handle.current).replace(/\s+/g," ");
+ expect(many).toContain("No duplicate candidates found · 3 meetings checked.");
+ expect(many).toContain("2 recordings unavailable; transcripts were still checked.");
+});

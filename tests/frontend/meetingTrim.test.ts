@@ -53,7 +53,7 @@ test("trim asks once, then cuts that range, and another meeting starts over", as
     byTest(view.handle.current, "meeting-trim-start-here").props.onClick();
     await view.settle();
     expect(byTest(view.handle.current, "meeting-trim-start").props.value).toBe("0:15");
-    expect(textOf(byTest(view.handle.current, "meeting-trim-summary"))).toBe("Removes 15s from the start; 1 transcript line go with it.");
+    expect(textOf(byTest(view.handle.current, "meeting-trim-summary"))).toBe("Removes 15s from the start; 1 transcript line goes with it.");
     byTest(view.handle.current, "meeting-trim-btn").props.onClick();
     await view.settle();
     expect(cuts).toEqual([]);
@@ -118,5 +118,36 @@ test("a bad time or a failed trim does not cut, and the quiet-tail suggestion re
     expect(textOf(view.handle.current)).toContain("disk full");
     expect(byTest(view.handle.current, "meeting-trim-done")).toBeUndefined();
     expect(textOf(byTest(view.handle.current, "meeting-trim-btn"))).toContain("Trim for good");
+    view.unmount();
+});
+
+test("an untouched card offers no trim for a part second, and trimming the start keeps the end", async () => {
+    const cuts: [number, number][] = [];
+    const view = renderHook(() => MeetingTrimCard({
+        meetingId: 1, durationMs: 65_400, turns: [], positionMs: null, disabled: false,
+        onTrim: async (start, end) => {
+            cuts.push([start, end]);
+            return { duration_ms: end - start, removed_ms: start, removed_turns: 0, original_kept: null };
+        },
+    }));
+    await view.settle();
+    expect(byTest(view.handle.current, "meeting-trim-btn").props.disabled).toBe(true);
+    expect(textOf(byTest(view.handle.current, "meeting-trim-summary"))).toBe("Change a time to trim.");
+    byTest(view.handle.current, "meeting-trim-start").props.onChange({ target: { value: "0:15" } });
+    await view.settle();
+    expect(textOf(byTest(view.handle.current, "meeting-trim-summary"))).toBe("Removes 15s from the start.");
+    byTest(view.handle.current, "meeting-trim-btn").props.onClick();
+    await view.settle();
+    await byTest(view.handle.current, "meeting-trim-btn").props.onClick();
+    await view.settle();
+    expect(cuts).toEqual([[15_000, 65_400]]);
+    // An end typed earlier than the recording's still cuts there.
+    byTest(view.handle.current, "meeting-trim-end").props.onChange({ target: { value: "1:00" } });
+    await view.settle();
+    byTest(view.handle.current, "meeting-trim-btn").props.onClick();
+    await view.settle();
+    await byTest(view.handle.current, "meeting-trim-btn").props.onClick();
+    await view.settle();
+    expect(cuts[1]).toEqual([15_000, 60_000]);
     view.unmount();
 });
