@@ -36,9 +36,7 @@ pub fn site_of(url: &str) -> Option<String> {
     let host = host.trim_end_matches('.');
     let host = host.strip_prefix("www.").unwrap_or(host);
     let valid = !host.is_empty()
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
         && !host.starts_with('.')
         && !host.contains("..");
     valid.then(|| host.to_string())
@@ -143,9 +141,15 @@ mod tests {
     #[test]
     fn a_site_is_the_bare_lowercase_host() {
         assert_eq!(site_of("https://chatgpt.com/").as_deref(), Some("chatgpt.com"));
-        assert_eq!(site_of("https://WWW.ChatGPT.com:443/c/abc?x=1").as_deref(), Some("chatgpt.com"));
+        assert_eq!(
+            site_of("https://WWW.ChatGPT.com:443/c/abc?x=1").as_deref(),
+            Some("chatgpt.com")
+        );
         assert_eq!(site_of("http://user@claude.ai#frag").as_deref(), Some("claude.ai"));
-        assert_eq!(site_of("https://gemini.google.com/app").as_deref(), Some("gemini.google.com"));
+        assert_eq!(
+            site_of("https://gemini.google.com/app").as_deref(),
+            Some("gemini.google.com")
+        );
         assert_eq!(site_of(""), None);
         assert_eq!(site_of("zoommtg://zoom.us/join"), None);
         assert_eq!(site_of("file:///Users/me/a.html"), None);
@@ -174,7 +178,12 @@ mod tests {
     #[test]
     fn setting_the_list_drops_repeats_and_junk() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let saved = set(&["chatgpt.com".into(), "https://www.chatgpt.com/".into(), "??".into(), "claude.ai".into()]);
+        let saved = set(&[
+            "chatgpt.com".into(),
+            "https://www.chatgpt.com/".into(),
+            "??".into(),
+            "claude.ai".into(),
+        ]);
         assert_eq!(saved, vec!["chatgpt.com".to_string(), "claude.ai".to_string()]);
         let meeting = |url: &str| MeetingInfo {
             pid: 1,

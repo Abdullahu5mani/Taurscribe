@@ -46,7 +46,11 @@ pub fn call_place(info: &MeetingInfo) -> String {
         return site;
     }
     let app = info.app_name.trim();
-    if app.is_empty() { "an app".to_string() } else { app.to_string() }
+    if app.is_empty() {
+        "an app".to_string()
+    } else {
+        app.to_string()
+    }
 }
 
 /// The notification's title and text. `auto_record` is whether auto-record
@@ -73,7 +77,14 @@ fn alert_key(info: &MeetingInfo) -> String {
     if let Some(room) = crate::meeting_detector::google_meet_room_id(&info.url) {
         return format!("meet|{room}");
     }
-    let place = info.url.trim().split(['?', '#']).next().unwrap_or("").trim_end_matches('/').to_lowercase();
+    let place = info
+        .url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_lowercase();
     let teams_app = platform == "teams" && !place.contains("/meetup-join/") && !place.contains("/meet/");
     if !place.is_empty() && !teams_app {
         return format!("{platform}|{place}");
@@ -108,8 +119,7 @@ pub fn call_detected(app: &AppHandle, info: &MeetingInfo) {
     }
     // Auto-record doesn't start while something is already being recorded.
     let auto_record = app.try_state::<AudioState>().is_some_and(|s| {
-        s.auto_record_meetings.load(Ordering::SeqCst)
-            && s.recording_handle.lock().map(|h| h.is_none()).unwrap_or(false)
+        s.auto_record_meetings.load(Ordering::SeqCst) && s.recording_handle.lock().map(|h| h.is_none()).unwrap_or(false)
     });
     let (title, body) = message(info, auto_record);
     match app.notification().builder().title(&title).body(&body).show() {
@@ -138,9 +148,15 @@ mod tests {
 
     #[test]
     fn a_call_is_named_by_service_then_site_then_app() {
-        assert_eq!(call_place(&call("meet", "https://meet.google.com/abc", "Google Chrome")), "Google Meet");
+        assert_eq!(
+            call_place(&call("meet", "https://meet.google.com/abc", "Google Chrome")),
+            "Google Meet"
+        );
         assert_eq!(call_place(&call("zoom", "", "zoom.us")), "Zoom");
-        assert_eq!(call_place(&call("browser", "https://www.chatgpt.com/c/1", "Google Chrome")), "chatgpt.com");
+        assert_eq!(
+            call_place(&call("browser", "https://www.chatgpt.com/c/1", "Google Chrome")),
+            "chatgpt.com"
+        );
         assert_eq!(call_place(&call("other", "", "Signal")), "Signal");
         assert_eq!(call_place(&call("", "", "")), "an app");
     }
@@ -197,14 +213,21 @@ mod identity_tests {
             is_playing_audio: true,
         };
         let (_, body) = message(&signal, true);
-        assert!(!body.contains("automatically"), "offered call told it will be auto-recorded: {body}");
+        assert!(
+            !body.contains("automatically"),
+            "offered call told it will be auto-recorded: {body}"
+        );
     }
 
     #[test]
     fn a_new_call_in_the_same_process_is_announced() {
         let mut map = HashMap::new();
         let t0 = Instant::now();
-        assert!(first_alert(&mut map, &meet(7, "https://meet.google.com/abc-defg-hij"), t0));
+        assert!(first_alert(
+            &mut map,
+            &meet(7, "https://meet.google.com/abc-defg-hij"),
+            t0
+        ));
         let next = meet(7, "https://meet.google.com/xyz-abcd-efg");
         assert!(
             first_alert(&mut map, &next, t0 + Duration::from_secs(180)),
@@ -216,9 +239,17 @@ mod identity_tests {
     fn the_same_call_under_another_pid_is_announced_once() {
         let mut map = HashMap::new();
         let t0 = Instant::now();
-        assert!(first_alert(&mut map, &meet(7, "https://meet.google.com/abc-defg-hij"), t0));
+        assert!(first_alert(
+            &mut map,
+            &meet(7, "https://meet.google.com/abc-defg-hij"),
+            t0
+        ));
         assert!(
-            !first_alert(&mut map, &meet(8, "https://meet.google.com/abc-defg-hij"), t0 + Duration::from_secs(5)),
+            !first_alert(
+                &mut map,
+                &meet(8, "https://meet.google.com/abc-defg-hij"),
+                t0 + Duration::from_secs(5)
+            ),
             "the same Meet room was announced again under a new pid"
         );
     }
@@ -227,12 +258,20 @@ mod identity_tests {
     fn a_call_without_a_room_is_known_by_its_process() {
         let mut map = HashMap::new();
         let t0 = Instant::now();
-        let zoom = |pid| MeetingInfo { app_name: "zoom.us".into(), platform: "zoom".into(), url: String::new(), ..meet(pid, "") };
+        let zoom = |pid| MeetingInfo {
+            app_name: "zoom.us".into(),
+            platform: "zoom".into(),
+            url: String::new(),
+            ..meet(pid, "")
+        };
         assert!(first_alert(&mut map, &zoom(3), t0));
         assert!(!first_alert(&mut map, &zoom(3), t0 + Duration::from_secs(5)));
         assert!(first_alert(&mut map, &zoom(4), t0 + Duration::from_secs(5)));
         // Teams' web app: one address for every call.
-        let teams = |pid| MeetingInfo { platform: "teams".into(), ..meet(pid, "https://teams.microsoft.com/v2/") };
+        let teams = |pid| MeetingInfo {
+            platform: "teams".into(),
+            ..meet(pid, "https://teams.microsoft.com/v2/")
+        };
         assert!(first_alert(&mut map, &teams(5), t0));
         assert!(first_alert(&mut map, &teams(6), t0));
     }

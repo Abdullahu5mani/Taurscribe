@@ -64,10 +64,26 @@ const NONE: &[&str] = &[];
 const NO_SCRIPT: &[Script] = &[];
 
 const CHROME_SCRIPTS: &[Script] = &[
-    Script { prefix: "google chrome canary", app: "Google Chrome Canary", kind: TabScript::Chromium },
-    Script { prefix: "google chrome beta", app: "Google Chrome Beta", kind: TabScript::Chromium },
-    Script { prefix: "google chrome dev", app: "Google Chrome Dev", kind: TabScript::Chromium },
-    Script { prefix: "google chrome", app: "Google Chrome", kind: TabScript::Chromium },
+    Script {
+        prefix: "google chrome canary",
+        app: "Google Chrome Canary",
+        kind: TabScript::Chromium,
+    },
+    Script {
+        prefix: "google chrome beta",
+        app: "Google Chrome Beta",
+        kind: TabScript::Chromium,
+    },
+    Script {
+        prefix: "google chrome dev",
+        app: "Google Chrome Dev",
+        kind: TabScript::Chromium,
+    },
+    Script {
+        prefix: "google chrome",
+        app: "Google Chrome",
+        kind: TabScript::Chromium,
+    },
 ];
 const EDGE_SCRIPTS: &[Script] = &[Script {
     prefix: "microsoft edge",
@@ -373,6 +389,44 @@ pub(crate) fn google_meet_room_id(url: &str) -> Option<String> {
     .then(|| code.to_string())
 }
 
+/// The meeting a Meet or Zoom web address belongs to.
+pub(crate) fn room_key(url: &str) -> Option<String> {
+    if let Some(room) = google_meet_room_id(url) {
+        return Some(room);
+    }
+    if classify_meeting_url(url) != Some("zoom") {
+        return None;
+    }
+    let path = url.split_once("://")?.1.split_once('/')?.1;
+    let mut segments = path.split(['/', '?', '#']);
+    if !matches!(segments.next()?, "wc" | "j" | "s") {
+        return None;
+    }
+    let id = segments.next()?;
+    ((9..=11).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit())).then(|| format!("zoom:{id}"))
+}
+
+/// The page whose controls an address stands for. Teams on the web is one app
+/// at one site (its calls have no address of their own), so all of its open
+/// pages are read as one.
+pub(crate) fn page_key(url: &str) -> Option<String> {
+    room_key(url).or_else(|| (classify_meeting_url(url) == Some("teams")).then(|| "teams:web".to_string()))
+}
+
+/// Whether an address is a call itself, not only a call service's page: a Meet,
+/// Zoom or Webex address names a meeting, a Teams one only when it is a
+/// meeting's link, and a Discord channel's never says.
+pub(crate) fn is_call_link(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    match classify_meeting_url(url) {
+        Some("teams") => ["/meetup-join/", "/meet/", "meetingjoin=true", "/light-meetings/"]
+            .iter()
+            .any(|part| lower.contains(part)),
+        Some(_) => true,
+        None => lower.contains("app.slack.com/huddle"),
+    }
+}
+
 /// Maps a browser tab URL to the platform id of a live call, or `None` when the
 /// tab is not a call (landing pages, chat views on other hosts, etc.).
 pub fn classify_meeting_url(url: &str) -> Option<&'static str> {
@@ -383,7 +437,7 @@ pub fn classify_meeting_url(url: &str) -> Option<&'static str> {
     let path = format!("/{}", path);
     PLATFORMS.iter().find_map(|platform| {
         let rule = platform.url?;
-        matches_url(rule, host, &path, &url).then(|| platform.id)
+        matches_url(rule, host, &path, &url).then_some(platform.id)
     })
 }
 
@@ -395,7 +449,8 @@ fn matches_url(rule: UrlRule, host: &str, path: &str, url: &str) -> bool {
         // web app keeps calls inside the same /v2/ single-page app, so the host
         // is the signal.
         UrlRule::Teams => {
-            host == "teams.microsoft.com" || host == "teams.live.com" || host.ends_with(".teams.microsoft.com")
+            matches!(host, "teams.microsoft.com" | "teams.live.com" | "teams.cloud.microsoft")
+                || host.ends_with(".teams.microsoft.com")
         }
         // Zoom web client: /wc/<id>/..., /j/<id> (join), and app.zoom.us/wc.
         UrlRule::Zoom => {
@@ -420,16 +475,14 @@ fn matches_url(rule: UrlRule, host: &str, path: &str, url: &str) -> bool {
 
 /// Alert and saved-title name of a platform id.
 pub(crate) fn display_name(platform: &str) -> Option<&'static str> {
-    PLATFORMS.iter().find_map(|p| {
-        (!p.browser && !p.display.is_empty() && p.id.eq_ignore_ascii_case(platform)).then_some(p.display)
-    })
+    PLATFORMS
+        .iter()
+        .find_map(|p| (!p.browser && !p.display.is_empty() && p.id.eq_ignore_ascii_case(platform)).then_some(p.display))
 }
 
 /// Platforms where joining alone looks like a call.
 pub(crate) fn waits_for_others(platform: &str) -> bool {
-    PLATFORMS
-        .iter()
-        .any(|p| p.waits && p.id.eq_ignore_ascii_case(platform))
+    PLATFORMS.iter().any(|p| p.waits && p.id.eq_ignore_ascii_case(platform))
 }
 
 /// A name for a call in a known meeting app that has no window title. A Slack
@@ -437,6 +490,14 @@ pub(crate) fn waits_for_others(platform: &str) -> bool {
 /// always empty; without a name the periodic scan dropped it and the reaper
 /// ended a call that was still going. Browsers have none: an untitled browser
 /// process is not a call.
+/// Whether `title` is a name `untitled_call_name` gives, not a call's own title.
+pub(crate) fn is_untitled_call_name(title: &str) -> bool {
+    PLATFORMS
+        .iter()
+        .filter_map(|p| p.untitled)
+        .any(|name| name.eq_ignore_ascii_case(title.trim()))
+}
+
 pub(crate) fn untitled_call_name(platform: &str, app_name: &str) -> Option<&'static str> {
     if is_browser(app_name) {
         return None;
@@ -444,9 +505,17 @@ pub(crate) fn untitled_call_name(platform: &str, app_name: &str) -> Option<&'sta
     PLATFORMS.iter().find(|p| p.id == platform).and_then(|p| p.untitled)
 }
 
+/// The name for a call whose page gives none of its own.
+pub(crate) fn call_name(platform: &str) -> Option<&'static str> {
+    let platform = PLATFORMS.iter().find(|p| !p.browser && p.id == platform)?;
+    platform.untitled.or(Some(platform.display))
+}
+
 /// Whether an app or process name is a web browser a call could run in.
 pub(crate) fn is_browser(app_name: &str) -> bool {
     let name = app_name.trim().to_lowercase();
+    // Windows names the process ("arc.exe"): "arc" must match it as a word.
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
     PLATFORMS.iter().filter(|p| p.browser).any(|p| {
         p.names.iter().any(|token| {
             if p.name_word {

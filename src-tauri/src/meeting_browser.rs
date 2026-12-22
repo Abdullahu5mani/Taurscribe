@@ -1,7 +1,9 @@
-//! Read Meet and Zoom's visible call controls without enabling browser scripting.
+//! Reads a browser's visible call pages without enabling browser scripting. What
+//! the pages say is judged in `meeting_pages.rs`.
 //! An unreadable or localized page remains unknown; only explicit preview/end
 //! controls suppress the audio detector's result.
 
+use super::platforms::page_key;
 use accessibility_sys::{
     kAXErrorSuccess, AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementRef,
     AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout,
@@ -24,130 +26,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone)]
-struct Room {
-    url: String,
-    title: String,
-    state: Option<bool>,
-}
-type Rooms = HashMap<String, Room>;
-static CACHE: LazyLock<Mutex<HashMap<u32, (Instant, Rooms)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-pub(super) fn state(pid: u32, url: &str) -> Option<bool> {
-    let room = room_key(url)?;
-    observations(pid).get(&room).and_then(|room| room.state)
-}
-
-pub(super) fn room_key(url: &str) -> Option<String> {
-    if let Some(room) = super::google_meet_room_id(url) {
-        return Some(room);
-    }
-    if super::classify_meeting_url(url) != Some("zoom") {
-        return None;
-    }
-    let path = url.split_once("://")?.1.split_once('/')?.1;
-    let mut segments = path.split(['/', '?', '#']);
-    if !matches!(segments.next()?, "wc" | "j" | "s") {
-        return None;
-    }
-    let id = segments.next()?;
-    ((9..=11).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit())).then(|| format!("zoom:{id}"))
-}
-
-/// Confirmed visible membership also covers muted calls with no audio activity.
-pub(super) fn visible_calls(pid: u32) -> Vec<(String, String)> {
-    observations(pid)
-        .into_values()
-        .filter(|r| r.state == Some(true))
-        .map(|r| (r.title, r.url))
-        .collect()
-}
-
-/// Prefer actual in-call controls without requiring AppleScript Automation.
-pub(super) fn active_call(pid: u32, source_url: &str, source_title: &str) -> Option<(String, String)> {
-    active_call_in(&observations(pid), source_url, source_title)
-}
-
-fn active_call_in(rooms: &Rooms, source_url: &str, source_title: &str) -> Option<(String, String)> {
-    let source_room = room_key(source_url);
-    let mut active: Vec<_> = rooms.iter().filter(|(_, room)| room.state == Some(true)).collect();
-    active.sort_by_key(|(id, _)| {
-        (
-            !(source_room.as_ref() == Some(*id) || source_title.contains(id.as_str())),
-            *id,
-        )
-    });
-    active.first().map(|(_, room)| (room.title.clone(), room.url.clone()))
-}
-
-fn observations(pid: u32) -> Rooms {
-    if let Ok(cache) = CACHE.lock() {
-        if let Some((at, rooms)) = cache.get(&pid) {
-            if at.elapsed() < Duration::from_secs(1) {
-                return rooms.clone();
-            }
-        }
-    }
-    let rooms = observe(pid);
-    if let Ok(mut cache) = CACHE.lock() {
-        cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(30));
-        cache.insert(pid, (Instant::now(), rooms.clone()));
-    }
-    rooms
-}
-
-/// Words a participant sees while the host hasn't let them in yet. Zoom's web
-/// waiting room also carries its in-call toolbar (Leave, Participants), so the
-/// buttons alone would start a recording there. Not "waiting room": a host sees
-/// that in the participants pane during the call.
-const WAITING_TO_BE_ADMITTED: [&str; 5] = [
-    "will let you in soon",        // Zoom: "Please wait, the meeting host will let you in soon."
-    "we've let them know you're here", // Zoom, once the host has joined
-    "should let you in soon",      // Teams: "Someone in the meeting should let you in soon"
-    "asking to be let in",         // Meet
-    "waiting for the host to start", // Zoom, before the host arrives
-];
-
-/// The page's call state: waiting to be admitted wins over in-call buttons.
-fn page_state(platform: &str, labels: &[String], texts: &[String]) -> Option<bool> {
-    let waiting = texts.iter().any(|text| {
-        let text = text.to_lowercase().replace('’', "'");
-        WAITING_TO_BE_ADMITTED.iter().any(|phrase| text.contains(phrase))
-    });
-    if waiting {
-        return Some(false);
-    }
-    controls_state(platform, labels)
-}
-
-fn controls_state(platform: &str, labels: &[String]) -> Option<bool> {
-    if platform == "zoom" {
-        let labels: Vec<_> = labels.iter().map(|s| s.trim().to_lowercase()).collect();
-        if labels.iter().any(|s| s == "leave")
-            && labels
-                .iter()
-                .any(|s| s == "participants" || s.starts_with("open the participants list pane"))
-        {
-            return Some(true);
-        }
-        return labels
-            .iter()
-            .any(|s| matches!(s.as_str(), "join" | "rejoin"))
-            .then_some(false);
-    }
-    if labels.iter().any(|s| s.to_lowercase().starts_with("leave call")) {
-        return Some(true);
-    }
-    labels
-        .iter()
-        .any(|s| {
-            matches!(
-                s.trim().to_lowercase().as_str(),
-                "join now" | "join now without camera" | "ask to join" | "rejoin" | "return to home screen"
-            )
-        })
-        .then_some(false)
-}
+#[cfg(test)]
+pub(super) use super::pages::seed_rooms;
+pub(super) use super::pages::{active_call, forget, recording_tabs, state, visible_calls};
+use super::pages::{read_page, Observed, Page};
 
 fn attribute(element: &CFType, name: &str) -> Option<CFType> {
     let key = CFString::new(name);
@@ -252,6 +134,10 @@ struct EnabledEntry {
     changed: Option<Vec<&'static str>>,
     /// No escalation: someone else's flag was already on, or it was done.
     settled: bool,
+    /// The restore watcher is turning its flags off. The entry stays until
+    /// they are: a scan in between would read the flag as someone else's,
+    /// leave it, and lose the page once it went off.
+    restoring: bool,
 }
 type EnabledKeys = HashMap<u32, EnabledEntry>;
 static ENABLED: LazyLock<Mutex<EnabledKeys>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -273,7 +159,9 @@ fn ax_app(pid: u32, timeout: f32) -> Option<CFType> {
 }
 
 fn read_flag(app: &CFType, key: &str) -> Option<bool> {
-    attribute(app, key).and_then(|v| v.downcast::<CFBoolean>()).map(bool::from)
+    attribute(app, key)
+        .and_then(|v| v.downcast::<CFBoolean>())
+        .map(bool::from)
 }
 
 fn set_flag(app: &CFType, key: &str, on: bool) {
@@ -302,7 +190,15 @@ fn app_path(pid: u32) -> Option<String> {
 fn process_started(pid: u32) -> Option<u64> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-    let n = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
     (n == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
 
@@ -370,7 +266,10 @@ fn enable_accessibility_with(
     {
         let Ok(mut map) = enabled.lock() else { return };
         if let Some(entry) = map.get_mut(&pid) {
-            entry.last_used = Instant::now();
+            // Being restored: the next scan after that turns them on afresh.
+            if !entry.restoring {
+                entry.last_used = Instant::now();
+            }
             return;
         }
         map.insert(
@@ -380,6 +279,7 @@ fn enable_accessibility_with(
                 since: Instant::now(),
                 changed: None,
                 settled: false,
+                restoring: false,
             },
         );
     }
@@ -418,8 +318,24 @@ fn enable_accessibility_with(
 /// question hasn't been settled yet.
 fn may_escalate(entry: &EnabledEntry, now: Instant) -> bool {
     !entry.settled
-        && entry.changed.as_ref().is_some_and(|changed| !changed.contains(&ENHANCED))
+        && !entry.restoring
+        && entry
+            .changed
+            .as_ref()
+            .is_some_and(|changed| !changed.contains(&ENHANCED))
         && now.saturating_duration_since(entry.since) >= ESCALATE_AFTER
+}
+
+/// The element at `index` of an AX array, retained so it outlives the array
+/// (traversal keeps children after their parent's array is dropped).
+/// `CFArray::get` checks only the index: a NULL element is skipped here, as
+/// retaining it (CFRetain(NULL)) would crash.
+fn ax_child(array: &CFArray, index: isize) -> Option<CFType> {
+    let ptr = *array.get(index)?;
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { CFType::wrap_under_get_rule(ptr as _) })
 }
 
 /// What a walk of a browser's windows found.
@@ -454,8 +370,8 @@ fn probe_web_area(app: &CFType) -> WebAreaProbe {
         let name = if depth == 0 { "AXWindows" } else { "AXChildren" };
         if let Some(array) = attribute(&element, name).and_then(|v| v.downcast::<CFArray>()) {
             for index in (0..array.len()).rev() {
-                if let Some(child) = array.get(index) {
-                    queue.push((unsafe { CFType::wrap_under_get_rule(*child as _) }, depth + 1));
+                if let Some(child) = ax_child(&array, index) {
+                    queue.push((child, depth + 1));
                 }
             }
         }
@@ -476,8 +392,22 @@ fn escalate(pid: u32, app: &CFType, probe: impl FnOnce() -> WebAreaProbe) {
     if !READY.load(Ordering::SeqCst) || CLOSED.load(Ordering::SeqCst) {
         return;
     }
-    if escalate_with(&ENABLED, pid, Instant::now(), probe, |key| read_flag(app, key), |key, on| set_flag(app, key, on), persist) {
+    if escalate_with(
+        &ENABLED,
+        pid,
+        Instant::now(),
+        probe,
+        |key| read_flag(app, key),
+        |key, on| set_flag(app, key, on),
+        persist,
+    ) {
         log::info!("[MEETING] pid {pid}: no web area with {MANUAL}; turned {ENHANCED} on until idle");
+        // Quit (`restore_all`) may have taken this browser's flags while
+        // ENHANCED was being set: turn it back off rather than leave it on.
+        if CLOSED.load(Ordering::SeqCst) {
+            set_flag(app, ENHANCED, false);
+            persist();
+        }
     }
 }
 
@@ -491,10 +421,12 @@ fn escalate_with(
     persist: impl FnOnce(),
 ) -> bool {
     {
-        let Ok(map) = enabled.lock() else { return false };
-        if !map.get(&pid).is_some_and(|entry| may_escalate(entry, now)) {
+        let Ok(mut map) = enabled.lock() else { return false };
+        let Some(entry) = map.get_mut(&pid).filter(|entry| may_escalate(entry, now)) else {
             return false;
-        }
+        };
+        // In use: the restore watcher must not take the entry while this probes.
+        entry.last_used = now;
     }
     let found = probe();
     if found == WebAreaProbe::Unknown {
@@ -514,13 +446,27 @@ fn escalate_with(
     }
     {
         let Ok(mut map) = enabled.lock() else { return false };
-        let Some(changed) = map.get_mut(&pid).and_then(|entry| entry.changed.as_mut()) else {
+        let Some(entry) = map.get_mut(&pid).filter(|entry| !entry.restoring) else {
+            return false;
+        };
+        let Some(changed) = entry.changed.as_mut() else {
             return false;
         };
         changed.push(ENHANCED);
+        entry.last_used = now;
     }
     persist();
     set_enabled(ENHANCED, true);
+    // Restored meanwhile (its watcher took the entry before this flag was
+    // on): turn it back off, nobody else will.
+    let restored = match enabled.lock() {
+        Ok(map) => map.get(&pid).is_none_or(|entry| entry.restoring),
+        Err(_) => true,
+    };
+    if restored {
+        set_enabled(ENHANCED, false);
+        return false;
+    }
     true
 }
 
@@ -542,19 +488,32 @@ fn spawn_restore_thread(pid: u32) {
                 if !restore_due(enabled.get(&pid), Instant::now()) {
                     continue;
                 }
-                match enabled.remove(&pid) {
-                    Some(EnabledEntry {
-                        changed: Some(changed), ..
-                    }) => changed,
-                    _ => return,
+                // Marked, not removed, until the flags are off (see `restoring`).
+                match enabled.get_mut(&pid) {
+                    Some(entry) => match entry.changed.clone() {
+                        Some(changed) => {
+                            entry.restoring = true;
+                            changed
+                        }
+                        None => return,
+                    },
+                    None => return,
                 }
             };
-            if !changed.is_empty() {
+            let any = !changed.is_empty();
+            if any {
                 if let Some(app) = ax_app(pid, FLAG_TIMEOUT) {
                     for key in changed {
                         set_flag(&app, key, false);
                     }
                 }
+            }
+            if let Ok(mut enabled) = ENABLED.lock() {
+                if enabled.get(&pid).is_some_and(|entry| entry.restoring) {
+                    enabled.remove(&pid);
+                }
+            }
+            if any {
                 persist();
             }
             return;
@@ -563,7 +522,11 @@ fn spawn_restore_thread(pid: u32) {
 
 /// Removes and returns every settled entry's changed flags.
 fn take_all(map: &mut EnabledKeys) -> Vec<(u32, Vec<&'static str>)> {
-    let pids: Vec<u32> = map.iter().filter(|(_, e)| e.changed.is_some()).map(|(&pid, _)| pid).collect();
+    let pids: Vec<u32> = map
+        .iter()
+        .filter(|(_, e)| e.changed.is_some())
+        .map(|(&pid, _)| pid)
+        .collect();
     pids.into_iter()
         .filter_map(|pid| map.remove(&pid)?.changed.map(|changed| (pid, changed)))
         .filter(|(_, changed)| !changed.is_empty())
@@ -651,7 +614,11 @@ fn write_records(path: &Path, records: &[Record]) -> std::io::Result<()> {
 /// The flags to turn back off after a crash: those of records whose process
 /// is still the same one (same pid and start time), never this process.
 /// Unknown keys in the file are ignored.
-fn leftovers(records: Vec<Record>, started: impl Fn(u32) -> Option<u64>, own_pid: u32) -> Vec<(u32, Vec<&'static str>)> {
+fn leftovers(
+    records: Vec<Record>,
+    started: impl Fn(u32) -> Option<u64>,
+    own_pid: u32,
+) -> Vec<(u32, Vec<&'static str>)> {
     records
         .into_iter()
         .filter(|r| r.pid != own_pid && started(r.pid) == Some(r.started))
@@ -670,7 +637,9 @@ fn leftovers(records: Vec<Record>, started: impl Fn(u32) -> Option<u64>, own_pid
 fn recover_after_crash() {
     let Some(path) = state_path() else { return };
     let Ok(_write) = PERSIST.lock() else { return };
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
     let records: Vec<Record> = serde_json::from_str(&text).unwrap_or_default();
     for (pid, keys) in leftovers(records, process_started, std::process::id()) {
         log::info!("[MEETING] Restoring {keys:?} left on in pid {pid} by a previous run");
@@ -683,19 +652,17 @@ fn recover_after_crash() {
     let _ = std::fs::remove_file(&path);
 }
 
-fn observe(pid: u32) -> Rooms {
-    let mut rooms = HashMap::new();
+pub(super) fn observe(pid: u32) -> Observed {
+    let mut seen = Observed::default();
     let Some(app) = ax_app(pid, 0.1) else {
-        return rooms;
+        return seen;
     };
     enable_accessibility(pid, &app);
     // Whether the lighter flag was enough (see `escalate`).
     let (mut saw_window, mut saw_web_area, mut complete) = (false, false, true);
     let deadline = Instant::now() + Duration::from_millis(800);
     let mut queue = vec![(app.clone(), None::<String>, 0)];
-    let mut buttons: HashMap<String, Vec<String>> = HashMap::new();
-    let mut texts: HashMap<String, Vec<String>> = HashMap::new();
-    let mut pages: HashMap<String, (String, String)> = HashMap::new();
+    let mut pages: HashMap<String, Page> = HashMap::new();
     let mut visited = 0;
     while let Some((element, mut room, depth)) = queue.pop() {
         visited += 1;
@@ -715,20 +682,25 @@ fn observe(pid: u32) -> Rooms {
                     .map(|u| u.get_string().to_string())
                     .or_else(|| v.downcast::<CFString>().map(|s| s.to_string()))
             });
-            room = url.as_deref().and_then(room_key);
-            // Other pages and their potentially similar buttons are irrelevant.
-            if room.is_none() {
-                continue;
+            match (url.as_deref().and_then(page_key), url) {
+                (Some(key), Some(url)) => {
+                    let page = pages.entry(key.clone()).or_default();
+                    if page.url.is_empty() {
+                        page.url = url;
+                        page.title = string_attribute(&element, "AXTitle").unwrap_or_default();
+                    }
+                    room = Some(key);
+                }
+                // Teams draws parts of a call in frames with addresses of their own.
+                _ if room.as_deref().is_some_and(|room| room.starts_with("teams:")) => {}
+                // Other pages and their potentially similar buttons are irrelevant.
+                _ => continue,
             }
-            pages.insert(
-                room.clone().unwrap(),
-                (string_attribute(&element, "AXTitle").unwrap_or_default(), url.unwrap()),
-            );
         }
         if role == "AXStaticText" {
             if let Some(url) = &room {
                 if let Some(text) = string_attribute(&element, "AXValue").filter(|s| !s.is_empty() && s.len() < 300) {
-                    texts.entry(url.clone()).or_default().push(text);
+                    pages.entry(url.clone()).or_default().texts.push(text);
                 }
             }
         }
@@ -736,20 +708,24 @@ fn observe(pid: u32) -> Rooms {
             if let Some(url) = &room {
                 for name in ["AXTitle", "AXDescription"] {
                     if let Some(label) = string_attribute(&element, name).filter(|s| !s.is_empty()) {
-                        buttons.entry(url.clone()).or_default().push(label);
+                        pages.entry(url.clone()).or_default().labels.push(label);
                     }
                 }
             }
         }
+        // The tab strip, outside every page: a tab's label says it is recording.
+        if role == "AXRadioButton" && room.is_none() {
+            seen.note_tab(
+                ["AXTitle", "AXDescription"].map(|name| string_attribute(&element, name).unwrap_or_default()),
+            );
+            continue;
+        }
         for name in [if depth == 0 { "AXWindows" } else { "AXChildren" }] {
             if let Some(array) = attribute(&element, name).and_then(|v| v.downcast::<CFArray>()) {
                 for index in (0..array.len()).rev() {
-                    let Some(child) = array.get(index) else {
+                    let Some(child) = ax_child(&array, index) else {
                         continue;
                     };
-                    // The array owns its children; retain each until traversal
-                    // finishes, even after the array itself is dropped.
-                    let child = unsafe { CFType::wrap_under_get_rule(*child as _) };
                     queue.push((child, room.clone(), depth + 1));
                 }
             }
@@ -760,121 +736,13 @@ fn observe(pid: u32) -> Rooms {
         (false, true) => WebAreaProbe::Missing,
         (false, false) => WebAreaProbe::Unknown,
     });
-    for (id, (title, url)) in pages {
-        let labels = buttons.get(&id).map(Vec::as_slice).unwrap_or_default();
-        let page_texts = texts.get(&id).map(Vec::as_slice).unwrap_or_default();
-        let state = super::classify_meeting_url(&url).and_then(|platform| page_state(platform, labels, page_texts));
-        rooms.insert(id, Room { title, url, state });
-    }
-    rooms
+    seen.rooms = pages.into_iter().map(|(id, page)| read_page(pid, id, page)).collect();
+    seen
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn labels(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
-    }
-    #[test]
-    fn confirmed_new_route_is_resolved_without_automation_and_lobby_tabs_are_ignored() {
-        let mut rooms = Rooms::new();
-        rooms.insert(
-            "abc-defg-hij".into(),
-            Room {
-                url: "https://meet.google.com/meet/abc-defg-hij?authuser=1".into(),
-                title: "Meet - Planning".into(),
-                state: Some(true),
-            },
-        );
-        rooms.insert(
-            "zzz-zzzz-zzz".into(),
-            Room {
-                url: "https://meet.google.com/meet/zzz-zzzz-zzz".into(),
-                title: "Ready to join?".into(),
-                state: Some(false),
-            },
-        );
-        let result = active_call_in(&rooms, "https://meet.google.com/abc-defg-hij?hs=224", "").unwrap();
-        assert_eq!(result.0, "Meet - Planning");
-        assert!(result.1.contains("/meet/abc-defg-hij"));
-        rooms.get_mut("abc-defg-hij").unwrap().state = None;
-        assert!(active_call_in(&rooms, "", "").is_none());
-    }
-    #[test]
-    fn a_waiting_room_is_not_a_call_even_with_in_call_buttons() {
-        // Zoom's web waiting room, as seen on 2026-12-07: the toolbar is there.
-        let toolbar = labels(&["Leave", "Participants", "Exit"]);
-        let waiting = labels(&["Host has joined. We’ve let them know you’re here.", "Please wait, the meeting host will let you in soon."]);
-        assert_eq!(page_state("zoom", &toolbar, &waiting), Some(false));
-        assert_eq!(page_state("zoom", &toolbar, &labels(&["Please wait, the meeting host will let you in soon."])), Some(false));
-        assert_eq!(page_state("teams", &labels(&["Leave call"]), &labels(&["Someone in the meeting should let you in soon"])), Some(false));
-        assert_eq!(page_state("meet", &labels(&["Leave call"]), &labels(&["Asking to be let in…"])), Some(false));
-        // Admitted: the same buttons, and the host's own "Waiting room" pane text, are a call.
-        assert_eq!(page_state("zoom", &toolbar, &labels(&["Waiting room (1)", "Admit"])), Some(true));
-        assert_eq!(page_state("zoom", &toolbar, &[]), Some(true));
-    }
-
-    #[test]
-    fn preview_and_left_pages_are_not_calls() {
-        for button in [
-            "Join now",
-            "Join now without camera",
-            "Ask to join",
-            "Rejoin",
-            "Return to home screen",
-        ] {
-            assert_eq!(
-                controls_state("meet", &labels(&[button, "Turn off microphone"])),
-                Some(false)
-            );
-        }
-    }
-    #[test]
-    fn a_live_call_with_an_admission_dialog_stays_live() {
-        assert_eq!(
-            controls_state("meet", &labels(&["Leave call", "Ask to join"])),
-            Some(true)
-        );
-    }
-    #[test]
-    fn missing_or_localized_controls_remain_unknown() {
-        assert_eq!(controls_state("meet", &[]), None);
-        assert_eq!(
-            controls_state("meet", &labels(&["Quitter l’appel", "Microphone"])),
-            None
-        );
-    }
-    #[test]
-    fn zoom_membership_requires_live_controls_on_a_numeric_meeting_page() {
-        let joined = labels(&[
-            "Audio",
-            "Video",
-            "open the participants list pane,[1] particpants",
-            "Leave",
-        ]);
-        assert_eq!(controls_state("zoom", &joined), Some(true));
-        assert_eq!(
-            controls_state("zoom", &labels(&["Mute", "Stop Video", "Join"])),
-            Some(false)
-        );
-        assert_eq!(controls_state("zoom", &labels(&["Leave"])), None);
-        assert_eq!(
-            room_key("https://app.zoom.us/wc/96474901954/join?from=pwa"),
-            Some("zoom:96474901954".into())
-        );
-        assert_eq!(
-            room_key("https://zoom.us/j/96474901954?pwd=fixture"),
-            Some("zoom:96474901954".into())
-        );
-        for url in [
-            "https://zoom.us/test",
-            "https://app.zoom.us/wc/home",
-            "https://notzoom.us/wc/96474901954/join",
-        ] {
-            assert_eq!(room_key(url), None);
-        }
-    }
-
     #[test]
     fn enabling_one_browser_does_not_hold_the_lock_across_ax_ipc() {
         use std::sync::{Arc, Barrier};
@@ -948,14 +816,26 @@ mod tests {
 
     #[test]
     fn chromium_gets_the_lighter_flag_and_safari_none() {
-        assert_eq!(engine_for_path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"), Engine::Chromium);
-        assert_eq!(engine_for_path("/Applications/Arc.app/Contents/MacOS/Arc"), Engine::Chromium);
-        assert_eq!(engine_for_path("/Applications/Safari.app/Contents/MacOS/Safari"), Engine::WebKit);
+        assert_eq!(
+            engine_for_path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Engine::Chromium
+        );
+        assert_eq!(
+            engine_for_path("/Applications/Arc.app/Contents/MacOS/Arc"),
+            Engine::Chromium
+        );
+        assert_eq!(
+            engine_for_path("/Applications/Safari.app/Contents/MacOS/Safari"),
+            Engine::WebKit
+        );
         assert_eq!(
             engine_for_path("/Applications/Safari Technology Preview.app/Contents/MacOS/Safari Technology Preview"),
             Engine::WebKit
         );
-        assert_eq!(engine_for_path("/Applications/Firefox.app/Contents/MacOS/firefox"), Engine::Gecko);
+        assert_eq!(
+            engine_for_path("/Applications/Firefox.app/Contents/MacOS/firefox"),
+            Engine::Gecko
+        );
         // Only the outermost bundle counts, not one nested inside it.
         assert_eq!(
             engine_for_path("/Applications/Slack.app/Contents/Frameworks/Safari Helper.app/x"),
@@ -996,6 +876,7 @@ mod tests {
             since: at,
             changed,
             settled,
+            restoring: false,
         }
     }
 
@@ -1028,13 +909,32 @@ mod tests {
             || persisted.set(true),
         ));
         assert_eq!(set, vec![(ENHANCED.to_string(), true)]);
-        assert_eq!(enabled.lock().unwrap()[&9].changed.as_deref(), Some(&[MANUAL, ENHANCED][..]));
+        assert_eq!(
+            enabled.lock().unwrap()[&9].changed.as_deref(),
+            Some(&[MANUAL, ENHANCED][..])
+        );
         // Once only.
-        assert!(!escalate_with(&enabled, 9, later, || panic!("decided"), |_| panic!(), |_, _| panic!(), || panic!()));
+        assert!(!escalate_with(
+            &enabled,
+            9,
+            later,
+            || panic!("decided"),
+            |_| panic!(),
+            |_, _| panic!(),
+            || panic!()
+        ));
 
         // Already on (someone else's): marked done, nothing recorded or set.
         enabled.lock().unwrap().insert(10, entry(Some(vec![MANUAL]), false, t0));
-        assert!(!escalate_with(&enabled, 10, later, || WebAreaProbe::Missing, |_| Some(true), |_, _| panic!(), || panic!()));
+        assert!(!escalate_with(
+            &enabled,
+            10,
+            later,
+            || WebAreaProbe::Missing,
+            |_| Some(true),
+            |_, _| panic!(),
+            || panic!()
+        ));
         assert_eq!(enabled.lock().unwrap()[&10].changed.as_deref(), Some(&[MANUAL][..]));
         assert!(enabled.lock().unwrap()[&10].settled);
     }
@@ -1047,15 +947,47 @@ mod tests {
         enabled.lock().unwrap().insert(1, entry(Some(vec![MANUAL]), false, t0));
 
         // Within the grace period the tree is not walked at all.
-        assert!(!escalate_with(&enabled, 1, t0, || panic!("too early to probe"), |_| panic!(), |_, _| panic!(), || panic!()));
+        assert!(!escalate_with(
+            &enabled,
+            1,
+            t0,
+            || panic!("too early to probe"),
+            |_| panic!(),
+            |_, _| panic!(),
+            || panic!()
+        ));
         // No windows, or a truncated walk: undecided, asked again next scan.
-        assert!(!escalate_with(&enabled, 1, later, || WebAreaProbe::Unknown, |_| panic!(), |_, _| panic!(), || panic!()));
+        assert!(!escalate_with(
+            &enabled,
+            1,
+            later,
+            || WebAreaProbe::Unknown,
+            |_| panic!(),
+            |_, _| panic!(),
+            || panic!()
+        ));
         assert!(!enabled.lock().unwrap()[&1].settled);
         // A web area: the light flag is enough; settled, never probed again.
-        assert!(!escalate_with(&enabled, 1, later, || WebAreaProbe::Found, |_| panic!(), |_, _| panic!(), || panic!()));
+        assert!(!escalate_with(
+            &enabled,
+            1,
+            later,
+            || WebAreaProbe::Found,
+            |_| panic!(),
+            |_, _| panic!(),
+            || panic!()
+        ));
         assert!(enabled.lock().unwrap()[&1].settled);
         assert_eq!(enabled.lock().unwrap()[&1].changed.as_deref(), Some(&[MANUAL][..]));
-        assert!(!escalate_with(&enabled, 1, later, || panic!("settled"), |_| panic!(), |_, _| panic!(), || panic!()));
+        assert!(!escalate_with(
+            &enabled,
+            1,
+            later,
+            || panic!("settled"),
+            |_| panic!(),
+            |_, _| panic!(),
+            || panic!()
+        ));
 
         // Windows without a web area: escalated, recorded, then set.
         enabled.lock().unwrap().insert(2, entry(Some(vec![MANUAL]), false, t0));
@@ -1069,8 +1001,14 @@ mod tests {
             |k, on| order.borrow_mut().push(format!("set {k} {on}")),
             || order.borrow_mut().push("persist".into()),
         ));
-        assert_eq!(*order.borrow(), vec!["persist".to_string(), format!("set {ENHANCED} true")]);
-        assert_eq!(enabled.lock().unwrap()[&2].changed.as_deref(), Some(&[MANUAL, ENHANCED][..]));
+        assert_eq!(
+            *order.borrow(),
+            vec!["persist".to_string(), format!("set {ENHANCED} true")]
+        );
+        assert_eq!(
+            enabled.lock().unwrap()[&2].changed.as_deref(),
+            Some(&[MANUAL, ENHANCED][..])
+        );
         // Restore (idle or quit) then turns both off.
         let mut map = std::mem::take(&mut *enabled.lock().unwrap());
         let mut taken = take_all(&mut map);
@@ -1083,7 +1021,10 @@ mod tests {
         let t0 = Instant::now();
         assert!(restore_due(None, t0));
         assert!(!restore_due(Some(&entry(Some(vec![MANUAL]), false, t0)), t0));
-        assert!(restore_due(Some(&entry(Some(vec![MANUAL]), false, t0)), t0 + RESTORE_AFTER_IDLE));
+        assert!(restore_due(
+            Some(&entry(Some(vec![MANUAL]), false, t0)),
+            t0 + RESTORE_AFTER_IDLE
+        ));
         // In flight: its enabler owns it until the flags are known.
         assert!(!restore_due(Some(&entry(None, false, t0)), t0 + RESTORE_AFTER_IDLE));
 
@@ -1124,7 +1065,10 @@ mod tests {
             record(99, 5_000, &[MANUAL]),
         ];
         let own = |pid: u32| if pid == 99 { Some(5_000) } else { started(pid) };
-        assert_eq!(leftovers(records, own, 99), vec![(10, vec![MANUAL]), (12, vec![ENHANCED])]);
+        assert_eq!(
+            leftovers(records, own, 99),
+            vec![(10, vec![MANUAL]), (12, vec![ENHANCED])]
+        );
         assert!(leftovers(vec![record(12, 3_000, &["AXSomethingElse"])], started, 99).is_empty());
 
         // Only flags this run turned on are recorded; a pid that is gone is dropped.
@@ -1148,6 +1092,150 @@ mod tests {
         assert!(!path.exists());
         write_records(&path, &[]).unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// E-11: while the restore watcher turns a browser's flags off, a scan
+    /// neither re-reads them (it would take the flag as someone else's and
+    /// stay blind once it went off) nor escalates.
+    #[test]
+    fn a_browser_being_restored_is_left_alone_until_its_flags_are_off() {
+        let t0 = Instant::now();
+        let enabled = Mutex::new(EnabledKeys::new());
+        let mut restoring = entry(Some(vec![MANUAL]), false, t0);
+        restoring.restoring = true;
+        enabled.lock().unwrap().insert(5, restoring);
+        enable_accessibility_with(
+            &enabled,
+            5,
+            || panic!("no flags picked while restoring"),
+            |_| panic!("no AX read while restoring"),
+            |_, _| panic!("no AX write while restoring"),
+            || panic!("nothing to record"),
+            |_| panic!("no second restore watcher"),
+        );
+        let later = t0 + ESCALATE_AFTER;
+        assert!(!may_escalate(&enabled.lock().unwrap()[&5], later));
+        assert!(!escalate_with(
+            &enabled,
+            5,
+            later,
+            || panic!("not probed"),
+            |_| panic!(),
+            |_, _| panic!(),
+            || panic!()
+        ));
+        assert!(enabled.lock().unwrap()[&5].restoring);
+        // Once the watcher has removed it, the next scan turns the flag on afresh.
+        enabled.lock().unwrap().remove(&5);
+        let mut set = Vec::new();
+        enable_accessibility_with(
+            &enabled,
+            5,
+            || first_keys(Engine::Chromium),
+            |_| Some(false),
+            |key, on| set.push((key.to_string(), on)),
+            || {},
+            |_| {},
+        );
+        assert_eq!(set, vec![(MANUAL.to_string(), true)]);
+    }
+
+    /// E-11: escalating counts as use (the watcher waits), and a flag set just
+    /// as the watcher took the entry is turned back off, never left on.
+    #[test]
+    fn escalation_keeps_the_entry_alive_and_undoes_a_flag_set_after_a_restore() {
+        let t0 = Instant::now();
+        let later = t0 + RESTORE_AFTER_IDLE;
+        let enabled = Mutex::new(EnabledKeys::new());
+        enabled.lock().unwrap().insert(8, entry(Some(vec![MANUAL]), false, t0));
+        assert!(restore_due(enabled.lock().unwrap().get(&8), later), "idle since t0");
+        assert!(escalate_with(
+            &enabled,
+            8,
+            later,
+            || WebAreaProbe::Missing,
+            |_| Some(false),
+            |_, _| {},
+            || {}
+        ));
+        assert!(!restore_due(enabled.lock().unwrap().get(&8), later), "just used");
+        assert!(restore_due(enabled.lock().unwrap().get(&8), later + RESTORE_AFTER_IDLE));
+
+        // The watcher marks the entry while ENHANCED is being set.
+        enabled.lock().unwrap().insert(9, entry(Some(vec![MANUAL]), false, t0));
+        let set = std::cell::RefCell::new(Vec::new());
+        let escalated = escalate_with(
+            &enabled,
+            9,
+            later,
+            || WebAreaProbe::Missing,
+            |_| Some(false),
+            |key, on| {
+                set.borrow_mut().push((key.to_string(), on));
+                if on {
+                    enabled.lock().unwrap().get_mut(&9).unwrap().restoring = true;
+                }
+            },
+            || {},
+        );
+        assert!(!escalated);
+        assert_eq!(
+            *set.borrow(),
+            vec![(ENHANCED.to_string(), true), (ENHANCED.to_string(), false)]
+        );
+        // Same when the entry is already gone (removed by the watcher or quit).
+        enabled.lock().unwrap().insert(10, entry(Some(vec![MANUAL]), false, t0));
+        let set = std::cell::RefCell::new(Vec::new());
+        assert!(!escalate_with(
+            &enabled,
+            10,
+            later,
+            || WebAreaProbe::Missing,
+            |_| Some(false),
+            |key, on| {
+                set.borrow_mut().push((key.to_string(), on));
+                if on {
+                    enabled.lock().unwrap().remove(&10);
+                }
+            },
+            || {},
+        ));
+        assert_eq!(
+            *set.borrow(),
+            vec![(ENHANCED.to_string(), true), (ENHANCED.to_string(), false)]
+        );
+    }
+
+    /// B-05: a NULL element in an AX array is skipped, not retained.
+    #[test]
+    fn a_null_ax_array_element_is_skipped_not_retained() {
+        use std::ffi::c_void;
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFArrayCreate(
+                allocator: *const c_void,
+                values: *const *const c_void,
+                num_values: isize,
+                callbacks: *const c_void,
+            ) -> *const c_void;
+        }
+        let window = CFString::new("AXWindow");
+        let values: [*const c_void; 2] = [std::ptr::null(), window.as_CFTypeRef()];
+        // No callbacks: the array neither retains nor checks its values.
+        let raw = unsafe { CFArrayCreate(std::ptr::null(), values.as_ptr(), 2, std::ptr::null()) };
+        assert!(!raw.is_null());
+        let array: CFArray = unsafe { CFArray::wrap_under_create_rule(raw as _) };
+        assert!(
+            array.get(0).is_some_and(|p| p.is_null()),
+            "CFArray::get hands back the NULL"
+        );
+        assert!(ax_child(&array, 0).is_none());
+        let child = ax_child(&array, 1).expect("a real element is kept");
+        assert_eq!(
+            child.downcast::<CFString>().map(|s| s.to_string()).as_deref(),
+            Some("AXWindow")
+        );
+        assert!(ax_child(&array, 2).is_none(), "past the end");
     }
 
     #[test]

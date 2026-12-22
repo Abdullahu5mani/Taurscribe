@@ -11,6 +11,14 @@ use tauri::{AppHandle, Emitter, Manager};
 #[path = "meeting_browser.rs"]
 mod browser_activity;
 
+#[cfg(target_os = "windows")]
+#[path = "meeting_browser_windows.rs"]
+mod browser_activity;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[path = "meeting_pages.rs"]
+mod pages;
+
 #[path = "meeting_platforms.rs"]
 mod platforms;
 
@@ -19,17 +27,17 @@ mod scan;
 
 pub use platforms::classify_meeting_url;
 pub(super) use platforms::google_meet_room_id;
-pub(crate) use platforms::{display_name, waits_for_others};
-use platforms::{is_browser, untitled_call_name};
-#[cfg(target_os = "macos")]
-use platforms::{scriptable_browser, TabScript};
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-use platforms::{is_audio_utility, is_catalogued_app, is_remote_desktop};
+pub(crate) use platforms::is_untitled_call_name;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use platforms::linux_process_platform;
+use platforms::{call_name, is_browser, is_call_link, room_key, untitled_call_name};
+pub(crate) use platforms::{display_name, waits_for_others};
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+use platforms::{is_audio_utility, is_catalogued_app, is_remote_desktop};
+#[cfg(target_os = "macos")]
+use platforms::{scriptable_browser, TabScript};
 
-
-/// What a browser tab's own call controls say about a Meet or Zoom page.
+/// What a browser tab's own call controls say about a Meet, Zoom or Teams page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BrowserCall {
     /// Not a page whose controls are read (another platform, browser or OS).
@@ -54,13 +62,20 @@ impl BrowserCall {
     }
 }
 
+/// The call services whose pages in a browser are read for their controls.
+fn reads_controls(platform: &str) -> bool {
+    matches!(platform, "meet" | "zoom" | "teams")
+}
+
 fn browser_call_state(pid: u32, app_name: &str, url: &str, platform: &str) -> BrowserCall {
-    // Call controls are read over Accessibility, which every macOS browser
-    // exposes (an unreadable page stays unknown and suppresses nothing).
+    // Call controls are read over Accessibility on macOS and UI Automation on
+    // Windows, which every browser exposes (an unreadable page stays unknown).
     #[cfg(target_os = "macos")]
-    if matches!(platform, "meet" | "zoom")
-        && (scriptable_browser(app_name).is_some() || app_name.to_lowercase().starts_with("firefox"))
-    {
+    let readable = scriptable_browser(app_name).is_some() || app_name.to_lowercase().starts_with("firefox");
+    #[cfg(target_os = "windows")]
+    let readable = is_browser(app_name);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if readable && reads_controls(platform) {
         return match browser_activity::state(pid, url) {
             Some(true) => BrowserCall::Live,
             Some(false) => BrowserCall::Lobby,
@@ -77,15 +92,16 @@ fn browser_call_state(pid: u32, app_name: &str, url: &str, platform: &str) -> Br
 /// the mic for its preview and has the meeting's name in its title, so without
 /// the Leave button it looks exactly like the call.
 fn apply_browser_call_state(info: &mut MeetingInfo, call: BrowserCall) -> bool {
-    if matches!(info.platform.as_str(), "meet" | "zoom")
-        && classify_meeting_url(&info.url) == Some(info.platform.as_str())
-    {
+    if is_service_page(info) && call != BrowserCall::Live {
+        info.should_record = false;
+    }
+    if reads_controls(&info.platform) && classify_meeting_url(&info.url) == Some(info.platform.as_str()) {
         match call {
             BrowserCall::Live => {
                 info.confidence = info.confidence.max(90);
                 info.should_record = true;
                 if info.title.trim().is_empty() {
-                    info.title = if info.platform == "zoom" { "Zoom" } else { "Google Meet" }.into();
+                    info.title = call_name(&info.platform).unwrap_or("Call").into();
                 }
                 return false;
             }
@@ -97,14 +113,36 @@ fn apply_browser_call_state(info: &mut MeetingInfo, call: BrowserCall) -> bool {
     is_prejoin_window_title(&info.title)
 }
 
-/// A browser call nothing names: no page address and no title could be read.
-/// Any site that turns on the microphone looks like this (voice search, a
-/// camera test, a voice note), so it is offered, never auto-recorded.
-fn is_unidentified_browser_call(info: &MeetingInfo) -> bool {
+/// A call service's page in a browser that is no call's address: Meet's home
+/// page, `meet.google.com/new`, a Zoom sign-in. Open beside whatever does use
+/// the microphone, it was recorded as a call.
+fn is_service_page(info: &MeetingInfo) -> bool {
     is_browser(&info.app_name)
-        && matches!(info.platform.as_str(), "browser" | "other" | "unknown" | "")
-        && info.url.trim().is_empty()
-        && info.title.trim().is_empty()
+        && reads_controls(&info.platform)
+        && !info.url.trim().is_empty()
+        && classify_meeting_url(&info.url).is_none()
+}
+
+/// A browser call on a site that isn't a known call service. Any page that
+/// turns on the microphone while the browser plays sound looks like a call
+/// (voice search, a camera test, an extension), and the tab in front names it,
+/// so a YouTube video became a "call". It is offered, never auto-recorded.
+/// A known call app or page that is only playing sound: no microphone, and
+/// no in-call controls confirming a call. A notification ping in Zoom, Teams,
+/// Slack or Webex, or an idle Teams/Slack/Meet tab in front while the browser
+/// plays a video, scored 70–75 and auto-recorded (audit F11). It is offered,
+/// never auto-recorded. A muted call whose Leave button was read stays automatic.
+fn is_listen_only_call(info: &MeetingInfo, live_controls: bool) -> bool {
+    !info.is_using_mic && !live_controls
+}
+
+fn is_unknown_site_browser_call(info: &MeetingInfo) -> bool {
+    is_browser(&info.app_name) && is_generic(&info.platform)
+}
+
+/// A platform that names no call service.
+fn is_generic(platform: &str) -> bool {
+    matches!(platform, "browser" | "other" | "unknown" | "")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,20 +198,96 @@ pub fn is_prejoin_window_title(title: &str) -> bool {
         || lower == "meet"
 }
 
-/// A call the detector already knows keeps its name, link and platform when the
-/// same process is next reported as a generic browser call. Closing other tabs
-/// can hide the call's tab from a scan, and a changed platform reads as a
-/// different call: the recording would stop and start again.
+/// A browser's own question in front of a call's page ("This site is trying to
+/// open Microsoft Teams."), which is not the call's name.
+fn is_browser_question(title: &str) -> bool {
+    let title = title.trim().to_lowercase();
+    title.starts_with("this site is trying to open") || title.starts_with("open ") && title.ends_with("?")
+}
+
+/// Whether two reports of a browser show the same call's page.
+fn same_page(a: &MeetingInfo, b: &MeetingInfo) -> bool {
+    let path = |url: &str| {
+        let page = url.split(['?', '#']).next().unwrap_or_default();
+        page.trim_end_matches('/').to_ascii_lowercase()
+    };
+    a.platform == b.platform
+        && match (room_key(&a.url), room_key(&b.url)) {
+            (Some(a), Some(b)) => a == b,
+            _ => a.url.is_empty() || b.url.is_empty() || path(&a.url) == path(&b.url),
+        }
+}
+
+/// Whether `page`, a different page of the known call's browser, is a call by
+/// itself: a meeting's address, or (on another service) a tab Chrome says is
+/// recording or a page with the call's own buttons. A Teams chat or a Discord
+/// text channel is none of these.
+fn is_own_call(known: &MeetingInfo, page: &MeetingInfo) -> bool {
+    page.should_record
+        && (is_call_link(&page.url)
+            || (page.platform != known.platform
+                && (page.title.to_lowercase().contains("microphone recording")
+                    || browser_call_state(page.pid, &page.app_name, &page.url, &page.platform) == BrowserCall::Live)))
+}
+
+/// Whether `page`, now reported for the known call's process, is what that call
+/// is now. Only a browser shows other pages while a call goes on.
+fn replaces_call(known: &MeetingInfo, page: &MeetingInfo) -> bool {
+    is_generic(&known.platform)
+        || (!is_generic(&page.platform)
+            && (!is_browser(&known.app_name) || same_page(known, page) || is_own_call(known, page)))
+}
+
+/// Whether a pre-join page, or one on an ignored site, shows that the known call
+/// is over. In a browser only the call's own page does: the next meeting's
+/// "Ready to join?" page, or an ignored site beside it, says nothing about it.
+/// Leaving without that page releases the mic, and the reaper ends the call.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn ends_call(known: &MeetingInfo, page: &MeetingInfo, ignored: bool) -> bool {
+    if !is_browser(&known.app_name) {
+        return true;
+    }
+    if ignored {
+        let site = crate::meeting_ignore::site_of;
+        return is_generic(&known.platform) && (known.url.is_empty() || site(&known.url) == site(&page.url));
+    }
+    match room_key(&known.url) {
+        Some(room) => room_key(&page.url) == Some(room),
+        // A Teams call on the web has no room in its address, only its page.
+        None => known.platform == "teams" && page.platform == "teams" && same_page(known, page),
+    }
+}
+
+/// Whether a web call the scan no longer lists is known to be over: its own
+/// page now offers to join. The page's preview holds the microphone again, so
+/// that alone kept a reloaded call recording in the lobby.
+fn is_back_in_lobby(call: &MeetingInfo) -> bool {
+    browser_call_state(call.pid, &call.app_name, &call.url, &call.platform) == BrowserCall::Lobby
+}
+
+/// A call the detector already knows keeps its name, link and platform when its
+/// browser next reports a page that is neither that call nor another one: a site
+/// that is no call service, a chat beside the call, the next meeting still
+/// loading. Closing other tabs can hide the call's tab from a scan, and a
+/// changed identity reads as a different call: the recording would stop.
 fn keep_call_identity(known: &MeetingInfo, mut update: MeetingInfo) -> MeetingInfo {
-    let generic = |p: &str| matches!(p, "browser" | "other" | "unknown" | "");
-    if known.pid == update.pid && generic(&update.platform) && !generic(&known.platform) {
+    if known.pid == update.pid && !replaces_call(known, &update) {
         log::info!(
             "[MEETING] Kept '{}' ({}) for {} (pid: {}): it was seen as a {} call '{}'",
-            known.title, known.platform, known.app_name, known.pid, update.platform, update.title
+            crate::log_file::spoken(&known.title),
+            known.platform,
+            known.app_name,
+            known.pid,
+            update.platform,
+            crate::log_file::spoken(&update.title)
         );
         update.platform = known.platform.clone();
         update.title = known.title.clone();
         update.url = known.url.clone();
+        update.app_name = known.app_name.clone();
+        // Whether to record it is what was known of the call, not of this page.
+        update.should_record = known.should_record;
+        update.confidence = known.confidence;
     }
     update
 }
@@ -311,6 +425,8 @@ fn take_pid(cache: &mut Vec<MeetingInfo>, pid: u32) -> Vec<MeetingInfo> {
     });
     if !removed.is_empty() {
         note_ended(pid, std::time::Instant::now());
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        browser_activity::forget(pid);
     }
     removed
 }
@@ -340,7 +456,11 @@ fn ended_since(since: std::time::Instant) -> std::collections::HashSet<u32> {
 
 /// Drops from a scan the calls that ended after it began (`ended`), unless the
 /// cache has the process again (the watcher saw a new call start).
-fn drop_ended_during_scan(scanned: &mut Vec<MeetingInfo>, cache: &[MeetingInfo], ended: &std::collections::HashSet<u32>) {
+fn drop_ended_during_scan(
+    scanned: &mut Vec<MeetingInfo>,
+    cache: &[MeetingInfo],
+    ended: &std::collections::HashSet<u32>,
+) {
     scanned.retain(|s| !ended.contains(&s.pid) || cache.iter().any(|c| c.pid == s.pid));
 }
 
@@ -416,6 +536,8 @@ fn reconcile(
         }
         missed_scans.remove(&cached.pid);
         closed.push(cached.clone());
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        browser_activity::forget(cached.pid);
         false
     });
     let (adopted, promoted) = adopt(cache, scanned);
@@ -439,8 +561,9 @@ fn adopt(cache: &mut Vec<MeetingInfo>, scanned: &[MeetingInfo]) -> (Vec<MeetingI
         match known {
             // An offered call whose page now shows its in-call controls (the
             // user joined from the pre-join page): it can be auto-recorded now.
-            // Never the reverse, so a flicker can't cancel a recording's start.
-            Some(c) if s.should_record && !c.should_record => {
+            // Never the reverse, so a flicker can't cancel a recording's start,
+            // and not from a chat the same browser happens to show.
+            Some(c) if s.should_record && !c.should_record && replaces_call(c, s) => {
                 *c = s.clone();
                 promoted.push(s.clone());
             }
@@ -471,7 +594,7 @@ struct Reconciled {
 async fn reconcile_pass<E1, E2, FScan, FMic>(
     cache: &Mutex<Vec<MeetingInfo>>,
     scan_fut: FScan,
-    mic_fut: impl FnOnce(Vec<u32>) -> FMic,
+    mic_fut: impl FnOnce(Vec<MeetingInfo>) -> FMic,
     missed_scans: &mut std::collections::HashMap<u32, u32>,
     scan_started: std::time::Instant,
     previous_scan_started: Option<std::time::Instant>,
@@ -493,11 +616,11 @@ where
     scanned.retain(|m| !crate::meeting_ignore::is_ignored(m));
     // Web calls the scan lost sight of: kept while their browser still
     // has the mic (see web_call_outlives_scan).
-    let unseen_web_calls: Vec<u32> = cache
+    let unseen_web_calls: Vec<MeetingInfo> = cache
         .lock_or_recover()
         .iter()
         .filter(|cached| !still_scanned(&scanned, cached) && web_call_outlives_scan(cached))
-        .map(|cached| cached.pid)
+        .cloned()
         .collect();
     let mic_held = if unseen_web_calls.is_empty() {
         std::collections::HashSet::new()
@@ -538,7 +661,7 @@ fn take_ignored(cache: &mut Vec<MeetingInfo>) -> Vec<MeetingInfo> {
         log::info!(
             "[MEETING ENDED] On a site you ignore: {} - '{}' (pid: {})",
             m.app_name,
-            m.title,
+            crate::log_file::spoken(&m.title),
             m.pid
         );
         dropped.push(m.clone());
@@ -680,6 +803,14 @@ impl MeetingDetectorManager {
 
     /// Start the background watcher to emit meeting events to the frontend.
     pub fn start_watching(&self, app_handle: AppHandle) -> Result<(), String> {
+        // Only macOS and Windows can tell a call from an app that is merely
+        // open (get_status reports `supported: false` elsewhere). The Linux
+        // fallback lists process names only, so a reaper there would report
+        // every idle chat app as a call and start recordings.
+        if !cfg!(any(target_os = "macos", target_os = "windows")) {
+            log::info!("[INFO] Meeting detection is not supported on this platform; the watcher stays off");
+            return Ok(());
+        }
         let _lifecycle = self.lifecycle.lock_or_recover();
         if self.is_watching.swap(true, Ordering::SeqCst) {
             return Ok(());
@@ -747,7 +878,7 @@ impl MeetingDetectorManager {
                             "[MEETING REAPER] Process PID {} exited, pruning meeting: {} - '{}'",
                             dead.pid,
                             dead.app_name,
-                            dead.title
+                            crate::log_file::spoken(&dead.title)
                         );
                         news.push(CallNews::Ended(dead));
                     }
@@ -775,7 +906,8 @@ impl MeetingDetectorManager {
                         tauri::async_runtime::spawn_blocking(move || {
                             unseen_web_calls
                                 .into_iter()
-                                .filter(|pid| scan::platform_impl::app_holds_mic(*pid))
+                                .filter(|call| scan::platform_impl::app_holds_mic(call.pid) && !is_back_in_lobby(call))
+                                .map(|call| call.pid)
                                 .collect::<std::collections::HashSet<u32>>()
                         })
                     },
@@ -794,7 +926,7 @@ impl MeetingDetectorManager {
                     log::info!(
                         "[MEETING REAPER] Call confirmed (in-call controls): {} - '{}' (pid: {})",
                         promoted.app_name,
-                        promoted.title,
+                        crate::log_file::spoken(&promoted.title),
                         promoted.pid
                     );
                     news.push(CallNews::Changed(promoted));
@@ -804,7 +936,7 @@ impl MeetingDetectorManager {
                     log::info!(
                         "[MEETING REAPER] Adopted live call missed by watcher: {} - '{}' (pid: {})",
                         adopted.app_name,
-                        adopted.title,
+                        crate::log_file::spoken(&adopted.title),
                         adopted.pid
                     );
                     news.push(CallNews::Detected(adopted));
@@ -814,7 +946,7 @@ impl MeetingDetectorManager {
                     log::info!(
                         "[MEETING REAPER] Call closed (unscanned): {} - '{}' (pid: {})",
                         closed.app_name,
-                        closed.title,
+                        crate::log_file::spoken(&closed.title),
                         closed.pid
                     );
                     news.push(CallNews::Ended(closed));
@@ -833,7 +965,11 @@ impl MeetingDetectorManager {
     /// stops like any recording whose call ended).
     pub fn end_ignored_calls(&self, app: &AppHandle) {
         let dropped = take_ignored(&mut self.active_meetings.lock_or_recover());
-        publish(app, &self.active_meetings, dropped.into_iter().map(CallNews::Ended).collect());
+        publish(
+            app,
+            &self.active_meetings,
+            dropped.into_iter().map(CallNews::Ended).collect(),
+        );
     }
 
     /// Stop the background watcher. The calls it was following end.
@@ -842,7 +978,11 @@ impl MeetingDetectorManager {
         if ended.is_empty() {
             return;
         }
-        publish(app, &self.active_meetings, ended.into_iter().map(CallNews::Ended).collect());
+        publish(
+            app,
+            &self.active_meetings,
+            ended.into_iter().map(CallNews::Ended).collect(),
+        );
     }
 
     /// Stops the watcher and the reaper and returns the calls taken out of
