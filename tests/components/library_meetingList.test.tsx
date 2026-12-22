@@ -164,7 +164,7 @@ test("meetings still named after their files get one nudge, which can be hidden"
     const nudge = await waitFor(() => screen.getByTestId("file-named-meetings"));
     expect(nudge.textContent).toContain("2 meetings are still named after their files.");
     fireEvent.click(screen.getByTestId("file-named-hide-btn"));
-    await waitFor(() => expect(screen.queryByTestId("file-named-meetings")).toBeNull());
+    await waitFor(() => expect(!!screen.queryByTestId("file-named-meetings")).toBe(false));
 });
 
 test("one file-named meeting is described in the singular; nothing shows without the naming model", async () => {
@@ -192,6 +192,25 @@ test("recordings waiting their turn show as Audio saved · waiting to transcribe
     act(() => backend.emit("meeting-processing-started", { job_id: "j1", title: "Standup", platform: "zoom" }));
     await waitFor(() => expect(screen.getAllByTestId("meeting-recording-queued").length).toBe(1));
     expect(screen.getByTestId("meetings-processing-status").textContent).toContain("Standup");
+});
+
+test("a processing meeting's live transcript can be read until the full one is saved", async () => {
+    const pieces = [{ start_ms: 0, end_ms: 2000, text: "Let's start with the budget.", catch_up: false }, { start_ms: 65_000, end_ms: 67_000, text: "Ship it Friday.", catch_up: false }];
+    backend.handlers.set("get_meeting_live_draft", ({ jobId }) => jobId === "j1" ? pieces : []);
+    backend.handlers.set("get_meeting_import_status", () => ({ running: true, title: "Standup", platform: "zoom", startedAt: Date.now(), job_id: "j1", queued_recordings: [{ job_id: "j2", title: "Retro" }] }));
+    await renderPanel();
+    const read = await waitFor(() => screen.getByTestId("meetings-processing-read-live-btn"));
+    // The queued meeting had nothing transcribed live: no button there.
+    expect(screen.getByTestId("meeting-recording-queued").querySelector('[data-testid="meetings-queued-read-live-btn"]')).toBeNull();
+    fireEvent.click(read);
+    const draft = await waitFor(() => screen.getByTestId("live-draft"));
+    expect(draft.textContent).toContain("Standup");
+    expect(draft.textContent).toContain("Let's start with the budget.");
+    expect([...draft.querySelectorAll("time")].map(t => t.textContent)).toEqual(["0:00", "1:05"]);
+    // Processing finishes: the saved meeting replaces the live transcript.
+    act(() => backend.emit("meeting-processing-finished", { job_id: "j1", meeting_id: 2, error: null }));
+    await waitFor(() => expect(!!screen.queryByTestId("live-draft")).toBe(false));
+    await waitFor(() => expect(card(2).className).toContain("selected"));
 });
 
 test("rows show which computer made them only while syncing is on", async () => {
@@ -251,23 +270,26 @@ test("the detail tabs switch with arrows, Home and End, and the Speakers tab cou
 test("the tab underline slides to the selected tab's measured position", async () => {
     // happy-dom does no layout: give each tab a place in the row.
     const proto = (globalThis as any).HTMLElement.prototype;
-    const left = Object.getOwnPropertyDescriptor(proto, "offsetLeft"), width = Object.getOwnPropertyDescriptor(proto, "offsetWidth");
+    const left = Object.getOwnPropertyDescriptor(proto, "offsetLeft"), width = Object.getOwnPropertyDescriptor(proto, "offsetWidth"), height = Object.getOwnPropertyDescriptor(proto, "offsetHeight");
+    // The bar sits under the tab itself, wherever the row wraps.
+    Object.defineProperty(proto, "offsetHeight", { configurable: true, get() { return this.id in at ? 40 : 0; } });
     const at: Record<string, [number, number]> = { "meetings-tab-summary": [0, 70], "meetings-tab-transcript": [80, 90], "meetings-tab-speakers": [180, 100] };
     Object.defineProperty(proto, "offsetLeft", { configurable: true, get() { return at[this.id]?.[0] ?? 0; } });
     Object.defineProperty(proto, "offsetWidth", { configurable: true, get() { return at[this.id]?.[1] ?? 0; } });
     try {
         await renderPanel();
         const bar = () => document.querySelector(".meeting-tab-indicator") as HTMLElement;
-        await waitFor(() => expect(bar().style.width).toBe("70px"));
-        expect(bar().style.transform).toBe("translateX(0px)");
+        // A fixed 100px bar, scaled to the tab's width, so only transform animates.
+        await waitFor(() => expect(bar().style.transform).toBe("translate(0px, 39px) scaleX(0.7)"));
+        expect(bar().style.width).toBe("");
         expect(screen.getByTestId("meetings-detail-tablist").className).toContain("meeting-detail-tabs--sliding");
         fireEvent.click(screen.getByTestId("meetings-tab-speakers"));
-        await waitFor(() => expect(bar().style.transform).toBe("translateX(180px)"));
-        expect(bar().style.width).toBe("100px");
+        await waitFor(() => expect(bar().style.transform).toBe("translate(180px, 39px) scaleX(1)"));
         expect(bar().style.opacity).toBe("1");
     } finally {
         if (left) Object.defineProperty(proto, "offsetLeft", left); else delete proto.offsetLeft;
         if (width) Object.defineProperty(proto, "offsetWidth", width); else delete proto.offsetWidth;
+        if (height) Object.defineProperty(proto, "offsetHeight", height); else delete proto.offsetHeight;
     }
 });
 
@@ -292,7 +314,7 @@ test("a pause of 1.4 s or more between passages is marked; a shorter one is not;
     // No playback is in the pause, so there is no countdown.
     expect(mark.textContent).not.toContain("Next line in");
     fireEvent.change(screen.getByTestId("meetings-transcript-search"), { target: { value: "pause" } });
-    await waitFor(() => expect(screen.queryByTestId("transcript-silence-2")).toBeNull());
+    await waitFor(() => expect(!!screen.queryByTestId("transcript-silence-2")).toBe(false));
 });
 
 test("background passages are hidden by default, counted, and the choice is remembered", async () => {
@@ -396,7 +418,7 @@ test("while a call records, a Recording now row heads the list and opens its liv
     fireEvent.click(screen.getByTestId("live-transcript-toggle"));
     await waitFor(() => expect(screen.getByTestId("live-transcript")).toBeDefined());
     fireEvent.click(card(1));
-    await waitFor(() => expect(screen.queryByTestId("live-transcript")).toBeNull());
+    await waitFor(() => expect(!!screen.queryByTestId("live-transcript")).toBe(false));
     fireEvent.click(screen.getByTestId("meetings-live-row"));
     await waitFor(() => expect(screen.getByTestId("meetings-live-row").className).toContain("selected"));
     expect(screen.getByTestId("live-transcript")).toBeDefined();
@@ -465,4 +487,61 @@ test("Archive in a row menu moves the meeting to the Archived view, where Unarch
     fireEvent.click(screen.getByTestId("meetings-archive-back"));
     await until(() => expect(card(2)).toBeDefined());
     expect(card(1)).toBeDefined();
+});
+
+test("copying your own passage names you the way the screen does", async () => {
+    await setMyName("Abdullah");
+    try {
+        await openTranscript();
+        const copy = await waitFor(() => screen.getByTestId("meetings-turn-copy-0"));
+        await waitFor(() => expect(screen.getByTestId("meetings-turn-speaker-0").textContent).toBe("Abdullah"));
+        expect(copy.getAttribute("aria-label")).toBe("Copy passage spoken by Abdullah");
+        fireEvent.click(copy);
+        await waitFor(() => expect(backend.called("copy_text_to_clipboard")).toHaveLength(1));
+        fireEvent.contextMenu(screen.getByTestId("meetings-turn-0"), { clientX: 10, clientY: 10 });
+        fireEvent.click(await waitFor(() => screen.getByTestId("passage-menu-copy")));
+        await waitFor(() => expect(backend.called("copy_text_to_clipboard")).toHaveLength(2));
+        expect(backend.called("copy_text_to_clipboard").map(c => c.args.text)).toEqual(['Abdullah : "Hello there."', 'Abdullah : "Hello there."']);
+    } finally { await setMyName(""); }
+});
+
+test("a copied passage keeps its own quotes and line breaks as they read", async () => {
+    details.set(1, detail(1, { turns: [turn("sam", "Sam", 1200, 3000, 'She said "ship it" \\ today.')] }));
+    await openTranscript();
+    fireEvent.click(await waitFor(() => screen.getByTestId("meetings-turn-copy-0")));
+    await waitFor(() => expect(backend.called("copy_text_to_clipboard")).toHaveLength(1));
+    expect(backend.called("copy_text_to_clipboard")[0].args.text).toBe('Sam : "She said "ship it" \\ today."');
+});
+
+test("speaker pickers, merge undo and search hits use your name where the transcript does", async () => {
+    details.set(1, detail(1, { merges: [{ id: 3, from_speaker_name: "Speaker 2", into_speaker_name: "You" }] }));
+    await setMyName("Abdullah");
+    const options = (testId: string) => [...screen.getByTestId(testId).querySelectorAll("option")].map(o => o.textContent);
+    try {
+        await openTranscript();
+        fireEvent.click(await waitFor(() => screen.getByTestId("meetings-turn-assign-1")));
+        await waitFor(() => expect(options("meetings-assign-person-1")).toContain("Abdullah"));
+        fireEvent.click(screen.getByTestId("meetings-tab-speakers"));
+        await waitFor(() => expect(options("meetings-merge-select-sam")).toContain("Abdullah"));
+        expect(screen.getByTestId("meetings-undo-merge-btn").textContent).toBe("Undo merge: Speaker 2 → Abdullah");
+        backend.handlers.set("list_meetings", ({ search }) => search ? [summary(2, { match_ms: 0, match_speaker: "You", match_text: "Hello there." })] : list);
+        fireEvent.change(screen.getByTestId("meetings-search-input"), { target: { value: "hello" } });
+        const hit = await waitFor(() => screen.getByTestId("meetings-card-match-2"));
+        expect(hit.querySelector(".meeting-card-match-speaker")!.textContent).toBe("Abdullah");
+    } finally { await setMyName(""); }
+});
+
+test("finding in a transcript by your name keeps your passages, as \"you\" still does", async () => {
+    await setMyName("Abdullah");
+    const find = async (value: string) => {
+        fireEvent.change(screen.getByTestId("meetings-transcript-search"), { target: { value } });
+        await waitFor(() => expect(screen.queryByTestId("meetings-turn-1") === null).toBe(true));
+        return screen.queryByTestId("meetings-turn-0") !== null;
+    };
+    try {
+        await openTranscript();
+        await waitFor(() => screen.getByTestId("meetings-turn-1"));
+        expect(await find("abdul")).toBe(true);
+        expect(await find("you")).toBe(true);
+    } finally { await setMyName(""); }
 });

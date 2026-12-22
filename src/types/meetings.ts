@@ -124,7 +124,11 @@ export interface SpeakerVaultRecord {
 
 export interface PlatformCount {
     platform: string;
+    /** Meetings in the library, not counting archived ones. */
     count: number;
+    archived?: number;
+    /** How long those in the library last in all. */
+    total_ms?: number;
 }
 
 

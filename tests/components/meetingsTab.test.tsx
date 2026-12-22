@@ -7,14 +7,16 @@ const { render, fireEvent, screen, waitFor, cleanup } = await import("@testing-l
 const { MeetingsTab } = await import("../../src/components/settings/MeetingsTab");
 
 let detecting = true;
+let calls: unknown[] = [];
 beforeEach(() => {
     backend.reset();
     detecting = true;
+    calls = [];
     backend.handlers.set("get_audio_source_mode", () => "mic");
     backend.handlers.set("get_auto_record_meetings", () => false);
     backend.handlers.set("get_speaker_match_threshold", () => 0.6);
     backend.handlers.set("get_meeting_continue_minutes", () => 10);
-    backend.handlers.set("get_meeting_detection_status", () => ({ is_watching: detecting, active_meetings_count: 0 }));
+    backend.handlers.set("get_meeting_detection_status", () => ({ is_watching: detecting, supported: true, active_meetings: calls }));
 });
 afterEach(() => cleanup());
 
@@ -96,4 +98,20 @@ test("call notifications are on by default, save when turned off, and grey out w
     expect(toggle.checked).toBe(false);
     fireEvent.click(screen.getByTestId("meeting-detection-toggle"));
     await waitFor(() => expect(toggle.disabled).toBe(true));
+});
+
+// MeetingInfo as meeting_detector.rs sends it.
+const zoom = { pid: 4242, app_name: "zoom.us", title: "Zoom Meeting", url: "", platform: "zoom", confidence: 90, should_record: true, is_using_mic: true, is_playing_audio: true };
+const activeCalls = () => [...document.querySelectorAll(".info-row")].find((n) => n.textContent?.includes("Active calls"))?.querySelector(".info-row-value")?.textContent;
+
+test("Active calls counts the calls the detector reports, and follows them as they start and end", async () => {
+    calls = [zoom];
+    view(); await ready();
+    await waitFor(() => expect(activeCalls()).toBe("1 in progress"));
+    calls = [];
+    backend.emit("meeting-ended", zoom);
+    await waitFor(() => expect(activeCalls()).toBe("None detected"));
+    calls = [zoom];
+    backend.emit("meeting-detected", zoom);
+    await waitFor(() => expect(activeCalls()).toBe("1 in progress"));
 });

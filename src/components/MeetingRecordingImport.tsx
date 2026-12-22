@@ -27,7 +27,15 @@ interface Props {
   /** Recordings sent from elsewhere (Files → "Process as meeting…"). The import
    * dialog opens with them as soon as importing isn't blocked. */
   request?: MeetingImportRequest | null;
+  /** Opened from elsewhere (Meetings' "Add meeting" menu): its own button is left out. */
+  hideTrigger?: boolean;
+  /** Filled with the function that opens the import dialog. */
+  openRef?: React.MutableRefObject<(() => void) | null>;
+  /** What the left-out button would show, for the menu item that replaces it. */
+  onTriggerChange?: (trigger: ImportTriggerState) => void;
 }
+
+export interface ImportTriggerState { label: string; disabled: boolean; title?: string }
 
 export interface MeetingImportRequest { id: number; paths: string[]; title?: string }
 
@@ -39,7 +47,7 @@ export function recordingDate(value: string | null): string {
   return value ? new Date(value).toLocaleString() : "Unknown recording time";
 }
 
-export function MeetingRecordingImport({ compact = false, isVisible = true, blocked = false, blockedReason, hasDiarizationModel = true, onProcessingChange, onComplete, dropTargetRef, modelId, useGpu, request }: Props) {
+export function MeetingRecordingImport({ compact = false, isVisible = true, blocked = false, blockedReason, hasDiarizationModel = true, onProcessingChange, onComplete, dropTargetRef, modelId, useGpu, request, hideTrigger = false, openRef, onTriggerChange }: Props) {
   const [modalOpen, setModalOpen] = useState(false);
   const modalPresence = usePresence(modalOpen, EXIT_MS);
   const [sources, setSources] = useState<RecordingSource[]>([]);
@@ -52,7 +60,6 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
   const [importing, setImporting] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
-  const [stoppedNotice,setStoppedNotice] = useState("");
   /** The recordings waiting here are ones the last import failed on. */
   const [failedLeftover, setFailedLeftover] = useState(false);
   const zone = useRef<HTMLDivElement>(null);
@@ -203,41 +210,38 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
     startImportBatch(jobs.map((job, index) => ({ title: jobTitles[index], files: job.length })));
     const failed: RecordingSource[] = [];
     let lastId: number | null = null;
-    let completed = 0; let stopped = false;
-    setStoppedNotice("");
     try {
       for (let index = 0; index < jobs.length; index++) {
         const job = jobs[index];
         const jobTitle = jobTitles[index];
         updateImportItem(index, { status: "processing" });
         try {
-          // Another long job (e.g. NuExtract naming meetings) may hold the
+          // Another long job (e.g. Taurscribe Actions naming meetings) may hold the
           // lock: wait for it rather than failing this and every later file.
           lastId = await waitWhileBusy(
             () => invoke<number>("import_meeting_recordings", { paths: job.map(s => s.path), title: jobTitle, expectedSpeakers: count, modelId, useGpu }),
             { shouldStop: () => importStopRequested() || !mounted.current, onWait: () => updateImportItem(index, { status: "waiting", queued: true }) },
           );
-          completed++;
           updateImportItem(index, { status: "done", meetingId: lastId, queued: false });
         } catch (reason) {
+          if (String(reason).includes("Meeting processing stopped") || importStopRequested()) { stopRemainingImports(); break; }
           failed.push(...job);
-          if (String(reason).includes("Meeting processing stopped") || importStopRequested()) {failed.push(...jobs.slice(index+1).flat());stopped=true;stopRemainingImports();break;}
           updateImportItem(index, { status: "failed", error: String(reason) });
         }
         if (mounted.current) setBatchProgress({ completed: index + 1, total: jobs.length });
       }
       if (mounted.current) {
-        // Stopping cancels the batch: nothing stays queued (the recordings are
-        // untouched and can be imported again). Failures stay, ready to retry.
-        const keep = stopped ? [] : failed;
-        setSources(keep);
-        if (keep.length && !combineAll) setTitle(keep[0].name.replace(/\.[^.]+$/, ""));
-        if (!keep.length) { setTitle(""); setExpectedSpeakers(""); manualOrder.current = false; setApprovedGroups(new Set()); }
-        setFailedLeftover(keep.length > 0);
+        // Stopping cancels the batch: the stopped and waiting recordings don't
+        // stay queued (they are untouched and can be imported again). Failures
+        // stay, ready to retry.
+        setSources(failed);
+        if (failed.length && !combineAll) setTitle(failed[0].name.replace(/\.[^.]+$/, ""));
+        if (!failed.length) { setTitle(""); setExpectedSpeakers(""); manualOrder.current = false; setApprovedGroups(new Set()); }
+        setFailedLeftover(failed.length > 0);
         // Failures are reported once, by Meetings' import card (with Retry and
-        // Dismiss); a single stopped meeting by its "processing stopped" card.
+        // Dismiss), as is a stopped batch; a single stopped meeting by its
+        // "processing stopped" card.
         setError("");
-        if (stopped && jobs.length > 1) setStoppedNotice(`${completed} of ${jobs.length} meetings imported before you stopped. Import the rest again whenever you like.`);
         if (lastId !== null) callbacks.current.onComplete(lastId);
       }
     }
@@ -250,6 +254,14 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
     }
   };
   const disabled = blocked || importing;
+  const triggerLabel = importing ? "Importing…" : sources.length ? `Import · ${sources.length}` : compact ? "Import" : "Import recordings";
+  const triggerTitle = blocked && !importing ? blockedReason : undefined;
+  const triggerChange = useRef(onTriggerChange);
+  triggerChange.current = onTriggerChange;
+  useEffect(() => {
+    triggerChange.current?.({ label: importing ? "Importing…" : sources.length ? `Import recordings · ${sources.length}` : "Import recording…", disabled, title: triggerTitle });
+  }, [importing, sources.length, disabled, triggerTitle]);
+  if (openRef) openRef.current = openModal;
   const warnings = combineAll ? recordingWarnings(sources) : [];
   const nearbyGroups = nearbyRecordingGroups(sources);
   const plannedCount = planRecordingImports(sources, combineAll, approvedGroups).length;
@@ -271,12 +283,8 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
       <div className="meeting-import-launcher-copy"><strong>{importing ? `Importing meetings · ${batchProgress.completed}/${batchProgress.total}` : sources.length ? `${sources.length} recording${sources.length === 1 ? "" : "s"} ready to import` : "Add a meeting recording"}</strong>
         {importing && <p>You can keep using the app.</p>}
       </div>
-      <span className="meeting-import-open-wrap" title={blocked && !importing ? blockedReason : undefined}><button id="meeting-import-open" data-testid="meeting-import-open" type="button" className="meeting-vault-btn" onClick={openModal} disabled={disabled}>{importing ? "Importing…" : sources.length ? `Import · ${sources.length}` : compact ? "Import" : "Import recordings"}</button></span>
+      {!hideTrigger && <span className="meeting-import-open-wrap" title={blocked && !importing ? blockedReason : undefined}><button id="meeting-import-open" data-testid="meeting-import-open" type="button" className="meeting-vault-btn" onClick={openModal} disabled={disabled}>{triggerLabel}</button></span>}
     </div>
-    {stoppedNotice && !modalOpen && <p id="meeting-import-stopped-notice" data-testid="meeting-import-stopped-notice" className="meeting-import-notice" role="status">
-      {stoppedNotice}
-      <button id="meeting-recording-import-button-1" data-testid="meeting-recording-import-button-1" type="button" className="meeting-import-notice-dismiss" aria-label="Dismiss" onClick={() => setStoppedNotice("")}><IconX size={12} /></button>
-    </p>}
     {error && !modalOpen && <p id="meeting-import-error" data-testid="meeting-import-error" className="meeting-import-error meeting-import-error--inline" role="alert" title={error}>
       <span>{error}</span>
       <button id="meeting-recording-import-button-2" data-testid="meeting-recording-import-button-2" type="button" className="meeting-import-notice-dismiss" aria-label="Dismiss" onClick={() => setError("")}><IconX size={12} /></button>
@@ -338,7 +346,7 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
         </div>
         <footer className="meeting-import-modal-footer">
           <button id="meeting-import-footer-close-btn" data-testid="meeting-import-footer-close-btn" type="button" className="meeting-vault-btn" onClick={closeModal} disabled={importing}>Close</button>
-          <button id="meeting-import-submit" data-testid="meeting-import-submit" type="button" className="meeting-import-submit" onClick={importMeeting} disabled={disabled || inspecting || !sources.length || ((combineAll || sources.length === 1) && !title.trim())}>{importing ? "Importing and processing…" : warnings.length ? "Import together anyway" : `Import ${plannedCount} meeting${plannedCount === 1 ? "" : "s"}`}</button>
+          <button id="meeting-import-submit" data-testid="meeting-import-submit" type="button" className="meeting-import-submit" onClick={importMeeting} disabled={disabled || inspecting || !sources.length || ((combineAll || sources.length === 1) && !title.trim())}>{importing ? "Importing and processing…" : warnings.length ? "Import together anyway" : plannedCount === 0 ? "Import meetings" : `Import ${plannedCount} meeting${plannedCount === 1 ? "" : "s"}`}</button>
         </footer>
       </div>
     </div>}</ModalLayer>

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { IconChevronRight, IconFilter, IconSearch, IconVideo, IconX } from "./Icons";
 import type { MeetingInfo } from "./MeetingHeaderPill";
 import type { MeetingSummaryRecord } from "../types/meetings";
@@ -6,8 +6,10 @@ import { DeviceChip } from "./DeviceChip";
 import { ImportBatchList } from "./ImportBatchList";
 import { BulkNameSuggestions } from "./BulkNameSuggestions";
 import { MyTasks } from "./MyTasks";
+import { shownName, useMyName } from "../utils/myName";
+import { Presence } from "./Presence";
 import { MeetingHistoryControls } from "./MeetingHistoryControls";
-import { looksLikeFileName } from "../utils/meetingNames";
+import { displayMeetingTitle, looksLikeFileName } from "../utils/meetingNames";
 import { clearImportBatch, dismissImportBatch, importBatchCounts, importFailureReasons, requestImportStop, retryFailedImports, useImportBatch } from "../utils/importBatch";
 import { useMeetingTitleSuggestion } from "../hooks/useMeetingTitleSuggestion";
 import { EXIT_MS, usePresence } from "../hooks/usePresence";
@@ -26,17 +28,33 @@ export interface ImportPreviewParagraphs {
 
 export interface LibraryProcessing {
   queued: { job_id: string; title: string }[];
-  job: { title: string; stage?: string } | null;
+  job: { title: string; stage?: string; job_id?: string } | null;
+  /** Jobs whose live transcript can be read while they wait or process. */
+  liveDraftJobs: string[];
   elapsed: number;
   preview: ImportPreviewParagraphs | null;
   stopping: boolean;
   stopped: boolean;
-  error: string | null;
+  /** The library entry holding the stopped meeting's recording, when one was kept. */
+  keptRecordingId: number | null;
+  /** Meetings that failed, oldest first; each stays until it is dismissed. */
+  failures: ProcessingFailure[];
+}
+
+export interface ProcessingFailure {
+  id: number;
+  title: string;
+  message: string;
+  /** From an import, whose own card lists what failed. */
+  imported: boolean;
 }
 
 interface MeetingLibraryProps {
   meetings: MeetingSummaryRecord[];
   loading: boolean;
+  /** Why the list couldn't be read, or "". */
+  loadError?: string;
+  onRetry?: () => void;
   selectedId: number | null;
   searchQuery: string;
   onSearch: (query: string) => void;
@@ -50,7 +68,10 @@ interface MeetingLibraryProps {
   onOpenMenu: (id: number, at: { x: number; y: number }) => void;
   onLoadMore: () => void;
   canLoadMore: boolean;
+  /** Every meeting kept, archived ones included. */
   historyCount: number;
+  /** How many the list is showing: "6 meetings", "1 match". */
+  countLabel: string;
   recording: boolean;
   recordingClock: string;
   activeMeeting: MeetingInfo | null;
@@ -59,15 +80,22 @@ interface MeetingLibraryProps {
   processing: LibraryProcessing;
   onOpenImported: (id: number) => void;
   onReadPreview: () => void;
+  onReadLiveDraft: (jobId: string) => void;
   onStopProcessing: () => void;
   onDismissStopped: () => void;
-  onDismissError: () => void;
+  /** Without an id, every import failure. */
+  onDismissError: (id?: number) => void;
   tasksOpen: boolean;
   onOpenTask: (id: number, ms?: number) => void;
   onCloseTasks: () => void;
+  /** A task was ticked in My tasks: the meeting it belongs to changed. */
+  onTaskChanged?: (meetingId: number) => void;
+  /** An export or copy that failed while no meeting page is there to show it. */
+  actionError?: string;
+  onDismissActionError?: () => void;
   useGpu?: boolean;
   speechModelMissing: boolean;
-  onRenamed: () => void;
+  onRenamed: (meetingId: number) => void;
 }
 
 /** "31 min", "1 h 4 min", "40 s": short enough for a list row. */
@@ -88,16 +116,24 @@ const liveTitleOf = (active: MeetingInfo | null) =>
 
 /** Search, filters, archive, cards, processing and import cards, and the live row. */
 export function MeetingLibrary({
-  meetings, loading, selectedId, searchQuery, onSearch, platform, onPlatform, platforms, showArchived, onArchiveView,
-  onOpen, onOpenAt, onOpenMenu, onLoadMore, canLoadMore, historyCount,
+  meetings, loading, loadError, onRetry, selectedId, searchQuery, onSearch, platform, onPlatform, platforms, showArchived, onArchiveView,
+  onOpen, onOpenAt, onOpenMenu, onLoadMore, canLoadMore, historyCount, countLabel,
   recording, recordingClock, activeMeeting, liveSelected, onOpenLive,
-  processing, onOpenImported, onReadPreview, onStopProcessing, onDismissStopped, onDismissError,
-  tasksOpen, onOpenTask, onCloseTasks, useGpu, speechModelMissing, onRenamed,
+  processing, onOpenImported, onReadPreview, onReadLiveDraft, onStopProcessing, onDismissStopped, onDismissError,
+  tasksOpen, onOpenTask, onCloseTasks, useGpu, speechModelMissing, onRenamed, onTaskChanged, actionError, onDismissActionError,
 }: MeetingLibraryProps) {
   const arrivals = useSyncArrivals(meetings, m => m.id, m => m.origin_device, "meetings");
   const syncDeviceState = useSyncDevices();
+  const myName = useMyName();
   const [filtersOpen, setFiltersOpen] = useState(false);
   const filtersPresence = usePresence(filtersOpen, EXIT_MS);
+  const filterBar = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!filtersOpen || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+    const onPointerDown = (e: PointerEvent) => { if (!filterBar.current?.contains(e.target as Node | null)) setFiltersOpen(false); };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, [filtersOpen]);
   const [groupByPlatform, setGroupByPlatform] = useState(false);
   const [collapsedPlatforms, setCollapsedPlatforms] = useState<Record<string, boolean>>({});
   const [bulkNaming, setBulkNaming] = useState<{ id: number; title: string }[] | null>(null);
@@ -105,6 +141,7 @@ export function MeetingLibrary({
   const names = useMeetingTitleSuggestion(null, useGpu);
   const importBatch = useImportBatch();
   const batchItems = importBatch && (importBatch.items.length > 1 || (!importBatch.running && importBatch.items.some(item => item.status === "failed"))) ? importBatch.items : null;
+  const failures = processing.failures.filter(failure => !(batchItems && failure.imported));
   const importPercent = processing.preview && processing.preview.total_ms > 0 ? Math.min(100, Math.round(processing.preview.completed_ms / processing.preview.total_ms * 100)) : null;
   const fileNamedMeetings = meetings.filter(m => looksLikeFileName(m.title));
   const grouped: Record<string, MeetingSummaryRecord[]> = {};
@@ -143,7 +180,7 @@ export function MeetingLibrary({
           onOpenMenu(m.id, { x: e.clientX, y: e.clientY });
         }}
       >
-        <h3 className="meeting-card-title">{m.title}</h3>
+        <h3 className="meeting-card-title" title={displayMeetingTitle(m.title) !== m.title ? m.title : undefined}>{displayMeetingTitle(m.title)}</h3>
         <div className="meeting-row-meta">
           <span className="meeting-row-platform" style={{ "--platform": meta.color } as React.CSSProperties}><i aria-hidden="true" />{meta.label}</span>
           <span>{when}</span>
@@ -157,7 +194,7 @@ export function MeetingLibrary({
             onClick={e => { e.stopPropagation(); onOpenAt(m.id, m.match_ms!); }} onKeyDown={e => e.stopPropagation()}
             title={m.has_audio ? "Open and play from here" : "Open the transcript here"}>
             <span className="meeting-card-match-time">▶ {Math.floor(m.match_ms / 60000)}:{String(Math.floor(m.match_ms / 1000) % 60).padStart(2, "0")}</span>
-            {m.match_speaker && <span className="meeting-card-match-speaker">{m.match_speaker}</span>}
+            {m.match_speaker && <span className="meeting-card-match-speaker">{shownName(m.match_speaker, myName)}</span>}
             <span className="meeting-card-match-text">{highlightMatch(m.match_text, searchQuery)}</span>
           </button>
         )}
@@ -167,7 +204,8 @@ export function MeetingLibrary({
 
   return (
     <aside className="meeting-library" aria-label="Meeting library">
-      <div className="meeting-filter-bar">
+      <div className="meeting-filter-bar" ref={filterBar}
+        onKeyDown={e => { if (e.key === "Escape" && filtersOpen) { e.stopPropagation(); setFiltersOpen(false); document.getElementById("meetings-filter-btn")?.focus(); } }}>
         <div className="meeting-search-input-wrap">
           <IconSearch size={15} className="meeting-search-icon" />
           <input
@@ -191,12 +229,15 @@ export function MeetingLibrary({
           aria-expanded={filtersOpen} aria-controls="meetings-filter-popover" aria-label="Filter and sort meetings"
           onClick={() => setFiltersOpen(open => !open)}><IconFilter size={14} /></button>
         <div id="meetings-filter-popover" className={`meeting-library-filters${filtersPresence.leaving ? " is-collapsing" : ""}`} hidden={!filtersPresence.render}>
+          <label className="meeting-library-filter-label" htmlFor="meetings-platform-filter">Source</label>
           <select id="meetings-platform-filter" data-testid="meetings-platform-filter" aria-label="Filter meetings by platform" value={platform} onChange={e => onPlatform(e.target.value)}>
             {platforms.map(item => <option key={item} value={item}>{item === "All" ? "All sources" : getPlatformMeta(item).label}</option>)}
           </select>
+          <label className="meeting-library-filter-label" htmlFor="meetings-list-order">Order</label>
           <select id="meetings-list-order" data-testid="meetings-list-order" aria-label="Meeting list order" value={groupByPlatform ? "platform" : "recent"} onChange={e => setGroupByPlatform(e.target.value === "platform")}>
             <option value="recent">Recent first</option><option value="platform">By source</option>
           </select>
+          <label className="meeting-library-filter-label" htmlFor="meetings-archive-view">Show</label>
           <select id="meetings-archive-view" data-testid="meetings-archive-view" aria-label="Show meetings or archived meetings" value={showArchived ? "archived" : "current"} onChange={e => onArchiveView(e.target.value === "archived")}>
             <option value="current">Meetings</option><option value="archived">Archived</option>
           </select>
@@ -228,6 +269,7 @@ export function MeetingLibrary({
             <div className="meeting-processing-body">
               <span className="meeting-processing-label">{job.title || "Meeting recording"}</span>
               <span className="meeting-processing-detail">Audio saved · waiting to transcribe</span>
+              {processing.liveDraftJobs.includes(job.job_id) && <button id={`meetings-queued-read-live-btn-${job.job_id}`} data-testid="meetings-queued-read-live-btn" className="detail-tool-btn" type="button" onClick={() => onReadLiveDraft(job.job_id)}>Read live transcript</button>}
             </div>
           </div>
         ))}
@@ -249,11 +291,12 @@ export function MeetingLibrary({
               )}
               {batchItems && <ImportBatchList items={batchItems} percent={importPercent} stage={processing.job.stage} onOpen={onOpenImported} />}
               {!!processing.preview?.paragraphs.length && <button id="meetings-processing-read-transcript-btn" data-testid="meetings-processing-read-transcript-btn" className="detail-tool-btn" type="button" onClick={onReadPreview}>Read transcript · speaker labels pending</button>}
+              {!!processing.job.job_id && processing.liveDraftJobs.includes(processing.job.job_id) && <button id="meetings-processing-read-live-btn" data-testid="meetings-processing-read-live-btn" className="detail-tool-btn" type="button" onClick={() => onReadLiveDraft(processing.job!.job_id!)}>Read live transcript</button>}
               <button id="meeting-processing-stop" data-testid="meeting-processing-stop" className="detail-tool-btn" type="button" disabled={processing.stopping || processing.job.stage?.startsWith("Saving")} onClick={() => void onStopProcessing()}>{processing.stopping ? "Stopping…" : "Stop processing"}</button>
             </div>
           </div>
         )}
-        {tasksOpen && <MyTasks onOpen={(id, ms) => { onCloseTasks(); onOpenTask(id, ms); }} onClose={onCloseTasks} />}
+        <Presence show={tasksOpen}><MyTasks onOpen={(id, ms) => { onCloseTasks(); onOpenTask(id, ms); }} onClose={onCloseTasks} onChanged={onTaskChanged} /></Presence>
         {bulkNaming && <BulkNameSuggestions meetings={bulkNaming} useGpu={useGpu} onRenamed={onRenamed} onOpen={onOpen} onClose={() => setBulkNaming(null)} />}
         {!processing.job && !batchItems && !bulkNaming && !fileNamesHidden && names.available && fileNamedMeetings.length > 0 && (
           <div id="file-named-meetings" data-testid="file-named-meetings" className="meeting-processing-card bulk-names-nudge" role="status">
@@ -263,27 +306,46 @@ export function MeetingLibrary({
           </div>
         )}
         {!processing.job && batchItems && ImportBatchCard({ items: batchItems, running: !!importBatch?.running, namesAvailable: names.available, speechModelMissing, meetings, onOpen: onOpenImported, onSuggest: rows => { setBulkNaming(rows); clearImportBatch(); }, onDismiss: () => { onDismissError(); dismissImportBatch(); } })}
-        {!processing.job && processing.stopped && <div id="meeting-processing-stopped" data-testid="meeting-processing-stopped" className="meeting-processing-card" role="status">
-          <div className="meeting-processing-body"><span>Meeting processing stopped</span><span className="meeting-processing-detail">Saved meetings and original recordings are unchanged.</span>
+        {!processing.job && processing.stopped && !batchItems && <div id="meeting-processing-stopped" data-testid="meeting-processing-stopped" className="meeting-processing-card" role="status">
+          <div className="meeting-processing-body"><span>Meeting processing stopped</span><span className="meeting-processing-detail">{processing.keptRecordingId != null ? "The recording is in your meetings. Re-transcribe it whenever you like." : "Saved meetings and original recordings are unchanged."}</span>
+            {processing.keptRecordingId != null && <button id="meetings-stopped-open-btn" data-testid="meetings-stopped-open-btn" className="detail-tool-btn" type="button" onClick={() => { onDismissStopped(); onOpen(processing.keptRecordingId!); }}>Open recording</button>}
             {!!processing.preview?.paragraphs.length && <button id="meetings-stopped-read-transcript-btn" data-testid="meetings-stopped-read-transcript-btn" className="detail-tool-btn" type="button" onClick={onReadPreview}>Read partial transcript</button>}
             <button id="meetings-stopped-dismiss-btn" data-testid="meetings-stopped-dismiss-btn" className="detail-tool-btn" type="button" onClick={onDismissStopped}>Dismiss</button>
           </div>
         </div>}
-        {!processing.job && processing.error && !batchItems && (
-          <div id="meetings-processing-error" data-testid="meetings-processing-error" className="meeting-processing-card meeting-processing-card--error" role="alert">
+        {actionError && (
+          <div id="meetings-action-error" data-testid="meetings-action-error" className="meeting-processing-card meeting-processing-card--error" role="alert">
             <span className="meeting-processing-dot meeting-processing-dot--error" aria-hidden="true" />
             <div className="meeting-processing-body">
-              <span className="meeting-processing-label">{processing.error.startsWith("Meeting saved") ? "Meeting saved" : "Meeting processing failed"}</span>
-              <span className="meeting-processing-detail" title={processing.error}>{processing.error}</span>
-              {!!processing.preview?.paragraphs.length && <button id="meetings-error-read-transcript-btn" data-testid="meetings-error-read-transcript-btn" className="detail-tool-btn" type="button" onClick={onReadPreview}>Read partial transcript</button>}
+              <span className="meeting-processing-detail" title={actionError}>{actionError}</span>
             </div>
-            <button id="meetings-dismiss-processing-error-btn" data-testid="meetings-dismiss-processing-error-btn" type="button" className="meeting-processing-dismiss" aria-label="Dismiss processing error" onClick={onDismissError}>
+            <button id="meetings-dismiss-action-error-btn" data-testid="meetings-dismiss-action-error-btn" type="button" className="meeting-processing-dismiss" aria-label="Dismiss error" onClick={onDismissActionError}>
               <IconX size={12} />
             </button>
           </div>
         )}
+        {failures.map((failure, index) => (
+          <div id={index ? `meetings-processing-error-${failure.id}` : "meetings-processing-error"} data-testid="meetings-processing-error" key={failure.id} className="meeting-processing-card meeting-processing-card--error" role="alert">
+            <span className="meeting-processing-dot meeting-processing-dot--error" aria-hidden="true" />
+            <div className="meeting-processing-body">
+              <span className="meeting-processing-label">{failure.message.startsWith("Meeting saved") ? "Meeting saved" : "Meeting processing failed"}</span>
+              {failure.title && <h3 className="meeting-card-title">{failure.title}</h3>}
+              <span className="meeting-processing-detail" title={failure.message}>{failure.message}</span>
+              {!processing.job && index === failures.length - 1 && !!processing.preview?.paragraphs.length && <button id="meetings-error-read-transcript-btn" data-testid="meetings-error-read-transcript-btn" className="detail-tool-btn" type="button" onClick={onReadPreview}>Read partial transcript</button>}
+            </div>
+            <button id={index ? `meetings-dismiss-processing-error-btn-${failure.id}` : "meetings-dismiss-processing-error-btn"} data-testid="meetings-dismiss-processing-error-btn" type="button" className="meeting-processing-dismiss" aria-label="Dismiss processing error" onClick={() => onDismissError(failure.id)}>
+              <IconX size={12} />
+            </button>
+          </div>
+        ))}
         {loading && meetings.length === 0 ? (
           <div className="meeting-list-empty">Loading recorded meetings...</div>
+        ) : loadError && meetings.length === 0 ? (
+          <div className="meeting-list-empty" id="meetings-load-error" data-testid="meetings-load-error" role="alert">
+            <p>Couldn't load your meetings.</p>
+            <span style={{ fontSize: "11px" }}>{loadError}</span>
+            <button id="meetings-load-retry" data-testid="meetings-load-retry" type="button" className="turn-clip-btn" onClick={onRetry}>Try again</button>
+          </div>
         ) : meetings.length === 0 && processing.job ? null : meetings.length === 0 ? (
           <div className="meeting-list-empty">
             <IconVideo size={28} style={{ opacity: 0.3 }} />
@@ -327,7 +389,7 @@ export function MeetingLibrary({
         )}
         {canLoadMore && <button id="meetings-load-more-btn" data-testid="meetings-load-more-btn" type="button" className="meeting-load-more" disabled={loading} onClick={onLoadMore}>{loading ? "Loading…" : "Load more meetings"}</button>}
       </div>
-      <MeetingHistoryControls count={historyCount} onSelect={onOpen} />
+      {!(loadError && meetings.length === 0) && <MeetingHistoryControls count={historyCount} label={countLabel} onSelect={onOpen} />}
     </aside>
   );
 }
@@ -360,7 +422,7 @@ function ImportBatchCard({ items, running, namesAvailable, speechModelMissing, m
             {reasons.slice(0, 3).map(({ reason, count }) => <li key={reason} title={reason}>
               {reasons.length > 1 || count < counts.failed ? <strong>{count} failed: </strong> : null}{reason}
             </li>)}
-            {reasons.length > 3 && <li>…and {reasons.length - 3} other problems (hover a failed meeting to see why)</li>}
+            {reasons.length > 3 && <li>…and {reasons.length - 3} other problem{reasons.length === 4 ? "" : "s"} (hover a failed meeting to see why)</li>}
           </ul>
         )}
         <ImportBatchList items={items} percent={null} onOpen={onOpen} />

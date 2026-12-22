@@ -10,7 +10,7 @@ export type ImportItemStatus = 'waiting' | 'processing' | 'done' | 'failed' | 's
 
 export interface ImportItem {
     title: string;
-    /** Waiting for another job (e.g. NuExtract naming meetings) to finish. */
+    /** Waiting for another job (e.g. Taurscribe Actions naming meetings) to finish. */
     queued?: boolean;
     files: number;
     status: ImportItemStatus;

@@ -3,6 +3,7 @@
 import type React from "react";
 import { IconMic, IconVideo } from "./Icons";
 import { isPlaceholderName } from "./SpeakerNamingDialog";
+import { safeFileName } from "../utils/fileName";
 import { levelToPercent } from "../utils/audioLevel";
 import { useDualLevels } from "../hooks/useDualLevels";
 
@@ -54,9 +55,7 @@ export interface MeetingImportStatus {
 
 /** A safe download name for a meeting's notes ("Budget: Q3/Q4" → "Budget_Q3_Q4_transcript.md"). */
 export function exportFileName(title: string, format: "markdown" | "text" | "json"): string {
-  // Control characters are invalid in file names, so matching them is the point.
-  // eslint-disable-next-line no-control-regex
-  const base = title.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").trim().replace(/\s+/g, "_") || "meeting";
+  const base = safeFileName(title, "meeting").replace(/\s+/g, "_");
   return `${base}_transcript.${format === "markdown" ? "md" : format === "json" ? "json" : "txt"}`;
 }
 

@@ -58,15 +58,15 @@ export function ImportBatchList({ items, percent, stage, onOpen }: {
                             {item.files > 1 && <span className="import-batch-files"> · {item.files} files</span>}
                         </span>
                         <span className="import-batch-status">
-                            {transcribing ? `${percent}%` : step ?? (item.status === "waiting" && item.queued ? "Waiting for NuExtract" : STATUS_LABEL[item.status])}
+                            {transcribing ? `${percent}%` : step ?? (item.status === "waiting" && item.queued ? "Waiting for Taurscribe Actions" : STATUS_LABEL[item.status])}
                         </span>
                         {live && (transcribing ? (
-                            <span className="import-batch-bar" role="progressbar" aria-label={`${item.title} transcription progress`}
+                            <span id={`import-batch-bar-${index}`} data-testid={`import-batch-bar-${index}`} className="import-batch-bar" role="progressbar" aria-label={`${item.title} transcription progress`}
                                 aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent!}>
                                 <span style={{ width: `${percent}%` }} />
                             </span>
                         ) : (
-                            <span className="import-batch-bar import-batch-bar--busy" role="progressbar" aria-label={`${item.title}: ${step}`}>
+                            <span id={`import-batch-busy-${index}`} data-testid={`import-batch-busy-${index}`} className="import-batch-bar import-batch-bar--busy" role="progressbar" aria-label={`${item.title}: ${step}`}>
                                 <span />
                             </span>
                         ))}

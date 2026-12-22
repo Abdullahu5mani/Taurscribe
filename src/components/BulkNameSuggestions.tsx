@@ -1,22 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { waitWhileBusy } from "../utils/waitWhileBusy";
+import { useHoldViews } from "../hooks/useWindowParked";
 
-type Row = { id: number; title: string; status: "waiting" | "busy" | "ready" | "used" | "failed"; suggestion?: string; error?: string };
+type Row = { id: number; title: string; status: "waiting" | "busy" | "ready" | "used" | "kept" | "failed"; suggestion?: string; error?: string };
 
 /**
- * NuExtract suggests a name for each meeting in turn. Nothing is renamed until
+ * Taurscribe Actions suggests a name for each meeting in turn. Nothing is renamed until
  * the user picks Use (one) or Use all (every ready suggestion).
  */
 export function BulkNameSuggestions({ meetings, useGpu, onRenamed, onOpen, onClose }: {
   meetings: { id: number; title: string }[];
   useGpu?: boolean;
-  onRenamed: () => void;
+  onRenamed: (meetingId: number) => void;
   onOpen: (id: number) => void;
   onClose: () => void;
 }) {
   const [rows, setRows] = useState<Row[]>(() => meetings.map(m => ({ ...m, status: "waiting" })));
   const [running, setRunning] = useState(true);
+  useHoldViews(running);
   const stopped = useRef(false), request = useRef<string | null>(null);
   const patch = (id: number, change: Partial<Row>) => setRows(old => old.map(r => r.id === id ? { ...r, ...change } : r));
 
@@ -56,9 +58,15 @@ export function BulkNameSuggestions({ meetings, useGpu, onRenamed, onOpen, onClo
   const use = async (row: Row) => {
     if (!row.suggestion) return;
     try {
+      // Renamed since the names were asked for: that title wins.
+      const now = (await invoke<{ title?: string } | null>("get_meeting_detail", { meetingId: row.id }))?.title;
+      if (now != null && now.trim() !== row.title.trim() && now.trim() !== row.suggestion.trim()) {
+        patch(row.id, { status: "kept", title: now });
+        return;
+      }
       await invoke("update_meeting_title", { meetingId: row.id, title: row.suggestion });
       patch(row.id, { status: "used" });
-      onRenamed();
+      onRenamed(row.id);
     } catch (e) { patch(row.id, { status: "failed", error: `Couldn't rename: ${e}` }); }
   };
   const ready = rows.filter(r => r.status === "ready");
@@ -72,9 +80,9 @@ export function BulkNameSuggestions({ meetings, useGpu, onRenamed, onOpen, onClo
       </div>
       <ol className="bulk-names-list">
         {rows.map(r => <li key={r.id} className={`bulk-names-row bulk-names-row--${r.status}`} data-testid={`bulk-name-${r.id}`}>
-          <button type="button" className="bulk-names-old" onClick={() => onOpen(r.id)} title="Open meeting">{r.title}</button>
+          <button id={`bulk-names-open-${r.id}`} data-testid={`bulk-names-open-${r.id}`} type="button" className="bulk-names-old" onClick={() => onOpen(r.id)} title={`Open ${r.title}`}>{r.title}</button>
           <span className="bulk-names-arrow" aria-hidden="true">→</span>
-          <span className="bulk-names-new">
+          <span className="bulk-names-new" title={r.suggestion}>
             {r.status === "busy" ? <span className="bulk-names-thinking">Reading…</span>
               : r.status === "waiting" ? <span className="bulk-names-muted">{running ? "Waiting" : "Skipped"}</span>
               : r.status === "failed" ? <span className="bulk-names-error" title={r.error}>No name</span>
@@ -82,6 +90,7 @@ export function BulkNameSuggestions({ meetings, useGpu, onRenamed, onOpen, onClo
           </span>
           {r.status === "ready" && <button type="button" className="meeting-title-suggestion-use" id={`bulk-name-use-${r.id}`} data-testid={`bulk-name-use-${r.id}`} onClick={() => void use(r)}>Use</button>}
           {r.status === "used" && <span className="bulk-names-done">Renamed</span>}
+          {r.status === "kept" && <span className="bulk-names-done">Kept your title</span>}
         </li>)}
       </ol>
       <div className="bulk-names-footer">

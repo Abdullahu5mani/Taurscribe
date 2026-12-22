@@ -1644,3 +1644,98 @@ test("the archive view requests archived meetings and leaves the open meeting", 
     expect(lastCall("list_meetings")?.args.archived).toBe(false);
     expect(byTest(handle.current, "meetings-archive-banner")).toBeUndefined();
 });
+
+const { resetMyName } = await import("../../src/utils/myName");
+const { clearImportBatch } = await import("../../src/utils/importBatch");
+
+test("an export that fails with no meeting open is reported above the list, and can be dismissed", async () => {
+    savePath = "/Volumes/USB/Meeting_2.md";
+    invokeOverride = (cmd) => cmd === "save_meeting_notes" ? Promise.reject("Couldn't write it: Read-only file system") : undefined;
+    const view = render();
+    await view.settle();
+    const exportRow = async () => {
+        rightClick(byTest(view.handle.current, "meetings-card-2"));
+        await view.settle();
+        byTest(view.handle.current, "meetings-menu-export-page").props.onClick();
+        await view.settle();
+        await byTest(view.handle.current, "meetings-menu-export-md").props.onClick();
+        await view.settle();
+    };
+    // With a meeting open the error stays on its page, once.
+    await exportRow();
+    expect(byTest(view.handle.current, "meetings-toolbar-error")).toBeDefined();
+    expect(byTest(view.handle.current, "meetings-action-error")).toBeUndefined();
+    byTest(view.handle.current, "meetings-detail-back-btn").props.onClick();
+    await view.settle();
+    expect(byTest(view.handle.current, "meetings-action-error")).toBeUndefined();
+    await exportRow();
+    expect(textOf(byTest(view.handle.current, "meetings-action-error"))).toContain("Couldn't export the notes: Couldn't write it: Read-only file system");
+    byTest(view.handle.current, "meetings-dismiss-action-error-btn").props.onClick();
+    await view.settle();
+    expect(byTest(view.handle.current, "meetings-action-error")).toBeUndefined();
+    view.unmount();
+});
+
+test("a new import takes down the last import's failure, but not a recorded call's", async () => {
+    clearImportBatch();
+    const view = render();
+    await view.settle();
+    const started = listeners.get("meeting-processing-started")!, done = listeners.get("meeting-processing-finished")!;
+    // As the backend sends them: every start has a job id; an import's end has none.
+    started({ payload: { job_id: "call-1", title: "Standup", platform: "meet" } });
+    await view.settle();
+    done({ payload: { job_id: "call-1", meeting_id: null, error: "Microphone lost" } });
+    await view.settle();
+    started({ payload: { job_id: "file-1", title: "Broken file", platform: "Imported recording" } });
+    await view.settle();
+    done({ payload: { meeting_id: null, error: "No audio track" } });
+    await view.settle();
+    expect(textOf(view.handle.current)).toContain("No audio track");
+    started({ payload: { job_id: "file-2", title: "Next file", platform: "Imported recording" } });
+    await view.settle();
+    expect(textOf(view.handle.current)).not.toContain("No audio track");
+    expect(textOf(view.handle.current)).toContain("Microphone lost");
+    view.unmount();
+});
+
+test("clips, excerpts and a copied summary use your name where the screen does", async () => {
+    resetMyName("Abdullah");
+    copied.length = 0;
+    clipboardFails = false;
+    try {
+        detail = { ...makeDetail(1), action_items: [{ id: "a", task: "Send it", assignee: "You", status: "todo" }],
+            turns: [{ speaker_id: "you", speaker_name: "You", start_ms: 200, end_ms: 700, channel: 0, text: "First" }] };
+        savePath = null; // cancelled: only the offered file name matters
+        saveRequests.length = 0;
+        const view = render();
+        await view.settle();
+        byTest(view.handle.current, "meetings-tab-transcript").props.onClick();
+        await view.settle();
+        for (const kind of ["video", "audio"]) {
+            byTest(view.handle.current, "meetings-turn-clip-0").props.onClick({ currentTarget: { getBoundingClientRect: () => ({ left: 10, bottom: 20 }) } });
+            await view.settle();
+            byTest(view.handle.current, `passage-menu-clip-${kind}`).props.onClick();
+            await view.settle();
+        }
+        expect(saveRequests.map(request => request.defaultPath)).toEqual(["Abdullah at 0-00.mp4", "Abdullah at 0-00.wav"]);
+
+        savePath = "/tmp/excerpt.zip";
+        invokeOverride = (cmd) => cmd === "export_meeting_excerpt" ? Promise.resolve(null) : undefined;
+        byTest(view.handle.current, "excerpt-select").props.onClick();
+        await view.settle();
+        byTest(view.handle.current, "excerpt-passage-0").props.onChange();
+        await view.settle();
+        byTest(view.handle.current, "excerpt-export").props.onClick();
+        await view.settle();
+        expect(lastCall("export_meeting_excerpt")?.args.myName).toBe("Abdullah");
+
+        byTest(view.handle.current, "meetings-more-btn").props.onClick();
+        await view.settle();
+        byTest(view.handle.current, "meetings-menu-copy-page").props.onClick();
+        await view.settle();
+        await byTest(view.handle.current, "meetings-menu-copy-summary").props.onClick();
+        await view.settle();
+        expect(copied.at(-1)).toContain("- [ ] Abdullah: Send it");
+        view.unmount();
+    } finally { resetMyName(""); }
+});

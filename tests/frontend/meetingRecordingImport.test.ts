@@ -8,12 +8,13 @@ let inspection: { recordings: RecordingSource[]; errors: string[] };
 let pendingInspection: Promise<typeof inspection> | null = null;
 let importResult: Promise<number>;
 const importFailures = new Set<string>();
+const stoppedImports = new Set<string>();
 const drops = new Set<(event: any) => void>();
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: string, args: any) => {
   calls.push({ cmd, args });
   if (cmd === "inspect_meeting_recordings") return pendingInspection ?? inspection;
-  if (cmd === "import_meeting_recordings") { if (importFailures.has(args.paths[0])) throw new Error("Bad recording"); return importResult; }
+  if (cmd === "import_meeting_recordings") { if (importFailures.has(args.paths[0])) throw new Error("Bad recording"); if (stoppedImports.has(args.paths[0])) throw new Error("Meeting processing stopped"); return importResult; }
   throw new Error(cmd);
 } }));
 const realDialog = { ...(await import("@tauri-apps/plugin-dialog")) };
@@ -36,7 +37,7 @@ const fixture = (dropTargetRef?: any) => {
   return { ...view, busy, completed, block: () => { blocked = true; view.rerender(); } };
 };
 beforeEach(() => {
-  calls.length = 0; drops.clear(); importFailures.clear(); picker = ["/audio/later.wav", "/audio/earlier.wav"];
+  calls.length = 0; drops.clear(); importFailures.clear(); stoppedImports.clear(); picker = ["/audio/later.wav", "/audio/earlier.wav"];
   inspection = { recordings: [source("later.wav", "2026-10-10T12:00:00Z"), source("earlier.wav", "2026-10-09T12:00:00Z")], errors: [] };
   importResult = Promise.resolve(47);
   pendingInspection = null;
@@ -273,4 +274,18 @@ test("a recording sent from Files opens the import once importing is free, with 
  // The same request isn't replayed on later renders.
  request = { ...request }; request.id = 1; view.rerender(); await view.settle();
  expect(calls.filter(c => c.cmd === "inspect_meeting_recordings")).toHaveLength(1);
+});
+
+test("Retry after Stop brings back the recording that failed, not the stopped one", async () => {
+ const view=fixture();await view.settle();
+ byTest(view.handle.current,"meeting-import-open").props.onClick();await view.settle();
+ await byTest(view.handle.current,"meeting-import-browse").props.onClick();await view.settle();
+ importFailures.add("/audio/earlier.wav");stoppedImports.add("/audio/later.wav");
+ await byTest(view.handle.current,"meeting-import-submit").props.onClick();await view.settle();
+ expect(importBatchCounts(getImportBatch()!.items)).toMatchObject({failed:1,stopped:1});
+ importFailures.clear();stoppedImports.clear();
+ retryFailedImports();await view.settle();
+ await byTest(view.handle.current,"meeting-import-submit").props.onClick();await view.settle();
+ expect(calls.filter(c=>c.cmd==="import_meeting_recordings").at(-1)?.args.paths).toEqual(["/audio/earlier.wav"]);
+ expect(calls.filter(c=>c.cmd==="import_meeting_recordings")).toHaveLength(3);
 });

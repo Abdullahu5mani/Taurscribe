@@ -4,13 +4,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { ask } from "@tauri-apps/plugin-dialog";
-import { IconBookmark, IconCheck, IconChevronDown, IconRecord, IconStop, IconUsers, IconVideo } from "./Icons";
+import { IconBookmark, IconCheck, IconChevronDown, IconEdit, IconFileText, IconPlus, IconRecord, IconStop, IconUsers, IconVideo } from "./Icons";
 import { DeleteMeetingDialog } from "./DeleteMeetingDialog";
-import { LiveMeetingTranscript } from "./LiveMeetingTranscript";
-import { MeetingLibrary, type ImportPreviewParagraphs, type LibraryProcessing } from "./MeetingLibrary";
+import { LiveDraftTranscript, LiveMeetingTranscript, type LivePiece } from "./LiveMeetingTranscript";
+import { MeetingLibrary, type ImportPreviewParagraphs, type LibraryProcessing, type ProcessingFailure } from "./MeetingLibrary";
 import { MeetingDetail, meetingSummaryText, transcriptText, type DetailCommands, type MeetingJump, type OpenMeetingSnapshot } from "./MeetingDetail";
 import { MeetingMenu, type ExportFormat, type MeetingMenuPage } from "./MeetingMenu";
-import { MeetingRecordingImport, type MeetingImportRequest } from "./MeetingRecordingImport";
+import { MeetingRecordingImport, type ImportTriggerState, type MeetingImportRequest } from "./MeetingRecordingImport";
 import { MeetingTranscriptImport } from "./MeetingTranscriptImport";
 import { MeetingReviewModal } from "./MeetingReviewModal";
 import { Menu } from "./Menu";
@@ -24,7 +24,7 @@ import type { MeetingDetailRecord, MeetingSummaryRecord, PlatformCount } from ".
 import { EVENTS } from "../events";
 import { useMeetingWaiting, WAITING_TEXT } from "../hooks/useMeetingWaiting";
 import { copyText as copyToClipboard } from "../utils/clipboard";
-import { formatDurationMs } from "../utils/formatTime";
+import { formatTotalDuration } from "../utils/formatTime";
 import { ignorableSite, ignoreSite, loadIgnoredSites, onIgnoredSitesChange, unignoreSite } from "../utils/ignoredSites";
 import { log } from "../utils/log";
 import { meetingModelFor, onMeetingModelChange, recommendedMeetingModel, type SpeechModelChoice } from "../utils/meetingModel";
@@ -127,6 +127,8 @@ export function MeetingActionsMenu({
 
 interface MeetingsPanelProps {
   focusRequest?: MeetingFocus | null;
+  /** The request was opened: forget it, so this panel opening again (after the window was hidden) doesn't play it again. */
+  onFocusHandled?: () => void;
   onBookmarkRecording?: () => void;
   modelId?: string | null;
   /** Downloaded speech models a meeting can be transcribed with. */
@@ -160,7 +162,7 @@ interface MeetingsPanelProps {
 }
 
 export function MeetingsPanel({
-  focusRequest, onBookmarkRecording,
+  focusRequest, onFocusHandled, onBookmarkRecording,
   modelId, useGpu, speechModels = [],
   activeMeeting,
   callEnded = false,
@@ -196,6 +198,7 @@ export function MeetingsPanel({
   const [meetings, setMeetings] = useState<MeetingSummaryRecord[]>([]);
   const [selectedMeetingId, setSelectedMeetingId] = useState<number | null>(null);
   const [loadingList, setLoadingList] = useState(false);
+  const [listError, setListError] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedPlatform, setSelectedPlatform] = useState("All");
   const [showArchived, setShowArchived] = useState(false);
@@ -213,6 +216,13 @@ export function MeetingsPanel({
   const [menuTargetId, setMenuTargetId] = useState<number | null>(null);
   const [menuPage, setMenuPage] = useState<MeetingMenuPage>("main");
   const [isVaultOpen, setIsVaultOpen] = useState(false);
+  // "Add meeting ▾": one menu for importing a recording or adding a transcript.
+  const [addMeetingOpen, setAddMeetingOpen] = useState(false);
+  const closeAddMeeting = useCallback(() => setAddMeetingOpen(false), []);
+  const addMeetingAnchor = useRef<HTMLButtonElement>(null);
+  const openRecordingImport = useRef<(() => void) | null>(null);
+  const openTranscriptImport = useRef<(() => void) | null>(null);
+  const [importTrigger, setImportTrigger] = useState<ImportTriggerState>({ label: "Import recording…", disabled: false });
   const [reviewMeetingId, setReviewMeetingId] = useState<number | null>(null);
   const [myTasksOpen, setMyTasksOpen] = useState(false);
   const [liveOpen, setLiveOpen] = useState(false);
@@ -220,8 +230,21 @@ export function MeetingsPanel({
   const [processing, setProcessing] = useState<{ title: string; platform: string; startedAt: number; stage?: string; job_id?: string } | null>(null);
   const [importPreview, setImportPreview] = useState<ImportPreviewParagraphs | null>(null);
   const [showImportPreview, setShowImportPreview] = useState(false);
-  const [processingError, setProcessingError] = useState<string | null>(null);
+  // A stopped meeting's live transcript, read while it waits or processes.
+  const [liveDraft, setLiveDraft] = useState<{ jobId: string; title: string; pieces: LivePiece[] } | null>(null);
+  const liveDraftRef = useRef(liveDraft);
+  liveDraftRef.current = liveDraft;
+  const [liveDraftJobs, setLiveDraftJobs] = useState<string[]>([]);
+  const [failures, setFailures] = useState<ProcessingFailure[]>([]);
+  const failureIds = useRef(0);
+  const processingTitle = useRef("");
+  // Kept until dismissed: with meetings back to back, the next one starts at once.
+  const addFailure = useCallback((message: string, imported = false) => {
+    const failure = { id: ++failureIds.current, title: processingTitle.current, message, imported };
+    setFailures(current => [...current, failure]);
+  }, []);
   const [processingStopped, setProcessingStopped] = useState(false);
+  const [keptRecordingId, setKeptRecordingId] = useState<number | null>(null);
   const [stoppingProcessing, setStoppingProcessing] = useState(false);
   const [processingElapsed, setProcessingElapsed] = useState(0);
   const [defaultMeetingModel, setDefaultMeetingModel] = useState<string | null>(null);
@@ -253,7 +276,7 @@ export function MeetingsPanel({
   const meetingModelId = meetingModelFor(speechModels, pickedMeetingModel ?? defaultMeetingModel, modelId);
   const recommendedModelId = recommendedMeetingModel(speechModels, modelId);
   const isRecordingCall = isRecording && isDualChannelRecording;
-  const liveInPane = isRecordingCall && !selectedMeetingId && !showImportPreview;
+  const liveInPane = isRecordingCall && !selectedMeetingId && !showImportPreview && !liveDraft;
 
   const reportError = useCallback((id: number, message: string) => {
     if (selectedMeetingIdRef.current === id) setToolbarError(message);
@@ -262,10 +285,16 @@ export function MeetingsPanel({
     if (selectedMeetingIdRef.current === id) setDetailRefresh(n => n + 1);
   }, []);
 
+  // Bumped by every navigation, so a live draft that answers late doesn't take over.
+  const liveDraftRequestRef = useRef(0);
+  // The meeting a focus request (library search) opened: it can be outside this view's list.
+  const focusOpenedRef = useRef<number | null>(null);
   const selectMeeting = useCallback((id: number | null) => {
+    liveDraftRequestRef.current += 1;
     if (id !== null) { listChosen.current = false; setLiveOpen(false); }
     previewOpenRef.current = false;
     setShowImportPreview(false);
+    setLiveDraft(null);
     if (selectedMeetingIdRef.current !== id) {
       selectedMeetingIdRef.current = id;
       setToolbarError("");
@@ -278,6 +307,9 @@ export function MeetingsPanel({
       }
     }
     setSelectedMeetingId(id);
+    // A search hit's moment belongs to its meeting: opening another one, or
+    // coming back to it later, starts quietly.
+    setJump(current => current && current.meetingId !== id ? null : current);
   }, []);
 
   const loadMeetings = useCallback(async () => {
@@ -297,6 +329,7 @@ export function MeetingsPanel({
         invoke<PlatformCount[]>("get_meeting_platform_counts").catch(() => []),
       ]);
       if (request !== listRequestRef.current) return;
+      setListError("");
       setMeetings(list);
       setPlatformCounts(counts || []);
       // Not after Back: on a small window the list and a meeting take turns,
@@ -308,25 +341,58 @@ export function MeetingsPanel({
           if (listChosen.current) { if (selected) selectMeeting(null); }
           else if (window.innerWidth >= 768) selectMeeting(list[0].id);
         }
-      } else selectMeeting(null);
+      } else if (selectedMeetingIdRef.current == null || selectedMeetingIdRef.current !== focusOpenedRef.current) selectMeeting(null);
     } catch (err) {
       log.error("Failed to load meetings list:", err);
+      if (request === listRequestRef.current) setListError(String(err));
     } finally {
       if (request === listRequestRef.current) setLoadingList(false);
     }
   }, [selectMeeting]);
 
   const openMeetingAt = (id: number, ms?: number) => {
-    if (ms != null) setJump({ nonce: ++jumpNonce.current, ms, fromFocus: false });
+    if (ms != null) setJump({ nonce: ++jumpNonce.current, meetingId: id, ms, fromFocus: false });
     selectMeeting(id);
   };
-  const openLive = () => { listChosen.current = true; selectMeeting(null); setLiveOpen(true); };
+  const openLive = () => { liveDraftRequestRef.current += 1; listChosen.current = true; selectMeeting(null); setLiveOpen(true); };
   const closeLive = () => { listChosen.current = true; setLiveOpen(false); };
   const openImportPreview = () => {
     commandsRef.current?.stopAudio();
+    liveDraftRequestRef.current += 1;
     previewOpenRef.current = true;
+    setLiveDraft(null);
     setShowImportPreview(true);
   };
+  const openLiveDraft = async (jobId: string) => {
+    const title = (processing?.job_id === jobId ? processing.title : queuedRecordings.find(job => job.job_id === jobId)?.title) || "Meeting";
+    const request = ++liveDraftRequestRef.current;
+    try {
+      const pieces = await invoke<LivePiece[]>("get_meeting_live_draft", { jobId });
+      if (request !== liveDraftRequestRef.current) return;
+      commandsRef.current?.stopAudio();
+      listChosen.current = true;
+      selectMeeting(null);
+      setLiveOpen(false);
+      setLiveDraft({ jobId, title, pieces });
+    } catch (err) {
+      log.error("Couldn't read the live transcript:", err);
+    }
+  };
+  // Which waiting or processing meetings have a live transcript to read.
+  const draftCandidates = [processing?.job_id, ...queuedRecordings.map(job => job.job_id)].filter((id): id is string => !!id).join(",");
+  useEffect(() => {
+    let disposed = false;
+    const refresh = () => {
+      const ids = draftCandidates ? draftCandidates.split(",") : [];
+      void Promise.all(ids.map(jobId => invoke<LivePiece[]>("get_meeting_live_draft", { jobId })
+        .then(pieces => pieces.length ? jobId : null).catch(() => null)))
+        .then(found => { if (!disposed) setLiveDraftJobs(found.filter((id): id is string => !!id)); });
+    };
+    refresh();
+    // The lines are kept as the recording ends, just after its job is queued.
+    const off = listen(EVENTS.meetingLiveStatus, refresh);
+    return () => { disposed = true; void off.then(fn => fn()); };
+  }, [draftCandidates]);
   const openMeetingMenuAt = (meetingId: number, at: { x: number; y: number }) => {
     menuMeetingRef.current = meetingId;
     setMenuTargetId(meetingId);
@@ -354,6 +420,8 @@ export function MeetingsPanel({
       setLoadingList(false);
     }
   }, [searchQuery, selectedPlatform, showArchived, historyPages, isVisible, loadMeetings]);
+  const focusHandled = useRef(onFocusHandled);
+  focusHandled.current = onFocusHandled;
   const focusToken = focusRequest?.request ?? null;
   const focusId = focusRequest?.id ?? null;
   const focusMs = focusRequest?.startMs ?? null;
@@ -361,8 +429,10 @@ export function MeetingsPanel({
     if (focusToken == null || focusId == null) return;
     setSearchQuery("");
     setSelectedPlatform("All");
-    setJump({ nonce: ++jumpNonce.current, ms: focusMs, fromFocus: true });
+    setJump({ nonce: ++jumpNonce.current, meetingId: focusId, ms: focusMs, fromFocus: true });
     selectMeeting(focusId);
+    focusOpenedRef.current = focusId;
+    focusHandled.current?.();
   }, [focusToken, focusId, focusMs, selectMeeting]);
   useEffect(() => {
     if (menuMeetingRef.current !== selectedMeetingId) setMoreOpen(false);
@@ -371,6 +441,7 @@ export function MeetingsPanel({
     if (isRecordingCall && !wasRecordingCall.current) openLive();
     if (!isRecordingCall) setLiveOpen(false);
     wasRecordingCall.current = isRecordingCall;
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- opens the live view once, as a call recording starts
   }, [isRecordingCall]);
   useEffect(() => { if (!isVisible) commandsRef.current?.stopAudio(); }, [isVisible]);
   useEffect(() => {
@@ -398,7 +469,10 @@ export function MeetingsPanel({
         setQueuedRecordings(current => current.filter(job => job.job_id !== event.payload?.job_id));
         setProcessingStopped(false);
         setStoppingProcessing(false);
-        setProcessingError(null);
+        processingTitle.current = event.payload?.title || "Meeting";
+        // A new import replaces what the last one reported. A recorded meeting's
+        // failure stays: the next call often starts at once, with the same title.
+        if (event.payload?.platform === "Imported recording") setFailures(current => current.filter(failure => !failure.imported));
         setImportPreview(null);
         previewOpenRef.current = false;
         setShowImportPreview(false);
@@ -415,10 +489,19 @@ export function MeetingsPanel({
         pendingPreview = event.payload;
         setImportPreview(event.payload);
       }),
-      listen<{ meeting_id: number | null; error: string | null; cancelled?: boolean; job_id?: string }>(EVENTS.meetingProcessingFinished, event => {
+      listen<{ meeting_id: number | null; error: string | null; cancelled?: boolean; job_id?: string; kept_recording_id?: number | null }>(EVENTS.meetingProcessingFinished, event => {
         if (disposed) return;
         setQueuedRecordings(current => current.filter(job => job.job_id !== event.payload?.job_id));
-        if (event.payload?.job_id && processingJobRef.current && event.payload.job_id !== processingJobRef.current) { void loadMeetings(); return; }
+        // The live transcript being read ended without a saved meeting (cancelled,
+        // failed): close it, queued job or not. A saved one is opened below.
+        const draftEnded = !!event.payload?.job_id && liveDraftRef.current?.jobId === event.payload.job_id;
+        const savedDraft = !!event.payload?.meeting_id && (!event.payload?.error || event.payload.error.startsWith("Meeting saved"));
+        if (draftEnded && !savedDraft) setLiveDraft(null);
+        if (event.payload?.job_id && processingJobRef.current && event.payload.job_id !== processingJobRef.current) {
+          if (draftEnded && savedDraft) selectMeeting(event.payload.meeting_id!);
+          void loadMeetings();
+          return;
+        }
         processingJobRef.current = undefined;
         receivedLifecycleEvent = true;
         setProcessing(null);
@@ -426,13 +509,16 @@ export function MeetingsPanel({
         const stopped = !!event.payload?.cancelled || !!event.payload?.error?.includes("Meeting processing stopped");
         const savedWithGap = !!event.payload?.meeting_id && !!event.payload?.error?.startsWith("Meeting saved");
         setProcessingStopped(stopped);
-        if (stopped) setProcessingError(null);
-        else if (event.payload?.error) setProcessingError(event.payload.error);
-        else if (!event.payload?.meeting_id) setProcessingError("Nothing was saved: no speech was transcribed from the recording.");
-        else setProcessingError(null);
+        setKeptRecordingId(stopped ? event.payload?.kept_recording_id ?? null : null);
+        if (!event.payload?.job_id) setFailures(current => current.filter(failure => !failure.imported));
+        if (!stopped && (event.payload?.error || !event.payload?.meeting_id)) {
+          addFailure(event.payload?.error || "Nothing was saved: no speech was transcribed from the recording.", !event.payload?.job_id);
+        }
         void loadMeetings();
         const savedId = event.payload?.meeting_id;
         const kept = !!savedId && (!event.payload?.error || savedWithGap);
+        // Reading this meeting's live transcript: the full one replaces it.
+        if (kept && event.payload?.job_id && liveDraftRef.current?.jobId === event.payload.job_id) selectMeeting(savedId!);
         if (kept && previewOpenRef.current) selectMeeting(savedId!);
         if (kept && savedId === selectedMeetingIdRef.current) {
           commandsRef.current?.reload();
@@ -447,23 +533,29 @@ export function MeetingsPanel({
       setImportPreview(pendingPreview ?? status.preview ?? null);
       const stopped = !!status.error?.includes("Meeting processing stopped");
       setProcessingStopped(stopped);
-      setProcessingError(stopped ? null : status.error ?? null);
+      processingTitle.current = status.title;
+      if (!stopped && status.error) addFailure(status.error, !status.job_id);
       if (status.running) setProcessing({ title: status.title, platform: status.platform, startedAt: status.startedAt, stage: pendingStage ?? status.stage, job_id: status.job_id });
     }).catch(() => {});
     return () => {
       disposed = true;
       unlisteners.forEach(u => u.then(fn => fn()));
     };
-  }, [loadMeetings, selectMeeting]);
+  }, [loadMeetings, selectMeeting, addFailure]);
 
   useEffect(() => {
     const off = listen<{ changed_ids: number[]; removed_ids: number[] }>(EVENTS.meetingsSynced, event => {
       void loadMeetings();
       const selected = selectedMeetingIdRef.current;
-      if (selected != null && event.payload.changed_ids.includes(selected)) setDetailRefresh(n => n + 1);
+      const removed = event.payload.removed_ids ?? [];
+      // Deleted on another computer: close it here instead of editing a meeting that is gone.
+      if (selected != null && removed.includes(selected)) selectMeeting(null);
+      else if (selected != null && event.payload.changed_ids.includes(selected)) setDetailRefresh(n => n + 1);
+      setDeleteTarget(target => target && removed.includes(target.id) ? null : target);
+      setReviewMeetingId(id => id != null && removed.includes(id) ? null : id);
     });
     return () => { void off.then(f => f()); };
-  }, [loadMeetings]);
+  }, [loadMeetings, selectMeeting]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -485,14 +577,18 @@ export function MeetingsPanel({
   const availablePlatforms = useMemo(() => {
     const standard = ["Google Meet", "Zoom", "Microsoft Teams", "Slack", "Webex", "Discord", "Direct Audio"];
     if (platformCounts.length === 0) return ["All", ...standard];
-    return ["All", ...Array.from(new Set(platformCounts.filter(c => c.count > 0).map(c => c.platform)))];
+    return ["All", ...Array.from(new Set(platformCounts.filter(c => c.count + (c.archived ?? 0) > 0).map(c => c.platform)))];
   }, [platformCounts]);
+  // A source with nothing left in it is no longer offered: stop filtering by it.
+  useEffect(() => {
+    if (!availablePlatforms.includes(selectedPlatform)) setSelectedPlatform("All");
+  }, [availablePlatforms, selectedPlatform]);
 
   const stopProcessing = async () => {
     setStoppingProcessing(true);
     requestImportStop();
     try { if (!await invoke<boolean>("cancel_meeting_processing", { jobId: processing?.job_id ?? null })) setStoppingProcessing(false); }
-    catch (error) { setStoppingProcessing(false); setProcessingError(String(error)); }
+    catch (error) { setStoppingProcessing(false); addFailure(String(error)); }
   };
   const toggleIgnoredSite = async (site: string) => {
     try { setIgnoredSites(ignoredSites.includes(site) ? await unignoreSite(site) : await ignoreSite(site)); }
@@ -586,7 +682,7 @@ export function MeetingsPanel({
   const summaryOf = (meeting: MeetingDetailRecord) => {
     const open = snapshotRef.current;
     const items = open?.meeting.id === meeting.id ? open.actionItems : meeting.action_items ?? [];
-    return meetingSummaryText(meeting, items);
+    return meetingSummaryText(meeting, items, who);
   };
   const focusTitleWhenReady = (id: number, tries = 40) => {
     if (selectedMeetingIdRef.current !== id || tries <= 0 || typeof requestAnimationFrame !== "function") return;
@@ -596,28 +692,44 @@ export function MeetingsPanel({
   };
   const runMenu = (action: () => void) => () => { setMoreOpen(false); action(); };
   const waitingForOthers = useMeetingWaiting(isRecordingCall) && isRecordingCall;
-  const listedCount = platformCounts.reduce((sum, platform) => sum + platform.count, 0);
+  // Not "0 meetings": nobody knows how many there are.
+  const unreadable = !!listError && meetings.length === 0;
+  // The backend counts the library; a search, filter or the archive counts what is listed.
+  const narrowed = !!searchQuery.trim() || selectedPlatform !== "All";
+  const canLoadMore = meetings.length >= historyPages * 100;
+  const total = (key: "count" | "archived" | "total_ms") => platformCounts.reduce((sum, platform) => sum + (platform[key] ?? 0), 0);
+  const wholeLibrary = !narrowed && !showArchived && platformCounts.length > 0;
+  const listedCount = wholeLibrary ? total("count") : meetings.length;
+  const listedMs = wholeLibrary && platformCounts.every(platform => platform.total_ms != null)
+    ? total("total_ms") : meetings.reduce((sum, m) => sum + m.duration_ms, 0);
+  const noun = narrowed ? (listedCount === 1 ? "match" : "matches") : listedCount === 1 ? "meeting" : "meetings";
+  const countLabel = `${listedCount}${!wholeLibrary && canLoadMore ? "+" : ""} ${showArchived && !narrowed ? "archived " : ""}${noun}`;
+  const lastFailure = processing ? undefined : failures[failures.length - 1]?.message;
   const libraryProcessing: LibraryProcessing = {
     queued: queuedRecordings,
-    job: processing ? { title: processing.title, stage: processing.stage } : null,
+    job: processing ? { title: processing.title, stage: processing.stage, job_id: processing.job_id } : null,
+    liveDraftJobs,
     elapsed: processingElapsed,
     preview: importPreview,
     stopping: stoppingProcessing,
     stopped: processingStopped,
-    error: processingError,
+    keptRecordingId,
+    failures,
   };
 
   const revealFileSource = (path: string | null | undefined) => {
     if (path) void invoke("reveal_file_source", { path }).catch(err => setToolbarError(`Couldn't show the recording: ${err}`));
   };
 
+  const addMeetingBlocked = isVaultOpen || reviewMeetingId !== null;
+  const detailShown = !liveDraft && !(showImportPreview && importPreview) && selectedMeetingId != null;
   return (
     <div ref={meetingDropTargetRef} className="meetings-panel meetings-panel--workspace" data-testid="meetings-panel">
       {inPerson}
       <div className="meeting-workspace-header">
         <div className="meeting-workspace-title">
           <h1>Meetings</h1>
-          <p>{listedCount || meetings.length} saved · {formatDurationMs(meetings.reduce((sum, m) => sum + m.duration_ms, 0))} listed</p>
+          <p>{unreadable ? "Your meetings can't be read right now" : `${countLabel} · ${formatTotalDuration(listedMs)}`}</p>
         </div>
         <div className="meeting-workspace-actions">
           {isRecording && onBookmarkRecording && (
@@ -648,9 +760,26 @@ export function MeetingsPanel({
               : undefined}
             hasDiarizationModel={hasDiarizationModel} onProcessingChange={onImportProcessingChange}
             onComplete={id => { setSelectedPlatform("All"); setSearchQuery(""); selectMeeting(id); void loadMeetings(); }}
-            request={importRequest} />
-          <MeetingTranscriptImport blocked={isVaultOpen || reviewMeetingId !== null}
+            request={importRequest} hideTrigger openRef={openRecordingImport} onTriggerChange={setImportTrigger} />
+          <MeetingTranscriptImport blocked={addMeetingBlocked} hideTrigger openRef={openTranscriptImport}
             onComplete={id => { setSelectedPlatform("All"); setSearchQuery(""); selectMeeting(id); void loadMeetings(); }} />
+          <button ref={addMeetingAnchor} id="meetings-add-meeting-btn" data-testid="meetings-add-meeting-btn" type="button" className="meeting-vault-btn meeting-add-btn"
+            aria-haspopup="menu" aria-expanded={addMeetingOpen} onClick={() => setAddMeetingOpen(open => !open)}
+            title="Import a recording or add a transcript made elsewhere">
+            <IconPlus size={12} /><span className="vault-btn-text">{importTrigger.label === "Importing…" ? "Importing…" : "Add meeting"}</span>
+            <IconChevronDown size={11} className="meeting-add-chevron" aria-hidden="true" />
+          </button>
+          <Menu anchorRef={addMeetingAnchor} open={addMeetingOpen} onClose={closeAddMeeting} label="Add meeting" id="meetings-add-meeting-menu" testId="meetings-add-meeting-menu">
+            <button type="button" role="menuitem" id="meetings-add-recording" data-testid="meetings-add-recording" disabled={importTrigger.disabled} title={importTrigger.title}
+              onClick={() => { setAddMeetingOpen(false); openRecordingImport.current?.(); }}>
+              <IconFileText size={13} className="app-menu-icon" aria-hidden="true" /><span>{importTrigger.label}</span>
+            </button>
+            <button type="button" role="menuitem" id="meetings-add-transcript" data-testid="meetings-add-transcript" disabled={addMeetingBlocked}
+              title="Add a meeting from an Otter.ai, Zoom, Teams or Meet transcript, or pasted text"
+              onClick={() => { setAddMeetingOpen(false); openTranscriptImport.current?.(); }}>
+              <IconEdit size={13} className="app-menu-icon" aria-hidden="true" /><span>Add transcript…</span>
+            </button>
+          </Menu>
         </div>
       </div>
 
@@ -699,23 +828,33 @@ export function MeetingsPanel({
         className={liveInPane ? (liveOpen ? "live-transcript--hidden" : "live-transcript--redundant") : ""}
         onOpen={liveInPane && liveOpen ? undefined : openLive} />}
 
-      <div className={`meeting-catalog-layout ${selectedMeetingId || showImportPreview || (liveInPane && liveOpen) ? "has-selected-meeting" : ""}`}>
-        <MeetingLibrary meetings={meetings} loading={loadingList} selectedId={selectedMeetingId} searchQuery={searchQuery} onSearch={setSearchQuery}
+      <div className={`meeting-catalog-layout ${selectedMeetingId || showImportPreview || liveDraft || (liveInPane && liveOpen) ? "has-selected-meeting" : ""}`}>
+        <MeetingLibrary meetings={meetings} loading={loadingList} loadError={listError} onRetry={() => void loadMeetings()} selectedId={selectedMeetingId} searchQuery={searchQuery} onSearch={setSearchQuery}
           platform={selectedPlatform} onPlatform={setSelectedPlatform} platforms={availablePlatforms} showArchived={showArchived} onArchiveView={switchArchiveView}
           onOpen={selectMeeting} onOpenAt={openMeetingAt} onOpenMenu={openMeetingMenuAt} onLoadMore={() => setHistoryPages(pages => pages + 1)}
-          canLoadMore={meetings.length >= historyPages * 100} historyCount={listedCount}
+          canLoadMore={canLoadMore} historyCount={total("count") + total("archived")} countLabel={countLabel}
           recording={isRecordingCall} recordingClock={recordingClock} activeMeeting={activeMeeting} liveSelected={!selectedMeetingId && !showImportPreview} onOpenLive={openLive}
           processing={libraryProcessing} onOpenImported={id => { setSelectedPlatform("All"); setSearchQuery(""); selectMeeting(id); }}
-          onReadPreview={openImportPreview} onStopProcessing={() => void stopProcessing()} onDismissStopped={() => setProcessingStopped(false)} onDismissError={() => setProcessingError(null)}
+          onReadPreview={openImportPreview} onReadLiveDraft={jobId => void openLiveDraft(jobId)} onStopProcessing={() => void stopProcessing()} onDismissStopped={() => setProcessingStopped(false)} onDismissError={id => setFailures(current => current.filter(failure => id == null ? !failure.imported : failure.id !== id))}
           tasksOpen={myTasksOpen} onOpenTask={openMeetingAt} onCloseTasks={() => setMyTasksOpen(false)} useGpu={useGpu} speechModelMissing={speechModelMissing}
-          onRenamed={() => void loadMeetings()} />
-        {showImportPreview && importPreview ? (
+          onRenamed={id => { reloadIfCurrent(id); void loadMeetings(); }} onTaskChanged={reloadIfCurrent}
+          actionError={detailShown ? "" : toolbarError} onDismissActionError={() => setToolbarError("")} />
+        {liveDraft ? (
+          <div className="meeting-detail-card">
+            <div className="detail-top-row">
+              <button id="meetings-live-draft-back-btn" data-testid="meetings-live-draft-back-btn" type="button" className="detail-back-btn" onClick={() => { listChosen.current = true; setLiveDraft(null); }} title="Back to all meetings">
+                <IconChevronDown style={{ transform: "rotate(90deg)" }} size={13} /><span>Meetings</span>
+              </button>
+            </div>
+            <LiveDraftTranscript title={liveDraft.title} pieces={liveDraft.pieces} />
+          </div>
+        ) : showImportPreview && importPreview ? (
           <div className="meeting-detail-card">
             <div className="detail-header meeting-draft-header">
               <button id="meetings-draft-back-btn" data-testid="meetings-draft-back-btn" className="detail-tool-btn" type="button" onClick={() => { previewOpenRef.current = false; setShowImportPreview(false); }}>Back to meetings</button>
               <h3>{importPreview.title}</h3>
               <div className="meeting-transcription-model">Transcribed with <strong>{MODELS.find(model => model.id === importPreview.model_id)?.name || importPreview.model_id || "Selected speech model"}</strong></div>
-              <p id="meetings-draft-status" data-testid="meetings-draft-status" role="status">{processingStopped ? "Partial draft · stopped · not saved" : processingError?.startsWith("Meeting saved") ? "Saved · some recorded audio is missing" : processingError ? "Partial draft · processing failed · not saved" : "Draft transcript · speaker labels pending"}</p>
+              <p id="meetings-draft-status" data-testid="meetings-draft-status" role="status">{processingStopped ? "Partial draft · stopped · not saved" : lastFailure?.startsWith("Meeting saved") ? "Saved · some recorded audio is missing" : lastFailure ? "Partial draft · processing failed · not saved" : "Draft transcript · speaker labels pending"}</p>
               <p>{Math.round(importPreview.completed_ms / 1000)} / {Math.round(importPreview.total_ms / 1000)} seconds transcribed</p>
             </div>
             <div className="meeting-detail-scroll" data-testid="meeting-import-preview">
@@ -731,7 +870,7 @@ export function MeetingsPanel({
             onChooseModel={setPickedMeetingModel} toolbarError={toolbarError} onToolbarError={reportError} onMeetingsChanged={() => void loadMeetings()} onReloadIfCurrent={reloadIfCurrent}
             onBack={() => { listChosen.current = true; selectMeeting(null); }} onDelete={openDeleteDialog}
             onImportProcessingChange={onImportProcessingChange} onOpenModelSettings={onOpenModelSettings} onOpenActionModelSettings={onOpenActionModelSettings}
-            jump={jump} moreAnchorRef={moreAnchorRef} detailMenuOpen={moreOpen && menuTargetId === null}
+            jump={jump} onJumpHandled={nonce => setJump(current => current?.nonce === nonce ? null : current)} moreAnchorRef={moreAnchorRef} detailMenuOpen={moreOpen && menuTargetId === null}
             onOpenDetailMenu={() => { setMorePoint(null); setMenuTargetId(null); setMenuPage("main"); menuMeetingRef.current = selectedMeetingId; setMoreOpen(open => !open); }}
             onCopyTranscript={meeting => void handleCopyTranscript(meeting)} onExport={(format, target) => void handleExport(format, target)}
             onCopyText={(text, what) => void copyText(text, what)} snapshotRef={snapshotRef} commandsRef={commandsRef} />

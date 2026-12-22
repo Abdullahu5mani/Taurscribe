@@ -76,3 +76,23 @@ test("unreadable text and failed imports show their errors in the dialog", async
   expect(view.find("meeting-transcript-import-modal")).toBeDefined();
   expect(view.completed).toEqual([]);
 });
+
+test("reopening keeps the chosen file's own date, and pasting text instead is filed under now", async () => {
+  const view = fixture(); await view.settle();
+  const fileDate = toLocalDateTimeInput(new Date("2026-12-01T15:00:00Z"));
+  view.find("meeting-transcript-import-open").props.onClick(); await view.settle();
+  await view.find("meeting-transcript-import-browse").props.onClick(); await view.settle();
+  view.find("meeting-transcript-import-cancel").props.onClick(); await view.settle();
+  view.find("meeting-transcript-import-open").props.onClick(); await view.settle();
+  expect(view.find("meeting-transcript-import-when").props.value).toBe(fileDate);
+  await view.find("meeting-transcript-import-submit").props.onClick(); await view.settle();
+  expect(calls.find(c => c.cmd === "import_meeting_transcript")!.args.startedAt).toBe("2026-12-01T15:00:00.000Z");
+
+  view.find("meeting-transcript-import-open").props.onClick(); await view.settle();
+  await view.find("meeting-transcript-import-browse").props.onClick(); await view.settle();
+  view.find("meeting-transcript-paste-instead").props.onClick(); await view.settle();
+  view.find("meeting-transcript-import-text").props.onChange({ target: { value: "Ann: hi\nBen: hello" } }); await view.settle();
+  await sleep(350); await view.settle();
+  const now = toLocalDateTimeInput(new Date());
+  expect(view.find("meeting-transcript-import-when").props.value.slice(0, 13)).toBe(now.slice(0, 13));
+});

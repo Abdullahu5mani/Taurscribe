@@ -11,6 +11,10 @@ import { EXIT_MS, usePresence } from "../hooks/usePresence";
 interface Props {
   blocked?: boolean;
   onComplete: (meetingId: number) => void;
+  /** Opened from elsewhere (Meetings' "Add meeting" menu): its own button is left out. */
+  hideTrigger?: boolean;
+  /** Filled with the function that opens the dialog. */
+  openRef?: React.MutableRefObject<(() => void) | null>;
 }
 
 function ModalLayer({ children }: { children: React.ReactNode }) {
@@ -25,7 +29,7 @@ const PREVIEW_DELAY_MS = 300;
  * Zoom, Teams, Meet, or pasted text). No audio and no speech model needed;
  * the backend reads the file, so the webview needs no file-system access.
  */
-export function MeetingTranscriptImport({ blocked = false, onComplete }: Props) {
+export function MeetingTranscriptImport({ blocked = false, onComplete, hideTrigger = false, openRef }: Props) {
   const [modalOpen, setModalOpen] = useState(false);
   const modalPresence = usePresence(modalOpen, EXIT_MS);
   const [path, setPath] = useState<string | null>(null);
@@ -58,7 +62,8 @@ export function MeetingTranscriptImport({ blocked = false, onComplete }: Props) 
 
   const openModal = () => {
     if (blocked || busy.current) return;
-    if (!whenEdited.current) setWhen(toLocalDateTimeInput(new Date()));
+    // A chosen file keeps its own date; anything else is filed under now.
+    if (!whenEdited.current) setWhen(toLocalDateTimeInput(preview?.started_at ? new Date(preview.started_at) : new Date()));
     setModalOpen(true);
   };
   const closeModal = useCallback(() => { if (!busy.current) setModalOpen(false); }, []);
@@ -88,7 +93,8 @@ export function MeetingTranscriptImport({ blocked = false, onComplete }: Props) 
       if (!mounted.current || seq !== previewSeq.current) return;
       setPreview(found); setPreviewError("");
       if (found.file_name && !titleEdited.current) setTitle(found.file_name);
-      if (found.started_at && !whenEdited.current) setWhen(toLocalDateTimeInput(new Date(found.started_at)));
+      // Undated: not the date of a file chosen before.
+      if (!whenEdited.current) setWhen(toLocalDateTimeInput(found.started_at ? new Date(found.started_at) : new Date()));
     } catch (reason) {
       if (!mounted.current || seq !== previewSeq.current) return;
       setPreview(null); setPreviewError(String(reason));
@@ -142,13 +148,14 @@ export function MeetingTranscriptImport({ blocked = false, onComplete }: Props) 
   };
 
   const fileName = path?.split(/[\\/]/).pop() ?? "";
+  if (openRef) openRef.current = openModal;
   return <>
-    <span className="meeting-import-open-wrap" title={blocked ? "Close the open dialog first" : undefined}>
+    {!hideTrigger && <span className="meeting-import-open-wrap" title={blocked ? "Close the open dialog first" : undefined}>
       <button id="meeting-transcript-import-open" data-testid="meeting-transcript-import-open" type="button" className="meeting-vault-btn" onClick={openModal} disabled={blocked}
         title="Add a meeting from an Otter.ai, Zoom, Teams or Meet transcript, or pasted text">
         <IconEdit size={12} /><span className="vault-btn-text">Add transcript</span>
       </button>
-    </span>
+    </span>}
     <ModalLayer>{modalPresence.render && <div className={`meeting-import-overlay${leavingClass(modalPresence.leaving)}`} data-testid="meeting-transcript-import-overlay" onClick={event => { if (event.target === event.currentTarget) closeModal(); }}>
       <div id="meeting-transcript-import-modal" data-testid="meeting-transcript-import-modal" ref={modal} className="meeting-import-modal" role="dialog" aria-modal="true" aria-labelledby="meeting-transcript-import-title" aria-describedby="meeting-transcript-import-description" tabIndex={-1} aria-busy={importing || reading}>
         <header className="meeting-import-modal-header">
@@ -159,7 +166,7 @@ export function MeetingTranscriptImport({ blocked = false, onComplete }: Props) 
           <p id="meeting-transcript-import-description" className="meeting-import-description">For meetings recorded elsewhere. Speakers and times are read from the transcript; there is no audio to play.</p>
           <div className={`meeting-import-add-files ${path ? "meeting-transcript-file--chosen" : ""}`}>
             <div>{path
-              ? <><strong className="meeting-transcript-file-name">{fileName}</strong><p className="meeting-import-formats">Or <button type="button" className="meeting-transcript-link" data-testid="meeting-transcript-paste-instead" onClick={pasteInstead} disabled={importing}>paste text instead</button></p></>
+              ? <><strong className="meeting-transcript-file-name">{fileName}</strong><p className="meeting-import-formats">Or <button id="meeting-transcript-paste-instead" type="button" className="meeting-transcript-link" data-testid="meeting-transcript-paste-instead" onClick={pasteInstead} disabled={importing}>paste text instead</button></p></>
               : <><strong>Choose a transcript file</strong><p className="meeting-import-formats">Otter.ai TXT · Zoom, Teams or Meet VTT · SRT · plain text</p></>}
             </div>
             <button id="meeting-transcript-import-browse" data-testid="meeting-transcript-import-browse" type="button" className="meeting-vault-btn" onClick={chooseFile} disabled={importing}>{path ? "Choose another…" : "Choose file…"}</button>
@@ -177,7 +184,7 @@ export function MeetingTranscriptImport({ blocked = false, onComplete }: Props) 
             onChange={event => { whenEdited.current = true; setWhen(event.target.value); }} /></label>
           {error && <p id="meeting-transcript-import-error" data-testid="meeting-transcript-import-error" className="meeting-import-error meeting-import-error--dismissable" role="alert">
             <span>{error}</span>
-            <button type="button" className="meeting-import-notice-dismiss" aria-label="Dismiss" onClick={() => setError("")}><IconX size={12} /></button>
+            <button id="meeting-transcript-notice-dismiss" data-testid="meeting-transcript-notice-dismiss" type="button" className="meeting-import-notice-dismiss" aria-label="Dismiss" onClick={() => setError("")}><IconX size={12} /></button>
           </p>}
         </div>
         <footer className="meeting-import-modal-footer">
