@@ -1,6 +1,7 @@
 import { beforeEach, expect, mock, test } from "bun:test";
 import { renderHook } from "../frontend/hookHarness";
 let failCohere = false;
+let failGranite = false;
 let nativeLoaded: string | null;
 const calls: string[] = [];
 function deferred<T>() { let resolve!: (v: T) => void; const promise = new Promise<T>(r => { resolve = r; }); return { promise, resolve }; }
@@ -9,7 +10,11 @@ let graniteLoadGate: ReturnType<typeof deferred<any>> | null = null;
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: string) => {
     calls.push(cmd);
-    if (cmd === "init_granite") { if (graniteLoadGate) return graniteLoadGate.promise; nativeLoaded = "granite"; return { ok: true, data: "loaded" }; }
+    if (cmd === "init_granite") {
+        if (graniteLoadGate) return graniteLoadGate.promise;
+        if (failGranite) return { ok: false, error: { code: "model_load_failed", message: "Unable to allocate on this GPU" } };
+        nativeLoaded = "granite"; return { ok: true, data: "loaded" };
+    }
     if (cmd === "init_cohere2") {
         // commands/models.rs init_gguf unloads the competing engines first,
         // then can return a load error for its target.
@@ -26,7 +31,7 @@ mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: st
 } }));
 const { useEngineSwitch } = await import("../../src/hooks/useEngineSwitch");
 const noop = () => {};
-function fixture(cohereInstalled = true) {
+function fixture(cohereInstalled = true, extra: Record<string, unknown> = {}) {
     return renderHook(() => useEngineSwitch({
         models: [], graniteModels: [{ id: "granite-test" }], cohere2Models: cohereInstalled ? [{ id: "cohere-test" }] : [],
         currentModel: null, currentGraniteModel: "granite-test", currentCohere2Model: "cohere-test",
@@ -34,9 +39,10 @@ function fixture(cohereInstalled = true) {
         setBackendInfo: noop, setHeaderStatus: noop, setTrayState: async () => {},
         storeRef: { current: null }, asrBackend: "cpu", setAsrBackend: noop,
         isRecordingRef: { current: false }, downloadProgressRef: { current: {} },
+        ...extra,
     } as any));
 }
-beforeEach(() => { failCohere = false; nativeLoaded = null; calls.length = 0; graniteStatusGate = null; graniteLoadGate = null; });
+beforeEach(() => { failGranite = false; failCohere = false; nativeLoaded = null; calls.length = 0; graniteStatusGate = null; graniteLoadGate = null; });
 
 test("a successful engine switch updates the loaded engine", async () => {
     const h = fixture(); await h.handle.current.handleSwitchToGranite(); await h.settle();
@@ -77,4 +83,13 @@ test("an empty engine tab cannot change selection during another engine load", a
     const activeWhileLoading = h.handle.current.activeEngine;
     graniteLoadGate.resolve({ ok: true, data: "loaded" }); await loading; await h.settle();
     expect(activeWhileLoading).toBe("whisper");
+});
+
+test.each([[true, "auto"], [false, "gpu:1"]])("a graphics card the model cannot load on does not stay selected (fails: %p)", async (fails, expected) => {
+    let device = "auto";
+    const h = fixture(true, { asrBackend: "gpu", computeDevice: device, setComputeDevice: async (id: string) => { device = id; } });
+    await h.handle.current.handleSwitchToGranite(); await h.settle();
+    failGranite = fails as boolean;
+    await h.handle.current.handleToggleAsrBackend("gpu", "gpu:1", "Second GPU"); await h.settle();
+    expect(device).toBe(expected as string);
 });

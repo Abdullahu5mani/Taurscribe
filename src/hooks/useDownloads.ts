@@ -2,7 +2,8 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import { invoke } from "@tauri-apps/api/core";
-import { DownloadProgress } from "../components/settings/types";
+import { MODELS, type DownloadProgress } from "../components/settings/types";
+import { modelFriendlyName } from "../utils/speechChoices";
 import { EVENTS } from "../events";
 import { log } from "../utils/log";
 
@@ -19,6 +20,12 @@ interface DownloadProgressPayload {
 
 const STALL_CHECK_INTERVAL_MS = 5_000;
 const STALL_THRESHOLD_MS = 35_000;
+
+/** What the user knows a download as; ids like "speaker-campplus-en" mean nothing to them. */
+const downloadName = (id: string) => {
+    const model = MODELS.find(m => m.id === id);
+    return model ? modelFriendlyName(model) : id;
+};
 
 const downloadErrorMessage = (raw: string) => raw.includes("internet") || raw.includes("onnect") || raw.includes("stall") || raw.includes("lost")
     ? raw : `Download failed — ${raw}`;
@@ -105,7 +112,7 @@ export function useDownloads(
                 if (attemptsRef.current.get(modelId) !== attempt) return;
                 activeDownloadsRef.current.delete(modelId);
                 clearProgress(modelId);
-                toast.success(`Downloaded: ${modelId}`);
+                toast.success(`Downloaded: ${downloadName(modelId)}`);
             });
         completionsRef.current.set(modelId, completion);
         return completion;
@@ -196,7 +203,7 @@ export function useDownloads(
                     }
                     activeDownloadsRef.current.delete(payload.model_id);
                     delete lastActivityRef.current[payload.model_id];
-                    toast.info(`Download cancelled: ${payload.model_id}`);
+                    toast.info(`Download cancelled: ${downloadName(payload.model_id)}`);
                     clearProgress(payload.model_id);
                     void Promise.resolve().then(() => onDownloadFailedRef.current?.(payload.model_id)).catch(() => {});
                 } else if (payload.status === "delete-done") {
@@ -240,14 +247,15 @@ export function useDownloads(
             if (attemptsRef.current.get(id) !== attempt || completionsRef.current.has(id)) return;
             settledRef.current.add(id);
             const raw = `${e ?? "Unknown error"}`;
-            if (raw.toLowerCase().includes("cancel")) {
+            // Only the backend's own cancel: a network error can say "canceled" too.
+            if ((e instanceof Error ? e.message : raw) === "Download cancelled by user") {
                 if (activeDownloadsRef.current.has(id)) {
                     if (stalledRef.current.delete(id)) {
                         markError(id, "Download failed — connection stalled. Check your internet and try again.");
                     } else {
                         activeDownloadsRef.current.delete(id);
                         clearProgress(id);
-                        toast.info(`Download cancelled: ${id}`);
+                        toast.info(`Download cancelled: ${downloadName(id)}`);
                         void Promise.resolve().then(() => onDownloadFailedRef.current?.(id)).catch(() => {});
                     }
                 }

@@ -186,6 +186,20 @@ describe("hardwareVerdict", () => {
     expect(hardwareVerdict(nvidiaPc, gpu, false)).toBeNull();
   });
 
+  test("a Vulkan or ROCm build that runs speech on the card says nothing about the processor", () => {
+    for (const [flavor, backend_hint, name] of [["vulkan", "Vulkan", "AMD Radeon RX 7800 XT"], ["vulkan", "Vulkan", "Intel(R) Arc(TM) A770"], ["amd", "ROCm", "AMD Radeon RX 7900 XTX"]]) {
+      const pc = sys(32, { gpu_name: name, vram_gb: 16, backend_hint });
+      const gpu: GpuReport = { primary: { name }, build_flavor: flavor, recommended_label: flavor, better_build_available: false };
+      expect(hardwareVerdict(pc, gpu, false)).toBeNull();
+    }
+  });
+
+  test("a build with no GPU backend for the card still says speech runs on the processor", () => {
+    const pc = sys(16, { gpu_name: "Qualcomm Adreno X1-85", backend_hint: "CPU" });
+    const gpu: GpuReport = { primary: { name: "Qualcomm Adreno X1-85" }, build_flavor: "adreno", recommended_label: "Snapdragon (OpenCL)", better_build_available: false };
+    expect(hardwareVerdict(pc, gpu, false)?.text).toContain("Speech runs on the processor");
+  });
+
   test("Macs, machines without a GPU, and a missing report", () => {
     const mac = sys(16, { gpu_name: "Apple M4", backend_hint: "Metal" });
     const apple: GpuReport = { primary: null, build_flavor: "apple", recommended_label: "Apple (Metal)", better_build_available: false };

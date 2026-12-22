@@ -44,6 +44,8 @@ export function hardwareVerdict(sys: SystemInfo | null, gpu: GpuReport | null, i
     return null;
   }
   if (sys.gpu_name && sys.gpu_name !== "Unknown") {
+    // The hint names what this build runs speech on: Vulkan and ROCm use the card.
+    if (sys.backend_hint !== "CPU") return null;
     return { title: "GPU detected (no CUDA).", warn: true, text: "Speech runs on the processor here, so long recordings take longer." };
   }
   return { text: "No GPU detected. Transcription will use the processor, so long recordings take longer." };

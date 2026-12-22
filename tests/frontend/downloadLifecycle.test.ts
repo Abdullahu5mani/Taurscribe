@@ -202,3 +202,21 @@ test("a delayed accepted cancellation cannot mark the retry as cancelling", asyn
     accept(true); await cancelled; await r.settle();
     expect(r.handle.current.downloadProgress["whisper-base"]?.status).toBe("starting");
 });
+
+test("a download that fails with an error mentioning a cancelled operation is reported as failed", async () => {
+    const view = renderHook(() => useDownloads(() => {})); await view.settle();
+    commandResult = Promise.reject("error sending request: operation was canceled");
+    await view.handle.current.handleDownload("whisper-base", "Base"); await view.settle();
+    expect(errors).toHaveLength(1);
+    expect(view.handle.current.downloadProgress["whisper-base"]).toBeUndefined();
+    view.unmount();
+});
+
+test("the backend's own cancel message is not reported as a failure", async () => {
+    const view = renderHook(() => useDownloads(() => {})); await view.settle();
+    commandResult = Promise.reject("Download cancelled by user");
+    await view.handle.current.handleDownload("whisper-base", "Base"); await view.settle();
+    expect(errors).toHaveLength(0);
+    expect(view.handle.current.downloadProgress["whisper-base"]).toBeUndefined();
+    view.unmount();
+});

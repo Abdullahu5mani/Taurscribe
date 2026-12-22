@@ -157,6 +157,8 @@ export function useEngineSwitch({
         setHeaderStatus(message, 60_000);
 
         let loadStarted = false;
+        // A recording that started during the wait owns the tray and status.
+        let recordingStarted = false;
         try {
             // A file being transcribed holds its model until it finishes. The
             // switch waits for it, and the loading state (set at once, not in
@@ -174,6 +176,9 @@ export function useEngineSwitch({
                     }
                     await new Promise((resolve) => setTimeout(resolve, Math.min(FILE_WAIT_POLL_MS, remaining)));
                 }
+                // Recording started while it waited: loading now would swap the
+                // model under that recording.
+                if (isRecordingRef.current) { recordingStarted = true; return; }
                 setLoadingMessage(message);
                 setHeaderStatus(message, 60_000);
             }
@@ -199,9 +204,11 @@ export function useEngineSwitch({
                 setLoadingMessage("");
                 setLoadingTargetEngine(null);
             });
-            setSessionPhase?.("idle");
             setTransferLineFadingOut(true);
-            await setTrayState("ready");
+            if (!recordingStarted) {
+                setSessionPhase?.("idle");
+                await setTrayState("ready");
+            }
         }
     };
 
@@ -369,14 +376,22 @@ export function useEngineSwitch({
         // Heavy-path: reload active model on the new backend via withEngineLoad
         await withEngineLoad(engine, hasModel ? `Reloading on ${label}...` : `Selecting ${label}...`, async () => {
             if (deviceChanges && device) await setComputeDevice?.(device);
-            setAsrBackend(newBackend);
             if (!hasModel) {
+                setAsrBackend(newBackend);
                 setHeaderStatus(`ASR backend set to ${label}`);
                 return;
             }
             const target = reloadModelId(engine);
             if (spec.reloadingOn) setLoadingMessage(spec.reloadingOn(modelName(engine, target), label));
-            await loadEngineModel(engine, target, useGpu);
+            try {
+                await loadEngineModel(engine, target, useGpu);
+            } catch (error) {
+                // The card is saved before the load: put it back, or later loads use one that fails.
+                if (deviceChanges) await setComputeDevice?.(computeDevice).catch(e => log.warn("Failed to restore the graphics card:", e));
+                throw error;
+            }
+            // Saved only once the model runs there: a failed load keeps the old backend.
+            setAsrBackend(newBackend);
             setLoadedEngine(engine);
             setBackendInfo(await invoke<string>("get_backend_info"));
             setHeaderStatus(spec.runningOn(label));
