@@ -58,8 +58,10 @@ pub(crate) fn configure(conn: &Connection) -> Result<(), String> {
         match conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)) {
             Ok(_) => break,
             Err(rusqlite::Error::SqliteFailure(e, _))
-                if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-                    && started.elapsed() < BUSY_TIMEOUT =>
+                if matches!(
+                    e.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && started.elapsed() < BUSY_TIMEOUT =>
             {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -70,11 +72,74 @@ pub(crate) fn configure(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("Could not set database durability: {e}"))
 }
 
+/// Makes `LIKE` on this connection ignore case in every alphabet. SQLite's own
+/// folds A-Z only, so searching "école" missed "École".
+pub(crate) fn fold_case_in_search(conn: &Connection) -> Result<(), String> {
+    use rusqlite::functions::{Context, FunctionFlags};
+    use rusqlite::types::ValueRef;
+    fn like(ctx: &mut Context<'_>) -> rusqlite::Result<Option<bool>> {
+        // `text LIKE pattern ESCAPE escape` calls like(pattern, text, escape).
+        let text = match ctx.get_raw(1) {
+            ValueRef::Null => return Ok(None),
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => String::from_utf8_lossy(bytes),
+            ValueRef::Integer(n) => n.to_string().into(),
+            ValueRef::Real(n) => n.to_string().into(),
+        };
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(None);
+        }
+        // Built once per query, not once per row.
+        let regex = ctx.get_or_create_aux(0, |pattern| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            let escape = if ctx.len() > 2 {
+                ctx.get::<String>(2)?.chars().next()
+            } else {
+                None
+            };
+            Ok(regex::Regex::new(&like_regex(pattern.as_str()?, escape))?)
+        })?;
+        Ok(Some(regex.is_match(&text)))
+    }
+    for arguments in [2, 3] {
+        conn.create_scalar_function(
+            "like",
+            arguments,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS,
+            like,
+        )
+        .map_err(|e| format!("Could not set up search: {e}"))?;
+    }
+    Ok(())
+}
+
+/// A LIKE pattern as a regular expression: `%` is any text, `_` one character,
+/// and `escape` makes either of them literal.
+fn like_regex(pattern: &str, escape: Option<char>) -> String {
+    let mut regex = String::from("(?is)^");
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if Some(c) == escape => {
+                regex.extend(chars.next().map(|next| regex::escape(next.encode_utf8(&mut [0; 4]))))
+            }
+            '%' => regex.push_str(".*"),
+            '_' => regex.push('.'),
+            c => regex.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+        }
+    }
+    regex.push('$');
+    // "%word%", what every search sends, is a plain search for the word.
+    match regex.strip_prefix("(?is)^.*").and_then(|r| r.strip_suffix(".*$")) {
+        Some(word) => format!("(?is){word}"),
+        None => regex,
+    }
+}
+
 /// Opens the app database at `path`, configured, with the history and meetings
 /// schema set up if this build has not set it up yet.
 pub(crate) fn open_app_db(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|e| format!("Failed to open the database at {}: {e}", path.display()))?;
     configure(&conn)?;
+    fold_case_in_search(&conn)?;
     ensure_schema(&conn)?;
     Ok(conn)
 }
@@ -114,6 +179,52 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    #[test]
+    fn search_ignores_case_in_every_alphabet() {
+        let conn = Connection::open_in_memory().unwrap();
+        fold_case_in_search(&conn).unwrap();
+        let like = |text: Option<&str>, pattern: &str| -> Option<bool> {
+            conn.query_row("SELECT ?1 LIKE ?2 ESCAPE '\\'", rusqlite::params![text, pattern], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        for (text, pattern, expected) in [
+            ("Rendez-vous à l'École", "%école%", true),
+            ("ПРИВЕТ, мир", "%привет%", true),
+            ("Straße", "%STRAßE%", true),
+            ("Budget review", "%BUDGET%", true),
+            ("école", "%ecole%", false),
+            // As SQLite's own does it.
+            ("100% done", "%100\\%%", true),
+            ("1000 done", "%100\\%%", false),
+            ("a_b", "%a\\_b%", true),
+            ("axb", "%a\\_b%", false),
+            ("axb", "a_b", true),
+            ("line one\nline two", "%one%two%", true),
+            ("a.c", "%.%", true),
+            ("abc", "%.%", false),
+            ("abc", "%", true),
+            ("abc", "%%", true),
+            ("", "", true),
+            ("abc", "ab", false),
+            ("abc", "ab%", true),
+            ("c:\\x", "%c:\\\\x%", true),
+        ] {
+            assert_eq!(like(Some(text), pattern), Some(expected), "{text:?} LIKE {pattern:?}");
+        }
+        assert_eq!(like(None, "%a%"), None);
+        // Each row gets its own answer, and numbers read as text.
+        let hits: Vec<String> = conn
+            .prepare("SELECT column1 FROM (VALUES ('Élan'), ('plan'), ('ÉTÉ'), (125)) WHERE column1 LIKE '%É%' OR column1 LIKE '1_5'")
+            .unwrap()
+            .query_map([], |r| Ok(format!("{:?}", r.get_ref(0)?.data_type())))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(hits, ["Text", "Text", "Integer"]);
     }
 
     #[test]

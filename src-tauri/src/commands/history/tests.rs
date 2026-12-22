@@ -448,17 +448,32 @@ fn kind_filter_applies_before_the_limit() {
 #[test]
 fn archived_entries_leave_the_feed_but_can_still_be_opened() {
     let conn = mem_db();
-    let row = |text| NewHistoryRow { created_at: "2026-09-26T10:00:00+00:00", transcript: text, engine: "whisper", ..Default::default() };
+    let row = |text| NewHistoryRow {
+        created_at: "2026-09-26T10:00:00+00:00",
+        transcript: text,
+        engine: "whisper",
+        ..Default::default()
+    };
     let kept = insert_history(&conn, &row("kept")).unwrap();
     let archived = insert_history(&conn, &row("archived")).unwrap();
     set_transcript_archived_in(&conn, archived, true).unwrap();
     let list = |archived| -> Vec<String> {
-        let filter = HistoryFilter { kind: Some("dictation"), id: None, archived: Some(archived) };
-        query_history_filtered(&conn, 10, 0, filter).unwrap().into_iter().map(|r| r.transcript).collect()
+        let filter = HistoryFilter {
+            kind: Some("dictation"),
+            id: None,
+            archived: Some(archived),
+        };
+        query_history_filtered(&conn, 10, 0, filter)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.transcript)
+            .collect()
     };
     assert_eq!(list(false), ["kept"]);
     assert_eq!(list(true), ["archived"]);
-    let opened = query_history_where(&conn, 1, 0, None, Some(archived)).unwrap().remove(0);
+    let opened = query_history_where(&conn, 1, 0, None, Some(archived))
+        .unwrap()
+        .remove(0);
     assert!(opened.archived);
     set_transcript_archived_in(&conn, archived, false).unwrap();
     assert_eq!(list(false).len(), 2);
@@ -796,6 +811,39 @@ fn delete_history_entry_removes_owned_review_audio_only_after_commit() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn a_delete_called_off_keeps_the_dictation_and_its_recording() {
+    let dir = std::env::temp_dir().join(format!("taurscribe-history-keep-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let audio = dir.join("dictation_0123456789abcdef0123456789abcdef.wav");
+    std::fs::write(&audio, b"review audio").unwrap();
+    let conn = mem_db();
+    let id = insert_history(
+        &conn,
+        &NewHistoryRow {
+            created_at: "2026-10-01T00:00:00Z",
+            transcript: "edited while syncing",
+            engine: "whisper",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE transcriptions SET review_audio_path=?2 WHERE id=?1",
+        params![id, audio.to_string_lossy()],
+    )
+    .unwrap();
+
+    // Sync calls a delete off when the dictation changed since it was read.
+    let removed = delete_history_entry_if(&conn, id, || Ok(dir.clone()), |_| Ok(false)).unwrap();
+    assert!(!removed);
+    assert!(audio.exists());
+    assert_eq!(query_history(&conn, 10, 0, None).unwrap().len(), 1);
+    assert!(delete_history_entry_if(&conn, id, || Ok(dir.clone()), |_| Ok(true)).unwrap());
+    assert!(!audio.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `save_transcript_history` inserts through `insert_history`. The same
 /// `job_id` hits `ON CONFLICT(job_id) DO NOTHING` and returns the existing
 /// row. A save with no job id is a new row. A later save that includes
@@ -834,7 +882,6 @@ fn ipc_lock_history_job_id_does_not_duplicate() {
         .unwrap()
         .block_on(async {
             let save = |transcript: String, job_id: Option<String>, original: Option<String>, completed: &str| {
-                let transcript = transcript;
                 let completed = completed.to_string();
                 async move {
                     save_transcript_history(
@@ -896,48 +943,48 @@ fn ipc_lock_history_job_id_does_not_duplicate() {
 
 #[cfg(test)]
 mod query_plan_tests {
-use super::*;
+    use super::*;
 
-#[test]
-fn the_history_page_reads_in_index_order_without_sorting_the_table() {
-    let conn = Connection::open_in_memory().unwrap();
-    init_history_schema(&conn).unwrap();
-    let plan: Vec<String> = conn
+    #[test]
+    fn the_history_page_reads_in_index_order_without_sorting_the_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_history_schema(&conn).unwrap();
+        let plan: Vec<String> = conn
         .prepare("EXPLAIN QUERY PLAN SELECT id FROM transcriptions ORDER BY julianday(created_at) DESC, id DESC LIMIT 50")
         .unwrap()
         .query_map([], |row| row.get::<_, String>(3))
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert!(
-        plan.iter().any(|step| step.contains("idx_transcriptions_completed")),
-        "{plan:?}"
-    );
-    assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
-}
-
-#[test]
-fn kind_for_source_agrees_with_kind_from_source_sql() {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(
-        "CREATE TABLE transcriptions (id INTEGER PRIMARY KEY, audio_source TEXT);
-         INSERT INTO transcriptions (audio_source) VALUES (NULL), ('microphone'), ('talk.mp3'), ('');",
-    )
-    .unwrap();
-    let rows: Vec<(Option<String>, String)> = conn
-        .prepare(&format!(
-            "SELECT audio_source, {KIND_FROM_SOURCE_SQL} FROM transcriptions ORDER BY id"
-        ))
-        .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(rows.len(), 4);
-    for (source, kind) in rows {
-        assert_eq!(kind, kind_for_source(source.as_deref()));
+        assert!(
+            plan.iter().any(|step| step.contains("idx_transcriptions_completed")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
     }
-}
+
+    #[test]
+    fn kind_for_source_agrees_with_kind_from_source_sql() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE transcriptions (id INTEGER PRIMARY KEY, audio_source TEXT);
+         INSERT INTO transcriptions (audio_source) VALUES (NULL), ('microphone'), ('talk.mp3'), ('');",
+        )
+        .unwrap();
+        let rows: Vec<(Option<String>, String)> = conn
+            .prepare(&format!(
+                "SELECT audio_source, {KIND_FROM_SOURCE_SQL} FROM transcriptions ORDER BY id"
+            ))
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 4);
+        for (source, kind) in rows {
+            assert_eq!(kind, kind_for_source(source.as_deref()));
+        }
+    }
 }
 
 #[test]

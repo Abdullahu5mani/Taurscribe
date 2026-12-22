@@ -112,12 +112,18 @@ pub(super) fn search(conn: &Connection, query: &LibraryQuery) -> AppResult<Vec<L
         SELECT id, kind, title, text, created_at, speaker, start_ms, end_ms FROM (
           SELECT h.id, COALESCE(h.kind, CASE WHEN h.audio_source IS NULL OR h.audio_source='microphone' THEN 'dictation' ELSE 'file' END) kind,
             CASE WHEN h.kind='file' OR (h.audio_source IS NOT NULL AND h.audio_source!='microphone') THEN COALESCE(h.display_name,h.source_path,h.audio_source,'Imported file') ELSE 'Dictation' END title, h.transcript text, h.created_at, NULL speaker, NULL start_ms, NULL end_ms
-          FROM transcriptions h WHERE (h.transcript LIKE ?1 ESCAPE '\' OR h.display_name LIKE ?1 ESCAPE '\' OR h.audio_source LIKE ?1 ESCAPE '\' OR h.source_path LIKE ?1 ESCAPE '\') AND ?5 IS NULL
+          FROM transcriptions h WHERE (h.transcript LIKE ?1 ESCAPE '\' OR h.display_name LIKE ?1 ESCAPE '\' OR (h.audio_source != 'microphone' AND h.audio_source LIKE ?1 ESCAPE '\') OR h.source_path LIKE ?1 ESCAPE '\') AND ?5 IS NULL
           UNION ALL
           SELECT m.id, 'meeting', m.title, t.text, m.created_at, t.speaker_name, t.start_ms, t.end_ms
           FROM meetings m JOIN meeting_turns t ON t.meeting_id=m.id
-          WHERE (t.text LIKE ?1 ESCAPE '\' OR m.title LIKE ?1 ESCAPE '\')
-            AND (?5 IS NULL OR t.speaker_name LIKE ?5 ESCAPE '\')
+          WHERE t.text LIKE ?1 ESCAPE '\' AND (?5 IS NULL OR t.speaker_name LIKE ?5 ESCAPE '\')
+          UNION ALL
+          -- Only the title matches: one result, at the first line.
+          SELECT m.id, 'meeting', m.title, t.text, m.created_at, t.speaker_name, t.start_ms, t.end_ms
+          FROM meetings m JOIN meeting_turns t ON t.id=(SELECT f.id FROM meeting_turns f WHERE f.meeting_id=m.id
+              AND (?5 IS NULL OR f.speaker_name LIKE ?5 ESCAPE '\') ORDER BY f.start_ms, f.id LIMIT 1)
+          WHERE m.title LIKE ?1 ESCAPE '\' AND NOT EXISTS(SELECT 1 FROM meeting_turns x WHERE x.meeting_id=m.id
+              AND x.text LIKE ?1 ESCAPE '\' AND (?5 IS NULL OR x.speaker_name LIKE ?5 ESCAPE '\'))
           UNION ALL
           SELECT m.id, 'meeting', m.title, m.transcript_raw, m.created_at, NULL, NULL, NULL
           FROM meetings m WHERE NOT EXISTS(SELECT 1 FROM meeting_turns t WHERE t.meeting_id=m.id)
@@ -308,7 +314,14 @@ fn timestamp(ms: i64) -> String {
         ms % 1000
     )
 }
-fn export_excerpt(conn: &Connection, meeting: i64, start: i64, end: i64, path: &Path) -> AppResult<()> {
+fn export_excerpt(
+    conn: &Connection,
+    meeting: i64,
+    start: i64,
+    end: i64,
+    path: &Path,
+    my_name: Option<&str>,
+) -> AppResult<()> {
     use std::io::Write;
     let (title, date, duration, audio): (String, String, i64, Option<String>) = conn.query_row(
         "SELECT title,created_at,duration_ms,audio_path FROM meetings WHERE id=?1",
@@ -341,7 +354,8 @@ fn export_excerpt(conn: &Connection, meeting: i64, start: i64, end: i64, path: &
     let result = (|| {
         crate::audio_decode::write_audio_excerpt(Path::new(&audio), &wav, start as u64, end as u64)?;
         let mut notes = format!(
-            "# {title}\n\nRecorded: {date}\n\nExcerpt: {} – {}\n\nTimestamps below refer to the full recording.\n\n",
+            "# {title}\n\nRecorded: {}\n\nExcerpt: {} – {}\n\nTimestamps below refer to the full recording.\n\n",
+            super::meetings::local_date(&date),
             timestamp(start),
             timestamp(end)
         );
@@ -355,7 +369,13 @@ fn export_excerpt(conn: &Connection, meeting: i64, start: i64, end: i64, path: &
             ))
         })?;
         for turn in turns {
-            let (speaker, s, e, text) = turn?;
+            let (mut speaker, s, e, text) = turn?;
+            // Turns are stored as "You"; the reader should see your name, as the screen does.
+            if let Some(name) = my_name.map(str::trim).filter(|n| !n.is_empty()) {
+                if speaker.trim().eq_ignore_ascii_case("you") {
+                    speaker = name.to_string();
+                }
+            }
             notes.push_str(&format!("[{} – {}] {speaker}\n{text}\n\n", timestamp(s), timestamp(e)));
         }
         let file = std::fs::OpenOptions::new()
@@ -378,7 +398,13 @@ fn export_excerpt(conn: &Connection, meeting: i64, start: i64, end: i64, path: &
     result
 }
 #[tauri::command]
-pub async fn export_meeting_excerpt(meeting_id: i64, start_ms: i64, end_ms: i64, path: String) -> AppResult<()> {
+pub async fn export_meeting_excerpt(
+    meeting_id: i64,
+    start_ms: i64,
+    end_ms: i64,
+    path: String,
+    my_name: Option<String>,
+) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         export_excerpt(
             &super::meetings::open_connection()?,
@@ -386,6 +412,7 @@ pub async fn export_meeting_excerpt(meeting_id: i64, start_ms: i64, end_ms: i64,
             start_ms,
             end_ms,
             Path::new(&path),
+            my_name.as_deref(),
         )
     })
     .await?
@@ -655,6 +682,86 @@ mod tests {
         q.from = Some("invalid".into());
         assert!(search(&c, &q).is_err());
     }
+    fn dictation(c: &Connection, at: &str, text: &str, source: &str) {
+        crate::commands::history::insert_history(
+            c,
+            &crate::commands::history::NewHistoryRow {
+                created_at: at,
+                transcript: text,
+                engine: "whisper",
+                audio_source: Some(source),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    fn words(text: &str) -> LibraryQuery {
+        LibraryQuery {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn searching_a_word_finds_only_dictations_that_say_it() {
+        let c = crate::test_support::app_db();
+        dictation(&c, "2026-12-01T10:00:00Z", "Call me on my phone tomorrow", "microphone");
+        dictation(&c, "2026-12-02T10:00:00Z", "Buy milk and eggs", "microphone");
+        dictation(&c, "2026-12-03T10:00:00Z", "The invoice is due", "microphone");
+        for word in ["phone", "one", "crop", "mic"] {
+            let wrong: Vec<String> = search(&c, &words(word))
+                .unwrap()
+                .into_iter()
+                .map(|h| h.text)
+                .filter(|t| !t.to_lowercase().contains(word))
+                .collect();
+            assert!(wrong.is_empty(), "searching \"{word}\" returned {wrong:?}");
+        }
+        // An imported file is still found by its file name.
+        dictation(&c, "2026-12-04T10:00:00Z", "Welcome to the lecture", "biology.mp3");
+        let found = search(&c, &words("biology")).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "biology.mp3");
+    }
+    #[test]
+    fn a_title_match_does_not_hide_every_other_result() {
+        let c = crate::test_support::app_db();
+        let meeting = |session: &str, title: &str, at: &str| -> i64 {
+            c.execute(
+                "INSERT INTO meetings(session_id,title,platform,app_name,url,created_at,duration_ms,transcript_raw,category) VALUES(?1,?2,'Zoom','Zoom','',?3,600000,'x','General')",
+                params![session, title, at],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        let turn = |m: i64, at: i64, speaker: &str, text: &str| {
+            c.execute(
+                "INSERT INTO meeting_turns(meeting_id,speaker_id,speaker_name,start_ms,end_ms,channel,text) VALUES(?1,?3,?3,?2,?2+900,0,?4)",
+                params![m, at, speaker, text],
+            )
+            .unwrap();
+        };
+        // A long call whose title has the word, and nobody says it.
+        let weekly = meeting("a", "Weekly budget", "2026-12-20T10:00:00Z");
+        for i in 0..120 {
+            turn(weekly, i * 1000, if i < 60 { "You" } else { "Sam" }, "Let us move on");
+        }
+        let older = meeting("b", "Planning", "2026-11-20T10:00:00Z");
+        turn(older, 0, "You", "The budget is four hundred thousand");
+        dictation(&c, "2026-11-01T10:00:00Z", "Send the budget to Priya", "microphone");
+        let hits = search(&c, &words("budget")).unwrap();
+        assert_eq!(hits.len(), 3, "one for the title, and every line that says it");
+        assert_eq!((hits[0].id, hits[0].title.as_str()), (weekly, "Weekly budget"));
+        assert_eq!(hits[0].start_ms, Some(0));
+        // The speaker filter still applies to a title match.
+        let mut by_sam = words("budget");
+        by_sam.speaker = Some("Sam".into());
+        let hits = search(&c, &by_sam).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            (hits[0].speaker.as_deref(), hits[0].start_ms),
+            (Some("Sam"), Some(60_000))
+        );
+    }
     #[test]
     fn bookmarks_attach_once_with_continuation_offset_and_do_not_cross_sessions() {
         let c = db();
@@ -709,7 +816,7 @@ mod tests {
         let c = db();
         let id = meeting(&c, source.to_str());
         let output = dir.join("excerpt.zip");
-        export_excerpt(&c, id, 200, 700, &output).unwrap();
+        export_excerpt(&c, id, 200, 700, &output, None).unwrap();
         let mut zip = zip::ZipArchive::new(std::fs::File::open(output).unwrap()).unwrap();
         let mut bytes = Vec::new();
         zip.by_name("audio.wav").unwrap().read_to_end(&mut bytes).unwrap();
@@ -730,6 +837,29 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn an_excerpt_names_you_the_way_the_screen_does() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("taurscribe-excerpt-name-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = fixture_audio(&dir);
+        let c = db();
+        let id = meeting(&c, source.to_str());
+        c.execute("UPDATE meeting_turns SET speaker_name='You'", []).unwrap();
+        for (name, line) in [
+            (Some("Abdullah"), "] Abdullah\n"),
+            (Some("  "), "] You\n"),
+            (None, "] You\n"),
+        ] {
+            let output = dir.join("excerpt.zip");
+            export_excerpt(&c, id, 200, 700, &output, name).unwrap();
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&output).unwrap()).unwrap();
+            let mut note = String::new();
+            zip.by_name("transcript.md").unwrap().read_to_string(&mut note).unwrap();
+            assert!(note.contains(line), "{name:?}: {note}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn failed_excerpt_preserves_destination_and_cleans_temporary_files() {
         let dir = std::env::temp_dir().join(format!("taurscribe-excerpt-failure-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&dir).unwrap();
@@ -739,12 +869,12 @@ mod tests {
         c.execute("UPDATE meetings SET duration_ms=3000", []).unwrap();
         let output = dir.join("saved.zip");
         std::fs::write(&output, b"keep me").unwrap();
-        assert!(export_excerpt(&c, id, 800, 2000, &output).is_err());
+        assert!(export_excerpt(&c, id, 800, 2000, &output, None).is_err());
         assert_eq!(std::fs::read(&output).unwrap(), b"keep me");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
-        assert!(export_excerpt(&c, id, -1, 10, &output).is_err());
-        assert!(export_excerpt(&c, id, 10, 10, &output).is_err());
-        assert!(export_excerpt(&c, id, 0, 100, &source).is_err());
+        assert!(export_excerpt(&c, id, -1, 10, &output, None).is_err());
+        assert!(export_excerpt(&c, id, 10, 10, &output, None).is_err());
+        assert!(export_excerpt(&c, id, 0, 100, &source, None).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

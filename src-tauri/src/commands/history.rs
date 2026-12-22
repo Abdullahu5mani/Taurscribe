@@ -54,7 +54,6 @@ impl<'de> Deserialize<'de> for HistoryKind {
     }
 }
 
-
 pub(crate) fn ensure_history_db() -> AppResult<Connection> {
     crate::db::open_app_db(&get_history_db_path()?).map_err(AppError::from)
 }
@@ -683,7 +682,11 @@ fn list_transcript_history_blocking(
     let conn = ensure_history_db()?;
     let limit = limit.unwrap_or(50) as i64;
     let offset = offset.unwrap_or(0) as i64;
-    let filter = HistoryFilter { kind: kind.as_deref(), id: None, archived: Some(archived.unwrap_or(false)) };
+    let filter = HistoryFilter {
+        kind: kind.as_deref(),
+        id: None,
+        archived: Some(archived.unwrap_or(false)),
+    };
     query_history_filtered(&conn, limit, offset, filter)
 }
 
@@ -702,14 +705,27 @@ pub(super) fn query_history_where(
     kind: Option<&str>,
     id: Option<i64>,
 ) -> AppResult<Vec<TranscriptRecord>> {
-    query_history_filtered(conn, limit, offset, HistoryFilter { kind, id, archived: None })
+    query_history_filtered(
+        conn,
+        limit,
+        offset,
+        HistoryFilter {
+            kind,
+            id,
+            archived: None,
+        },
+    )
 }
 
 /// `archived`: Some(false) = the feed, Some(true) = the Archived view, None = both.
 /// The newest dictation's text (not files or archived ones), for the tray's
 /// "Copy Last Transcript" when a paste didn't land.
 pub(crate) fn latest_dictation_text(conn: &Connection) -> AppResult<Option<String>> {
-    let filter = HistoryFilter { kind: Some("dictation"), id: None, archived: Some(false) };
+    let filter = HistoryFilter {
+        kind: Some("dictation"),
+        id: None,
+        archived: Some(false),
+    };
     Ok(query_history_filtered(conn, 1, 0, filter)?
         .into_iter()
         .next()
@@ -798,8 +814,22 @@ pub(crate) fn delete_history_entry(
     id: i64,
     audio_root: impl FnOnce() -> AppResult<PathBuf>,
 ) -> AppResult<()> {
+    delete_history_entry_if(conn, id, audio_root, |_| Ok(true)).map(|_| ())
+}
+
+/// Deletes the entry only when `keep_going` (run first, inside the same write
+/// transaction) says so; returns whether it was deleted.
+pub(crate) fn delete_history_entry_if(
+    conn: &Connection,
+    id: i64,
+    audio_root: impl FnOnce() -> AppResult<PathBuf>,
+    keep_going: impl FnOnce(&Connection) -> AppResult<bool>,
+) -> AppResult<bool> {
     use rusqlite::OptionalExtension;
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !keep_going(&tx)? {
+        return Ok(false);
+    }
     let audio: Option<String> = tx
         .query_row("SELECT review_audio_path FROM transcriptions WHERE id=?1", [id], |r| {
             r.get(0)
@@ -843,7 +873,7 @@ pub(crate) fn delete_history_entry(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn delete_transcript_history_blocking(id: i64) -> AppResult<()> {
