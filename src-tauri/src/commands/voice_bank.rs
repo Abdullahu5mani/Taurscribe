@@ -296,6 +296,14 @@ fn rejected(conn: &Connection, person_id: &str, meeting_id: i64, speaker_id: &st
     .is_ok()
 }
 
+/// Whether a voice match may give this speaker the person's name: they have
+/// none yet, or it is already theirs. A name typed since a suggestion was made
+/// wins over the suggestion.
+fn may_take_name(speaker_name: &str, person_name: &str) -> bool {
+    super::meetings::is_unnamed_speaker(speaker_name)
+        || speaker_name.trim().to_lowercase() == person_name.trim().to_lowercase()
+}
+
 /// The loosest match that relabels saved meetings. Settings can go lower for
 /// new meetings, where the user sees the names as the meeting is reviewed;
 /// saved meetings change unattended, so a looser match there would quietly
@@ -313,10 +321,7 @@ pub(crate) fn label_known_speakers_in(conn: &Connection, meeting: Option<i64>) -
     let threshold = crate::speaker_embedding::match_threshold().max(SAVED_MEETING_MIN_THRESHOLD);
     let mut matches = Vec::new();
     for s in unnamed_speakers(conn, meeting)? {
-        let generic = s.speaker_name == "Remote Participant"
-            || s.speaker_name
-                .strip_prefix("Speaker ")
-                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        let generic = super::meetings::is_numbered_label(&s.speaker_name);
         if !generic || s.speech_ms < 2000 || s.speaker_id.starts_with("manual_") {
             continue;
         }
@@ -340,27 +345,37 @@ pub(crate) fn label_known_speakers_in(conn: &Connection, meeting: Option<i64>) -
         {
             continue;
         }
-        matches.push((s, person.clone()));
+        matches.push((s, person.clone(), *score));
     }
+    // Two callers in one meeting are two people (as when it was first saved):
+    // the closest voice gets the name, unless the person is there already.
+    matches.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut taken = std::collections::HashSet::new();
     let tx = conn.unchecked_transaction()?;
     let mut updated = 0;
-    for (s, person) in matches {
+    for (s, person, _) in matches {
+        if !taken.insert((s.meeting_id, person.clone())) {
+            continue;
+        }
         let name: String = tx.query_row("SELECT name FROM speaker_vault WHERE id=?1", [&person], |r| r.get(0))?;
         let present: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM meeting_turns WHERE meeting_id=?1 AND speaker_id=?2)",
             params![s.meeting_id, person],
             |r| r.get(0),
         )?;
+        if present {
+            continue;
+        }
+        let notes = super::meetings::SpeakerNotes::read(&tx, s.meeting_id)?;
         let changed = tx.execute("UPDATE meeting_turns SET speaker_id=?1, speaker_name=?2 WHERE meeting_id=?3 AND speaker_id=?4 AND speaker_name=?5",
             params![person, name, s.meeting_id, s.speaker_id, s.speaker_name])?;
         if changed > 0 {
-            if !present {
-                tx.execute(
-                    "UPDATE speaker_vault SET meeting_count=meeting_count+1 WHERE id=?1",
-                    [&person],
-                )?;
-            }
+            tx.execute(
+                "UPDATE speaker_vault SET meeting_count=meeting_count+1 WHERE id=?1",
+                [&person],
+            )?;
             super::meetings::recount_speakers(&tx, s.meeting_id)?;
+            notes.follow(&tx)?;
             updated += 1;
         }
     }
@@ -408,9 +423,13 @@ pub(crate) fn find_voice_samples_in(
         .into_iter()
         .filter(|(p, _)| p == person_id)
         .collect();
+    let person: String = conn
+        .query_row("SELECT name FROM speaker_vault WHERE id=?1", [person_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_default();
     let mut out = Vec::new();
     for s in unnamed_speakers(conn, None)? {
-        if rejected(conn, person_id, s.meeting_id, &s.speaker_id) {
+        if !may_take_name(&s.speaker_name, &person) || rejected(conn, person_id, s.meeting_id, &s.speaker_id) {
             continue;
         }
         let Some(clip) = s.clip.as_deref() else { continue };
@@ -460,6 +479,17 @@ pub(crate) fn accept_voice_sample_in(
             |r| r.get(0),
         )
         .map_err(|_| "That person is no longer in the Speaker Vault.".to_string())?;
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT speaker_name FROM meeting_turns WHERE meeting_id = ?1 AND speaker_id = ?2 LIMIT 1",
+            params![meeting_id, speaker_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(current) = current.filter(|c| !may_take_name(c, &name)) {
+        return Err(format!("That speaker is already named {current}, so nothing was changed.").into());
+    }
+    let notes = super::meetings::SpeakerNotes::read(conn, meeting_id)?;
     let already_present: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM meeting_turns WHERE meeting_id=?1 AND speaker_id=?2)",
         params![meeting_id, person_id],
@@ -498,6 +528,7 @@ pub(crate) fn accept_voice_sample_in(
         params![person_id, Utc::now().to_rfc3339(), i64::from(!already_present)],
     )?;
     super::meetings::recount_speakers(conn, meeting_id)?;
+    notes.follow(conn)?;
     Ok(())
 }
 
@@ -524,6 +555,22 @@ pub(crate) fn reject_voice_sample_in(
         params![person_id, meeting_id, speaker_id, emb_json, Utc::now().to_rfc3339()],
     )
     .map_err(|e| format!("Couldn't save the answer: {e}"))?;
+    Ok(())
+}
+
+/// This meeting's `person_id` turned out to be someone else: the voice isn't
+/// offered as them again, and what they learned from this meeting goes.
+pub(crate) fn forget_wrong_match(conn: &Connection, person_id: &str, meeting_id: i64) -> AppResult<()> {
+    reject_voice_sample_in(conn, person_id, meeting_id, person_id)?;
+    conn.execute(
+        "DELETE FROM speaker_voiceprints WHERE person_id=?1 AND meeting_id=?2",
+        params![person_id, meeting_id],
+    )?;
+    refresh_average(conn, person_id)?;
+    conn.execute(
+        "UPDATE speaker_vault SET meeting_count=MAX(meeting_count-1,0) WHERE id=?1",
+        [person_id],
+    )?;
     Ok(())
 }
 
@@ -635,7 +682,9 @@ pub(crate) fn suggest_speaker_names_in(conn: &Connection, meeting_id: i64) -> Ap
         };
         let candidate = rank_people(&emb, &prints, &rejections)
             .into_iter()
-            .find(|(person, _, _)| !rejected(conn, person, meeting_id, &s.speaker_id));
+            .find(|(person, name, _)| {
+                may_take_name(&s.speaker_name, name) && !rejected(conn, person, meeting_id, &s.speaker_id)
+            });
         if let Some((person_id, person_name, similarity)) = candidate {
             if similarity >= ASK_FLOOR {
                 out.push(SpeakerNameSuggestion {
@@ -664,11 +713,12 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce(&Connection) -> AppResult<T>
 
 pub(crate) mod samples;
 
+#[cfg(test)]
+pub(super) use samples::generate_meeting_sample_in;
 pub use samples::{
     add_vault_voice_sample, discard_generated_voice_sample, generate_meeting_speaker_preview,
     generate_vault_voice_sample,
 };
-pub(super) use samples::generate_meeting_sample_in;
 
 #[cfg(test)]
 use samples::{add_vault_sample_in, generate_vault_sample_in};
@@ -750,7 +800,6 @@ pub async fn suggest_speaker_names(meeting_id: i64) -> AppResult<Vec<SpeakerName
     }
     blocking(move |c| suggest_speaker_names_in(c, meeting_id)).await
 }
-
 
 #[cfg(test)]
 #[path = "voice_bank/tests.rs"]

@@ -273,10 +273,10 @@ fn accepting_two_groups_counts_one_person_and_one_meeting() {
     let conn = db();
     person(&conn, "p_dana", "Dana", &DANA);
     meeting(&conn, 2, "Planning");
-    speaker(&conn, 2, "one", 1, &DANA_PHONE, "First speech");
-    speaker(&conn, 2, "two", 1, &DANA_PHONE, "Second speech");
-    accept_voice_sample_in(&conn, "p_dana", 2, "one").unwrap();
-    accept_voice_sample_in(&conn, "p_dana", 2, "two").unwrap();
+    speaker(&conn, 2, "speaker_remote_1", 1, &DANA_PHONE, "First speech");
+    speaker(&conn, 2, "speaker_remote_2", 1, &DANA_PHONE, "Second speech");
+    accept_voice_sample_in(&conn, "p_dana", 2, "speaker_remote_1").unwrap();
+    accept_voice_sample_in(&conn, "p_dana", 2, "speaker_remote_2").unwrap();
     let (speakers, meetings): (i64, i64) = conn
         .query_row(
             "SELECT m.speaker_count,v.meeting_count FROM meetings m,speaker_vault v WHERE m.id=2 AND v.id='p_dana'",
@@ -293,14 +293,26 @@ fn failed_sample_acceptance_rolls_back_labels_samples_and_counts() {
         "CREATE TRIGGER reject_sample BEFORE INSERT ON speaker_voiceprints BEGIN SELECT RAISE(ABORT,'blocked'); END;",
         "CREATE TRIGGER reject_count BEFORE UPDATE ON speaker_vault BEGIN SELECT RAISE(ABORT,'blocked'); END;",
     ] {
-        let conn=db();person(&conn,"p_dana","Dana",&DANA);meeting(&conn,2,"Planning");
-        speaker(&conn,2,"remote",1,&DANA_PHONE,"Budget speech");
-        let before_prints=prints_of(&conn,"p_dana");
+        let conn = db();
+        person(&conn, "p_dana", "Dana", &DANA);
+        meeting(&conn, 2, "Planning");
+        speaker(&conn, 2, "remote", 1, &DANA_PHONE, "Budget speech");
+        let before_prints = prints_of(&conn, "p_dana");
         conn.execute_batch(trigger).unwrap();
-        assert!(accept_voice_sample_in(&conn,"p_dana",2,"remote").is_err());
-        let id:String=conn.query_row("SELECT speaker_id FROM meeting_turns WHERE meeting_id=2",[],|r|r.get(0)).unwrap();
-        assert_eq!(id,"remote");assert_eq!(prints_of(&conn,"p_dana"),before_prints);
-        let count:i64=conn.query_row("SELECT meeting_count FROM speaker_vault WHERE id='p_dana'",[],|r|r.get(0)).unwrap();assert_eq!(count,0);
+        assert!(accept_voice_sample_in(&conn, "p_dana", 2, "remote").is_err());
+        let id: String = conn
+            .query_row("SELECT speaker_id FROM meeting_turns WHERE meeting_id=2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(id, "remote");
+        assert_eq!(prints_of(&conn, "p_dana"), before_prints);
+        let count: i64 = conn
+            .query_row("SELECT meeting_count FROM speaker_vault WHERE id='p_dana'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }
 
@@ -502,13 +514,19 @@ fn without_the_speaker_model_no_voiceprint_is_made_or_cached() {
     let file = dir.join("speaker.wav");
     std::fs::write(&file, b"audio").unwrap();
     let cached = |conn: &Connection| -> i64 {
-        conn.query_row("SELECT COUNT(*) FROM voice_file_prints", [], |r| r.get(0)).unwrap()
+        conn.query_row("SELECT COUNT(*) FROM voice_file_prints", [], |r| r.get(0))
+            .unwrap()
     };
     let mut computed = false;
-    let print = voice_file_print_with(&conn, &file, || false, |_| {
-        computed = true;
-        Some(vec![1.0, 0.0])
-    });
+    let print = voice_file_print_with(
+        &conn,
+        &file,
+        || false,
+        |_| {
+            computed = true;
+            Some(vec![1.0, 0.0])
+        },
+    );
     assert!(print.is_none() && !computed, "a fallback print was made");
     assert_eq!(cached(&conn), 0);
     // Installed later: the real print is made and kept.
@@ -516,4 +534,66 @@ fn without_the_speaker_model_no_voiceprint_is_made_or_cached() {
     assert_eq!(print, Some(vec![0.6, 0.8]));
     assert_eq!(cached(&conn), 1);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn two_callers_kept_apart_are_never_both_given_one_person() {
+    let conn = db();
+    person(&conn, "p_dana", "Dana", &DANA);
+    let near = [0.7, 0.714, 0.0, 0.0];
+    let id_of = |meeting: i64, text: &str| -> String {
+        conn.query_row(
+            "SELECT speaker_id FROM meeting_turns WHERE meeting_id=?1 AND text=?2",
+            params![meeting, text],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    // Dana is in the meeting already: the other voice is someone else.
+    meeting(&conn, 1, "Call");
+    speaker(&conn, 1, "p_dana", 1, &DANA, "I'm Dana");
+    speaker(&conn, 1, "speaker_remote_2", 1, &near, "I'm not");
+    assert_eq!(label_known_speakers_in(&conn, Some(1)).unwrap(), 0);
+    assert_eq!(id_of(1, "I'm not"), "speaker_remote_2");
+    // Two unnamed voices both sound like her: only the closest one is.
+    meeting(&conn, 2, "Next call");
+    speaker(&conn, 2, "speaker_remote_1", 1, &near, "Close");
+    speaker(&conn, 2, "speaker_remote_2", 1, &DANA, "Closest");
+    assert_eq!(label_known_speakers_in(&conn, Some(2)).unwrap(), 1);
+    assert_eq!(id_of(2, "Closest"), "p_dana");
+    assert_eq!(id_of(2, "Close"), "speaker_remote_1");
+}
+
+#[test]
+fn an_old_suggestion_does_not_overwrite_a_name_given_since() {
+    let conn = db();
+    person(&conn, "p_dana", "Dana", &DANA);
+    meeting(&conn, 1, "Call");
+    speaker(&conn, 1, "speaker_remote_2", 1, &[0.8, 0.6, 0.0, 0.0], "Morning.");
+    // Named "for this meeting only" while the "Is this Dana?" card was up.
+    crate::commands::meetings::rename_speaker_internal(&conn, 1, "speaker_remote_2", "Bob", false).unwrap();
+    assert!(suggest_speaker_names_in(&conn, 1).unwrap().is_empty());
+    assert!(find_voice_samples_in(&conn, "p_dana", 10).unwrap().is_empty());
+    let answered = accept_voice_sample_in(&conn, "p_dana", 1, "speaker_remote_2");
+    assert!(answered.unwrap_err().contains("already named Bob"));
+    let name: String = conn
+        .query_row("SELECT speaker_name FROM meeting_turns WHERE meeting_id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!((name.as_str(), prints_of(&conn, "p_dana")), ("Bob", 1));
+}
+
+#[test]
+fn a_speaker_already_called_by_the_persons_name_can_still_be_added() {
+    let conn = db();
+    person(&conn, "p_dana", "Dana", &DANA);
+    meeting(&conn, 1, "Call");
+    speaker(&conn, 1, "speaker_remote_2", 1, &[0.8, 0.6, 0.0, 0.0], "Morning.");
+    conn.execute("UPDATE meeting_turns SET speaker_name='dana'", [])
+        .unwrap();
+    assert_eq!(find_voice_samples_in(&conn, "p_dana", 10).unwrap().len(), 1);
+    assert_eq!(suggest_speaker_names_in(&conn, 1).unwrap().len(), 1);
+    accept_voice_sample_in(&conn, "p_dana", 1, "speaker_remote_2").unwrap();
+    assert_eq!(prints_of(&conn, "p_dana"), 2);
 }

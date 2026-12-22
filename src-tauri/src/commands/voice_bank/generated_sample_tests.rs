@@ -18,7 +18,11 @@ impl Drop for TempDir {
 #[test]
 fn generate_confirm_and_regenerate_use_real_audio_and_keep_distinct_samples() {
     let conn = crate::test_support::meetings_db();
-    conn.execute("INSERT INTO speaker_vault(id,name,created_at,last_seen,embedding_json) VALUES('p','Dana','','','[1.0,0.0]')",[]).unwrap();
+    conn.execute(
+        "INSERT INTO speaker_vault(id,name,created_at,last_seen,embedding_json) VALUES('p','Dana','','','[1.0,0.0]')",
+        [],
+    )
+    .unwrap();
     ensure_voice_bank_schema(&conn).unwrap();
     let root = TempDir::new();
     let clip = root.path().join("preview.wav");

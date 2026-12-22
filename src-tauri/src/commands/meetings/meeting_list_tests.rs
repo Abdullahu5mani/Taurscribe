@@ -26,14 +26,34 @@ fn search_text_is_matched_literally() {
 fn archived_meetings_leave_the_list_and_come_back() {
     let conn = fixture(&["Standup", "Budget sync"]);
     let titles = |archived: Option<bool>| -> Vec<String> {
-        let filter = MeetingFilter { search: None, category: None, platform: None, archived };
-        list_meetings_where(&conn, filter, None, None).unwrap().into_iter().map(|m| m.title).collect()
+        let filter = MeetingFilter {
+            search: None,
+            category: None,
+            platform: None,
+            archived,
+        };
+        list_meetings_where(&conn, filter, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.title)
+            .collect()
     };
     set_meeting_archived_in(&conn, 2, true).unwrap();
     assert_eq!(titles(Some(false)), ["Standup"]);
     assert_eq!(titles(Some(true)), ["Budget sync"]);
     assert_eq!(titles(None).len(), 2);
-    let archived = list_meetings_where(&conn, MeetingFilter { search: Some("budget".into()), category: None, platform: None, archived: Some(true) }, None, None).unwrap();
+    let archived = list_meetings_where(
+        &conn,
+        MeetingFilter {
+            search: Some("budget".into()),
+            category: None,
+            platform: None,
+            archived: Some(true),
+        },
+        None,
+        None,
+    )
+    .unwrap();
     assert!(archived[0].archived);
     set_meeting_archived_in(&conn, 2, false).unwrap();
     assert_eq!(titles(Some(false)).len(), 2);
@@ -74,7 +94,9 @@ async fn ipc_lock_archived_list_and_detail_returns_turns_tags_and_actions() {
     let older = chrono::Utc::now() - chrono::Duration::hours(3);
     let newer = chrono::Utc::now() - chrono::Duration::hours(1);
     // Other modules' tests clear the shared unit-test database.
-    let _guard = crate::test_profile::app_db_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::test_profile::app_db_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let (visible_id, hidden_id) = {
         let conn = open_connection().unwrap();
         let visible = insert_meeting(
@@ -176,10 +198,7 @@ async fn ipc_lock_archived_list_and_detail_returns_turns_tags_and_actions() {
             ("speaker_remote_2", "Speaker 2", "I will send the deck"),
         ]
     );
-    assert_eq!(
-        visible.action_items,
-        vec![action("action_send", "Send the deck")]
-    );
+    assert_eq!(visible.action_items, vec![action("action_send", "Send the deck")]);
     assert_eq!(
         get_meeting_tags(visible_id).await.unwrap(),
         vec!["Client".to_string(), "Q4".to_string()]
@@ -196,4 +215,12 @@ async fn ipc_lock_archived_list_and_detail_returns_turns_tags_and_actions() {
     );
     assert!(hidden.turns.iter().all(|turn| turn.text != "Bring the notes"));
     assert!(visible.turns.iter().all(|turn| turn.text != "File the receipt"));
+}
+#[test]
+fn the_library_count_leaves_out_archived_meetings() {
+    let conn = fixture(&["Standup", "Budget sync", "Retro"]);
+    set_meeting_archived_in(&conn, 2, true).unwrap();
+    let counts = query::platform_counts(&conn).unwrap();
+    assert_eq!(counts.len(), 1);
+    assert_eq!((counts[0].count, counts[0].archived, counts[0].total_ms), (2, 1, 2000));
 }

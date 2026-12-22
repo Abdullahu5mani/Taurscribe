@@ -66,10 +66,7 @@ fn is_claimed(id: i64) -> bool {
 /// being processed, before there was anything to claim.
 fn claim_for_later_recordings(meeting_id: i64, call_key: &str, ended_at: u64, minutes: u64) {
     for entry in in_flight().iter_mut() {
-        if entry.call_key == call_key
-            && entry.started_at >= ended_at
-            && entry.started_at - ended_at <= minutes * 60
-        {
+        if entry.call_key == call_key && entry.started_at >= ended_at && entry.started_at - ended_at <= minutes * 60 {
             entry.claimed = Some(meeting_id);
         }
     }
@@ -132,7 +129,9 @@ pub fn call_key(info: Option<&MeetingInfo>) -> Option<String> {
     }
     let title = m.title.trim();
     // Generic window titles cannot distinguish consecutive calls in one process.
+    // Nor can the name the detector gives a call without one ("Slack huddle").
     if title.is_empty()
+        || crate::meeting_detector::is_untitled_call_name(title)
         || matches!(
             title.to_lowercase().as_str(),
             "meeting" | "call" | "zoom" | "zoom meeting" | "microsoft teams" | "teams" | "google meet" | "meet"
@@ -263,9 +262,14 @@ pub fn take_match(call_key: &str, recording_ms: u64, recording_ended_at: u64) ->
     }
     let p = load()?;
     let started_at = recording_ended_at.saturating_sub(recording_ms / 1000);
-    let gap = started_at.saturating_sub(p.ended_at);
     let claimed = is_claimed(p.meeting_id);
-    (p.call_key == call_key && (claimed || gap <= minutes * 60) && p.wav.exists()).then_some(p)
+    continues(&p, call_key, started_at, claimed, minutes).then_some(p)
+}
+
+/// Whether a recording of `call_key` that began at `started_at` goes on from `p`.
+fn continues(p: &Pending, call_key: &str, started_at: u64, claimed: bool, minutes: u64) -> bool {
+    let gap = started_at.saturating_sub(p.ended_at);
+    p.call_key == call_key && (claimed || gap <= minutes * 60) && p.wav.exists()
 }
 
 /// When `path` was last written, in unix seconds: for a capture, when the
@@ -293,7 +297,9 @@ pub fn remember(meeting_id: i64, call_key: &str, wav: &Path, duration_ms: u64, e
     let old = load();
     let old_claimed = old.as_ref().is_some_and(|o| is_claimed(o.meeting_id));
     if !may_replace(old.as_ref(), meeting_id, old_claimed) {
-        log::info!("[MEETING] Not keeping meeting {meeting_id} for continuing: a rejoin has claimed the kept recording");
+        log::info!(
+            "[MEETING] Not keeping meeting {meeting_id} for continuing: a rejoin has claimed the kept recording"
+        );
         return;
     }
     // A hard link costs nothing; the caller then deletes its own name for the file.
@@ -425,7 +431,9 @@ fn samples(
 /// Carries names from the first recording onto the re-separated whole: a caller
 /// whose speech in the first part overlaps most with a speaker the user had named
 /// (or one the vault recognised) takes that name and id, unless the new run
-/// already recognised them from the vault. `first_part_ms` is where part 1 ends.
+/// already recognised them from the vault. At least half of what they said there
+/// must have been under the name, so that one line the user moved doesn't rename
+/// everything a caller said. `first_part_ms` is where part 1 ends.
 pub fn carry_names(
     turns: &mut [crate::diarization::DiarizedTurn],
     old: &[crate::commands::meetings::StoredTurn],
@@ -435,7 +443,10 @@ pub fn carry_names(
     let named = |name: &str| !(name.starts_with("Speaker ") || name == "Remote Participant" || name == "You");
     // Overlap (ms) between each new caller id and each old named caller id, in part 1.
     let mut overlap: HashMap<(String, String), u64> = HashMap::new();
+    // How long each new caller spoke in part 1.
+    let mut spoke: HashMap<String, u64> = HashMap::new();
     for t in turns.iter().filter(|t| t.channel == 1 && t.start_ms < first_part_ms) {
+        *spoke.entry(t.speaker_id.clone()).or_default() += t.end_ms.min(first_part_ms).saturating_sub(t.start_ms);
         for (oid, oname, os, oe, och, _, _) in old.iter() {
             if *och != 1 || !named(oname) {
                 continue;
@@ -453,12 +464,18 @@ pub fn carry_names(
     let mut used_new = std::collections::HashSet::new();
     let mut used_old = std::collections::HashSet::new();
     let mut rename: HashMap<String, (String, String)> = HashMap::new();
-    for ((new_id, old_id), _) in pairs {
+    for ((new_id, old_id), shared) in pairs {
         if used_new.contains(&new_id) || used_old.contains(&old_id) {
             continue;
         }
-        // Already a vault person in this run: the voice match wins.
+        // Already a vault person in this run: the voice match wins. Both are
+        // settled, so nobody else in this run can take that old name.
         if !new_id.starts_with("speaker_remote_") {
+            used_new.insert(new_id);
+            used_old.insert(old_id);
+            continue;
+        }
+        if shared * 2 < spoke.get(&new_id).copied().unwrap_or(0) {
             continue;
         }
         let name = old

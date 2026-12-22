@@ -18,6 +18,17 @@ pub fn get_meetings_dir() -> AppResult<PathBuf> {
     Ok(dir)
 }
 
+/// Runs one `ALTER TABLE … ADD COLUMN`. True when the column was added, false
+/// when an earlier version already added it. Any other failure (a busy or full
+/// disk, say) is an error, so the schema isn't stamped as upgraded without it.
+pub(crate) fn add_column(conn: &Connection, sql: &str) -> AppResult<bool> {
+    match conn.execute(sql, []) {
+        Ok(_) => Ok(true),
+        Err(e) if e.to_string().contains("duplicate column name") => Ok(false),
+        Err(e) => Err(format!("Failed to upgrade the meetings database ({sql}): {e}").into()),
+    }
+}
+
 pub fn ensure_meetings_schema(conn: &Connection) -> AppResult<()> {
     super::super::library::ensure_bookmark_schema(conn)?;
     conn.execute_batch(
@@ -108,39 +119,41 @@ pub fn ensure_meetings_schema(conn: &Connection) -> AppResult<()> {
     .map_err(|e| format!("Failed to initialize meetings schema: {}", e))?;
 
     super::super::align::ensure_schema(conn)?;
-    let _ = conn.execute("ALTER TABLE meetings ADD COLUMN transcription_model TEXT", []);
+    add_column(conn, "ALTER TABLE meetings ADD COLUMN transcription_model TEXT")?;
     // Incremental column migrations for existing databases
-    let _ = conn.execute("ALTER TABLE meeting_turns ADD COLUMN candidate_snippets TEXT", []);
-    let _ = conn.execute(
+    add_column(conn, "ALTER TABLE meeting_turns ADD COLUMN candidate_snippets TEXT")?;
+    add_column(
+        conn,
         "ALTER TABLE meeting_turns ADD COLUMN current_snippet_idx INTEGER DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute("ALTER TABLE speaker_vault ADD COLUMN embedding_json TEXT", []);
-    let _ = conn.execute("ALTER TABLE speaker_vault ADD COLUMN candidate_snippets TEXT", []);
+    )?;
+    add_column(conn, "ALTER TABLE speaker_vault ADD COLUMN embedding_json TEXT")?;
+    add_column(conn, "ALTER TABLE speaker_vault ADD COLUMN candidate_snippets TEXT")?;
     // Number of meetings a vault person appeared in (sample_count = voice clips averaged).
-    let _ = conn.execute(
+    add_column(
+        conn,
         "ALTER TABLE speaker_vault ADD COLUMN meeting_count INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
+    )?;
     // Recordings joined into this meeting (restarting the same call continues it).
-    let _ = conn.execute("ALTER TABLE meetings ADD COLUMN parts INTEGER NOT NULL DEFAULT 1", []);
-    let _ = conn.execute("ALTER TABLE meetings ADD COLUMN recording_sources TEXT", []);
+    add_column(conn, "ALTER TABLE meetings ADD COLUMN parts INTEGER NOT NULL DEFAULT 1")?;
+    add_column(conn, "ALTER TABLE meetings ADD COLUMN recording_sources TEXT")?;
     // The computer that recorded it (sync folder device id); NULL = this computer.
-    let _ = conn.execute("ALTER TABLE meetings ADD COLUMN origin_device TEXT", []);
+    add_column(conn, "ALTER TABLE meetings ADD COLUMN origin_device TEXT")?;
+    // File names of the untrimmed recordings a trim set aside.
+    add_column(conn, "ALTER TABLE meetings ADD COLUMN trimmed_originals TEXT")?;
     // Archived meetings leave the list but keep everything, including the recording.
-    let _ = conn.execute("ALTER TABLE meetings ADD COLUMN archived INTEGER NOT NULL DEFAULT 0", []);
+    add_column(
+        conn,
+        "ALTER TABLE meetings ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+    )?;
     // Older versions did not track review saves. Mark their existing meetings
     // reviewed, preserving metadata rather than risking loss of edits that cannot
     // be distinguished from generated notes. The column's default stays 0 so
     // meetings saved from now on start unreviewed; only the rows present when
     // the column is first added are marked.
-    if conn
-        .execute(
-            "ALTER TABLE meetings ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0",
-            [],
-        )
-        .is_ok()
-    {
+    if add_column(
+        conn,
+        "ALTER TABLE meetings ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0",
+    )? {
         conn.execute("UPDATE meetings SET reviewed = 1", [])
             .map_err(|e| format!("Failed to migrate meeting reviews: {}", e))?;
     }
@@ -260,7 +273,11 @@ fn audio_name_is_referenced(conn: &Connection, name: &str) -> AppResult<bool> {
 /// itself). Removes only files named exactly as those copies are, that no
 /// meeting refers to by name, and untouched for `min_age`. The caller must
 /// make sure no meeting job is running. Returns bytes freed.
-pub fn remove_orphaned_meeting_audio(conn: &Connection, audio_dir: &std::path::Path, min_age: std::time::Duration) -> u64 {
+pub fn remove_orphaned_meeting_audio(
+    conn: &Connection,
+    audio_dir: &std::path::Path,
+    min_age: std::time::Duration,
+) -> u64 {
     let Ok(entries) = std::fs::read_dir(audio_dir) else {
         return 0;
     };

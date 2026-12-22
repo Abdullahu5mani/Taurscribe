@@ -82,7 +82,14 @@ pub async fn set_ignored_meeting_sites(
     state: State<'_, AudioState>,
 ) -> AppResult<Vec<String>> {
     let saved = crate::meeting_ignore::set(&sites);
-    log::info!("[INFO] Ignored meeting sites: {}", if saved.is_empty() { "none".to_string() } else { saved.join(", ") });
+    log::info!(
+        "[INFO] Ignored meeting sites: {}",
+        if saved.is_empty() {
+            "none".to_string()
+        } else {
+            saved.join(", ")
+        }
+    );
     state.meeting_detector.end_ignored_calls(&app);
     Ok(saved)
 }

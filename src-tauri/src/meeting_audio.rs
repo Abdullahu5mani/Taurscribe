@@ -62,6 +62,12 @@ pub fn compress_for_playback(wav: &Path) -> Result<PathBuf, String> {
 /// An explicit destination lets database conversions own their output until
 /// their compare-and-swap commits, without overwriting another worker's file.
 pub(crate) fn compress_for_playback_to(wav: &Path, out: &Path) -> Result<PathBuf, String> {
+    encode_playback(wav, out, false)
+}
+
+/// `levelled`: the channels already hold a playback copy's mix, which is
+/// averaged back as it is.
+fn encode_playback(wav: &Path, out: &Path, levelled: bool) -> Result<PathBuf, String> {
     let (spec, gains, channel_rms, channel_correlation, frames) = measure_wav(wav)?;
 
     let mut diag = ProcessingDiagnostics {
@@ -73,7 +79,8 @@ pub(crate) fn compress_for_playback_to(wav: &Path, out: &Path) -> Result<PathBuf
         ..Default::default()
     };
 
-    let bytes = encode_wav_stream(wav, &gains, frames, spec.sample_rate)?;
+    let gains = (!levelled).then_some(gains);
+    let bytes = encode_wav_stream(wav, gains.as_deref(), frames, spec)?;
     let temp = out.with_extension("webm.tmp");
     if let Err(error) = std::fs::write(&temp, &bytes).and_then(|()| std::fs::rename(&temp, out)) {
         let _ = std::fs::remove_file(&temp);
@@ -91,7 +98,17 @@ pub(crate) fn compress_for_playback_to(wav: &Path, out: &Path) -> Result<PathBuf
 /// Swaps a processed meeting's raw WAV for its playback copy; returns the path to
 /// store. On failure the WAV is kept so the meeting stays playable.
 pub fn keep_playback_copy(wav: &Path) -> PathBuf {
-    match compress_for_playback(wav) {
+    swap_for_playback(wav, compress_for_playback(wav))
+}
+
+/// [`keep_playback_copy`] for audio that came from a playback copy (a trimmed
+/// meeting). Levelling it a second time made it, and its noise, louder.
+pub(crate) fn keep_levelled_playback_copy(wav: &Path) -> PathBuf {
+    swap_for_playback(wav, encode_playback(wav, &wav.with_extension("webm"), true))
+}
+
+fn swap_for_playback(wav: &Path, playback: Result<PathBuf, String>) -> PathBuf {
+    match playback {
         Ok(webm) => {
             let _ = std::fs::remove_file(wav);
             webm
@@ -312,7 +329,14 @@ impl PlaybackEncoder {
     }
 }
 
-fn encode_wav_stream(path: &Path, gains: &[f32], expected_frames: u64, rate: u32) -> Result<Vec<u8>, String> {
+/// With `gains`, the channels are levelled and mixed; without, averaged.
+fn encode_wav_stream(
+    path: &Path,
+    gains: Option<&[f32]>,
+    expected_frames: u64,
+    expected_spec: hound::WavSpec,
+) -> Result<Vec<u8>, String> {
+    let rate = expected_spec.sample_rate;
     let mut encoder = PlaybackEncoder::new()?;
     let mut emit = |sample: f32| encoder.push(sample);
     let mut source_index = 0u64;
@@ -320,7 +344,10 @@ fn encode_wav_stream(path: &Path, gains: &[f32], expected_frames: u64, rate: u32
     let mut previous = 0.0f32;
     let target_len = expected_frames.saturating_mul(OPUS_RATE as u64) / rate as u64;
     let (observed_spec, observed_frames) = for_each_wav_frame(path, |channels| {
-        let mixed = soft_limit(channels.iter().zip(gains).map(|(v, gain)| v * gain).sum());
+        let mixed = match gains {
+            Some(gains) => soft_limit(channels.iter().zip(gains).map(|(v, gain)| v * gain).sum()),
+            None => channels.iter().sum::<f32>() / channels.len() as f32,
+        };
         if source_index == 0 {
             if target_len > 0 {
                 emit(mixed)?;
@@ -342,7 +369,7 @@ fn encode_wav_stream(path: &Path, gains: &[f32], expected_frames: u64, rate: u32
     })?;
     if observed_frames != expected_frames
         || observed_spec.sample_rate != rate
-        || observed_spec.channels as usize != gains.len()
+        || observed_spec.channels != expected_spec.channels
     {
         return Err(format!("WAV changed during conversion: {}", path.display()));
     }
@@ -802,7 +829,15 @@ mod tests {
             let burst = (i / 24_000) % 2 == 0;
             let floor = 0.0003 * ((i as u64 * 7919 % 1000) as f32 / 500.0 - 1.0);
             writer
-                .write_sample(if i >= 48_000 * 5 { if burst { 0.01 * tone } else { floor } } else { 0.0 })
+                .write_sample(if i >= 48_000 * 5 {
+                    if burst {
+                        0.01 * tone
+                    } else {
+                        floor
+                    }
+                } else {
+                    0.0
+                })
                 .unwrap();
         }
         writer.finalize().unwrap();

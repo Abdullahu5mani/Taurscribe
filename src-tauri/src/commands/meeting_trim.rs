@@ -4,6 +4,7 @@
 //! move together; the untrimmed recording is kept aside, not deleted.
 use crate::error::{AppError, AppResult};
 use crate::meeting_summary::ActionItem;
+use crate::recording_import::RecordingSource;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -75,6 +76,23 @@ pub(crate) fn trim_rows(conn: &Connection, meeting_id: i64, start: i64, end: i64
         params![meeting_id, start],
     )?;
 
+    // The original files aren't trimmed; the video follows the audio by where
+    // each file starts on the meeting's timeline.
+    let sources: Option<String> = conn.query_row(
+        "SELECT recording_sources FROM meetings WHERE id=?1",
+        params![meeting_id],
+        |r| r.get(0),
+    )?;
+    if let Some(mut sources) = sources.and_then(|s| serde_json::from_str::<Vec<RecordingSource>>(&s).ok()) {
+        for source in &mut sources {
+            source.offset_ms -= start;
+        }
+        conn.execute(
+            "UPDATE meetings SET recording_sources=?2 WHERE id=?1",
+            params![meeting_id, serde_json::to_string(&sources).map_err(|e| e.to_string())?],
+        )?;
+    }
+
     let actions: Option<String> = conn.query_row(
         "SELECT action_items FROM meetings WHERE id=?1",
         params![meeting_id],
@@ -116,6 +134,27 @@ pub(crate) fn trim_rows(conn: &Connection, meeting_id: i64, start: i64, end: i64
     Ok(removed)
 }
 
+/// The working file for `samples` kept samples: full precision while that fits
+/// in a WAV (4 GB, about 3 hours of stereo), 16-bit for a longer meeting.
+fn trim_spec(channels: u16, sample_rate: u32, samples: u64) -> Result<hound::WavSpec, String> {
+    let float = hound::WavSpec {
+        channels,
+        sample_rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    if crate::audio::ensure_wav_fits(&float, samples, "").is_ok() {
+        return Ok(float);
+    }
+    let int = hound::WavSpec {
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+        ..float
+    };
+    crate::audio::ensure_wav_fits(&int, samples, "The part you're keeping")?;
+    Ok(int)
+}
+
 /// Writes the kept stretch of `audio` as a new playback recording in `dir`.
 fn trim_audio(audio: &Path, dir: &Path, start: i64, end: i64) -> AppResult<PathBuf> {
     let (samples, rate, channels) = crate::audio_decode::decode_audio_interleaved_strict(audio)?;
@@ -135,16 +174,15 @@ fn trim_audio(audio: &Path, dir: &Path, start: i64, end: i64) -> AppResult<PathB
         chrono::Utc::now().timestamp_millis(),
         rand::random::<u64>()
     ));
-    let spec = hound::WavSpec {
-        channels: channels as u16,
-        sample_rate: rate,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
-    };
+    let spec = trim_spec(channels as u16, rate, kept.len() as u64)?;
     let written = (|| -> Result<(), String> {
         let mut writer = hound::WavWriter::create(&wav, spec).map_err(|e| e.to_string())?;
         for &sample in kept {
-            writer.write_sample(sample).map_err(|e| e.to_string())?;
+            match spec.sample_format {
+                hound::SampleFormat::Float => writer.write_sample(sample),
+                hound::SampleFormat::Int => writer.write_sample((sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16),
+            }
+            .map_err(|e| e.to_string())?;
         }
         writer.finalize().map_err(|e| e.to_string())
     })();
@@ -152,7 +190,14 @@ fn trim_audio(audio: &Path, dir: &Path, start: i64, end: i64) -> AppResult<PathB
         let _ = std::fs::remove_file(&wav);
         return Err(AppError::from(format!("Couldn't write the trimmed recording: {error}")));
     }
-    Ok(crate::meeting_audio::keep_playback_copy(&wav))
+    // A processed meeting's recording is its playback copy (the only WebM a
+    // meeting has): it was levelled when it was made.
+    let playback = audio.extension().is_some_and(|e| e.eq_ignore_ascii_case("webm"));
+    Ok(if playback {
+        crate::meeting_audio::keep_levelled_playback_copy(&wav)
+    } else {
+        crate::meeting_audio::keep_playback_copy(&wav)
+    })
 }
 
 /// Trims one meeting. The new recording is written first and the database
@@ -178,8 +223,10 @@ pub(crate) fn trim_in(
     let trimmed = trim_audio(Path::new(&audio), audio_dir, start, end)?;
 
     let tx = conn.unchecked_transaction()?;
+    let clips = crate::commands::meetings::meeting_clips(&tx, meeting_id)?;
     let result = (|| {
         let removed = trim_rows(&tx, meeting_id, start, end)?;
+        crate::commands::meetings::remember_trimmed_original(&tx, meeting_id, &audio)?;
         tx.execute(
             "UPDATE meetings SET audio_path=?2 WHERE id=?1",
             params![meeting_id, trimmed.to_string_lossy()],
@@ -194,6 +241,8 @@ pub(crate) fn trim_in(
         }
     };
 
+    // Voice samples of the people who only spoke in what was cut.
+    crate::commands::meetings::remove_unused_clips(conn, &clips);
     // The untrimmed recording is set aside, not deleted.
     let aside = audio_dir.join("before-trim");
     let original_kept = Path::new(&audio).file_name().and_then(|name| {

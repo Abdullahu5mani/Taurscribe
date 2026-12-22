@@ -247,3 +247,48 @@ fn ipc_lock_merge_undo_restores_speaker_ids() {
     undo_merge_internal(&conn, meeting, merge.id).unwrap();
     assert_eq!(ids(&conn, meeting), before);
 }
+
+/// UI-2: the list counts real speakers like the detail does. Background noise
+/// is no person, merges and their undo update the count, and a count stored by
+/// an older version (with the noise speaker, or before a merge) is corrected
+/// when read, without a migration.
+#[test]
+fn the_list_counts_real_speakers_like_the_detail() {
+    let conn = crate::test_support::meetings_db();
+    let listed = |conn: &Connection, m: i64| {
+        list_meetings_in(conn, None, None, None, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == m)
+            .unwrap()
+            .speaker_count
+    };
+    let m = meeting_with(
+        &conn,
+        &[
+            turn("speaker_you", "You", 0, 0),
+            turn("speaker_remote_1", "Speaker 1", 1, 1000),
+            turn("speaker_remote_2", "Speaker 2", 1, 2000),
+            turn("background", "Background noise", 1, 3000),
+        ],
+    );
+    assert_eq!(speaker_count_of(&conn, m), 3, "stored without the noise speaker");
+    assert_eq!(listed(&conn, m), 3);
+
+    // Noise put into "Background noise" by a merge: one person fewer; undo restores it.
+    let merge = merge_speakers_internal(&conn, m, "speaker_remote_2", "background").unwrap();
+    assert_eq!((speaker_count_of(&conn, m), listed(&conn, m)), (2, 2));
+    assert_eq!(super::persist::read_meeting_header(&conn, m).unwrap().speaker_count, 2);
+    undo_merge_internal(&conn, m, merge.id).unwrap();
+    assert_eq!((speaker_count_of(&conn, m), listed(&conn, m)), (3, 3));
+
+    // An older version stored 4 (noise counted): list and detail header say 3.
+    conn.execute("UPDATE meetings SET speaker_count = 4 WHERE id = ?1", [m])
+        .unwrap();
+    assert_eq!(listed(&conn, m), 3);
+    assert_eq!(super::persist::read_meeting_header(&conn, m).unwrap().speaker_count, 3);
+
+    // A meeting without turns keeps its stored count.
+    let empty = meeting_with(&conn, &[]);
+    assert_eq!(listed(&conn, empty), speaker_count_of(&conn, empty));
+}

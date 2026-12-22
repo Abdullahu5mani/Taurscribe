@@ -2,10 +2,29 @@ use crate::diarization::DiarizedTurn;
 use crate::error::{AppError, AppResult};
 use crate::meeting_summary::extract_summary_metadata;
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::{Path, PathBuf};
 
 use super::schema::open_connection;
 use super::vault::{record_vault_appearance, recount_speakers, speaker_model_installed};
+
+/// The meeting's speakers as its turns show them: "Background noise" (the
+/// `background` speaker that merges put noise into) is not a person, as in the
+/// detail view. Read this way, not from the stored column alone, so meetings
+/// saved by older versions (or synced from one) show the same count in the list
+/// and in the detail without a migration; a meeting without turns keeps its
+/// stored count.
+pub(super) const SPEAKER_COUNT_SQL: &str =
+    "COALESCE((SELECT NULLIF(COUNT(DISTINCT t.speaker_id), 0) FROM meeting_turns t \
+     WHERE t.meeting_id = meetings.id AND t.speaker_id != 'background'), speaker_count)";
+
+/// The stored count for new turns: distinct speakers, without `background`.
+fn real_speaker_count<'a>(speaker_ids: impl Iterator<Item = &'a str>) -> i64 {
+    let mut ids: Vec<&str> = speaker_ids.filter(|id| *id != "background").collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len().max(1) as i64
+}
 
 pub(super) const TURN_COLUMNS: &str = "id, speaker_id, speaker_name, start_ms, end_ms, channel, text, snippet_path, candidate_snippets, COALESCE(current_snippet_idx, 0)";
 
@@ -60,10 +79,12 @@ pub(super) struct MeetingHeader {
 
 pub(super) fn read_meeting_header(conn: &Connection, meeting_id: i64) -> rusqlite::Result<MeetingHeader> {
     let mut header = conn.query_row(
-        "SELECT id, session_id, title, platform, app_name, url, created_at, \
-                duration_ms, audio_path, transcript_raw, summary, action_items, \
-                category, speaker_count, transcription_model, recording_sources, reviewed \
-         FROM meetings WHERE id = ?1",
+        &format!(
+            "SELECT id, session_id, title, platform, app_name, url, created_at, \
+                    duration_ms, audio_path, transcript_raw, summary, action_items, \
+                    category, {SPEAKER_COUNT_SQL}, transcription_model, recording_sources, reviewed \
+             FROM meetings WHERE id = ?1"
+        ),
         params![meeting_id],
         |row| {
             Ok(MeetingHeader {
@@ -207,6 +228,29 @@ pub fn stored_turns(conn: &Connection, meeting_id: i64) -> AppResult<Vec<StoredT
     Ok(turns)
 }
 
+/// Saved turns as the note maker takes them (it reads who spoke and the text).
+pub(super) fn spoken_turns(conn: &Connection, meeting_id: i64) -> AppResult<Vec<DiarizedTurn>> {
+    let mut stmt = conn.prepare(
+        "SELECT speaker_name, text FROM meeting_turns WHERE meeting_id=?1 AND speaker_id != 'background' ORDER BY start_ms",
+    )?;
+    let turns = stmt
+        .query_map(params![meeting_id], |r| {
+            Ok(DiarizedTurn {
+                speaker_id: String::new(),
+                speaker_name: r.get(0)?,
+                start_ms: 0,
+                end_ms: 0,
+                channel: 0,
+                text: r.get(1)?,
+                snippet_path: None,
+                candidate_snippets: Vec::new(),
+                current_snippet_idx: 0,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(turns)
+}
+
 /// Replaces a meeting's recording with a longer one that continues it (the user
 /// stopped and restarted recording the same call): new audio, duration,
 /// transcript and turns; one more part. The old turns' clips and the old audio
@@ -220,18 +264,16 @@ pub fn replace_meeting_content(
     transcript_raw: &str,
     turns: &[DiarizedTurn],
 ) -> AppResult<()> {
-    let vault_audio = retained_vault_audio(conn)?;
+    let old_clips = meeting_clips(conn, meeting_id)?;
     let old_turns = stored_turns(conn, meeting_id)?;
-    let opened = read_meeting_header(conn, meeting_id)
-        .map_err(|e| format!("Meeting {meeting_id} not found: {e}"))?;
+    let opened = read_meeting_header(conn, meeting_id).map_err(|e| format!("Meeting {meeting_id} not found: {e}"))?;
     let old_audio = opened.audio_path;
     let title = opened.title;
 
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("Failed to begin meeting transaction: {}", e))?;
-    let saved = read_meeting_header(&tx, meeting_id)
-        .map_err(|e| format!("Failed to read meeting review: {e}"))?;
+    let saved = read_meeting_header(&tx, meeting_id).map_err(|e| format!("Failed to read meeting review: {e}"))?;
     let mut summary_output = extract_summary_metadata(turns, &title);
     let (reviewed, previous_duration, category, summary, actions) = (
         saved.reviewed,
@@ -243,10 +285,17 @@ pub fn replace_meeting_content(
     // Preserve accepted/user-edited actions independently of summary review state.
     summary_output.action_items = serde_json::from_str(actions.as_deref().unwrap_or("[]"))
         .map_err(|e| format!("Invalid saved meeting action items: {e}"))?;
+    let saved_summary: Vec<String> = serde_json::from_str(summary.as_deref().unwrap_or("[]"))
+        .map_err(|e| format!("Invalid saved meeting summary: {e}"))?;
+    // A summary the user saved without reviewing the meeting: it isn't the one
+    // made automatically from what was said before.
+    let kept_summary = !saved_summary.is_empty()
+        && saved_summary != extract_summary_metadata(&spoken_turns(&tx, meeting_id)?, &title).summary;
     if reviewed {
         summary_output.category = category;
-        summary_output.summary = serde_json::from_str(summary.as_deref().unwrap_or("[]"))
-            .map_err(|e| format!("Invalid saved meeting summary: {e}"))?;
+    }
+    if reviewed || kept_summary {
+        summary_output.summary = saved_summary;
         // Only suggest notes from the appended recording. Re-extracting the old
         // speech would bring back deleted tasks or replace reviewed assignments.
         let appended: Vec<_> = turns
@@ -263,9 +312,7 @@ pub fn replace_meeting_content(
             }
         }
     }
-    let mut speaker_ids: Vec<&str> = turns.iter().map(|t| t.speaker_id.as_str()).collect();
-    speaker_ids.sort();
-    speaker_ids.dedup();
+    let speaker_count = real_speaker_count(turns.iter().map(|t| t.speaker_id.as_str()));
     tx.execute(
         r#"
         UPDATE meetings SET duration_ms = ?2, audio_path = ?3, transcript_raw = ?4, summary = ?5,
@@ -282,7 +329,7 @@ pub fn replace_meeting_content(
             serde_json::to_string(&summary_output.summary).unwrap_or_default(),
             serde_json::to_string(&summary_output.action_items).unwrap_or_default(),
             summary_output.category,
-            speaker_ids.len().max(1) as i64,
+            speaker_count,
         ],
     )
     .map_err(|e| format!("Failed to update meeting: {}", e))?;
@@ -301,25 +348,10 @@ pub fn replace_meeting_content(
     record_vault_appearances(&tx, meeting_id, turns, &counted)?;
     tx.commit().map_err(|e| format!("Failed to commit meeting: {}", e))?;
 
-    // Files the old version used and neither the new one nor the vault uses.
-    let mut keep: std::collections::HashSet<String> = turns
-        .iter()
-        .flat_map(|t| t.snippet_path.iter().chain(t.candidate_snippets.iter()).cloned())
-        .collect();
-    keep.extend(vault_audio);
-    protect_voice_companions(&mut keep);
-    for (_, _, _, _, _, snip, cands) in &old_turns {
-        let mut paths: Vec<String> = cands
-            .as_deref()
-            .and_then(|c| serde_json::from_str(c).ok())
-            .unwrap_or_default();
-        paths.extend(snip.clone());
-        for p in paths.into_iter().filter(|p| !keep.contains(p)) {
-            remove_unused_speaker_clip(&p, &keep);
-        }
-    }
+    // Files the old version used that nothing saved uses now.
+    remove_unused_clips(conn, &old_clips);
     if let Some(old) = old_audio.filter(|a| Some(a.as_str()) != audio_path) {
-        let _ = std::fs::remove_file(old);
+        remove_owned_file(Path::new(&old));
     }
     Ok(())
 }
@@ -356,6 +388,20 @@ pub fn recording_started(path: &std::path::Path, duration_ms: i64) -> chrono::Da
 }
 
 /// Saves the meeting, its turns and sources in one transaction; returns its id.
+/// The meeting's link as stored: only a web address (http or https) is kept,
+/// since the meeting page opens it. Anything else (javascript:, file:, an OS
+/// protocol handler) is dropped and the meeting is saved without a link.
+pub fn web_link_or_empty(url: &str) -> &str {
+    let trimmed = url.trim();
+    let lower = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
+    let web = lower.starts_with("https://") || lower.starts_with("http://");
+    if web && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        trimmed
+    } else {
+        ""
+    }
+}
+
 pub fn insert_meeting(conn: &Connection, meeting: &NewMeeting) -> AppResult<i64> {
     let NewMeeting {
         title,
@@ -397,10 +443,7 @@ pub fn insert_meeting(conn: &Connection, meeting: &NewMeeting) -> AppResult<i64>
     let summary_json = serde_json::to_string(&summary_output.summary).unwrap_or_default();
     let actions_json = serde_json::to_string(&summary_output.action_items).unwrap_or_default();
 
-    let mut speaker_ids: Vec<String> = turns.iter().map(|t| t.speaker_id.clone()).collect();
-    speaker_ids.sort();
-    speaker_ids.dedup();
-    let speaker_count = speaker_ids.len().max(1) as i64;
+    let speaker_count = real_speaker_count(turns.iter().map(|t| t.speaker_id.as_str()));
 
     tx.execute(
         r#"
@@ -415,7 +458,7 @@ pub fn insert_meeting(conn: &Connection, meeting: &NewMeeting) -> AppResult<i64>
             title,
             platform,
             app_name,
-            url,
+            web_link_or_empty(url),
             created_at,
             duration_ms,
             audio_path,
@@ -494,43 +537,91 @@ fn protect_voice_companions(paths: &mut std::collections::HashSet<String>) {
 fn remove_unused_speaker_clip(path: &str, keep: &std::collections::HashSet<String>) {
     let companion = crate::diarization::voice_sample_path(path);
     if !keep.contains(companion.to_string_lossy().as_ref()) {
-        let _ = std::fs::remove_file(companion);
+        remove_owned_file(&companion);
     }
     if !keep.contains(path) {
+        remove_owned_file(Path::new(path));
+    }
+}
+
+/// Folders whose files Taurscribe made and may delete: the recordings folder
+/// in use and the default one. Tests also write under the temp folder.
+fn owned_roots() -> Vec<PathBuf> {
+    use crate::storage::{current_dir, default_dir, Area};
+    #[allow(unused_mut)]
+    let mut roots: Vec<PathBuf> = [current_dir(Area::Recordings), default_dir(Area::Recordings)]
+        .into_iter()
+        .flatten()
+        .collect();
+    #[cfg(test)]
+    roots.push(
+        TEST_ROOT
+            .with(|root| root.borrow().clone())
+            .unwrap_or_else(std::env::temp_dir),
+    );
+    roots
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the temp folder on this test's thread, so it can keep a
+    /// file of its own outside Taurscribe's folders.
+    pub(super) static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> = Default::default();
+}
+
+/// True when `path` is a file inside one of `roots`. A path stored in the
+/// database can come from a restored backup, so a meeting's recording or
+/// clip is only deleted when it really is one of ours.
+pub(crate) fn owned_by(path: &Path, roots: &[PathBuf]) -> bool {
+    let Ok(file) = path.canonicalize() else {
+        return false;
+    };
+    roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| file != root && file.starts_with(root))
+}
+
+pub(crate) fn remove_owned_file(path: &Path) {
+    if owned_by(path, &owned_roots()) {
         let _ = std::fs::remove_file(path);
+    } else if path.exists() {
+        log::warn!(
+            "[MEETINGS] Left {} in place: it is outside the recordings folder",
+            path.display()
+        );
     }
 }
 
 pub(crate) fn delete_meeting_internal(conn: &Connection, meeting_id: i64) -> AppResult<()> {
+    delete_meeting_internal_if(conn, meeting_id, |_| Ok(true)).map(|_| ())
+}
+
+/// Deletes the meeting only when `keep_going` (run first, inside the same
+/// write transaction) says so; returns whether it was deleted. Sync uses it
+/// to check nothing was edited since its pass read the meeting.
+pub(crate) fn delete_meeting_internal_if(
+    conn: &Connection,
+    meeting_id: i64,
+    keep_going: impl FnOnce(&Connection) -> AppResult<bool>,
+) -> AppResult<bool> {
+    // Immediate: the check, the reads and the delete see one state of the meeting.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if !keep_going(&tx)? {
+        return Ok(false);
+    }
     // Collect paths first, but only remove files after the database rows
     // are gone. Vault profiles may still use clips from this meeting.
-    let audio_path: Option<String> = conn
+    let (audio_path, originals): (Option<String>, Option<String>) = tx
         .query_row(
-            "SELECT audio_path FROM meetings WHERE id = ?1",
+            "SELECT audio_path, trimmed_originals FROM meetings WHERE id = ?1",
             params![meeting_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .ok();
+        .optional()?
+        .unwrap_or_default();
+    let clips = meeting_clips(&tx, meeting_id)?;
 
-    let mut stmt = conn.prepare("SELECT snippet_path, candidate_snippets FROM meeting_turns WHERE meeting_id = ?1")?;
-    let snippets = stmt.query_map(params![meeting_id], |row| {
-        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
-    })?;
-    let mut meeting_clips = std::collections::HashSet::new();
-    for row in snippets {
-        let (selected, candidates) = row?;
-        if let Some(path) = selected {
-            meeting_clips.insert(path);
-        }
-        if let Some(json) = candidates {
-            meeting_clips.extend(serde_json::from_str::<Vec<String>>(&json).unwrap_or_default());
-        }
-    }
-    drop(stmt);
-
-    let vault_clips = retained_vault_audio(conn)?;
-
-    let tx = conn.unchecked_transaction()?;
     tx.execute(
         "DELETE FROM meeting_word_timings WHERE turn_id IN (SELECT id FROM meeting_turns WHERE meeting_id=?1)",
         [meeting_id],
@@ -545,18 +636,130 @@ pub(crate) fn delete_meeting_internal(conn: &Connection, meeting_id: i64) -> App
     )?;
     tx.execute("DELETE FROM meetings WHERE id = ?1", params![meeting_id])
         .map_err(|e| format!("Failed to delete meeting: {}", e))?;
+    // What stays in use, now that the meeting's own rows are gone.
+    let keep = referenced_clips(&tx)?;
     tx.commit()
         .map_err(|e| format!("Failed to commit meeting deletion: {}", e))?;
 
+    remove_trimmed_originals(audio_path.as_deref(), originals.as_deref());
     if let Some(path) = audio_path {
-        let _ = std::fs::remove_file(path);
+        remove_owned_file(Path::new(&path));
     }
     crate::meeting_continuation::forget_meeting(meeting_id);
-    for path in meeting_clips {
-        remove_unused_speaker_clip(&path, &vault_clips);
+    for path in clips.iter().chain(&stray_clips(&clips)) {
+        remove_unused_speaker_clip(path, &keep);
     }
 
+    Ok(true)
+}
+
+/// Notes the recording a trim is about to set aside, so that deleting the
+/// meeting deletes it too.
+pub(crate) fn remember_trimmed_original(conn: &Connection, meeting_id: i64, audio: &str) -> AppResult<()> {
+    let Some(name) = Path::new(audio).file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    let saved: Option<String> = conn.query_row(
+        "SELECT trimmed_originals FROM meetings WHERE id=?1",
+        params![meeting_id],
+        |r| r.get(0),
+    )?;
+    let mut names: Vec<String> = saved.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    names.push(name.to_string());
+    conn.execute(
+        "UPDATE meetings SET trimmed_originals=?2 WHERE id=?1",
+        params![meeting_id, serde_json::to_string(&names)?],
+    )?;
     Ok(())
+}
+
+/// A trim keeps the untrimmed recording in `before-trim` beside the meeting's
+/// audio (or, if moving it there failed, where it was).
+fn remove_trimmed_originals(audio_path: Option<&str>, names: Option<&str>) {
+    let names: Vec<String> = names.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
+    let dirs = [
+        audio_path.and_then(|p| Path::new(p).parent().map(Path::to_path_buf)),
+        super::schema::get_meetings_dir().ok().map(|d| d.join("audio")),
+    ];
+    for dir in dirs.iter().flatten() {
+        // Only ever a file name: a restored database can't point elsewhere.
+        for name in names.iter().filter_map(|n| Path::new(n).file_name()) {
+            remove_owned_file(&dir.join("before-trim").join(name));
+            remove_owned_file(&dir.join(name));
+        }
+    }
+}
+
+fn turn_clips(conn: &Connection, meeting_id: Option<i64>) -> AppResult<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT snippet_path, candidate_snippets FROM meeting_turns WHERE ?1 IS NULL OR meeting_id = ?1")?;
+    let rows = stmt.query_map(params![meeting_id], |row| {
+        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut clips = Vec::new();
+    for row in rows {
+        let (selected, candidates) = row?;
+        clips.extend(selected);
+        if let Some(json) = candidates {
+            clips.extend(serde_json::from_str::<Vec<String>>(&json).unwrap_or_default());
+        }
+    }
+    Ok(clips)
+}
+
+/// The voice recordings a meeting's lines use, and those an undo would bring back.
+pub(crate) fn meeting_clips(conn: &Connection, meeting_id: i64) -> AppResult<Vec<String>> {
+    let mut clips = turn_clips(conn, Some(meeting_id))?;
+    clips.extend(super::vault::merged_clips(conn, Some(meeting_id))?);
+    clips.sort_unstable();
+    clips.dedup();
+    Ok(clips)
+}
+
+/// Every voice recording something saved still uses.
+fn referenced_clips(conn: &Connection) -> AppResult<std::collections::HashSet<String>> {
+    let mut keep = retained_vault_audio(conn)?;
+    keep.extend(turn_clips(conn, None)?);
+    keep.extend(super::vault::merged_clips(conn, None)?);
+    protect_voice_companions(&mut keep);
+    Ok(keep)
+}
+
+/// Deletes those of `clips` that nothing saved uses any more. Called after the
+/// change that dropped them is saved, so a failure only leaves files behind.
+pub(crate) fn remove_unused_clips(conn: &Connection, clips: &[String]) {
+    if clips.is_empty() {
+        return;
+    }
+    match referenced_clips(conn) {
+        Ok(keep) => clips.iter().for_each(|path| remove_unused_speaker_clip(path, &keep)),
+        Err(error) => log::warn!("[MEETINGS] Kept unused voice samples: {error}"),
+    }
+}
+
+/// Other clips cut from the same recordings as `clips`
+/// (`snippet_{stamp}_{speaker}.wav`): earlier versions could drop the last
+/// mention of one without deleting the file.
+fn stray_clips(clips: &[String]) -> Vec<String> {
+    let recordings: std::collections::HashSet<(&Path, String)> = clips
+        .iter()
+        .filter_map(|clip| {
+            let path = Path::new(clip);
+            let rest = path.file_name()?.to_str()?.strip_prefix("snippet_")?;
+            let stamp = rest.split('_').next()?;
+            (!stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| Some((path.parent()?, format!("snippet_{stamp}_"))))?
+        })
+        .collect();
+    let mut found = Vec::new();
+    for (dir, prefix) in recordings {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                found.push(entry.path().to_string_lossy().into_owned());
+            }
+        }
+    }
+    found
 }
 
 pub(crate) fn save_transcription_model(conn: &Connection, meeting_id: i64, model: Option<&str>) -> AppResult<()> {
@@ -614,10 +817,13 @@ pub(crate) fn replace_separated_turns(
     if !exists {
         return Err("Meeting was deleted during processing".into());
     }
+    let old_clips = meeting_clips(&tx, meeting_id)?;
+    let notes = super::speaker_notes::SpeakerNotes::read(&tx, meeting_id)?;
     clear_meeting_children(&tx, meeting_id).map_err(|error| match error {
         ClearChild::Turns(e) | ClearChild::Merges(e) => e,
     })?;
     insert_turns(&tx, meeting_id, turns)?;
+    notes.remake_summary(&tx)?;
     let transcript = turns
         .iter()
         .map(|t| t.text.trim())
@@ -629,5 +835,7 @@ pub(crate) fn replace_separated_turns(
         params![meeting_id, transcript],
     )?;
     recount_speakers(&tx, meeting_id)?;
-    tx.commit().map_err(AppError::from)
+    tx.commit()?;
+    remove_unused_clips(conn, &old_clips);
+    Ok(())
 }

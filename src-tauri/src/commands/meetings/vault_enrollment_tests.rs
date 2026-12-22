@@ -270,3 +270,47 @@ fn ipc_lock_rename_stays_in_one_meeting() {
         vec![("speaker_remote_1".into(), "Speaker 1".into(), 1)]
     );
 }
+
+#[test]
+fn a_wrongly_matched_speaker_can_be_given_someone_elses_name() {
+    let conn = crate::test_support::meetings_db();
+    let first = meeting_with(&conn, &[turn("one", "Speaker 1", 1, 0)]);
+    rename_speaker_internal(&conn, first, "one", "Dana", true).unwrap();
+    let second = meeting_with(&conn, &[turn("two", "Speaker 1", 1, 0)]);
+    rename_speaker_internal(&conn, second, "two", "Ben", true).unwrap();
+    let id_of = |name: &str| vault_rows(&conn).into_iter().find(|p| p.1 == name).unwrap().0;
+    let (dana, ben) = (id_of("Dana"), id_of("Ben"));
+    // The app took Ben for Dana in a third meeting; the user corrects it.
+    let third = meeting_with(&conn, &[turn(&dana, "Dana", 1, 0)]);
+    rename_speaker_internal(&conn, third, &dana, "ben", true).unwrap();
+    assert_eq!(speakers_of(&conn, third)[0], (ben, "Ben".to_string(), 1));
+    assert_eq!(speakers_of(&conn, first)[0], (dana, "Dana".to_string(), 1));
+    assert_eq!(vault_rows(&conn).len(), 2);
+}
+
+#[test]
+fn names_that_differ_only_in_an_accented_capital_are_one_person() {
+    let conn = crate::test_support::meetings_db();
+    let first = meeting_with(&conn, &[turn("speaker_remote_1", "Speaker 1", 1, 0)]);
+    let second = meeting_with(&conn, &[turn("speaker_remote_1", "Speaker 1", 1, 0)]);
+    rename_speaker_internal(&conn, first, "speaker_remote_1", "Émile Zola", true).unwrap();
+    rename_speaker_internal(&conn, second, "speaker_remote_1", "émile zola", true).unwrap();
+    let people: Vec<String> = conn
+        .prepare("SELECT name FROM speaker_vault ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(people, ["Émile Zola"], "one person became two");
+
+    // The vault refuses a namesake however its capitals are written.
+    conn.execute(
+        "INSERT INTO speaker_vault (id, name, created_at, last_seen) VALUES ('p_other', 'Zoë', '', '')",
+        [],
+    )
+    .unwrap();
+    assert!(rename_vault_speaker_internal(&conn, "p_other", "ÉMILE ZOLA").is_err());
+    // Changing only the capitals of your own name is still allowed.
+    rename_vault_speaker_internal(&conn, "p_other", "ZOË").unwrap();
+}

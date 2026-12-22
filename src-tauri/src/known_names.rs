@@ -147,7 +147,7 @@ pub fn stored_names(conn: &Connection) -> Vec<String> {
     }
     if let Ok(mut stmt) = conn.prepare(
         "SELECT t.speaker_name FROM meeting_turns t JOIN meetings m ON m.id = t.meeting_id \
-         GROUP BY t.speaker_name ORDER BY MAX(m.created_at) DESC LIMIT 400",
+         WHERE t.speaker_id != 'background' GROUP BY t.speaker_name ORDER BY MAX(m.created_at) DESC LIMIT 400",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
             names.extend(rows.flatten());
@@ -380,14 +380,49 @@ fn possessive(lower: &str) -> (&str, &str) {
     }
 }
 
+/// Whether the words around the possible names are mostly not English, so
+/// that English word lists can't tell which of them are ordinary words.
+fn mostly_not_english(text: &str, words: &[Word], targets: &[Target]) -> bool {
+    let (mut english, mut other) = (0, 0);
+    for word in words {
+        let stem = possessive(&word.lower).0;
+        if word.digits
+            || stem.chars().count() < 2
+            || ["uh", "um", "er", "eh", "mm", "hm"].contains(&stem)
+            || written_as_name(text, word)
+            || targets.iter().any(|t| closeness(stem, t).is_some())
+        {
+            continue;
+        }
+        if is_common(&word.lower) || is_english(&word.lower) {
+            english += 1;
+        } else {
+            other += 1;
+        }
+    }
+    other > english
+}
+
+/// Capitalised other than for starting a sentence.
+fn written_as_name(text: &str, word: &Word) -> bool {
+    text[word.start..].starts_with(char::is_uppercase)
+        && !text[..word.start]
+            .trim_end()
+            .chars()
+            .next_back()
+            .is_none_or(|c| ".?!…¿¡:\"“".contains(c))
+}
+
 /// `text` with words (or two words heard as one name) that sound like a known
-/// name, and are spelled almost the same way, given the name's spelling.
+/// name, and are spelled almost the same way, given the name's spelling. In
+/// another language only words written as names are changed.
 pub fn correct_names(text: &str, names: &[String]) -> String {
     let targets = targets(names);
     if targets.is_empty() || text.trim().is_empty() {
         return text.to_string();
     }
     let words = split_words(text);
+    let foreign = mostly_not_english(text, &words, &targets);
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     let mut i = 0;
@@ -396,7 +431,12 @@ pub fn correct_names(text: &str, names: &[String]) -> String {
         let (stem, ending) = possessive(&word.lower);
         let spelled_right = |w: &str| targets.iter().any(|t| t.lower == w);
         // Real words, and words already spelled like a name, stay.
-        let fixable = |w: &Word| !w.digits && !spelled_right(possessive(&w.lower).0) && !is_english(&w.lower);
+        let fixable = |w: &Word| {
+            !w.digits
+                && !spelled_right(possessive(&w.lower).0)
+                && !is_english(&w.lower)
+                && (!foreign || written_as_name(text, w))
+        };
         // Two words heard for one name ("Abdul la" for "Abdullah"): only when
         // they're next to each other and the pair fits clearly better.
         if let Some(next) = words.get(i + 1) {
@@ -531,6 +571,41 @@ mod tests {
         let known = names(&["Maria", "Marie"]);
         // "Mari" is one letter from both: ambiguous, so it stays.
         assert_eq!(correct_names("ask mari", &known), "ask mari");
+    }
+
+    #[test]
+    fn background_noise_is_not_a_name_to_listen_for() {
+        let conn = crate::test_support::meetings_db();
+        conn.execute_batch(
+            "INSERT INTO meetings (id, session_id, title, platform, app_name, url, created_at, duration_ms, transcript_raw, category)
+               VALUES (1,'s','Sync','zoom','Zoom','','2026-10-01T10:00:00Z',9000,'x','General');
+             INSERT INTO meeting_turns (meeting_id, speaker_id, speaker_name, start_ms, end_ms, channel, text)
+               VALUES (1,'person_1','Priyanka',0,3000,1,'Hello'),(1,'background','Background',3500,6000,1,'(keys)');",
+        )
+        .unwrap();
+        assert_eq!(stored_names(&conn), ["Priyanka"]);
+    }
+
+    #[test]
+    fn words_of_another_language_are_not_turned_into_names() {
+        let known = names(&["Marco Ruiz", "Ana Garcia", "Priyanka"]);
+        for said in [
+            "La nueva marca sale en marzo.",
+            "La verdad es que tiene gracia.",
+            "Marca la diferencia, por favor.",
+            "Creo que tiene gracia",
+        ] {
+            assert_eq!(correct_names(said, &known), said);
+        }
+        // A name written as a name is still spelled right there.
+        assert_eq!(
+            correct_names("Muchas gracias por todo, Priyanca.", &known),
+            "Muchas gracias por todo, Priyanka."
+        );
+        // Short or lowercase English is still corrected.
+        assert_eq!(correct_names("thanks priyanca", &known), "thanks Priyanka");
+        assert_eq!(correct_names("priyanca joined", &known), "Priyanka joined");
+        assert_eq!(correct_names("Priyanca?", &known), "Priyanka?");
     }
 
     #[test]

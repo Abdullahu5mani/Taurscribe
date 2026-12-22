@@ -205,7 +205,6 @@ fn continuation_keeps_deleted_tasks_deleted_and_includes_exact_boundary() {
     assert_eq!(after, actions);
 }
 
-
 fn you(start_ms: u64, end_ms: u64, text: &str) -> DiarizedTurn {
     DiarizedTurn {
         speaker_id: "you".into(),
@@ -267,7 +266,10 @@ fn continuing_an_archived_meeting_brings_it_back_to_the_list() {
         .query_row("SELECT archived FROM meetings WHERE id=?1", [id], |r| r.get(0))
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(!archived, "the continued meeting (with the new recording) is still archived");
+    assert!(
+        !archived,
+        "the continued meeting (with the new recording) is still archived"
+    );
 }
 
 /// A recorded call's working copy left by quitting mid-processing is
@@ -300,12 +302,18 @@ fn only_unreferenced_old_meeting_working_copies_are_swept() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!orphan_left, "orphaned meeting copy was left on disk");
     assert_eq!(freed, 4096);
-    assert_eq!(remaining, [true; 4], "a referenced or differently named file was removed");
+    assert_eq!(
+        remaining, [true; 4],
+        "a referenced or differently named file was removed"
+    );
 }
 
 #[test]
 fn working_copy_names_match_only_the_recorded_call_pattern() {
-    assert!(is_meeting_working_copy_name(&format!("meeting_1700000000000_{:032x}.wav", 1u128)));
+    assert!(is_meeting_working_copy_name(&format!(
+        "meeting_1700000000000_{:032x}.wav",
+        1u128
+    )));
     for name in [
         "meeting_1700000000000.wav",
         "meeting_1700000000000_ABCDEF0123456789abcdef0123456789.wav",
@@ -330,10 +338,29 @@ fn deleting_a_meeting_removes_its_tags() {
     // it issues no DELETE for meeting_tags.
     conn.execute("DELETE FROM meetings WHERE id = ?1", params![id]).unwrap();
     let tags: i64 = conn
-        .query_row("SELECT COUNT(*) FROM meeting_tags WHERE meeting_id=?1", [id], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM meeting_tags WHERE meeting_id=?1", [id], |r| {
+            r.get(0)
+        })
         .unwrap();
     let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
     drop(conn);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(tags, 0, "orphaned tag rows remain (PRAGMA foreign_keys = {fk})");
+}
+
+#[test]
+fn continuing_a_call_keeps_a_summary_the_user_saved() {
+    let conn = crate::test_support::meetings_db();
+    let mut old = turn("speaker_you", "You", 0, 0);
+    old.text = "I will send the proposal tomorrow.".into();
+    let id = meeting_with(&conn, std::slice::from_ref(&old));
+    super::super::meeting_actions::save_summary_in(&conn, id, &["Ana sends the deck.".into()]).unwrap();
+    let mut new = turn("speaker_you", "You", 0, 7000);
+    new.text = "I will review the design tomorrow.".into();
+    replace_meeting_content(&conn, id, 10000, None, "Continued speech", &[old, new]).unwrap();
+    let summary: String = conn
+        .query_row("SELECT summary FROM meetings WHERE id=?1", [id], |r| r.get(0))
+        .unwrap();
+    let summary: Vec<String> = serde_json::from_str(&summary).unwrap();
+    assert_eq!(summary[0], "Ana sends the deck.");
 }

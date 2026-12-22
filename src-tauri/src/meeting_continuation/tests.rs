@@ -23,9 +23,15 @@ fn a_kept_recording_claimed_by_a_rejoin_is_not_replaced_by_another_call() {
         ended_at: 100,
         duration_ms: 1_000,
     };
-    assert!(!may_replace(Some(&kept), 2, true), "another call's meeting deleted the claimed recording");
+    assert!(
+        !may_replace(Some(&kept), 2, true),
+        "another call's meeting deleted the claimed recording"
+    );
     assert!(may_replace(Some(&kept), 2, false));
-    assert!(may_replace(Some(&kept), 1, true), "the continued meeting itself updates it");
+    assert!(
+        may_replace(Some(&kept), 1, true),
+        "the continued meeting itself updates it"
+    );
     assert!(may_replace(None, 2, false));
 }
 
@@ -253,6 +259,52 @@ fn names_carry_over_by_overlap() {
     assert_eq!(turns[1].speaker_name, "Speaker 2", "unnamed speakers are left alone");
 }
 
+/// Dana is recognised from the vault in both parts. Someone else who spoke over
+/// the end of one of Dana's sentences was given Dana's name, and Dana's id.
+#[test]
+fn a_rejoined_calls_second_speaker_does_not_take_a_recognised_persons_name() {
+    let t = |id: &str, name: &str, s: u64, e: u64| DiarizedTurn {
+        speaker_id: id.into(),
+        speaker_name: name.into(),
+        start_ms: s,
+        end_ms: e,
+        channel: 1,
+        text: String::new(),
+        snippet_path: None,
+        candidate_snippets: vec![],
+        current_snippet_idx: 0,
+    };
+    let old: Vec<crate::commands::meetings::StoredTurn> =
+        vec![("person_dana".into(), "Dana".into(), 0, 10_000, 1, None, None)];
+    let mut turns = vec![
+        t("person_dana", "Dana", 0, 10_000),
+        t("speaker_remote_1", "Speaker 1", 9_800, 20_000),
+    ];
+    carry_names(&mut turns, &old, 30_000);
+    assert_eq!(
+        (turns[1].speaker_id.as_str(), turns[1].speaker_name.as_str()),
+        ("speaker_remote_1", "Speaker 1")
+    );
+    assert_eq!(turns[0].speaker_name, "Dana");
+}
+
+/// The detector names a call without a title ("Slack huddle"). Two such calls
+/// in a row were taken for one and joined into a single meeting.
+#[test]
+fn calls_without_a_title_of_their_own_are_never_joined() {
+    for title in [
+        "Zoom meeting",
+        "Microsoft Teams call",
+        "Slack huddle",
+        "Discord call",
+        "Webex meeting",
+        " slack huddle ",
+    ] {
+        assert_eq!(call_key(Some(&info("", title))), None, "{title}");
+    }
+    assert!(call_key(Some(&info("", "Slack huddle in #design"))).is_some());
+}
+
 #[test]
 fn equal_overlaps_pick_the_same_name_every_time() {
     let t = |id: &str, s: u64, e: u64| DiarizedTurn {
@@ -279,6 +331,88 @@ fn equal_overlaps_pick_the_same_name_every_time() {
         assert_eq!(turns[0].speaker_name, "Ann");
         assert_eq!(turns[0].speaker_id, "person_ann");
     }
+}
+
+fn heard(id: &str, name: &str, start_s: u64, end_s: u64) -> DiarizedTurn {
+    DiarizedTurn {
+        speaker_id: id.into(),
+        speaker_name: name.into(),
+        start_ms: start_s * 1000,
+        end_ms: end_s * 1000,
+        channel: 1,
+        text: "words".into(),
+        snippet_path: None,
+        candidate_snippets: Vec::new(),
+        current_snippet_idx: 0,
+    }
+}
+
+fn kept(id: &str, name: &str, start_s: i64, end_s: i64) -> crate::commands::meetings::StoredTurn {
+    (id.into(), name.into(), start_s * 1000, end_s * 1000, 1, None, None)
+}
+
+/// The user fixed one short line, then rejoined the call, and the separator
+/// heard that line as one of the other callers again.
+#[test]
+fn rejoining_does_not_rename_a_whole_speaker_after_one_line() {
+    for (id, name) in [("manual_1_a", "Carol"), ("background", "Background")] {
+        let old = [
+            kept("speaker_remote_1", "Speaker 1", 0, 60),
+            kept(id, name, 61, 63),
+            kept("speaker_remote_2", "Speaker 2", 64, 120),
+        ];
+        let mut new = vec![
+            heard("speaker_remote_1", "Speaker 1", 0, 60),
+            heard("speaker_remote_1", "Speaker 1", 61, 63),
+            heard("speaker_remote_2", "Speaker 2", 64, 120),
+            heard("speaker_remote_1", "Speaker 1", 125, 180),
+        ];
+        crate::meeting_continuation::carry_names(&mut new, &old, 121_000);
+        let names: Vec<&str> = new.iter().map(|t| t.speaker_name.as_str()).collect();
+        assert_eq!(names, ["Speaker 1", "Speaker 1", "Speaker 2", "Speaker 1"]);
+    }
+}
+
+/// The separator's edges move between runs: a name still follows the speaker
+/// whose speech is mostly the named one's.
+#[test]
+fn a_name_follows_a_speaker_who_is_mostly_the_named_one() {
+    let old = [
+        kept("speaker_remote_1", "Dana", 0, 40),
+        kept("speaker_remote_2", "Speaker 2", 40, 60),
+    ];
+    let mut new = vec![
+        heard("speaker_remote_2", "Speaker 2", 0, 45),
+        heard("speaker_remote_1", "Speaker 1", 45, 60),
+    ];
+    crate::meeting_continuation::carry_names(&mut new, &old, 61_000);
+    let names: Vec<&str> = new.iter().map(|t| t.speaker_name.as_str()).collect();
+    assert_eq!(names, ["Dana", "Speaker 1"]);
+}
+
+/// Only the same call, soon enough after it ended, is joined onto a meeting.
+#[test]
+fn only_the_same_call_within_the_window_is_joined() {
+    let wav = std::env::temp_dir().join(format!("taurscribe-kept-{:016x}.wav", rand::random::<u64>()));
+    std::fs::write(&wav, b"kept").unwrap();
+    let kept = Pending {
+        meeting_id: 1,
+        call_key: "meet|abc".into(),
+        wav: wav.clone(),
+        ended_at: 1_000,
+        duration_ms: 60_000,
+    };
+    assert!(continues(&kept, "meet|abc", 1_000 + 10 * 60, false, 10));
+    assert!(!continues(&kept, "meet|other", 1_001, false, 10), "another call");
+    assert!(
+        !continues(&kept, "meet|abc", 1_000 + 10 * 60 + 1, false, 10),
+        "too late"
+    );
+    // Claimed when the recording began, however long it waited since.
+    assert!(continues(&kept, "meet|abc", 1_000 + 3_600, true, 10));
+    assert!(!continues(&kept, "meet|other", 1_001, true, 10));
+    std::fs::remove_file(&wav).unwrap();
+    assert!(!continues(&kept, "meet|abc", 1_001, false, 10), "nothing to join onto");
 }
 
 mod relocated_continuation_tests {
@@ -346,7 +480,10 @@ mod lifecycle_regression_tests {
         std::fs::create_dir_all(&directory).unwrap();
         let wav = kept(&directory, 5);
         forget_meeting_in(&directory, 6);
-        assert!(wav.exists() && load_in(&directory).is_some(), "another meeting's copy was dropped");
+        assert!(
+            wav.exists() && load_in(&directory).is_some(),
+            "another meeting's copy was dropped"
+        );
         forget_meeting_in(&directory, 5);
         assert!(!wav.exists());
         assert!(load_in(&directory).is_none());
@@ -406,7 +543,10 @@ mod lifecycle_regression_tests {
             caller("c", 70_000, 80_000),
         ];
         let part2 = second_part_turns(&turns, 60_000);
-        let times: Vec<_> = part2.iter().map(|t| (t.speaker_id.as_str(), t.start_ms, t.end_ms)).collect();
+        let times: Vec<_> = part2
+            .iter()
+            .map(|t| (t.speaker_id.as_str(), t.start_ms, t.end_ms))
+            .collect();
         assert_eq!(times, [("b", 0, 1_000), ("c", 9_000, 19_000)]);
     }
 }

@@ -12,7 +12,6 @@ fn search_results_say_where_the_words_were_said() {
     assert!(match_excerpt("café crème brûlée", "CRÈME").contains("crème"));
 }
 
-
 fn turn(speaker_id: &str, name: &str, channel: u8, start_ms: u64) -> DiarizedTurn {
     DiarizedTurn {
         speaker_id: speaker_id.to_string(),
@@ -59,7 +58,6 @@ fn missing_clips_are_dropped_and_counted() {
     assert_eq!((cands.len(), idx), (1, 0));
     std::fs::remove_dir_all(&dir).ok();
 }
-
 
 #[test]
 fn failed_turn_insert_rolls_back_meeting() {
@@ -256,7 +254,6 @@ fn title_only_save_preserves_notes_actions_category_and_review_state() {
     assert!(update_meeting_title_in(&conn, id + 100, "Missing").is_err());
 }
 
-
 #[test]
 fn a_recorded_meeting_is_filed_when_the_recording_began() {
     let conn = crate::test_support::meetings_db();
@@ -329,4 +326,145 @@ fn meetings_that_began_together_page_without_repeats() {
     };
     let paged: Vec<i64> = (0..3).flat_map(page).collect();
     assert_eq!(paged, ids.into_iter().rev().collect::<Vec<_>>());
+}
+
+/// The review window's two name boxes, swapped because the voices were matched
+/// to the wrong people.
+#[test]
+fn swapping_two_names_in_the_review_keeps_two_speakers() {
+    let conn = crate::test_support::meetings_db();
+    for (id, name) in [("person_alice", "Alice"), ("person_bob", "Bob")] {
+        conn.execute(
+            "INSERT INTO speaker_vault (id, name, created_at, sample_count, meeting_count, last_seen) VALUES (?1, ?2, '', 0, 1, '')",
+            params![id, name],
+        )
+        .unwrap();
+    }
+    let mut turns = [
+        turn("person_alice", "Alice", 1, 0),
+        turn("person_bob", "Bob", 1, 3000),
+        turn("person_alice", "Alice", 1, 6000),
+        turn("person_bob", "Bob", 1, 9000),
+    ];
+    for t in &mut turns {
+        t.text.push_str(" about the budget");
+    }
+    let m = meeting_with(&conn, &turns);
+    let renames = [("person_alice", "Bob"), ("person_bob", "Alice")].map(|(id, name)| SpeakerRename {
+        speaker_id: id.into(),
+        new_name: name.into(),
+    });
+    let summary = crate::meeting_summary::extract_summary_metadata(&turns, "Sync").summary;
+    let actions = vec![ActionItem {
+        id: "a".into(),
+        task: "Send the deck".into(),
+        assignee: "Alice".into(),
+        status: "todo".into(),
+        evidence: None,
+    }];
+    save_meeting_review_internal(&conn, m, "Sync", "General", &summary, &actions, &renames).unwrap();
+    let saved: Vec<(String, String)> = conn
+        .prepare("SELECT speaker_id, speaker_name FROM meeting_turns WHERE meeting_id=?1 ORDER BY start_ms")
+        .unwrap()
+        .query_map([m], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let expected = [
+        ("person_bob", "Bob"),
+        ("person_alice", "Alice"),
+        ("person_bob", "Bob"),
+        ("person_alice", "Alice"),
+    ]
+    .map(|(id, name)| (id.to_string(), name.to_string()));
+    assert_eq!(saved, expected, "swapped names collapsed the two speakers");
+    // The people keep their own names, and the notes swap with the lines.
+    let people: Vec<(String, String)> = conn
+        .prepare("SELECT id, name FROM speaker_vault ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        people,
+        [
+            ("person_alice".to_string(), "Alice".to_string()),
+            ("person_bob".to_string(), "Bob".to_string())
+        ]
+    );
+    let (summary, actions): (String, String) = conn
+        .query_row("SELECT summary, action_items FROM meetings WHERE id=?1", [m], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let summary: Vec<String> = serde_json::from_str(&summary).unwrap();
+    assert!(summary[0].starts_with("Bob: Alice speaking"), "{summary:?}");
+    assert!(actions.contains(r#""assignee":"Bob""#), "{actions}");
+}
+
+#[test]
+fn a_rename_that_fails_leaves_the_rest_of_the_review_unsaved() {
+    let conn = crate::test_support::meetings_db();
+    let id = meeting_with(&conn, &[turn("speaker_you", "You", 0, 0)]);
+    let renames = [SpeakerRename {
+        speaker_id: "speaker_gone".into(),
+        new_name: "Dana".into(),
+    }];
+    assert!(save_meeting_review_internal(&conn, id, "Changed", "General", &[], &[], &renames).is_err());
+    let title: String = conn
+        .query_row("SELECT title FROM meetings WHERE id=?1", [id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(title, "Sync");
+}
+
+#[test]
+fn a_name_given_up_in_the_same_save_goes_to_its_new_speaker() {
+    let conn = crate::test_support::meetings_db();
+    for (id, name) in [("person_alice", "Alice"), ("person_bob", "Bob")] {
+        conn.execute(
+            "INSERT INTO speaker_vault (id, name, created_at, sample_count, meeting_count, last_seen) VALUES (?1, ?2, '', 0, 1, '')",
+            params![id, name],
+        )
+        .unwrap();
+    }
+    let m = meeting_with(
+        &conn,
+        &[turn("person_alice", "Alice", 1, 0), turn("person_bob", "Bob", 1, 3000)],
+    );
+    // The voice taken for Bob is someone new, and "Alice" is really Bob.
+    let renames = [("person_alice", "Bob"), ("person_bob", "Carol")].map(|(id, name)| SpeakerRename {
+        speaker_id: id.into(),
+        new_name: name.into(),
+    });
+    save_meeting_review_internal(&conn, m, "Sync", "General", &[], &[], &renames).unwrap();
+    let saved: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT t.speaker_name, v.name FROM meeting_turns t JOIN speaker_vault v ON v.id=t.speaker_id \
+             WHERE t.meeting_id=?1 ORDER BY t.start_ms",
+        )
+        .unwrap()
+        .query_map([m], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        saved,
+        [
+            ("Bob".to_string(), "Bob".to_string()),
+            ("Carol".to_string(), "Carol".to_string())
+        ]
+    );
+    let people: Vec<String> = conn
+        .prepare("SELECT name FROM speaker_vault ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        people,
+        ["Alice", "Bob", "Carol"],
+        "nobody was renamed in other meetings"
+    );
 }

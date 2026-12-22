@@ -4,7 +4,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use super::persist::{meeting_clips, remove_unused_clips};
 use super::schema::open_connection;
+use super::speaker_notes::{NotesChange, SpeakerNotes};
 
 // ── Speaker vault helpers ───────────────────────────────────────────────────
 //
@@ -137,7 +139,11 @@ pub(super) fn file_exists(path: &Option<String>) -> bool {
 
 /// Drops clips whose files are gone from a turn (or vault person); returns how
 /// many were dropped. The selected clip falls back to the first one left.
-pub(super) fn drop_missing_clips(snippet: &mut Option<String>, candidates: &mut Vec<String>, idx: Option<&mut usize>) -> usize {
+pub(super) fn drop_missing_clips(
+    snippet: &mut Option<String>,
+    candidates: &mut Vec<String>,
+    idx: Option<&mut usize>,
+) -> usize {
     let before = candidates.len() + snippet.iter().filter(|p| !candidates.contains(p)).count();
     candidates.retain(|c| std::path::Path::new(c).exists());
     if !file_exists(snippet) {
@@ -171,24 +177,63 @@ pub async fn rename_vault_speaker(speaker_id: String, new_name: String) -> AppRe
 
 pub(crate) fn rename_vault_speaker_internal(conn: &Connection, speaker_id: &str, name: &str) -> AppResult<()> {
     let tx = conn.unchecked_transaction()?;
-    rename_vault_speaker_in(&tx, speaker_id, name)?;
+    let notes = read_notes_of(&tx, &meetings_with_person(&tx, speaker_id)?)?;
+    rename_vault_speaker_rows(&tx, speaker_id, name)?;
+    for meeting in notes {
+        meeting.follow(&tx)?;
+    }
     tx.commit().map_err(AppError::from)
 }
 
-fn rename_vault_speaker_in(conn: &Connection, speaker_id: &str, name: &str) -> AppResult<()> {
+fn vault_name(conn: &Connection, id: &str) -> AppResult<Option<String>> {
+    conn.query_row("SELECT name FROM speaker_vault WHERE id=?1", params![id], |r| r.get(0))
+        .optional()
+        .map_err(AppError::from)
+}
+
+/// Another vault person already called `name`, when `speaker_id` isn't.
+/// Capitals are ignored in every alphabet (SQLite's `lower` only knows A to Z).
+/// The one heard most recently, when older data holds two.
+fn someone_else_named(conn: &Connection, name: &str, speaker_id: &str) -> AppResult<Option<String>> {
+    let wanted = name.to_lowercase();
+    if vault_name(conn, speaker_id)?.is_some_and(|own| own.to_lowercase() == wanted) {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare("SELECT id, name FROM speaker_vault WHERE id != ?1 ORDER BY last_seen DESC, id")?;
+    let people = stmt.query_map(params![speaker_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for person in people {
+        let (id, other) = person?;
+        if other.to_lowercase() == wanted {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+fn meetings_with_person(conn: &Connection, id: &str) -> AppResult<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT meeting_id FROM meeting_turns WHERE speaker_id=?1 AND ?1 IN (SELECT id FROM speaker_vault)",
+    )?;
+    let rows = stmt.query_map(params![id], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn read_notes_of(conn: &Connection, meetings: &[i64]) -> AppResult<Vec<SpeakerNotes>> {
+    meetings.iter().map(|m| SpeakerNotes::read(conn, *m)).collect()
+}
+
+fn rename_vault_speaker_rows(conn: &Connection, speaker_id: &str, name: &str) -> AppResult<()> {
     // Two people with one name can't be told apart, and naming a caller links
     // them to the person with that name: refuse instead of making a twin.
-    let taken: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM speaker_vault WHERE lower(name) = lower(?1) AND id != ?2)",
-        params![name, speaker_id],
-        |r| r.get(0),
-    )?;
-    if taken {
+    if someone_else_named(conn, name, speaker_id)?.is_some() {
         return Err(format!(
             "Someone else in the Speaker Vault is already called \"{name}\". Choose a different name."
         )
         .into());
     }
+    let old_name = vault_name(conn, speaker_id)?;
     // A rename is not an appearance: last_seen stays when they were last heard.
     let changed = conn.execute(
         "UPDATE speaker_vault SET name = ?1 WHERE id = ?2",
@@ -205,7 +250,9 @@ fn rename_vault_speaker_in(conn: &Connection, speaker_id: &str, name: &str) -> A
     // so undo cannot resurrect a globally renamed person's old name. Preserve
     // meeting-only aliases unless the user explicitly renames the vault person.
     let snapshots = {
-        let mut stmt = conn.prepare("SELECT id, turns_json FROM meeting_speaker_merges WHERE from_speaker_id = ?1")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, turns_json FROM meeting_speaker_merges WHERE from_speaker_id = ?1 OR into_speaker_id = ?1",
+        )?;
         let rows = stmt.query_map([speaker_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
@@ -215,6 +262,9 @@ fn rename_vault_speaker_in(conn: &Connection, speaker_id: &str, name: &str) -> A
         for turn in &mut turns {
             if turn.speaker_id == speaker_id {
                 turn.speaker_name = name.to_string();
+            }
+            if let (Some(notes), Some(old)) = (turn.notes.as_mut(), old_name.as_deref()) {
+                notes.rename(old, name);
             }
         }
         let json = serde_json::to_string(&turns)?;
@@ -261,6 +311,8 @@ pub(crate) fn assign_meeting_turns_internal(
         return Err("Choose a transcript passage".into());
     }
     let tx = conn.unchecked_transaction()?;
+    let notes = SpeakerNotes::read(&tx, meeting_id)?;
+    let clips = meeting_clips(&tx, meeting_id)?;
     let (id, name): (String, String) = if let Some(id) = speaker_id {
         tx.query_row(
             "SELECT speaker_id, speaker_name FROM meeting_turns WHERE meeting_id=?1 AND speaker_id=?2 LIMIT 1",
@@ -308,7 +360,10 @@ pub(crate) fn assign_meeting_turns_internal(
     // Merge undo snapshots predate these corrections and must not overwrite them.
     tx.execute("DELETE FROM meeting_speaker_merges WHERE meeting_id=?1", [meeting_id])?;
     recount_speakers(&tx, meeting_id)?;
-    tx.commit().map_err(AppError::from)
+    notes.follow(&tx)?;
+    tx.commit()?;
+    remove_unused_clips(conn, &clips);
+    Ok(())
 }
 
 #[tauri::command]
@@ -342,7 +397,9 @@ pub async fn rename_speaker(
 /// Renames a speaker in one meeting and, with `update_vault`, links them to a
 /// vault person:
 ///
-///   * already a vault person (voice matched)  -> renames that person
+///   * already a vault person (voice matched)  -> renames that person, unless
+///     the name is someone else's in the vault: then they were taken for the
+///     wrong person, and this meeting's speaker becomes that other one
 ///   * a per-meeting caller, name already in vault -> links to that person
 ///   * a per-meeting caller, new name              -> enrolls a new person
 ///
@@ -354,41 +411,140 @@ pub(crate) fn rename_speaker_internal(
     new_name: &str,
     update_vault: bool,
 ) -> AppResult<()> {
+    rename_speakers_internal(conn, meeting_id, &[(speaker_id, new_name)], update_vault)
+}
+
+/// Renames saved together (the review window has a box per speaker), each read
+/// against who the speakers were before any of them, so two can trade names.
+pub(super) fn rename_speakers_internal(
+    conn: &Connection,
+    meeting_id: i64,
+    renames: &[(&str, &str)],
+    update_vault: bool,
+) -> AppResult<()> {
     // Review saves already own a transaction; standalone renames need the same
     // all-or-nothing behavior for local turns, vault identity and linked turns.
     if conn.is_autocommit() {
         let tx = conn.unchecked_transaction()?;
-        rename_speaker_internal(&tx, meeting_id, speaker_id, new_name, update_vault)?;
+        rename_speakers_internal(&tx, meeting_id, renames, update_vault)?;
         return tx.commit().map_err(AppError::from);
     }
-    let new_name = new_name.trim();
-    if new_name.is_empty() {
-        return Err("Speaker name cannot be empty".into());
+    let mut meetings = vec![meeting_id];
+    if update_vault {
+        for (speaker_id, _) in renames {
+            meetings.extend(meetings_with_person(conn, speaker_id)?);
+        }
     }
-    let changed = conn
-        .execute(
-            "UPDATE meeting_turns SET speaker_name = ?1 WHERE meeting_id = ?2 AND speaker_id = ?3",
-            params![new_name, meeting_id, speaker_id],
-        )
-        .map_err(|e| format!("Failed to rename speaker: {}", e))?;
-    if changed == 0 {
-        return Err("That speaker is no longer in this meeting".into());
+    meetings.sort_unstable();
+    meetings.dedup();
+    let notes = read_notes_of(conn, &meetings)?;
+    rename_rows(conn, meeting_id, renames, update_vault)?;
+    for meeting in notes {
+        meeting.follow(conn)?;
     }
+    Ok(())
+}
 
+struct Rename<'a> {
+    speaker_id: &'a str,
+    /// The speaker id their lines are under while the names change.
+    turns: String,
+    name: &'a str,
+    /// Already a vault person.
+    person: bool,
+    /// Taken for the wrong vault person.
+    wrong_match: bool,
+}
+
+fn rename_rows(conn: &Connection, meeting_id: i64, renames: &[(&str, &str)], update_vault: bool) -> AppResult<()> {
+    // Vault people whose name some other speaker here is being given.
+    let mut claimed = std::collections::HashSet::new();
+    for (speaker_id, name) in renames {
+        if name.trim().is_empty() {
+            return Err("Speaker name cannot be empty".into());
+        }
+        if update_vault {
+            claimed.extend(someone_else_named(conn, name.trim(), speaker_id)?);
+        }
+    }
+    let mut plan = Vec::new();
+    for &(speaker_id, name) in renames {
+        let name = name.trim();
+        let own = if update_vault {
+            vault_name(conn, speaker_id)?
+        } else {
+            None
+        };
+        // A person was taken for the wrong one when the new name is someone
+        // else's, or theirs is going to another speaker.
+        let wrong_match = match &own {
+            Some(own) if own.to_lowercase() != name.to_lowercase() => {
+                claimed.contains(speaker_id) || someone_else_named(conn, name, speaker_id)?.is_some()
+            }
+            _ => false,
+        };
+        plan.push(Rename {
+            speaker_id,
+            turns: if wrong_match {
+                format!("renaming_{speaker_id}")
+            } else {
+                speaker_id.to_string()
+            },
+            name,
+            person: own.is_some(),
+            wrong_match,
+        });
+    }
+    // Their lines wait aside, so that two speakers trading names are never one
+    // speaker in between.
+    for rename in plan.iter().filter(|r| r.wrong_match) {
+        super::super::voice_bank::forget_wrong_match(conn, rename.speaker_id, meeting_id)?;
+        conn.execute(
+            "UPDATE meeting_turns SET speaker_id = ?1 WHERE meeting_id = ?2 AND speaker_id = ?3",
+            params![rename.turns, meeting_id, rename.speaker_id],
+        )?;
+    }
+    for rename in &plan {
+        let changed = conn
+            .execute(
+                "UPDATE meeting_turns SET speaker_name = ?1 WHERE meeting_id = ?2 AND speaker_id = ?3",
+                params![rename.name, meeting_id, rename.turns],
+            )
+            .map_err(|e| format!("Failed to rename speaker: {}", e))?;
+        if changed == 0 {
+            return Err("That speaker is no longer in this meeting".into());
+        }
+    }
     if !update_vault {
         return Ok(());
     }
-    let is_person: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM speaker_vault WHERE id=?1)",
-        params![speaker_id],
-        |r| r.get(0),
-    )?;
-    if is_person {
-        return rename_vault_speaker_in(conn, speaker_id, new_name);
+    for rename in &plan {
+        if rename.person && !rename.wrong_match {
+            // Another of these renames may have just enrolled the name.
+            if someone_else_named(conn, rename.name, rename.speaker_id)?.is_none() {
+                rename_vault_speaker_rows(conn, rename.speaker_id, rename.name)?;
+                continue;
+            }
+            super::super::voice_bank::forget_wrong_match(conn, rename.speaker_id, meeting_id)?;
+        }
+        link_speaker(conn, meeting_id, rename)?;
     }
+    for rename in plan.iter().filter(|r| r.wrong_match) {
+        conn.execute(
+            "UPDATE meeting_turns SET speaker_id = ?1 WHERE meeting_id = ?2 AND speaker_id = ?3",
+            params![rename.speaker_id, meeting_id, rename.turns],
+        )?;
+    }
+    Ok(())
+}
+
+/// Makes a meeting's speaker the vault person with their new name, enrolling
+/// one when there is nobody of that name.
+fn link_speaker(conn: &Connection, meeting_id: i64, rename: &Rename) -> AppResult<()> {
+    let (turns, new_name) = (rename.turns.as_str(), rename.name);
     // Voiceprints need the speaker recognition model (Settings → Models); without
     // it the rename applies to this meeting only.
-    if !speaker_model_installed() {
+    if !rename.person && !speaker_model_installed() {
         return Ok(());
     }
 
@@ -400,7 +556,7 @@ pub(crate) fn rename_speaker_internal(
             WHERE meeting_id = ?1 AND speaker_id = ?2
             ORDER BY (snippet_path IS NULL), start_ms LIMIT 1
             "#,
-            params![meeting_id, speaker_id],
+            params![meeting_id, turns],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .ok();
@@ -413,14 +569,7 @@ pub(crate) fn rename_speaker_internal(
 
     let now = Utc::now().to_rfc3339();
     // A per-meeting caller: link to an existing person with that name, or enroll.
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT id FROM speaker_vault WHERE lower(name) = lower(?1) ORDER BY last_seen DESC, id LIMIT 1",
-            params![new_name],
-            |row| row.get(0),
-        )
-        .ok();
-    let person_id = match existing {
+    let person_id = match someone_else_named(conn, new_name, rename.speaker_id)? {
         Some(id) => {
             let already_present: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM meeting_turns WHERE meeting_id=?1 AND speaker_id=?2)",
@@ -457,8 +606,9 @@ pub(crate) fn rename_speaker_internal(
         }
     };
     conn.execute(
-        "UPDATE meeting_turns SET speaker_id = ?1 WHERE meeting_id = ?2 AND speaker_id = ?3",
-        params![person_id, meeting_id, speaker_id],
+        "UPDATE meeting_turns SET speaker_id = ?1, speaker_name = (SELECT name FROM speaker_vault WHERE id = ?1) \
+         WHERE meeting_id = ?2 AND speaker_id = ?3",
+        params![person_id, meeting_id, turns],
     )
     .map_err(|e| format!("Failed to link speaker to vault: {}", e))?;
     recount_speakers(conn, meeting_id)?;
@@ -483,6 +633,27 @@ struct MergedTurn {
     snippet_path: Option<String>,
     candidate_snippets: Option<String>,
     current_snippet_idx: i64,
+    /// On the first turn only: what the merge did to the summary and actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notes: Option<NotesChange>,
+}
+
+/// The voice clips that undoing a meeting's merges (or every meeting's) would
+/// bring back.
+pub(super) fn merged_clips(conn: &Connection, meeting_id: Option<i64>) -> AppResult<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT turns_json FROM meeting_speaker_merges WHERE ?1 IS NULL OR meeting_id = ?1")?;
+    let rows = stmt.query_map(params![meeting_id], |r| r.get::<_, String>(0))?;
+    let mut clips = Vec::new();
+    for json in rows {
+        // A damaged record can't be undone, so it holds on to nothing.
+        for turn in serde_json::from_str::<Vec<MergedTurn>>(&json?).unwrap_or_default() {
+            clips.extend(turn.snippet_path);
+            if let Some(candidates) = turn.candidate_snippets {
+                clips.extend(serde_json::from_str::<Vec<String>>(&candidates).unwrap_or_default());
+            }
+        }
+    }
+    Ok(clips)
 }
 
 /// Merges the user can undo in a meeting, newest first.
@@ -550,7 +721,8 @@ pub(crate) fn merge_speakers_internal(
         )
         .map_err(|_| "That speaker is no longer in this meeting".to_string())?
     };
-    let moved: Vec<MergedTurn> = {
+    let notes = SpeakerNotes::read(&tx, meeting_id)?;
+    let mut moved: Vec<MergedTurn> = {
         let mut stmt = tx
             .prepare(
                 "SELECT id, speaker_id, speaker_name, channel, snippet_path, candidate_snippets, COALESCE(current_snippet_idx, 0) \
@@ -566,6 +738,7 @@ pub(crate) fn merge_speakers_internal(
                 snippet_path: r.get(4)?,
                 candidate_snippets: r.get(5)?,
                 current_snippet_idx: r.get(6)?,
+                notes: None,
             })
         })?;
         rows.collect::<Result<_, _>>()?
@@ -591,6 +764,14 @@ pub(crate) fn merge_speakers_internal(
     )
     .map_err(|e| format!("Failed to merge speakers: {}", e))?;
     recount_speakers(&tx, meeting_id)?;
+    let change = notes.follow(&tx)?;
+    if let Some(first) = moved.first_mut().filter(|_| !change.is_empty()) {
+        first.notes = Some(change);
+        tx.execute(
+            "UPDATE meeting_speaker_merges SET turns_json = ?1 WHERE id = ?2",
+            params![serde_json::to_string(&moved)?, id],
+        )?;
+    }
     tx.commit().map_err(|e| format!("Failed to save merge: {}", e))?;
     Ok(SpeakerMergeRecord {
         id,
@@ -630,6 +811,7 @@ pub(crate) fn undo_merge_internal(conn: &Connection, meeting_id: i64, merge_id: 
     }
     let turns: Vec<MergedTurn> =
         serde_json::from_str(&turns_json).map_err(|e| format!("Merge record is damaged: {}", e))?;
+    let notes = SpeakerNotes::read(&tx, meeting_id)?;
     for t in &turns {
         tx.execute(
             "UPDATE meeting_turns SET speaker_id = ?1, speaker_name = ?2, channel = ?3, snippet_path = ?4, candidate_snippets = ?5, current_snippet_idx = ?6 \
@@ -641,6 +823,8 @@ pub(crate) fn undo_merge_internal(conn: &Connection, meeting_id: i64, merge_id: 
     tx.execute("DELETE FROM meeting_speaker_merges WHERE id = ?1", params![merge_id])
         .map_err(|e| format!("Failed to undo merge: {}", e))?;
     recount_speakers(&tx, meeting_id)?;
+    let change = turns.first().and_then(|t| t.notes.clone()).unwrap_or_default();
+    notes.undo(&tx, &change)?;
     tx.commit()
         .map_err(|e| format!("Failed to undo merge: {}", e))
         .map_err(AppError::from)
@@ -713,7 +897,11 @@ pub async fn cycle_speaker_turn_snippet(meeting_id: i64, speaker_id: String) -> 
 
 /// Shows the speaker's next voice sample (whose file still exists) on all
 /// their turns in the meeting, and in the Speaker Vault.
-pub(crate) fn cycle_speaker_turn_snippet_in(conn: &Connection, meeting_id: i64, speaker_id: &str) -> AppResult<(String, usize)> {
+pub(crate) fn cycle_speaker_turn_snippet_in(
+    conn: &Connection,
+    meeting_id: i64,
+    speaker_id: &str,
+) -> AppResult<(String, usize)> {
     // Get candidate snippets and current idx for this speaker in this meeting
     let mut stmt = conn.prepare(
         r#"

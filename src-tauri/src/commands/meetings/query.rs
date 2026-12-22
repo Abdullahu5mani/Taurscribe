@@ -4,9 +4,9 @@ use crate::meeting_summary::ActionItem;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-use super::persist::{delete_meeting_internal, read_meeting_header, read_turn, TURN_COLUMNS};
+use super::persist::{delete_meeting_internal, read_meeting_header, read_turn, SPEAKER_COUNT_SQL, TURN_COLUMNS};
 use super::schema::open_connection;
-use super::vault::{drop_missing_clips, file_exists, rename_speaker_internal, speaker_merges, SpeakerMergeRecord};
+use super::vault::{drop_missing_clips, file_exists, rename_speakers_internal, speaker_merges, SpeakerMergeRecord};
 
 // ── Data Transfer Objects ───────────────────────────────────────────────────
 
@@ -106,7 +106,32 @@ pub struct MeetingDetailRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlatformCount {
     pub platform: String,
+    /// Meetings in the library, not counting archived ones.
     pub count: i64,
+    pub archived: i64,
+    /// How long those in the library last in all.
+    pub total_ms: i64,
+}
+
+pub(crate) fn platform_counts(conn: &rusqlite::Connection) -> AppResult<Vec<PlatformCount>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT platform, SUM(COALESCE(archived, 0) = 0), SUM(COALESCE(archived, 0) != 0), \
+             SUM(CASE WHEN COALESCE(archived, 0) = 0 THEN duration_ms ELSE 0 END) \
+             FROM meetings GROUP BY platform ORDER BY COUNT(*) DESC",
+        )
+        .map_err(|e| format!("Failed to prepare platform counts query: {}", e))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(PlatformCount {
+                platform: row.get(0)?,
+                count: row.get(1)?,
+                archived: row.get(2)?,
+                total_ms: row.get(3)?,
+            })
+        })
+        .map_err(|e| format!("Failed to execute query: {}", e))?;
+    Ok(rows.flatten().collect())
 }
 
 // ── Tauri Commands ──────────────────────────────────────────────────────────
@@ -115,24 +140,7 @@ pub struct PlatformCount {
 pub async fn get_meeting_platform_counts() -> AppResult<Vec<PlatformCount>> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_connection()?;
-        let mut stmt = conn
-            .prepare("SELECT platform, COUNT(*) FROM meetings GROUP BY platform ORDER BY COUNT(*) DESC")
-            .map_err(|e| format!("Failed to prepare platform counts query: {}", e))?;
-
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(PlatformCount {
-                    platform: row.get(0)?,
-                    count: row.get(1)?,
-                })
-            })
-            .map_err(|e| format!("Failed to execute query: {}", e))?;
-
-        let mut counts = Vec::new();
-        for item in rows.flatten() {
-            counts.push(item);
-        }
-        Ok(counts)
+        platform_counts(&conn)
     })
     .await
     .map_err(|e| format!("Task failed: {}", e))?
@@ -148,7 +156,12 @@ pub async fn list_meetings(
     archived: Option<bool>,
 ) -> AppResult<Vec<MeetingSummaryRecord>> {
     tauri::async_runtime::spawn_blocking(move || {
-        let filter = MeetingFilter { search, category, platform, archived: Some(archived.unwrap_or(false)) };
+        let filter = MeetingFilter {
+            search,
+            category,
+            platform,
+            archived: Some(archived.unwrap_or(false)),
+        };
         list_meetings_where(&open_connection()?, filter, limit, offset)
     })
     .await
@@ -165,7 +178,17 @@ pub(crate) fn list_meetings_in(
     limit: Option<u32>,
     offset: Option<u32>,
 ) -> AppResult<Vec<MeetingSummaryRecord>> {
-    list_meetings_where(conn, MeetingFilter { search, category, platform, archived: None }, limit, offset)
+    list_meetings_where(
+        conn,
+        MeetingFilter {
+            search,
+            category,
+            platform,
+            archived: None,
+        },
+        limit,
+        offset,
+    )
 }
 
 /// What the meeting list shows. `archived`: Some(false) = the main list,
@@ -183,7 +206,12 @@ pub(crate) fn list_meetings_where(
     limit: Option<u32>,
     offset: Option<u32>,
 ) -> AppResult<Vec<MeetingSummaryRecord>> {
-    let MeetingFilter { search, category, platform, archived } = filter;
+    let MeetingFilter {
+        search,
+        category,
+        platform,
+        archived,
+    } = filter;
     let limit_val = limit.unwrap_or(50) as i64;
     let offset_val = offset.unwrap_or(0) as i64;
     let category = category.filter(|cat| !cat.trim().is_empty() && cat.to_lowercase() != "all");
@@ -196,74 +224,75 @@ pub(crate) fn list_meetings_where(
     });
     let archived_flag = archived.map(|value| value as i64);
 
-    let query = "SELECT id, session_id, title, platform, app_name, url, created_at, duration_ms, category, speaker_count, substr(transcript_raw, 1, 141), action_items, audio_path, origin_device, archived FROM meetings \
+    let query = format!("SELECT id, session_id, title, platform, app_name, url, created_at, duration_ms, category, {SPEAKER_COUNT_SQL}, substr(transcript_raw, 1, 141), action_items, audio_path, origin_device, archived FROM meetings \
         WHERE (?1 IS NULL OR archived = ?1) \
           AND (?2 IS NULL OR category = ?2) \
           AND (?3 IS NULL OR LOWER(platform) = LOWER(?3)) \
           AND (?4 IS NULL OR title LIKE ?4 ESCAPE '\\' OR transcript_raw LIKE ?4 ESCAPE '\\' OR EXISTS (SELECT 1 FROM meeting_tags WHERE meeting_tags.meeting_id = meetings.id AND tag LIKE ?4 ESCAPE '\\')) \
-        ORDER BY created_at DESC, id DESC LIMIT ?5 OFFSET ?6";
+        ORDER BY created_at DESC, id DESC LIMIT ?5 OFFSET ?6");
 
     let mut stmt = conn
-        .prepare(query)
+        .prepare(&query)
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
 
     let rows = stmt
         .query_map(
             params![archived_flag, category, platform, pattern, limit_val, offset_val],
             |row| {
-            let id: i64 = row.get(0)?;
-            let session_id: String = row.get(1)?;
-            let title: String = row.get(2)?;
-            let platform: String = row.get(3)?;
-            let app_name: String = row.get(4)?;
-            let url: String = row.get(5)?;
-            let created_at: String = row.get(6)?;
-            let duration_ms: i64 = row.get(7)?;
-            let cat: String = row.get(8)?;
-            let speaker_count: i64 = row.get(9)?;
-            let raw_text: String = row.get(10)?;
-            let actions_raw: Option<String> = row.get(11)?;
-            let audio_path: Option<String> = row.get(12)?;
-            let origin_device: Option<String> = row.get(13)?;
-            let archived = row.get::<_, i64>(14)? != 0;
+                let id: i64 = row.get(0)?;
+                let session_id: String = row.get(1)?;
+                let title: String = row.get(2)?;
+                let platform: String = row.get(3)?;
+                let app_name: String = row.get(4)?;
+                let url: String = row.get(5)?;
+                let created_at: String = row.get(6)?;
+                let duration_ms: i64 = row.get(7)?;
+                let cat: String = row.get(8)?;
+                let speaker_count: i64 = row.get(9)?;
+                let raw_text: String = row.get(10)?;
+                let actions_raw: Option<String> = row.get(11)?;
+                let audio_path: Option<String> = row.get(12)?;
+                let origin_device: Option<String> = row.get(13)?;
+                let archived = row.get::<_, i64>(14)? != 0;
 
-            let action_count = actions_raw
-                .and_then(|a| serde_json::from_str::<Vec<ActionItem>>(&a).ok())
-                .map(|v| v.len())
-                .unwrap_or(0);
+                let action_count = actions_raw
+                    .and_then(|a| serde_json::from_str::<Vec<ActionItem>>(&a).ok())
+                    .map(|v| v.len())
+                    .unwrap_or(0);
 
-            // Cut on a character boundary (byte slicing panicked on accents/emoji).
-            let preview = if raw_text.chars().count() > 140 {
-                format!("{}...", raw_text.chars().take(137).collect::<String>())
-            } else {
-                raw_text
-            };
+                // Cut on a character boundary (byte slicing panicked on accents/emoji).
+                let preview = if raw_text.chars().count() > 140 {
+                    format!("{}...", raw_text.chars().take(137).collect::<String>())
+                } else {
+                    raw_text
+                };
 
-            let has_audio = file_exists(&audio_path);
-            let audio_missing = audio_path.is_some() && !has_audio;
+                let has_audio = file_exists(&audio_path);
+                let audio_missing = audio_path.is_some() && !has_audio;
 
-            Ok(MeetingSummaryRecord {
-                id,
-                session_id,
-                title,
-                platform,
-                app_name,
-                url,
-                created_at,
-                duration_ms,
-                category: cat,
-                speaker_count,
-                snippet_preview: preview,
-                action_item_count: action_count,
-                has_audio,
-                audio_missing,
-                archived,
-                origin_device,
-                match_ms: None,
-                match_text: None,
-                match_speaker: None,
-            })
-        })
+                Ok(MeetingSummaryRecord {
+                    id,
+                    session_id,
+                    title,
+                    platform,
+                    app_name,
+                    url,
+                    created_at,
+                    duration_ms,
+                    category: cat,
+                    speaker_count,
+                    snippet_preview: preview,
+                    action_item_count: action_count,
+                    has_audio,
+                    audio_missing,
+                    archived,
+                    origin_device,
+                    match_ms: None,
+                    match_text: None,
+                    match_speaker: None,
+                })
+            },
+        )
         .map_err(|e| format!("Query failed: {}", e))?;
 
     let mut records = Vec::new();
@@ -517,19 +546,20 @@ pub(crate) fn save_meeting_review_internal(
     let sum_json = serde_json::to_string(summary)?;
     let act_json = serde_json::to_string(action_items)?;
     let tx = conn.unchecked_transaction()?;
-    for rename in speaker_renames {
-        let name = rename.new_name.trim();
-        if name.is_empty() {
-            return Err("Speaker name cannot be empty".into());
-        }
-        rename_speaker_internal(&tx, meeting_id, &rename.speaker_id, name, true)?;
-    }
     let changed = tx.execute(
         "UPDATE meetings SET title = ?1, category = ?2, summary = ?3, action_items = ?4, reviewed = 1 WHERE id = ?5",
         params![title, category, sum_json, act_json, meeting_id],
     ).map_err(|e| format!("Failed to update meeting: {}", e))?;
     if changed == 0 {
         return Err("Meeting no longer exists".into());
+    }
+    // After the notes are saved, so that the new names reach them too.
+    if !speaker_renames.is_empty() {
+        let renames: Vec<(&str, &str)> = speaker_renames
+            .iter()
+            .map(|r| (r.speaker_id.as_str(), r.new_name.as_str()))
+            .collect();
+        rename_speakers_internal(&tx, meeting_id, &renames, true)?;
     }
     tx.commit()
         .map_err(|e| format!("Failed to save meeting review: {}", e))
@@ -576,7 +606,8 @@ pub(crate) fn move_meeting_to_files_internal(conn: &Connection, meeting_id: i64)
         )
         .into());
     }
-    let engine = super::super::meeting_import::engine_for_model(model.as_deref(), crate::types::ASREngine::Whisper).id();
+    let engine =
+        super::super::meeting_import::engine_for_model(model.as_deref(), crate::types::ASREngine::Whisper).id();
     let file_id = super::super::history::save_file_transcript_from_meeting(
         conn,
         super::super::history::NewHistoryRow {

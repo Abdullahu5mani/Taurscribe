@@ -237,6 +237,34 @@ fn notes_export_as_text_markdown_and_json() {
 }
 
 #[test]
+fn saved_notes_name_you_the_way_the_screen_does() {
+    let saved = |format: &str, settings: serde_json::Value| {
+        let mut meeting = sample_meeting();
+        meeting.action_items[1].assignee = "You".into();
+        render_notes_for_owner(meeting, format, Some(&settings)).unwrap()
+    };
+    let named = serde_json::json!({ "your_name": " Dana " });
+
+    let md = saved("markdown", named.clone());
+    assert!(md.contains("**00:05 Dana**: Let's start."), "{md}");
+    assert!(md.contains("- [ ] **Book room** — *Assignee: @Dana*\n"), "{md}");
+    assert!(md.contains("*Assignee: @Sam*"), "{md}");
+    let text = saved("txt", named.clone());
+    assert!(text.contains("[00:05] Dana: Let's start.\n"), "{text}");
+    assert!(text.contains("[ ] Book room (@Dana)\n"), "{text}");
+    assert!(text.contains("[62:03] Sam: Done, an hour later.\n"), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&saved("json", named)).unwrap();
+    assert_eq!(json["turns"][0]["speaker_name"], "Dana");
+    assert_eq!(json["action_items"][1]["assignee"], "Dana");
+
+    for unset in [serde_json::json!({}), serde_json::json!({ "your_name": "  " })] {
+        let md = saved("markdown", unset);
+        assert!(md.contains("**00:05 You**: Let's start."), "{md}");
+        assert!(md.contains("*Assignee: @You*"), "{md}");
+    }
+}
+
+#[test]
 fn notes_are_written_to_the_chosen_file_and_a_bad_folder_is_reported() {
     let dir = scratch("notes");
     let file = dir.join("Budget_review_transcript.md");
@@ -255,5 +283,19 @@ fn an_empty_meeting_still_exports() {
     m.turns.clear();
     for format in ["txt", "md", "json"] {
         assert!(!render_meeting_notes(&m, format).unwrap().is_empty(), "{format}");
+    }
+}
+
+#[test]
+fn exported_notes_give_the_date_as_people_read_it() {
+    let mut meeting = sample_meeting();
+    meeting.created_at = "2026-12-21T01:30:00.123456+00:00".into();
+    let local = chrono::DateTime::parse_from_rfc3339(&meeting.created_at)
+        .unwrap()
+        .with_timezone(&chrono::Local);
+    for format in ["markdown", "text"] {
+        let notes = render_meeting_notes(&meeting, format).unwrap();
+        assert!(!notes.contains("T01:30:00"), "{notes}");
+        assert!(notes.contains(&local.format("%Y-%m-%d %H:%M").to_string()), "{notes}");
     }
 }
