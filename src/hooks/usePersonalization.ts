@@ -44,14 +44,27 @@ export function genId(): string {
 
 // ── Core replacement functions ───────────────────────────────────────────────
 
+/** Scripts written without spaces between words, so a term needs no edge there. */
+const UNSPACED = "[\\p{scx=Han}\\p{scx=Hiragana}\\p{scx=Katakana}\\p{scx=Thai}\\p{scx=Lao}\\p{scx=Khmer}\\p{scx=Myanmar}]";
+/** A character that carries a word on. Vowel signs and other marks belong to their word. */
+const IN_WORD = `(?!${UNSPACED})[\\p{L}\\p{M}\\p{N}_\\p{Join_Control}]`;
+/** What follows the apostrophe in "don't", "we're", "I've"; a possessive "s" is not one. */
+const CONTRACTION = "t|re|ve|ll|m|d";
+/** Korean attaches particles and endings to a word; anything else makes a longer word. */
+const KOREAN_ENDING = "(?:은|는|이|가|을|를|의|에|에서|에게|께|께서|한테|로|으로|와|과|랑|이랑|하고|도|만|뿐|부터|까지|처럼|같이|보다|마다|조차|마저|밖에|나|이나|라도|이라도|요|야|아|님|씨|들|입니다|입니까|예요|이에요|이야|인데|이고|이며|라|이라|라고|이라고|라는|이라는|였|이었|어요|네|이네|지|이지|죠|이죠)";
+
 /**
- * Case-insensitive whole-word pattern for user text. `\b` is ASCII-only and
- * needs a word character on the inside, so it never matched "café" or
- * triggers like "/sig"; Unicode lookarounds treat any letter/digit as a word
- * character and work whatever the term starts or ends with.
+ * A whole-word pattern for user text (use with the "u" flag). `\b` is
+ * ASCII-only and needs a word character on the inside, so it never matched
+ * "café" or triggers like "/sig".
  */
-function wholeWordRegex(term: string): RegExp {
-    return new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegex(term)}(?![\\p{L}\\p{N}_])`, "giu");
+function wholeWord(term: string): string {
+    const before = new RegExp(`^${UNSPACED}`, "u").test(term) ? ""
+        : `(?<!${IN_WORD})(?<!\\p{L}['’](?=(?:${CONTRACTION}|s)(?!${IN_WORD})))`;
+    const after = new RegExp(`${UNSPACED}$`, "u").test(term) ? ""
+        : `(?:(?!${IN_WORD})|(?=${KOREAN_ENDING}{1,4}(?!${IN_WORD})))(?!['’](?:${CONTRACTION})(?!${IN_WORD}))`;
+    // Never split a letter from the mark written on it.
+    return `${before}${escapeRegex(term)}${after}(?!\\p{M})`;
 }
 
 /**
@@ -83,16 +96,13 @@ function replaceWholeWords(text: string, pairs: [string, string][]): string {
     }
     if (!terms.length) return text;
     terms.sort((a, b) => b.length - a.length);
-    const pattern = new RegExp(
-        `(?<![\\p{L}\\p{N}_])(?:${terms.map(escapeRegex).join("|")})(?![\\p{L}\\p{N}_])`,
-        "giu",
-    );
+    const pattern = new RegExp(terms.map(wholeWord).join("|"), "giu");
     // A replacer function inserts the text as-is ("$&" or "$$" in a string would be expanded).
     return text.replace(pattern, match => {
         const direct = replacements.get(match.toLowerCase());
         if (direct !== undefined) return direct;
         // Case folding that changes length (e.g. "ß"): find the term that matches.
-        const term = terms.find(t => wholeWordRegex(t).test(match));
+        const term = terms.find(t => new RegExp(`^${escapeRegex(t)}$`, "iu").test(match));
         return term !== undefined ? replacements.get(term.toLowerCase()) ?? match : match;
     });
 }
