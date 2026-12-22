@@ -67,7 +67,9 @@ test("cancelling the active file leaves it listed as Cancelled and still runs th
     await h.settle();
     jobs[0].reject("Transcription cancelled"); await h.settle();
     expect(cards(h.handle.current).map(c => c.props.className.match(/file-card--\w+/)?.[0])).toEqual(["file-card--cancelled", "file-card--processing"]);
-    expect(nodes(h.handle.current).some(n => n.props?.role === "alert" && text(n).includes("Cancelled"))).toBe(true);
+    // Said once, beside the file's name: stopping it yourself is not an error.
+    expect(nodes(h.handle.current).some(n => n.props?.role === "alert" && text(n).includes("Cancelled"))).toBe(false);
+    expect(nodes(h.handle.current).some(n => n.type === "span" && text(n) === "Cancelled")).toBe(true);
     expect(jobs.map(job => job.args.path)).toEqual(["/long.wav", "/waiting.wav"]);
     expect(calls.filter(c => c.cmd === "save_transcript_history")).toHaveLength(0);
 });

@@ -6,6 +6,7 @@ import { useFileHistory } from "../hooks/useFileHistory";
 import "./FilesLibrary.css";
 import { IconPlus } from "./Icons";
 import type { LibraryHit } from "./LibrarySearch";
+import { safeFileName } from "../utils/fileName";
 import { fileLibraryRows } from "./files/fileLibrary";
 import { FileLibraryList } from "./files/FileLibraryList";
 import { FileTranscriptDetail } from "./files/FileTranscriptDetail";
@@ -41,7 +42,8 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey = 0, onProcessAsMee
     const [notice, setNotice] = useState<string | null>(null);
     const [actionError, setActionError] = useState<string | null>(null);
 
-    // Search every saved transcript (not only the loaded page) once typing pauses.
+    // Search every saved transcript (not only the loaded page) once typing
+    // pauses, and again when the history changes under the search.
     useEffect(() => {
         const text = query.trim();
         setSearchError(null);
@@ -53,7 +55,7 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey = 0, onProcessAsMee
                 .catch(error => { if (current) { setHits([]); setSearchError(String(error)); } });
         }, 200);
         return () => { current = false; clearTimeout(timer); };
-    }, [query]);
+    }, [query, historyRefreshKey, libraryRefreshKey]);
 
     const { sessionMatches, historyRows, visibleHistoryRows, needle } = fileLibraryRows({
         files, records: history.records, hits, fetched, deletedIds: deletedRecordIdsRef.current, query, titles,
@@ -76,15 +78,34 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey = 0, onProcessAsMee
     const activeRecord = active?.kind === "history"
         ? history.records.find(r => r.id === active.id) ?? fetched.get(active.id) ?? historyRows.find(r => r.id === active.id) : undefined;
 
+    // A row that isn't in the loaded page (a search hit, or a transcript opened
+    // from elsewhere) loads its whole entry, whether it was clicked or is shown
+    // because it comes first. Picking a row retries one that failed.
+    const [openErrors, setOpenErrors] = useState<Map<number, string>>(() => new Map());
+    const unloaded = (row: Selection | null) => row?.kind === "history" && !fetched.has(row.id) && !openErrors.has(row.id)
+        && !history.records.some(r => r.id === row.id) ? row.id : null;
+    const missingId = isVisible ? unloaded(selection) ?? unloaded(active) : null;
+    useEffect(() => {
+        if (missingId === null) return;
+        // A failure that lands after another row was picked is not its error.
+        let current = true;
+        invoke<FileHistoryRecord>("get_transcript_history", { id: missingId })
+            .then(record => { if (record.kind !== "file") throw new Error("This transcript does not belong to Files"); if (!deletedRecordIdsRef.current.has(record.id)) setFetched(prev => new Map(prev).set(record.id, record)); })
+            .catch(error => { if (current) setOpenErrors(prev => new Map(prev).set(missingId, `Could not open this transcript: ${String(error)}`)); });
+        return () => { current = false; };
+    }, [missingId]);
+    const openError = [selection, active].map(row => row?.kind === "history" ? openErrors.get(row.id) : undefined).find(Boolean);
+
+    // Retrying gives the job a new id: a selection on it follows.
+    const retranscribeKeepingSelection = async (item: Parameters<typeof retranscribe>[0]) => {
+        const id = await retranscribe(item);
+        if (id) setSelection(current => current?.kind === "job" && current.id === item.id ? { kind: "job", id } : current);
+    };
+
     const select = (next: Selection) => {
         setSelection(next);
         setMenuOpen(false); setConfirmDelete(false); setNotice(null); setActionError(null); setRenaming(null);
-        // Search hits carry a passage; load the whole entry.
-        if (next.kind === "history" && !history.records.some(r => r.id === next.id) && !fetched.has(next.id)) {
-            invoke<FileHistoryRecord>("get_transcript_history", { id: next.id })
-                .then(record => { if (record.kind !== "file") throw new Error("This transcript does not belong to Files"); if (!deletedRecordIdsRef.current.has(record.id)) setFetched(prev => new Map(prev).set(record.id, record)); })
-                .catch(error => setActionError(`Could not open this transcript: ${String(error)}`));
-        }
+        setOpenErrors(new Map());
     };
     const selectRef = useRef(select);
     selectRef.current = select;
@@ -115,7 +136,7 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey = 0, onProcessAsMee
         try { await action(); } catch (error) { setActionError(`${label}: ${String(error)}`); }
     };
     const exportTranscript = (name: string, text: string) => runAction("Could not export", async () => {
-        const path = await save({ title: "Export transcript", defaultPath: `${name.replace(/\.[^.]+$/, "")}.txt`,
+        const path = await save({ title: "Export transcript", defaultPath: `${safeFileName(name.replace(/\.[^.]+$/, ""), "transcript")}.txt`,
             filters: [{ name: "Text", extensions: ["txt", "md"] }] });
         if (!path) return;
         await invoke("export_file_transcript", { path, text });
@@ -156,7 +177,7 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey = 0, onProcessAsMee
             <div className="files-header">
                 <div className="files-header-title">
                     <h1>Files</h1>
-                    <p>{history.records.length > 0 ? `${history.records.length}${history.hasMore ? "+" : ""} saved ${history.records.length === 1 ? "transcript" : "transcripts"}${totalAudioMs > 0 ? ` · ${formatDuration(totalAudioMs)} of audio` : ""}` : "Transcribe recordings, lectures and voice memos"}</p>
+                    <p>{history.records.length > 0 ? `${history.records.length}${history.hasMore ? "+" : ""} saved ${history.records.length === 1 ? "transcript" : "transcripts"}${totalAudioMs > 0 ? ` · ${formatDuration(totalAudioMs)}${history.hasMore ? "+" : ""} of audio` : ""}` : "Transcribe recordings, lectures and voice memos"}</p>
                 </div>
                 {isVoiceEnrolling ? <p id="file-header-enrolling" data-testid="file-header-enrolling" className="files-header-busy" role="status">Voice setup in progress · finish it before adding files</p>
                     : isModelLoading ? <p id="file-header-model-loading" data-testid="file-header-model-loading" className="files-header-busy" role="status">Loading model… you can add files once it's ready</p> : null}
@@ -185,8 +206,8 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey = 0, onProcessAsMee
                         togglePause: () => void togglePause(), cancelAll, batchFinished, processingOnOtherModel,
                     })}
                     {FileTranscriptDetail({
-                        activeJob, activeRecord, setSelection, notice, actionError,
-                        job: { ...shared, setHistoryRefreshKey, retranscribe, cancelTranscription, paused, togglePause: () => void togglePause(), removeFile, retryHistorySave, stepsFor, setStepsFor },
+                        activeJob, activeRecord, setSelection, notice, actionError: actionError ?? openError ?? null,
+                        job: { ...shared, setHistoryRefreshKey, retranscribe: retranscribeKeepingSelection, cancelTranscription, paused, togglePause: () => void togglePause(), removeFile, retryHistorySave, stepsFor, setStepsFor },
                         history: {
                             ...shared, setFetched, refreshHistory: () => void history.refresh(), addPaths,
                             stepsFor, setStepsFor, confirmDelete, setConfirmDelete, deleteRecord,

@@ -3,7 +3,7 @@ import { FileLibraryTitle } from "../FileLibraryTitle";
 import { IconCopy, IconDownloadFile, IconPlay, IconRetry } from "../Icons";
 import type { FileItem } from "./fileTypes";
 import { FileActionsMenu } from "./FileActionsMenu";
-import { backendLabel, engineLabel, formatDuration, formatRealtime, highlight, phaseLabel, stepCaption, stepGlyph, stepState, stripExt } from "./fileText";
+import { backendLabel, engineLabel, formatDuration, formatRealtime, highlight, phaseLabel, speedPhrase, stepCaption, stepGlyph, stepState, stripExt } from "./fileText";
 
 function fileSteps(item: FileItem) {
     const steps: [string, string][] = [
@@ -68,7 +68,8 @@ export function FileJobDetail({
                         originalName={item.path.split(/[\\/]/).pop() ?? item.name}
                         editing={renaming === `job:${item.id}`} onEditingChange={open => setRenaming(open ? `job:${item.id}` : null)}
                         onRename={async title => {
-                            if (item.status === "done" && !item.historyError && item.transcript.trim()) {
+                            // While the history row is still being written, the save applies the remembered title.
+                            if (item.status === "done" && !item.historyError && !item.historySaving && item.transcript.trim()) {
                                 await invoke("rename_file_transcript", { jobId: item.id, title });
                                 setHistoryRefreshKey(key => key + 1);
                             }
@@ -80,7 +81,7 @@ export function FileJobDetail({
                             {item.audioDurationMs != null && <span>{formatDuration(item.audioDurationMs)}</span>}
                             <span title={item.modelId ?? undefined}>{engineLabel(item.engine, item.modelId)}</span>
                             {item.audioDurationMs != null && item.processingTimeMs != null && formatRealtime(item.audioDurationMs, item.processingTimeMs) && (
-                                <span title="Full file duration divided by total processing time, including model loading, decoding, and silence removal.">{formatRealtime(item.audioDurationMs, item.processingTimeMs)} overall speed</span>
+                                <span title="Full file duration divided by total processing time, including model loading, decoding, and silence removal.">{speedPhrase(item.audioDurationMs, item.processingTimeMs)}</span>
                             )}
                         </> : item.status === "queued" ? <span>Queued · will use {engineLabel(item.engine, item.modelId)}</span>
                         : item.status === "processing" ? <span>{engineLabel(item.engine, item.modelId)}</span>
@@ -134,7 +135,7 @@ export function FileJobDetail({
                 </div>
             )}
             {item.status === "queued" && <p className="files-detail-empty">Waiting for the files ahead of it.</p>}
-            {(item.status === "error" || item.status === "cancelled") && item.error && (
+            {item.status === "error" && item.error && (
                 <p id={`file-error-${item.id}`} data-testid={`file-error-${item.id}`} className="file-card-error" role="alert">{item.error}</p>
             )}
             {item.status === "done" && item.historySaving && fileSteps(item)}

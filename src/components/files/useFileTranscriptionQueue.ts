@@ -8,6 +8,7 @@ import type { FileImportMethod } from "../../types/fileHistory";
 import { EVENTS } from "../../events";
 import { log } from "../../utils/log";
 import { copyText as copyToClipboard } from "../../utils/clipboard";
+import { useHoldViews } from "../../hooks/useWindowParked";
 import type { FileItem, FileTranscriptionPanelProps, FileTranscriptionResult, ProgressPayload } from "./fileTypes";
 
 const AUDIO_EXTS = ["wav", "mp3", "m4a", "aac", "flac", "ogg", "mp4", "mov"];
@@ -78,6 +79,8 @@ export function useFileTranscriptionQueue({
 
     // Notify parent whenever a file transitions to/from active transcription
     const isFileProcessing = files.some(f => f.status === "processing");
+    // Unmounting would drop queued files and transcripts not saved to history.
+    useHoldViews(files.some(f => f.status === "queued" || f.status === "processing" || f.historySaving || !!f.historyError));
     useEffect(() => {
         onFileProcessingChange?.(isFileProcessing);
     }, [isFileProcessing, onFileProcessingChange]);
@@ -224,6 +227,13 @@ export function useFileTranscriptionQueue({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- processNext is recreated every render; listing it would restart the queue check on every render
     }, [files, isModelLoading, isVoiceEnrolling]);
 
+    // Changes the queue now, not after React's next effect: processNext runs
+    // from a timer and must not see a file that was just cancelled or removed.
+    const updateFiles = useCallback((update: (prev: FileItem[]) => FileItem[]) => {
+        queueRef.current = update(queueRef.current);
+        setFiles(update);
+    }, []);
+
     const finishBatch = useCallback(() => {
         if (!batchOpenRef.current) return;
         batchOpenRef.current = false;
@@ -245,7 +255,7 @@ export function useFileTranscriptionQueue({
         batchOpenRef.current = true;
         processingRef.current = true;
         activeFileRef.current = { id: queued.id, path: queued.path };
-        setFiles(prev =>
+        updateFiles(prev =>
             prev.map(f => f.id === queued.id ? { ...f, engine: queued.engine, modelId: queued.modelId, status: "processing", phase: undefined, stepsStarted: [], stepsCompleted: [], backend: undefined, transcribedAudioMs: undefined, transcriptionTimeMs: undefined } : f)
         );
 
@@ -269,7 +279,7 @@ export function useFileTranscriptionQueue({
                 historyError: undefined,
                 historySaving: true,
             };
-            setFiles(prev =>
+            updateFiles(prev =>
                 prev.map(f =>
                     f.id === queued.id
                         ? { ...completed, backend: f.backend, stepsStarted: f.stepsStarted, stepsCompleted: f.stepsCompleted }
@@ -288,12 +298,11 @@ export function useFileTranscriptionQueue({
                     : f));
             }
         } catch (e) {
-            const msg = `${e ?? ""}`;
-            const cancelled =
-                msg.includes("Transcription cancelled") ||
-                msg.includes("cancelled") ||
-                msg.includes("Cancelled");
-            setFiles(prev =>
+            const msg = e instanceof Error ? e.message : `${e ?? ""}`;
+            // The backend's exact words: other errors quote the file's path,
+            // which may itself say "cancelled".
+            const cancelled = msg === "Transcription cancelled";
+            updateFiles(prev =>
                 prev.map(f =>
                     f.id === queued.id
                         ? {
@@ -314,7 +323,7 @@ export function useFileTranscriptionQueue({
                 else finishBatch();
             }, 0);
         }
-    }, [finishBatch]);
+    }, [finishBatch, updateFiles]);
 
     // "Pause all": the file being transcribed stops after its current section
     // and queued files wait. Kept in the backend, so the CLI sees it too.
@@ -340,19 +349,24 @@ export function useFileTranscriptionQueue({
     const cancelAll = () => {
         const processing = files.find(f => f.status === "processing");
         if (processing) cancelTranscription(processing);
-        setFiles(prev => prev.filter(f =>
+        updateFiles(prev => prev.filter(f =>
             f.status !== "queued"
         ));
     };
 
-    const retranscribe = async (item: FileItem) => {
+    /** Queues the file again under a new job id, which it returns. */
+    const retranscribe = async (item: FileItem): Promise<string | undefined> => {
         if (inputBlockedRef.current || (processingRef.current && activeFileRef.current?.id === item.id) || item.historySaving) return;
+        const id = crypto.randomUUID();
+        // A name given to the job stays with it.
+        const title = titlesRef.current[`job:${item.id}`];
+        if (title) rememberTitle(`job:${id}`, title);
         setFiles(prev =>
             prev.map(f =>
                     f.id === item.id
                     ? {
                         ...f,
-                        id: crypto.randomUUID(),
+                        id,
                         status: "queued",
                         phase: undefined, stepsStarted: [], stepsCompleted: [], backend: undefined,
                         transcribedAudioMs: undefined, transcriptionTimeMs: undefined,
@@ -369,10 +383,11 @@ export function useFileTranscriptionQueue({
                     : f
             )
         );
+        return id;
     };
 
     const removeFile = (id: string) => {
-        setFiles(prev => prev.filter(f => f.id !== id));
+        updateFiles(prev => prev.filter(f => f.id !== id));
     };
 
     const retryHistorySave = (item: FileItem) => {

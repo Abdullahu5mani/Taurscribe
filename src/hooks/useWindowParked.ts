@@ -5,6 +5,25 @@ import { EVENTS } from "../events";
 /** How long the window stays hidden before its views are taken down. */
 export const PARK_AFTER_MS = 60_000;
 
+// Work a view owns that unmounting would cancel or lose (a Taurscribe Actions request,
+// a clip render, a file transcript not yet saved). Views register it with
+// useHoldViews; while any is held the views stay mounted.
+let viewHolds = 0;
+const holdListeners = new Set<() => void>();
+
+/** Keeps the views mounted while `active` (see useWindowParked). */
+export function useHoldViews(active: boolean): void {
+    useEffect(() => {
+        if (!active) return;
+        viewHolds += 1;
+        holdListeners.forEach(fn => fn());
+        return () => {
+            viewHolds -= 1;
+            holdListeners.forEach(fn => fn());
+        };
+    }, [active]);
+}
+
 /**
  * True while the main window has been hidden for a while (closed to the tray,
  * or minimised) and nothing is running that its views own. App then renders
@@ -14,13 +33,20 @@ export const PARK_AFTER_MS = 60_000;
  * Everything comes back as soon as the window is shown again.
  *
  * `busy` keeps the views mounted: a recording, a file or meeting import, or a
- * transcript still being processed.
+ * transcript still being processed. Views add their own via useHoldViews.
  */
 export function useWindowParked(busy: boolean, delayMs: number = PARK_AFTER_MS): boolean {
     const [hidden, setHidden] = useState(
         () => typeof document !== "undefined" && document.visibilityState === "hidden",
     );
     const [hiddenLong, setHiddenLong] = useState(false);
+    const [held, setHeld] = useState(() => viewHolds > 0);
+    useEffect(() => {
+        const update = () => setHeld(viewHolds > 0);
+        holdListeners.add(update);
+        update();
+        return () => { holdListeners.delete(update); };
+    }, []);
 
     useEffect(() => {
         let disposed = false;
@@ -44,5 +70,5 @@ export function useWindowParked(busy: boolean, delayMs: number = PARK_AFTER_MS):
         return () => clearTimeout(timer);
     }, [hidden, delayMs]);
 
-    return hiddenLong && !busy;
+    return hiddenLong && !busy && !held;
 }

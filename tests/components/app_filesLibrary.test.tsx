@@ -157,3 +157,90 @@ for (const ext of ["opus", "webm", "mkv"]) {
 test("a dropped text file is not transcribed", async () => {
     expect(await dropped("/audio/notes.txt")).toEqual([]);
 });
+
+const pause = (ms: number) => act(() => new Promise((r) => setTimeout(r, ms)));
+const searchHistory = () => backend.handlers.set("search_library", (args) => history
+    .filter((r) => r.transcript.toLowerCase().includes(args.query.text.toLowerCase()))
+    .map((r) => ({ id: r.id, kind: "file", title: r.audio_source, text: r.transcript, created_at: r.created_at, speaker: null, start_ms: null, end_ms: null })));
+/** 30 one-minute files, newest first: the list loads the first 25. */
+const thirty = () => Array.from({ length: 30 }, (_, i) => saved(30 - i, i));
+const findZebra = async () => {
+    history = thirty();
+    history[29] = saved(1, 29, { transcript: "the zebra crossing report" });
+    searchHistory();
+    renderPanel();
+    await waitFor(() => expect(screen.getByTestId("file-history-row-30")).toBeDefined());
+    fireEvent.change(screen.getByTestId("files-search"), { target: { value: "zebra" } });
+    await waitFor(() => expect(screen.getByTestId("file-history-row-1")).toBeDefined(), { timeout: 2000 });
+    await pause(50);
+};
+const detail = () => screen.getByTestId("files-detail").textContent ?? "";
+
+test("a search whose top result is older than the loaded page shows its transcript", async () => {
+    await findZebra();
+    expect(backend.called("get_transcript_history")).toHaveLength(1);
+    expect(detail()).toContain("the zebra crossing report");
+    expect(detail()).not.toContain("Loading transcript");
+});
+
+test("a search result that didn't open is tried again when it is picked", async () => {
+    let fail = true;
+    backend.handlers.set("get_transcript_history", (args) => {
+        if (fail) throw "database is locked";
+        return history.find((r) => r.id === args.id);
+    });
+    await findZebra();
+    expect(detail()).toContain("Could not open this transcript: database is locked");
+    fail = false;
+    fireEvent.click(screen.getByTestId("file-history-row-1"));
+    await pause(50);
+    expect(detail()).toContain("the zebra crossing report");
+    expect(detail()).not.toContain("database is locked");
+});
+
+test("a file that finishes during a search stays in the list", async () => {
+    let finish!: (value: unknown) => void;
+    backend.handlers.set("transcribe_file", () => new Promise((resolve) => { finish = resolve; }));
+    backend.handlers.set("save_transcript_history", (args) => {
+        history = [saved(7, 0, { transcript: args.transcript, job_id: args.jobId, audio_source: args.audioSource, source_path: args.sourcePath })];
+        return null;
+    });
+    searchHistory();
+    renderPanel();
+    await waitFor(() => expect(dropHandler).not.toBeNull());
+    await act(async () => { dropHandler!({ payload: { type: "drop", paths: ["/audio/budget.wav"] } }); });
+    await pause(20);
+    fireEvent.change(screen.getByTestId("files-search"), { target: { value: "budget" } });
+    await pause(300);
+    const list = () => document.querySelector("aside.files-list")!.textContent ?? "";
+    expect(list()).toContain("budget");
+    await act(async () => { finish({ transcript: "the budget is approved", audio_duration_ms: 1000, processing_time_ms: 100 }); });
+    await pause(400);
+    expect(screen.queryByTestId("file-history-row-7") !== null).toBe(true);
+    expect(list()).not.toContain("No transcript mentions");
+});
+
+test("the header marks the audio total as partial while there are older files", async () => {
+    history = thirty();
+    const { container } = renderPanel();
+    await waitFor(() => expect(screen.getByTestId("file-history-row-30")).toBeDefined());
+    expect(container.querySelector(".files-header-title p")!.textContent).toBe("25+ saved transcripts · 25m+ of audio");
+});
+
+test("the header gives the whole audio total when every file is loaded", async () => {
+    history = [saved(2, 0), saved(1, 1)];
+    const { container } = renderPanel();
+    await waitFor(() => expect(screen.getByTestId("file-history-row-1")).toBeDefined());
+    expect(container.querySelector(".files-header-title p")!.textContent).toBe("2 saved transcripts · 2m of audio");
+});
+
+test("a broken file with cancelled in its name shows as failed, with the reason", async () => {
+    const path = "/audio/cancelled flights.mp3";
+    backend.handlers.set("transcribe_file", () => Promise.reject(`Audio read failed before the end of ${path}: Input/output error (os error 5)`));
+    renderPanel();
+    await waitFor(() => expect(dropHandler).not.toBeNull());
+    await act(async () => { dropHandler!({ payload: { type: "drop", paths: [path] } }); });
+    await pause(50);
+    expect(document.querySelector("[data-testid^=file-card-]")!.getAttribute("aria-label")).toContain("status error");
+    expect(document.body.textContent).toContain("Input/output error");
+});
