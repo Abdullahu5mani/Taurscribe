@@ -91,6 +91,19 @@ test("failed review save keeps edits visible and retries the same payload", asyn
     expect(closed).toEqual([1]);
 });
 
+test("with edits, a click beside the window or on × asks before closing", async () => {
+    const view = render(); await view.settle();
+    byTest(view.handle.current, "meeting-review-title-input").props.onChange({ target: { value: "Typed title" } });
+    await view.settle();
+    view.handle.current!.props.onClick(); await view.settle();
+    byTest(view.handle.current, "meeting-review-close-modal-btn").props.onClick(); await view.settle();
+    expect(closed).toEqual([]);
+    expect(byTest(view.handle.current, "meeting-review-unsaved")).toBeDefined();
+    expect(byTest(view.handle.current, "meeting-review-title-input").props.value).toBe("Typed title");
+    byTest(view.handle.current, "meeting-review-dismiss-btn").props.onClick();
+    expect(closed).toEqual([1]);
+});
+
 test("two save clicks in the same render issue exactly one write", async () => {
     const save = deferred<void>();
     invokeOverride = cmd => cmd === "save_meeting_review" ? save.promise : undefined;

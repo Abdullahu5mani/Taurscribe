@@ -3,10 +3,13 @@ import React, { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { MeetingDetailRecord, ActionItem } from "../types/meetings";
 import { IconX, IconCheck, IconPlay, IconStop, IconUsers, IconListCheck, IconTag, IconVideo } from "./Icons";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useSpeakerModelInstalled } from "../hooks/useSpeakerModelInstalled";
 import { toggleSnippetPlayback } from "../utils/snippetPlayback";
 import "./MeetingReviewModal.css";
+import { formatDurationMs } from "../utils/formatTime";
 import { log } from "../utils/log";
+import { getPlatformMeta } from "./MeetingsPanelParts";
 import { leavingClass, useLeaving } from "./Presence";
 
 interface MeetingReviewModalProps {
@@ -30,6 +33,7 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
     const [speakerNames, setSpeakerNames] = useState<Record<string, string>>({});
     const [saveError, setSaveError] = useState<string | null>(null);
     const [isSaving, setIsSaving] = useState(false);
+    const [confirmDismiss, setConfirmDismiss] = useState(false);
     const { installed: speakerModelInstalled } = useSpeakerModelInstalled(meetingId);
     const [playingSnippetSpeakerId, setPlayingSnippetSpeakerId] = useState<string | null>(null);
 
@@ -44,6 +48,7 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
         savingRef.current = false;
         setIsSaving(false);
         setSaveError(null);
+        setConfirmDismiss(false);
         setMeeting(null);
         if (!meetingId) {
             stopAudio();
@@ -123,6 +128,21 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
         if (!savingRef.current) onClose();
     };
 
+    /** Whether anything typed or picked here would be lost by closing. */
+    const hasEdits = () => !!meeting && (
+        title !== meeting.title
+        || category !== (meeting.category || "General")
+        || actionItems.some((item, i) => item.status !== meeting.action_items?.[i]?.status)
+        || meeting.turns.some(turn => (speakerNames[turn.speaker_id] ?? turn.speaker_name) !== turn.speaker_name)
+    );
+
+    // A click beside the window, or its ×, is easy to hit by accident: with
+    // edits it asks first. The Dismiss button closes at once.
+    const requestDismiss = () => {
+        if (hasEdits()) setConfirmDismiss(true);
+        else dismiss();
+    };
+
     const handleSaveAndConfirm = async () => {
         if (!meeting || meeting.id !== activeMeetingIdRef.current || savingRef.current) return;
 
@@ -167,28 +187,29 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
         }
     };
 
+    const dialog = useDialogFocus(requestDismiss, !!meeting && meeting.id === meetingId);
     if (!meetingId || !meeting || meeting.id !== meetingId) return null;
 
     const remoteSpeakers = Array.from(
         new Map(
             meeting.turns
-                .filter((t) => t.channel === 1)
+                .filter((t) => t.channel === 1 && t.speaker_id !== "background")
                 .map((t) => [t.speaker_id, t])
         ).values()
     );
 
     const content = (
-        <div className={`meeting-review-overlay${leavingClass(leaving)}`} onClick={dismiss}>
-            <div className="meeting-review-modal" onClick={(e) => e.stopPropagation()}>
+        <div className={`meeting-review-overlay${leavingClass(leaving)}`} onClick={requestDismiss}>
+            <div id="meeting-review-modal" data-testid="meeting-review-modal" ref={dialog} className="meeting-review-modal" role="dialog" aria-modal="true" aria-label="Edit meeting details" onClick={(e) => e.stopPropagation()}>
                 <div className="review-header">
                     <div style={{ flex: 1, minWidth: 0 }}>
                         <div className="review-badge-row">
                             <span className="review-platform-badge">
                                 <IconVideo size={12} />
-                                {meeting.platform || "Call"} saved
+                                {getPlatformMeta(meeting.platform || "Call").label}
                             </span>
                             <span className="review-time-badge">
-                                {Math.round(meeting.duration_ms / 1000)}s call duration
+                                {formatDurationMs(meeting.duration_ms)}
                             </span>
                         </div>
                         <input
@@ -202,7 +223,7 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
                             placeholder="Meeting Title"
                         />
                     </div>
-                    <button type="button" id="meeting-review-close-modal-btn" data-testid="meeting-review-close-modal-btn" className="review-close-btn" onClick={dismiss} aria-label="Close modal" disabled={isSaving}>
+                    <button type="button" id="meeting-review-close-modal-btn" data-testid="meeting-review-close-modal-btn" className="review-close-btn" onClick={requestDismiss} aria-label="Close modal" disabled={isSaving}>
                         <IconX size={18} />
                     </button>
                 </div>
@@ -326,9 +347,10 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
 
                 <div className="review-footer">
                     {saveError && <div id="meeting-review-save-error" data-testid="meeting-review-save-error" className="review-save-error" role="alert">{saveError}</div>}
+                    {confirmDismiss && !saveError && <div id="meeting-review-unsaved" data-testid="meeting-review-unsaved" className="review-unsaved" role="alert">Your changes aren’t saved yet.</div>}
                     <div className="review-footer-left">
                         <button id="meeting-review-dismiss-btn" data-testid="meeting-review-dismiss-btn" type="button" className="review-secondary-btn" onClick={dismiss} disabled={isSaving}>
-                            Dismiss
+                            {confirmDismiss ? "Discard changes" : "Dismiss"}
                         </button>
                     </div>
                     <button id="meeting-review-save-btn" data-testid="meeting-review-save-btn" type="button" className="review-save-btn" onClick={handleSaveAndConfirm} disabled={isSaving}>

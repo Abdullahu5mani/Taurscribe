@@ -15,6 +15,14 @@ import { copyText } from "../utils/clipboard";
 import { leavingClass, useLeaving } from "./Presence";
 
 type Correction = { soundsLike: string; correct: string };
+/** What would lose unsaved edits, and the question asked before it does. */
+const LOSES_EDITS = {
+  close: "Close without saving your edits?",
+  original: "Replace your edits with the original version?",
+  cleaned: "Replace your edits with the cleaned version?",
+  retranscribe: "Replace your edits with a new transcription?",
+};
+type LosesEdits = keyof typeof LOSES_EDITS;
 export function TranscriptReview({
   id,
   onClose,
@@ -43,7 +51,14 @@ export function TranscriptReview({
   });
   const audio = useRef<HTMLAudioElement>(null);
   const alive = useRef(true);
-  const dialog = useDialogFocus(onClose);
+  // With unsaved edits, these ask first; Esc then means "keep editing".
+  const [asking, setAsking] = useState<LosesEdits | null>(null);
+  const dirty = !!record && draft !== record.transcript;
+  const requestClose = () => {
+    if (!dirty) onClose();
+    else setAsking((open) => (open ? null : "close"));
+  };
+  const dialog = useDialogFocus(requestClose);
   useEffect(() => {
     alive.current = true;
     let active = true;
@@ -86,6 +101,8 @@ export function TranscriptReview({
         revision,
         text: revision === "edited" ? draft : null,
       });
+      // Saved even if this window has closed: the list behind still shows the old text.
+      onChanged?.();
       if (!alive.current) return;
       const suggestion =
         revision === "edited"
@@ -110,7 +127,6 @@ export function TranscriptReview({
               ? "Edits saved. You can remember a spelling below."
               : "Edits saved.",
       );
-      onChanged?.();
     } catch (e) {
       if (alive.current) setError(String(e));
     } finally {
@@ -131,6 +147,7 @@ export function TranscriptReview({
         "retranscribe_transcript_history",
         { id },
       );
+      onChanged?.();
       if (!alive.current) return;
       setRecord({
         ...record,
@@ -142,7 +159,6 @@ export function TranscriptReview({
       });
       setDraft(result.transcript);
       setNotice(`Re-transcribed with ${result.model_id} and saved.`);
-      onChanged?.();
     } catch (e) {
       if (alive.current) setError(String(e));
     } finally {
@@ -152,6 +168,16 @@ export function TranscriptReview({
         setRetranscribing(false);
       }
     }
+  };
+  const run = (action: LosesEdits) => {
+    setAsking(null);
+    if (action === "close") onClose();
+    else if (action === "retranscribe") void retranscribe();
+    else void revise(action);
+  };
+  const unlessUnsaved = (action: LosesEdits) => {
+    if (dirty) setAsking(action);
+    else run(action);
   };
   const remember = async () => {
     if (!onRemember || busyRef.current) return;
@@ -193,13 +219,13 @@ export function TranscriptReview({
           record.transcript === record.cleaned_transcript
         ? "cleaned"
         : "edited";
-  const dirty = !!record && draft !== record.transcript;
   const words = draft.trim() ? draft.trim().split(/\s+/).length : 0;
   const content = (
     <div
       className={`library-backdrop${leavingClass(leaving)}`}
       onClick={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
+        if (e.target !== e.currentTarget || busy) return;
+        unlessUnsaved("close");
       }}
     >
       <div
@@ -243,7 +269,7 @@ export function TranscriptReview({
             className="library-icon-btn"
             aria-label="Close transcript review"
             title="Close (Esc)"
-            onClick={onClose}
+            onClick={() => unlessUnsaved("close")}
           >
             <IconX size={14} />
           </button>
@@ -326,7 +352,7 @@ export function TranscriptReview({
                         disabled={
                           busy || record.transcript === record.original_transcript
                         }
-                        onClick={() => void revise("original")}
+                        onClick={() => unlessUnsaved("original")}
                       >
                         Original
                       </button>
@@ -340,7 +366,7 @@ export function TranscriptReview({
                           record.cleaned_transcript == null ||
                           record.transcript === record.cleaned_transcript
                         }
-                        onClick={() => void revise("cleaned")}
+                        onClick={() => unlessUnsaved("cleaned")}
                       >
                         Cleaned
                       </button>
@@ -456,12 +482,43 @@ export function TranscriptReview({
             </>
           )}
         </div>
-        {record && (
+        {record && asking && dirty ? (
+          <footer
+            key="ask" // not the other footer's buttons, so autoFocus works
+            className="library-footer library-footer--actions"
+            id="review-close-confirm"
+            data-testid="review-close-confirm"
+            role="alert"
+          >
+            <span className="library-footer-question">{LOSES_EDITS[asking]}</span>
+            <span className="library-footer-spacer" />
+            <button
+              type="button"
+              id="review-close-discard"
+              data-testid="review-close-discard"
+              onClick={() => run(asking)}
+            >
+              Discard edits
+            </button>
+            <button
+              type="button"
+              id="review-close-keep"
+              data-testid="review-close-keep"
+              className="library-btn-primary"
+              // The button that asked may be gone with the footer.
+              autoFocus={asking !== "close"}
+              onClick={() => setAsking(null)}
+            >
+              Keep editing
+            </button>
+          </footer>
+        ) : record && (
           <footer className="library-footer library-footer--actions">
             <button
               type="button"
               id="review-copy"
               data-testid="review-copy"
+              disabled={!draft.trim()}
               onClick={() => {
                 void copyText(draft)
                   .then(() => setNotice("Copied."))
@@ -478,7 +535,7 @@ export function TranscriptReview({
                 data-testid="review-retranscribe"
                 disabled={busy}
                 title="Transcribe this recording again with the model that is loaded now"
-                onClick={() => void retranscribe()}
+                onClick={() => unlessUnsaved("retranscribe")}
               >
                 <IconRetry size={12} aria-hidden="true" />
                 {retranscribing ? "Re-transcribing…" : "Re-transcribe"}
