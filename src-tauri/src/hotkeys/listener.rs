@@ -163,6 +163,22 @@ impl ComboState {
         if config.keys.len() != MAX_HOTKEY_KEYS {
             return None;
         }
+        // A Mac says Caps Lock went down when its light turns on and up when it
+        // turns off, one event for each whole tap. Taken as down and up, every
+        // other tap did nothing and the key counted as held in between, so the
+        // combo's other key alone fired the hotkey.
+        if cfg!(target_os = "macos") {
+            if let EventType::KeyPress(Key::CapsLock) | EventType::KeyRelease(Key::CapsLock) = event {
+                let action = self.on_key_event(&EventType::KeyPress(Key::CapsLock), config, suppressed);
+                self.held.retain(|k| *k != "CapsLock");
+                self.triggered = false;
+                return action;
+            }
+        }
+        self.on_key_event(event, config, suppressed)
+    }
+
+    fn on_key_event(&mut self, event: &EventType, config: &HotkeyBinding, suppressed: bool) -> Option<HotkeyAction> {
         match event {
             // Settings suppresses the hotkey while it is open. Releases still
             // count: the hotkey opens Settings when no model is installed, so its
@@ -228,6 +244,86 @@ impl ComboState {
     }
 }
 
+/// Whether a key press drops the dictation into a recorded call: Escape, while
+/// one is on, unless Escape is part of the hotkey.
+fn cancels_dictation(event: &EventType, config: &HotkeyBinding, dictating: bool) -> bool {
+    dictating && matches!(event, EventType::KeyPress(Key::Escape)) && !config.keys.iter().any(|key| key == "Escape")
+}
+
+/// Whether a hotkey event must be followed by a press of a key that does
+/// nothing. Windows takes Alt (or the Windows key) pressed and let go with no
+/// other key in between as "open the menu", and Ctrl counts as none: after a
+/// dictation the window's menu had the keyboard, and Ctrl+V pasted nothing.
+#[cfg(any(target_os = "windows", test))]
+fn masks_menu_key(event: &EventType, config: &HotkeyBinding, combo_was_down: bool, combo_is_down: bool) -> bool {
+    let opens_menu = |code: &str| matches!(code, "AltLeft" | "AltRight" | "MetaLeft" | "MetaRight");
+    let (EventType::KeyPress(key) | EventType::KeyRelease(key)) = event else {
+        return false;
+    };
+    let ours = key_to_code(key).is_some_and(|code| config.keys.iter().any(|k| k == code));
+    ours && (combo_was_down || combo_is_down) && config.keys.iter().any(|k| opens_menu(k))
+}
+
+/// Clicks the do-nothing key once Windows has the menu key down; returns
+/// whether it did. The listener hears a key before the window in front does,
+/// so clicking straight away could land before Alt and not count as "in between".
+#[cfg(any(target_os = "windows", test))]
+fn click_mask_after_menu_key(
+    mut menu_key_is_down: impl FnMut() -> bool,
+    mut wait_ms: impl FnMut(u64),
+    click: impl FnOnce(),
+) -> bool {
+    const LIMIT_MS: u32 = 50;
+    for _ in 0..LIMIT_MS {
+        if menu_key_is_down() {
+            // A held key repeats: let the repeat we were called for through too.
+            wait_ms(5);
+            click();
+            return true;
+        }
+        wait_ms(1);
+    }
+    false // Already let go: too late to help.
+}
+
+/// Presses and releases virtual key 0xE8, which no keyboard or program uses.
+/// Off the listener's thread: Windows drops a keyboard hook that is slow.
+#[cfg(target_os = "windows")]
+fn press_mask_key() {
+    use std::sync::{mpsc, LazyLock, Mutex};
+    static PRESSER: LazyLock<Mutex<mpsc::Sender<()>>> = LazyLock::new(|| {
+        let (tx, rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+            let Ok(mut keyboard) = Enigo::new(&Settings::default()) else {
+                log::warn!("[HOTKEY] No keyboard access: Alt may open the window's menu");
+                return;
+            };
+            #[link(name = "user32")]
+            extern "system" {
+                fn GetAsyncKeyState(key: i32) -> i16;
+            }
+            // Left Alt, right Alt, left and right Windows key.
+            let menu_key_is_down = || {
+                [0xA4, 0xA5, 0x5B, 0x5C]
+                    .iter()
+                    .any(|k| unsafe { GetAsyncKeyState(*k) } < 0)
+            };
+            for () in rx {
+                click_mask_after_menu_key(
+                    menu_key_is_down,
+                    |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+                    || {
+                        let _ = keyboard.key(Key::Other(0xE8), Direction::Click);
+                    },
+                );
+            }
+        });
+        Mutex::new(tx)
+    });
+    let _ = PRESSER.lock().unwrap_or_else(|e| e.into_inner()).send(());
+}
+
 /// Map an rdev Key to a stable string code matching browser KeyboardEvent.code names.
 fn key_to_code(key: &Key) -> Option<&'static str> {
     match key {
@@ -290,6 +386,12 @@ pub fn start_hotkey_listener(
                 "[WARN] Grant Taurscribe access in System Settings → Privacy & Security → Accessibility and Input Monitoring."
             );
             let _ = app_handle.emit(crate::events::ACCESSIBILITY_MISSING, ());
+            // Listening now would make macOS ask about keystrokes the moment the
+            // app first opens, before setup has said why. It could not hear any
+            // yet, and Taurscribe has to be reopened after they are allowed.
+            if !accessibility_trusted && !input_monitoring_trusted {
+                return;
+            }
         } else {
             log::info!("[INFO] Hotkey permissions granted");
         }
@@ -305,10 +407,29 @@ pub fn start_hotkey_listener(
         if bookmark.on_event(&event.event_type, suppressed_c.load(Ordering::SeqCst)) {
             let _ = app_c.emit(crate::events::HOTKEY_BOOKMARK, ());
         }
+        #[cfg(target_os = "windows")]
+        let was_down = combo.triggered;
         let action = {
             let config = config_c.read_or_recover();
             combo.on_event(&event.event_type, &config, suppressed_c.load(Ordering::SeqCst))
         };
+        #[cfg(target_os = "windows")]
+        if masks_menu_key(
+            &event.event_type,
+            &config_c.read_or_recover(),
+            was_down,
+            combo.triggered,
+        ) {
+            press_mask_key();
+        }
+        if cancels_dictation(
+            &event.event_type,
+            &config_c.read_or_recover(),
+            crate::meeting_dictation::is_on(),
+        ) {
+            log::info!("[HOTKEY] Escape — dropping the dictation");
+            let _ = app_c.emit(crate::events::HOTKEY_CANCEL_DICTATION, ());
+        }
         match action {
             Some(HotkeyAction::Start) => {
                 log::info!("[HOTKEY] Hold — starting recording");
@@ -384,6 +505,67 @@ mod tests {
     }
 
     #[test]
+    fn the_do_nothing_key_waits_for_alt_to_reach_windows() {
+        use std::cell::{Cell, RefCell};
+        // Alt arrives 3 ms after the listener heard it.
+        let (now, order) = (Cell::new(0), RefCell::new(Vec::new()));
+        let clicked = click_mask_after_menu_key(
+            || {
+                let down = now.get() >= 3;
+                if down && order.borrow().is_empty() {
+                    order.borrow_mut().push("alt");
+                }
+                down
+            },
+            |ms| now.set(now.get() + ms),
+            || order.borrow_mut().push("mask"),
+        );
+        assert!(clicked);
+        assert_eq!(*order.borrow(), ["alt", "mask"]);
+
+        // Alt was already let go: nothing to click, and it gives up.
+        now.set(0);
+        assert!(!click_mask_after_menu_key(
+            || false,
+            |ms| now.set(now.get() + ms),
+            || panic!("clicked with no menu key down"),
+        ));
+        assert!(now.get() <= 50);
+    }
+
+    #[test]
+    fn escape_drops_a_dictation_only_while_one_is_on() {
+        let c = binding(RecordingMode::Hold);
+        let escape = EventType::KeyPress(Key::Escape);
+        assert!(cancels_dictation(&escape, &c, true));
+        assert!(!cancels_dictation(&escape, &c, false));
+        assert!(!cancels_dictation(&EventType::KeyRelease(Key::Escape), &c, true));
+        assert!(!cancels_dictation(&EventType::KeyPress(Key::Tab), &c, true));
+        let with_escape = HotkeyBinding {
+            keys: vec!["ControlLeft".into(), "Escape".into()],
+            mode: RecordingMode::Hold,
+        };
+        assert!(!cancels_dictation(&escape, &with_escape, true));
+    }
+
+    #[test]
+    fn a_hotkey_with_alt_never_reads_as_alt_alone() {
+        let c = binding(RecordingMode::Hold);
+        let (alt, ctrl) = (Key::Alt, Key::ControlLeft);
+        // The keys complete the hotkey, then the first of them comes up.
+        assert!(masks_menu_key(&EventType::KeyPress(alt), &c, false, true));
+        assert!(masks_menu_key(&EventType::KeyRelease(ctrl), &c, true, false));
+        // Ctrl or Alt used for anything else is left alone.
+        assert!(!masks_menu_key(&EventType::KeyPress(alt), &c, false, false));
+        assert!(!masks_menu_key(&EventType::KeyPress(Key::KeyB), &c, true, true));
+        let without_alt = HotkeyBinding {
+            keys: vec!["ControlLeft".into(), "ShiftLeft".into()],
+            mode: RecordingMode::Hold,
+        };
+        assert!(!masks_menu_key(&EventType::KeyPress(ctrl), &without_alt, false, true));
+    }
+
+    #[test]
     fn combo_fires_once_per_press_and_hold_stops_on_release() {
         let c = binding(RecordingMode::Hold);
         let mut s = ComboState::default();
@@ -438,6 +620,26 @@ mod tests {
                 "{mode:?}: the combo still works"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn caps_lock_in_a_hotkey_does_not_stay_held() {
+        // A Mac reports Caps Lock as pressed when its light turns on, and as
+        // released only when a second press turns it off.
+        let c = HotkeyBinding {
+            keys: vec!["ControlLeft".into(), "CapsLock".into()],
+            mode: RecordingMode::Toggle,
+        };
+        let mut s = ComboState {
+            is_down: |code| (code != "CapsLock").then_some(true),
+            ..ComboState::default()
+        };
+        press(&mut s, &c, Key::ControlLeft, false);
+        assert_eq!(press(&mut s, &c, Key::CapsLock, false), Some(HotkeyAction::Toggle));
+        release(&mut s, &c, Key::ControlLeft, false);
+        // Control alone, with the Caps Lock light still on.
+        assert_eq!(press(&mut s, &c, Key::ControlLeft, false), None);
     }
 
     #[test]
@@ -564,7 +766,11 @@ mod missed_release_tests {
         HOLD_KEYS_DOWN.store(false, Ordering::SeqCst);
         // Any later combo-key press re-checks the held keys and finds Alt up.
         let action = press(&mut s, &c, Key::ControlLeft);
-        assert_eq!(action, Some(HotkeyAction::Stop), "dropping a stale held key must end the hold recording");
+        assert_eq!(
+            action,
+            Some(HotkeyAction::Stop),
+            "dropping a stale held key must end the hold recording"
+        );
         // Control is still held; pressing Alt again starts the next dictation.
         HOLD_KEYS_DOWN.store(true, Ordering::SeqCst);
         assert_eq!(press(&mut s, &c, Key::Alt), Some(HotkeyAction::Start));
