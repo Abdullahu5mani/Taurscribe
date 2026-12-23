@@ -1,7 +1,19 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// The speech libraries are compiled for AVX2 and their start-up code can run
+// before `main`, so the processor check has to come before that: the C runtime
+// calls the .CRT$XC? entries in alphabetical order, and theirs are in $XCU.
+#[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+#[used]
+#[link_section = ".CRT$XCB"]
+static CHECK_PROCESSOR: extern "C" fn() = taurscribe_lib::cpu_features::stop_if_too_old;
+
 fn main() {
+    #[cfg(target_arch = "x86_64")]
+    taurscribe_lib::cpu_features::stop_if_too_old();
+    // Worker processes return before the app's own startup does this (audit F23).
+    taurscribe_lib::platform_tuning::restore_normal_process_priority();
     if std::env::args().nth(1).as_deref() == Some("--_diarization-worker") {
         let args: Vec<_> = std::env::args().skip(2).collect();
         if let Err(error) = taurscribe_lib::neural_diarizer::run_worker(&args) {
@@ -18,6 +30,12 @@ fn main() {
             eprintln!("{error}");
             std::process::exit(1);
         }
+        return;
+    }
+    // Internal: asks macOS for a permission from a process it has not refused yet.
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some(taurscribe_lib::commands::permissions::ASK_FLAG) {
+        taurscribe_lib::commands::permissions::run_ask();
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("--_benchmark-worker") {

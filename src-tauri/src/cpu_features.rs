@@ -76,6 +76,68 @@ impl SimdCapabilities {
     }
 }
 
+/// What the release builds are compiled for (ggml's portable x86-64 baseline).
+/// Without these the app dies with an illegal instruction before any window opens.
+#[cfg(target_arch = "x86_64")]
+fn required_features() -> [(&'static str, bool); 4] {
+    [
+        ("AVX2", is_x86_feature_detected!("avx2")),
+        ("FMA", is_x86_feature_detected!("fma")),
+        ("F16C", is_x86_feature_detected!("f16c")),
+        ("BMI2", is_x86_feature_detected!("bmi2")),
+    ]
+}
+
+/// What to tell someone whose processor lacks something the app needs.
+#[cfg(any(target_arch = "x86_64", test))]
+fn too_old_message(required: &[(&str, bool)]) -> Option<String> {
+    let missing: Vec<&str> = required.iter().filter(|f| !f.1).map(|f| f.0).collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "This computer's processor is too old to run Taurscribe.\n\n\
+             Taurscribe needs a processor with AVX2. Most Intel Core processors made since 2013 \
+             and AMD processors made since 2015 have it.\n\n\
+             Missing on this computer: {}.",
+            missing.join(", ")
+        )
+    })
+}
+
+/// Only opening the app gets a pop-up. Commands and worker processes print instead.
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+fn opens_the_app(first_arg: Option<&str>) -> bool {
+    first_arg.is_none_or(|a| a.starts_with('-') && !a.starts_with("--_"))
+}
+
+/// Explains and ends the process if this processor can't run the app.
+/// Uses nothing that is compiled for the newer processors.
+#[cfg(target_arch = "x86_64")]
+pub extern "C" fn stop_if_too_old() {
+    let Some(message) = too_old_message(&required_features()) else {
+        return;
+    };
+    eprintln!("{message}");
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_SETFOREGROUND};
+        if opens_the_app(std::env::args().nth(1).as_deref()) {
+            MessageBoxW(
+                None,
+                &HSTRING::from(message),
+                w!("Taurscribe"),
+                MB_ICONERROR | MB_SETFOREGROUND,
+            );
+        }
+        // Not process::exit: this can run before the C runtime has finished starting.
+        let _ = windows::Win32::System::Threading::TerminateProcess(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            1,
+        );
+    }
+    std::process::exit(1);
+}
+
 /// Logs the detected SIMD capabilities at startup.
 pub fn log_simd_capabilities() {
     let caps = SimdCapabilities::detect();
@@ -93,6 +155,22 @@ pub fn log_simd_capabilities() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_processor_gets_a_message_naming_what_is_missing() {
+        let old = too_old_message(&[("AVX2", false), ("FMA", false), ("BMI2", true)]).unwrap();
+        assert!(old.contains("too old"));
+        assert!(old.ends_with("Missing on this computer: AVX2, FMA."));
+        assert_eq!(too_old_message(&[("AVX2", true), ("FMA", true)]), None);
+    }
+
+    #[test]
+    fn only_opening_the_app_shows_a_popup() {
+        assert!(opens_the_app(None));
+        assert!(opens_the_app(Some("--autostart")));
+        assert!(!opens_the_app(Some("--_diarization-worker")));
+        assert!(!opens_the_app(Some("mcp")));
+    }
 
     #[test]
     fn test_simd_detection_does_not_panic() {
