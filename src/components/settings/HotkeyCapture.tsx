@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-    DEFAULT_BINDING, HOTKEY_CHANGED_EVENT, KEY_LABELS, isLinux, isMac,
+    DEFAULT_BINDING, HOTKEY_CHANGED_EVENT, KEY_LABELS, isLinux, isMac, isPageKey,
     type HotkeyBinding, type RecordingMode,
 } from '../../utils/hotkey';
 import { settingsStore } from "../../settings";
@@ -44,7 +44,17 @@ export function HotkeyCapture() {
         load();
     }, []);
 
+    const cancelRecording = useCallback(() => {
+        setRecording(false);
+        heldRef.current = []; pendingRef.current = [];
+        setHeldKeys([]); setPendingKeys([]);
+    }, []);
+
     const onKeyDown = useCallback((e: KeyboardEvent) => {
+        if (isPageKey(e, heldRef.current)) {
+            if (e.code === 'Escape') { e.preventDefault(); e.stopPropagation(); cancelRecording(); }
+            return;
+        }
         e.preventDefault(); e.stopPropagation();
         if (!ALLOWED_KEYS.has(e.code)) return;
         if (heldRef.current.includes(e.code)) return;
@@ -52,9 +62,11 @@ export function HotkeyCapture() {
         const next = [...heldRef.current, e.code];
         heldRef.current = next; setHeldKeys([...next]);
         pendingRef.current = next; setPendingKeys([...next]);
-    }, []);
+    }, [cancelRecording]);
 
     const onKeyUp = useCallback((e: KeyboardEvent) => {
+        // A key that wasn't captured belongs to the page (Space presses a button on release).
+        if (!heldRef.current.includes(e.code)) return;
         e.preventDefault();
         heldRef.current = heldRef.current.filter(k => k !== e.code);
         setHeldKeys([...heldRef.current]);
@@ -87,11 +99,13 @@ export function HotkeyCapture() {
         setHotkeySaved(false); setRecording(true);
     };
 
-    const cancelRecording = () => {
-        setRecording(false);
-        heldRef.current = []; pendingRef.current = [];
-        setHeldKeys([]); setPendingKeys([]);
-    };
+    // The keyboard follows along: Cancel first, Save once two keys are chosen.
+    const saveRef = useRef<HTMLButtonElement>(null);
+    const cancelRef = useRef<HTMLButtonElement>(null);
+    const ready = pendingKeys.length === 2;
+    useEffect(() => {
+        if (recording) (ready ? saveRef : cancelRef).current?.focus();
+    }, [recording, ready]);
 
     const saveBinding = async () => {
         const keys = pendingRef.current;
@@ -193,7 +207,7 @@ export function HotkeyCapture() {
                 {recording && (
                     <div className="hotkey-capture">
                         <p className="hotkey-capture-hint">
-                            Press exactly <strong>2 keys</strong> (modifier or F-key), then click Save.
+                            Press exactly <strong>2 keys</strong> (modifier or F-key), then choose Save. Esc cancels.
                         </p>
                         <div className="hotkey-capture-zone">
                             {captureChips.length > 0
@@ -205,6 +219,7 @@ export function HotkeyCapture() {
                         </div>
                         <div className="hotkey-capture-actions">
                             <button
+                                ref={saveRef}
                                 type="button"
                                 id="hotkey-save-btn"
                                 data-testid="hotkey-save-btn"
@@ -214,6 +229,7 @@ export function HotkeyCapture() {
                                 aria-label="Save hotkey binding"
                             >Save</button>
                             <button
+                                ref={cancelRef}
                                 type="button"
                                 id="hotkey-cancel-btn"
                                 data-testid="hotkey-cancel-btn"

@@ -9,7 +9,7 @@ import type { ModelInfo, GraniteModelInfo, Cohere2ModelInfo } from "./useModels"
 import type { ASREngine } from "./useEngineSwitch";
 import { ENGINE_IDS, type EngineId } from "../types/engine";
 import { ENGINES } from "../utils/engines";
-import type { EngineSelectionState } from "../types/session";
+import type { EngineSelectionState, SessionNotice } from "../types/session";
 import { loadEngineModel } from "../utils/engineLoader";
 import { setInFlightLoad } from "../utils/inFlightLoad";
 import { LOAD_MODEL_ON_LAUNCH_KEY } from "./useAutoUnload";
@@ -37,6 +37,7 @@ interface UseInitialLoadParams {
     // App state setters
     setBackendInfo: (info: string) => void;
     setHeaderStatus: (msg: string, dur?: number) => void;
+    setSessionNotice: (notice: SessionNotice | null) => void;
     setShowSetupWizard: (v: boolean) => void;
     setIsInitialLoading: (v: boolean) => void;
     setCloseBehavior: (v: "tray" | "quit") => void;
@@ -68,6 +69,7 @@ export function useInitialLoad({
     setLoadingMessage,
     setBackendInfo,
     setHeaderStatus,
+    setSessionNotice,
     setShowSetupWizard,
     setIsInitialLoading,
     setCloseBehavior,
@@ -93,10 +95,45 @@ export function useInitialLoad({
                 if (await invoke<boolean>("take_factory_reset_completed")) clearWebStorage();
             } catch { /* older backend: nothing to clear */ }
 
+            // A reset that didn't finish is not retried, so say so until dismissed.
             try {
-                const backend = await invoke("get_backend_info");
+                const failure = await invoke<string | null>("take_factory_reset_failure");
+                if (failure) {
+                    setSessionNotice({
+                        level: "error",
+                        code: "unknown",
+                        title: "Factory reset didn't finish",
+                        message: failure,
+                        sticky: true,
+                        actions: [{ id: "dismiss-reset-failure", label: "Dismiss", onClick: () => setSessionNotice(null) }],
+                    });
+                }
+            } catch { /* older backend */ }
+
+            // A call that fails (the models folder's drive isn't connected,
+            // say) must not take the saved settings below down with it.
+            const failures: unknown[] = [];
+            const orElse = async <T,>(cmd: string, fallback: T): Promise<T> => {
+                try { return (await invoke<T | null>(cmd)) ?? fallback; }
+                catch (e) {
+                    log.error(`${cmd} failed at launch:`, e);
+                    failures.push(e);
+                    return fallback;
+                }
+            };
+            // Lists that couldn't be read, which is not the same as none installed.
+            const unlisted = new Set<EngineId>();
+            const listOf = async <T,>(engine: EngineId, cmd: string): Promise<T[]> => {
+                const before = failures.length;
+                const list = await orElse<T[]>(cmd, []);
+                if (failures.length > before) unlisted.add(engine);
+                return list;
+            };
+
+            try {
+                const backend = await orElse("get_backend_info", "Unknown");
                 if (cancelled) return;
-                setBackendInfo(backend as string);
+                setBackendInfo(backend);
 
                 // Pre-fetch download status of all known models
                 try {
@@ -115,20 +152,21 @@ export function useInitialLoad({
                     log.error("Failed to fetch initial model statuses:", e);
                 }
 
-                const modelList = (await invoke("list_models")) as ModelInfo[];
+                const modelList = await listOf<ModelInfo>("whisper", "list_models");
                 if (cancelled) return;
                 setModels(modelList);
 
-                const pModels = (await invoke("list_granite_models")) as GraniteModelInfo[];
+                const pModels = await listOf<GraniteModelInfo>("granite", "list_granite_models");
                 if (cancelled) return;
                 setGraniteModels(pModels);
 
-                const cModels = ((await invoke("list_cohere2_models")) ?? []) as Cohere2ModelInfo[];
+                const cModels = await listOf<Cohere2ModelInfo>("cohere2", "list_cohere2_models");
                 if (cancelled) return;
                 setCohere2Models(cModels);
 
-                const engineState = await invoke<EngineSelectionState>("get_engine_selection_state");
+                const engineState = await orElse<Partial<EngineSelectionState>>("get_engine_selection_state", {});
                 if (cancelled) return;
+                if (failures.length > 0) setHeaderStatus(`Error loading models: ${failures[0]}`, 5000);
 
                 const listsByEngine: Record<EngineId, { id: string }[]> = {
                     whisper: modelList, granite: pModels, cohere2: cModels,
@@ -253,7 +291,7 @@ export function useInitialLoad({
                     const restored: Partial<Record<EngineId, string | null>> = {};
                     for (const engine of ENGINE_IDS) {
                         const savedId = savedModel[engine];
-                        const id = savedId && listsByEngine[engine].some(m => m.id === savedId) ? savedId : chosen(engine);
+                        const id = savedId && (unlisted.has(engine) || listsByEngine[engine].some(m => m.id === savedId)) ? savedId : chosen(engine);
                         restored[engine] = id;
                         applyCurrent[engine](id);
                     }
@@ -279,7 +317,7 @@ export function useInitialLoad({
                         engine === "whisper" || engine === "granite" || engine === "cohere2";
                     const loadOnLaunch = async (engine: EngineId) => {
                         const target = restored[engine];
-                        if (!target) return;
+                        if (!target || unlisted.has(engine)) return;
                         // Cohere's default is named before it is downloaded; nothing to load yet.
                         if (engine === "cohere2" && !listsByEngine.cohere2.some(m => m.id === target)) return;
                         const spec = ENGINES[engine];

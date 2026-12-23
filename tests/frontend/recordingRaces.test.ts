@@ -4,12 +4,12 @@ import { renderHook } from "../frontend/hookHarness";
 const listeners = new Map<string, (event: { payload: any }) => void>();
 let calls: string[];
 let argumentsByCommand: Map<string, any>;
-let responses: Map<string, () => unknown>;
+let responses: Map<string, (args?: any) => unknown>;
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: string, args?: unknown) => {
     calls.push(cmd);
     argumentsByCommand.set(cmd, args);
-    if (responses.has(cmd)) return responses.get(cmd)!();
+    if (responses.has(cmd)) return responses.get(cmd)!(args);
     switch (cmd) {
         case "get_granite_status": return { loaded: true, model_id: "granite-test" };
         case "get_audio_source_mode": return "mic";
@@ -38,24 +38,34 @@ function deferred<T>() {
     const promise = new Promise<T>((done, failed) => { resolve = done; reject = failed; });
     return { promise, resolve, reject };
 }
-function fixture(options: { grammar?: boolean; mute?: boolean } = {}) {
-    const phases: string[] = [], notices: any[] = [], transcripts: string[] = [], headers: string[] = [];
+function fixture(options: { grammar?: boolean; mute?: boolean; overlay?: boolean; profiles?: any[]; tray?: (state: string) => Promise<void> } = {}) {
+    const phases: string[] = [], notices: any[] = [], transcripts: string[] = [], headers: string[] = [], trays: string[] = [];
+    const sounds: string[] = [], saved: number[] = [];
     const noop = () => {};
     const hook = renderHook(() => useRecording({
+        profilesRef: { current: options.profiles ?? [] },
+        playStart: () => sounds.push("start"), playError: () => sounds.push("error"),
+        onHistorySaved: () => saved.push(1),
         activeEngineRef: { current: "granite" }, models: [], graniteModels: [{ id: "granite-test" }], cohere2Models: [],
         currentModel: null, currentGraniteModel: "granite-test", currentCohere2Model: null, asrBackend: "cpu",
         setCurrentModel: noop, setLoadedEngine: noop, enableGrammarLMRef: { current: options.grammar ?? false },
-        enableDenoiseRef: { current: true }, enableOverlayRef: { current: false },
+        enableDenoiseRef: { current: true }, enableOverlayRef: { current: options.overlay ?? false },
         muteBackgroundAudioRef: { current: options.mute ?? false }, transcriptionStyleRef: { current: "Clean" },
-        setHeaderStatus: (s: string) => headers.push(s), setTrayState: async () => {}, setIsSettingsOpen: noop,
+        setHeaderStatus: (s: string) => headers.push(s), setTrayState: async (state: string) => { trays.push(state); await options.tray?.(state); }, setIsSettingsOpen: noop,
         dictionaryRef: { current: [] }, snippetsRef: { current: [] },
         setSessionPhase: (s: string) => phases.push(s), setSessionNotice: (n: any) => notices.push(n),
         setSessionTranscript: (s: string) => transcripts.push(s),
     } as any));
-    return { ...hook, phases, notices, transcripts, headers };
+    return { ...hook, phases, notices, transcripts, headers, trays, sounds, saved };
 }
 const fire = (event: string, payload: unknown) => listeners.get(event)!({ payload });
 beforeEach(() => { calls = []; argumentsByCommand = new Map(); responses = new Map(); listeners.clear(); });
+// What start_recording does when it can't record: it announces that nothing is
+// recording, then replies with the error.
+const refusedStart = (message: string) => () => {
+    fire("recording-state", { is_recording: false, is_dual_channel: false, is_in_person: false });
+    return { ok: false, error: { code: "start_failed", message } };
+};
 
 // Discovery assertions express the required behavior. Run explicitly with
 // bun test tests/frontend; failures identify product bugs, not accepted outcomes.
@@ -117,6 +127,16 @@ test("a Stop between a Start's event and its reply still wins", async () => {
     expect(h.headers).not.toContain("Recording started");
 });
 
+test("a quick Stop replaces \"Recording started\", whichever engine transcribes", async () => {
+    const stop = deferred<any>(); responses.set("stop_recording", () => stop.promise);
+    const h = fixture(); await h.settle();
+    await h.handle.current.handleStartRecording(); await h.settle();
+    expect(h.headers.at(-1)).toBe("Recording started");
+    const stopping = h.handle.current.handleStopRecording(); await h.settle();
+    expect(h.headers.at(-1)).toBe("Processing transcription...");
+    stop.reject("stopped by the test"); await stopping;
+});
+
 test("backend mode reconciliation wins over the delayed UI Start mode", async () => {
     const pending = deferred<any>(); responses.set("start_recording", () => pending.promise);
     const h = fixture(); await h.settle();
@@ -153,6 +173,20 @@ test.each(["call", "in-person"])("a stopped session cannot paste into or overwri
     expect(h.handle.current.isInPersonRecording).toBe(mode === "in-person");
     expect(calls.filter(c => c === "type_text")).toHaveLength(0);
     expect(h.transcripts.at(-1)).toBe("new meeting speech");
+});
+
+test("a dictation that stops as a call starts is typed only into the window it was made in", async () => {
+    const h = fixture(); await h.handle.current.handleStartRecording();
+    const pending = deferred<any>(); responses.set("stop_recording", () => pending.promise);
+    let typed: any; responses.set("type_text", (args: any) => { typed = args; return { ok: true, data: null }; });
+    const stop = h.handle.current.handleStopRecording(); await h.settle();
+    fire("recording-state", { is_recording: false, is_dual_channel: false });
+    fire("recording-state", { is_recording: true, is_dual_channel: true });
+    const outcome = stopped(); outcome.data = { ...outcome.data, target_window: "w1" } as any;
+    pending.resolve(outcome); await stop; await h.settle();
+    expect(calls.filter(c => c === "type_text")).toHaveLength(1);
+    expect(typed.onlyInto).toBe("w1");
+    expect(h.handle.current.isDualChannelRecording).toBe(true);
 });
 
 test("a stop-state event preserves the transcript while native tail chunks drain", async () => {
@@ -258,4 +292,185 @@ test("a dictation pastes while the stopped meeting before it is still being tran
     await meetingStop; await h.settle();
     expect(calls.filter(c => c === "type_text")).toHaveLength(1);
     expect(argumentsByCommand.get("type_text").text).toBe("final text");
+});
+
+// Dec 16 on the MacBook Air: a dictation pressed as a meeting ended never
+// started, while the tray said "Recording".
+test("a start waits while the meeting that just ended finishes closing", async () => {
+    let refusals = 40; // 2 s of "starting or finishing"; the old limit was 1.5 s
+    responses.set("start_recording", () => {
+        if (refusals-- > 0) throw "A recording is starting or finishing; try again in a moment";
+        return { ok: true, data: "started" };
+    });
+    const h = fixture(); await h.settle();
+    await h.handle.current.handleStartRecording(true); await h.settle();
+    expect(h.handle.current.isRecording).toBe(true);
+    expect(calls.filter(c => c === "start_recording").length).toBe(41);
+});
+
+test("the tray says Recording only once the recording has started", async () => {
+    responses.set("start_recording", refusedStart("No microphone"));
+    const failed = fixture(); await failed.settle();
+    await failed.handle.current.handleStartRecording(true); await failed.settle();
+    expect(failed.trays).not.toContain("recording");
+    responses.delete("start_recording");
+    const started = fixture(); await started.settle();
+    await started.handle.current.handleStartRecording(true); await started.settle();
+    expect(started.trays).toContain("recording");
+});
+
+// Audit F7: the start waits for the tray, then must still be current.
+test("a Stop pressed while the tray switches to Recording is not undone", async () => {
+    const trayGate = deferred<void>();
+    const h = fixture({ tray: (state) => state === "recording" ? trayGate.promise : Promise.resolve() });
+    await h.settle();
+    const start = h.handle.current.handleStartRecording(true); await h.settle();
+    fire("recording-state", { is_recording: false, is_dual_channel: false });
+    trayGate.resolve();
+    await start; await h.settle();
+    expect(h.handle.current.isRecording).toBe(false);
+    expect(h.headers).not.toContain("Recording started");
+});
+
+// Audit F16: a dictation refused while a meeting is processing.
+test("a failed start while a meeting is processing keeps the processing tray", async () => {
+    const h = fixture(); await h.settle();
+    await h.handle.current.handleStartRecording(false, "dual_channel"); await h.settle();
+    const stopping = deferred<any>(); responses.set("stop_recording", () => stopping.promise);
+    const stop = h.handle.current.handleStopRecording(); await h.settle();
+    expect(h.handle.current.isProcessingTranscript).toBe(true);
+    responses.set("start_recording", refusedStart("Use an already loaded speech model"));
+    h.trays.length = 0;
+    await h.handle.current.handleStartRecording(true); await h.settle();
+    expect(h.trays).not.toContain("ready");
+    stopping.resolve({ ok: true, data: { kind: "meeting", transcript: "", warnings: [], recording_path: null, meeting_id: 1, duration_ms: 1000, too_short: false, history: { status: "skipped" } } });
+    await stop; await h.settle();
+});
+
+// Audit F8: with the window closed, a refused hotkey start used to just hide the overlay.
+test("a refused hotkey start says so in the overlay", async () => {
+    const phases: string[] = [];
+    responses.set("set_overlay_state", () => { phases.push(argumentsByCommand.get("set_overlay_state")?.phase); return null; });
+    responses.set("start_recording", refusedStart("No microphone"));
+    const h = fixture({ overlay: true }); await h.settle();
+    await h.handle.current.handleStartRecording(true); await h.settle();
+    await new Promise(r => setTimeout(r, 20)); await h.settle();
+    expect(phases).toContain("start_failed");
+    expect(calls).toContain("show_overlay");
+});
+
+test("a start the backend refuses says why, with the error sound", async () => {
+    responses.set("get_granite_status", () => ({ loaded: false, model_id: null }));
+    responses.set("start_recording", refusedStart("No input device found."));
+    const h = fixture(); await h.settle();
+    await h.handle.current.handleStartRecording(); await h.settle();
+    expect(h.handle.current.isRecording).toBe(false);
+    expect(h.notices.at(-1)).toMatchObject({ title: "Recording failed to start", message: "No input device found." });
+    // Not left on "Loading Granite… you can start talking".
+    expect(h.headers.at(-1)).toBe("Error: No input device found.");
+    expect(h.phases.at(-1)).toBe("error");
+    expect(h.sounds).toEqual(["start", "error"]);
+});
+
+test.each(["dual_channel", "in_person"])("a %s meeting that cannot start says why", async (source) => {
+    responses.set("start_recording", refusedStart("Could not open the call audio"));
+    const h = fixture(); await h.settle();
+    await h.handle.current.handleStartRecording(false, source); await h.settle();
+    expect(h.notices.at(-1)).toMatchObject({ title: "Recording failed to start" });
+    expect(h.handle.current.isDualChannelRecording || h.handle.current.isInPersonRecording).toBe(false);
+});
+
+test("a refused start is still reported when its announcement arrives after the reply", async () => {
+    const tray = deferred<void>();
+    responses.set("start_recording", () => ({ ok: false, error: { code: "start_failed", message: "No microphone" } }));
+    const h = fixture({ tray: (state) => state === "ready" ? tray.promise : Promise.resolve() });
+    await h.settle();
+    const start = h.handle.current.handleStartRecording(); await h.settle();
+    fire("recording-state", { is_recording: false, is_dual_channel: false });
+    tray.resolve(); await start; await h.settle();
+    expect(h.notices.at(-1)).toMatchObject({ title: "Recording failed to start" });
+});
+
+const transcribing = async (h: ReturnType<typeof fixture>, fromHotkey = false) => {
+    await h.handle.current.handleStartRecording(fromHotkey); await h.settle();
+    const pending = deferred<any>(); responses.set("stop_recording", () => pending.promise);
+    const stop = h.handle.current.handleStopRecording(); await h.settle();
+    calls.length = 0;
+    return { finish: async () => { pending.resolve(stopped()); await stop; await h.settle(); } };
+};
+
+test("a call started while the last dictation is transcribing can be heard", async () => {
+    const h = fixture({ mute: true }); await h.settle();
+    const first = await transcribing(h);
+    await h.handle.current.handleStartRecording(false, "dual_channel"); await h.settle();
+    // Audible from the start of the call, not once the dictation is done.
+    expect(calls).toContain("unmute_system_audio");
+    expect(calls.indexOf("unmute_system_audio")).toBeLessThan(calls.indexOf("start_recording"));
+    await first.finish();
+});
+
+test("a meeting started from outside while a dictation is transcribing can be heard", async () => {
+    const h = fixture({ mute: true }); await h.settle();
+    const first = await transcribing(h);
+    fire("recording-state", { is_recording: true, is_dual_channel: true }); await h.settle();
+    expect(calls).toContain("unmute_system_audio");
+    await first.finish();
+});
+
+test("a new dictation started while the last is transcribing stays muted", async () => {
+    const h = fixture({ mute: true }); await h.settle();
+    const first = await transcribing(h);
+    await h.handle.current.handleStartRecording(); await h.settle();
+    // The older one pastes only after the newer stops, so don't wait for it here.
+    const done = first.finish(); await h.settle();
+    expect(h.handle.current.isRecording).toBe(true);
+    expect(calls).not.toContain("unmute_system_audio");
+    responses.delete("stop_recording");
+    await h.handle.current.handleStopRecording(); await done; await h.settle();
+    expect(calls).toContain("unmute_system_audio");
+});
+
+test("an app set to Original leaves the processing status once pasted", async () => {
+    responses.set("get_active_context_preview", () => ({ active_window: "Terminal" }));
+    const h = fixture({ grammar: true, profiles: [{ id: "t", name: "Terminal", pattern: "Terminal", enabled: true, style: "Original", vocabulary: [] }] });
+    await h.settle();
+    await h.handle.current.handleStartRecording(); await h.settle();
+    await h.handle.current.handleStopRecording(); await h.settle();
+    expect(calls).toContain("type_text");
+    expect(calls).not.toContain("correct_text");
+    expect(h.headers.at(-1)).toBe("Done!");
+});
+
+test("a dictation held back because a call started is announced", async () => {
+    const h = fixture(); await h.settle();
+    const first = await transcribing(h);
+    await h.handle.current.handleStartRecording(false, "dual_channel"); await h.settle();
+    await first.finish();
+    expect(calls).not.toContain("type_text");
+    expect(h.notices.at(-1)?.title).toBe("Dictation not pasted");
+    expect(h.notices.at(-1)?.message).toContain("History");
+    // The call keeps the status.
+    expect(h.phases.at(-1)).toBe("recording");
+    expect(h.handle.current.isDualChannelRecording).toBe(true);
+});
+
+test("a paste that fails after a newer dictation started stays announced when that one finishes", async () => {
+    let pastes = 0;
+    responses.set("type_text", () => ++pastes === 1 ? { ok: false, error: { code: "paste_failed", message: "no" } } : { ok: true });
+    const h = fixture(); await h.settle();
+    const first = await transcribing(h);
+    await h.handle.current.handleStartRecording(); await h.settle();
+    const done = first.finish(); await h.settle();
+    responses.delete("stop_recording");
+    await h.handle.current.handleStopRecording(); await done; await h.settle();
+    expect(pastes).toBe(2);
+    expect(h.notices.at(-1)?.title).toBe("Dictation not pasted");
+});
+
+test("a failed transcription shows up in the history list", async () => {
+    responses.set("stop_recording", () => ({ ok: true, data: { ...stopped().data, transcript: "" } }));
+    const h = fixture(); await h.settle();
+    await h.handle.current.handleStartRecording(); await h.settle();
+    await h.handle.current.handleStopRecording(); await h.settle();
+    expect(h.saved).toHaveLength(1);
 });

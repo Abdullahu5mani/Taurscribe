@@ -166,7 +166,7 @@ export function VocabularySection({
                     <div className="vocab-tags-container">
                         {customVocabulary.map((word) => (
                             <span key={word} className="vocab-tag">
-                                <span className="vocab-tag-text">{word}</span>
+                                <span className="vocab-tag-text" title={word}>{word}</span>
                                 <button
                                     type="button"
                                     id={`vocab-remove-${word}`}

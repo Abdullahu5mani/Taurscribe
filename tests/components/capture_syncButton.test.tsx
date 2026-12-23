@@ -13,7 +13,7 @@ const { DeviceChip } = await import("../../src/components/DeviceChip");
 const { resetSyncDevices } = await import("../../src/utils/syncDevices");
 const { autoColor, deviceColor, DEVICE_COLORS } = await import("../../src/utils/deviceColors");
 const { useSyncArrivals } = await import("../../src/hooks/useSyncArrivals");
-const { BackupCard, contents, restoreSummary } = await import("../../src/components/settings/BackupCard");
+const { BackupCard, backupSummary, contents, restoreSummary } = await import("../../src/components/settings/BackupCard");
 
 const longName = "Abdullah's Windows Desktop With A Long Name (RTX 5070)";
 const devices = [
@@ -124,6 +124,13 @@ test("backup and restore wording", () => {
     const r = { meetings_added: 3, meetings_skipped: 93, dictations_added: 5, dictations_skipped: 59, speakers_added: 0, files_copied: 0, safety_backup: null, restart: false };
     expect(restoreSummary(r)).toBe("Added 3 meetings and 5 dictations. 152 items were already here.");
     expect(restoreSummary({ ...r, meetings_added: 0, dictations_added: 0 })).toBe("Everything in this backup is already here.");
+});
+
+test("a backup says when recordings were missing from it", () => {
+    const complete = "Saved 96 meetings, 64 dictations, 3 speakers and 431 MB of recordings to b.taurscribe.";
+    expect(backupSummary(manifest, "b.taurscribe")).toBe(complete);
+    expect(backupSummary({ ...manifest, audio_missing: 1 }, "b.taurscribe")).toBe(`${complete} 1 recording wasn’t in the recordings folder, so it isn’t in this backup.`);
+    expect(backupSummary({ ...manifest, audio_missing: 4 }, "b.taurscribe")).toContain("4 recordings weren’t in the recordings folder, so they aren’t in this backup.");
 });
 
 test("Back up saves to the chosen file with the chosen contents", async () => {

@@ -98,7 +98,7 @@ export function useAutoUnload({
                 if (!active) return;
                 setLoadedEngine(null);
                 if (event.payload.reason === "nuextract") {
-                    setHeaderStatus("Speech model unloaded to make room for NuExtract. It loads again when you dictate.", 7000);
+                    setHeaderStatus("Speech model unloaded to make room for Taurscribe Actions. It loads again when you dictate.", 7000);
                     return;
                 }
                 const timeoutLabel = formatTimeoutLabel(event.payload.timeout_seconds);

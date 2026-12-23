@@ -16,7 +16,9 @@ export type Phase =
     | "cancelled"
     | "no_model"
     | "model_loading"
-    | "nothing_heard";
+    | "nothing_heard"
+    /** A hotkey start was refused; the reason is in the app's window. */
+    | "start_failed";
 
 interface Payload {
     profile?: string;
@@ -30,6 +32,8 @@ interface Payload {
     waiting?: number;
     /** The user's replacements and vocabulary terms a pasted dictation used. */
     words?: string[];
+    /** The paste has put the user's previous clipboard back. */
+    clipboard_restored?: boolean;
 }
 
 const BAR_COUNT = 21;
@@ -61,7 +65,8 @@ function getStatusLabel(phase: Phase) {
         case "too_short":
             return "Too short";
         case "paste_failed":
-            return "Couldn't paste";
+            // With the next step: the text is kept in Taurscribe's recent dictations.
+            return "Not pasted · see Taurscribe";
         case "cancelled":
             return "Discarded";
         case "no_model":
@@ -70,6 +75,8 @@ function getStatusLabel(phase: Phase) {
             return "Loading model…";
         case "nothing_heard":
             return "Nothing heard";
+        case "start_failed":
+            return "Couldn't start";
     }
 }
 
@@ -82,12 +89,46 @@ export function OverlayApp() {
     const [words, setWords] = useState<string[]>([]);
     const [latencyMs, setLatencyMs] = useState<number | null>(null);
     const [elapsedMs, setElapsedMs] = useState(0);
+    // The microphone is open but has sent no sound yet (a Bluetooth headset connecting).
+    const [micWaiting, setMicWaiting] = useState(false);
+    const [micSwitched, setMicSwitched] = useState(false);
+    const [clipboardRestored, setClipboardRestored] = useState(false);
     const levels = useAudioWaveform(overlayActive && phase === "recording", BAR_COUNT);
     const sessionStartedAtRef = useRef(Date.now());
     const pauseStartedAtRef = useRef<number | null>(null);
     const pausedTotalMsRef = useRef(0);
     const previousPhaseRef = useRef<Phase | "hidden">("hidden");
     const isOverlayActiveRef = useRef(false);
+
+    useEffect(() => {
+        let disposed = false;
+        let unlisten: (() => void) | undefined;
+        listen<boolean>(EVENTS.micWaiting, event => setMicWaiting(event.payload === true)).then(fn => {
+            if (disposed) fn(); else unlisten = fn;
+        });
+        return () => {
+            disposed = true;
+            if (unlisten) unlisten();
+        };
+    }, []);
+
+    useEffect(() => {
+        let disposed = false;
+        let unlisten: (() => void) | undefined;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        listen(EVENTS.micSwitched, () => {
+            setMicSwitched(true);
+            clearTimeout(timer);
+            timer = setTimeout(() => setMicSwitched(false), MIC_SWITCHED_MS);
+        }).then(fn => {
+            if (disposed) fn(); else unlisten = fn;
+        });
+        return () => {
+            disposed = true;
+            clearTimeout(timer);
+            unlisten?.();
+        };
+    }, []);
 
     useEffect(() => {
         let unlisten: (() => void) | undefined;
@@ -98,6 +139,8 @@ export function OverlayApp() {
             if (payload.phase === "hidden") {
                 isOverlayActiveRef.current = false;
                 setOverlayActive(false);
+                // A session can end without a closing mic-waiting event: don't carry it into the next.
+                setMicWaiting(false);
                 previousPhaseRef.current = "hidden";
                 return;
             }
@@ -137,6 +180,7 @@ export function OverlayApp() {
             setQueued(payload.queued ?? 0);
             setWaiting(payload.waiting ?? 0);
             setWords(payload.phase === "done" ? payload.words ?? [] : []);
+            setClipboardRestored(payload.phase === "done" && payload.clipboard_restored === true);
             setPhase(payload.phase);
         };
         listen<Payload>(EVENTS.overlayState, event => { revision += 1; applyPayload(event.payload); }).then(fn => {
@@ -155,7 +199,7 @@ export function OverlayApp() {
     }, []);
 
     useEffect(() => {
-        if (phase !== "recording" && phase !== "paused") return;
+        if (!overlayActive || (phase !== "recording" && phase !== "paused")) return;
 
         const tick = () => {
             const pauseMs = phase === "paused" && pauseStartedAtRef.current
@@ -168,16 +212,16 @@ export function OverlayApp() {
         tick();
         const interval = setInterval(tick, 250);
         return () => clearInterval(interval);
-    }, [phase]);
+    }, [phase, overlayActive]);
 
     // Hidden: draw nothing, so showing the window again never flashes the last
     // dictation's result before the new state arrives.
     if (!overlayActive) return null;
-    return <OverlayPill profile={profile} phase={phase} elapsedMs={elapsedMs} latencyMs={latencyMs} levels={levels} queued={queued} waiting={waiting} words={words} />;
+    return <OverlayPill profile={profile} phase={phase} elapsedMs={elapsedMs} latencyMs={latencyMs} levels={levels} queued={queued} waiting={waiting} words={words} micWaiting={micWaiting} micSwitched={micSwitched} clipboardRestored={clipboardRestored} />;
 }
 
 const PROCESSING = new Set<Phase>(["transcribing", "correcting", "model_loading"]);
-const WARNING = new Set<Phase>(["no_model", "too_short", "nothing_heard", "paste_failed"]);
+const WARNING = new Set<Phase>(["no_model", "too_short", "nothing_heard", "paste_failed", "start_failed"]);
 
 function PhaseGlyph({ phase }: { phase: Phase }) {
     if (phase === "recording") return <span className="ov-dot" aria-hidden="true" />;
@@ -211,7 +255,14 @@ function PhaseGlyph({ phase }: { phase: Phase }) {
 }
 
 /** Pure view of the overlay capsule; also rendered by the dev preview. */
-export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queued = 0, waiting = 0, words = [] }: {
+export const MIC_WAITING_LABEL = "Connecting mic…";
+/** Shown for a moment when a silent microphone was swapped for a working one. */
+export const MIC_SWITCHED_LABEL = "Switched mic";
+const MIC_SWITCHED_MS = 1500;
+/** Replaces "Pasted" once the paste has put the user's clipboard back. */
+export const CLIPBOARD_RESTORED_LABEL = "Clipboard restored";
+
+export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queued = 0, waiting = 0, words = [], micWaiting = false, micSwitched = false, clipboardRestored = false }: {
     profile?: string;
     phase: Phase;
     elapsedMs: number;
@@ -223,6 +274,12 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
     waiting?: number;
     /** Shown after "Pasted": the user's words this dictation used. */
     words?: string[];
+    /** The microphone is open but has sent no sound yet. */
+    micWaiting?: boolean;
+    /** The recording just moved to another microphone. */
+    micSwitched?: boolean;
+    /** The paste has put the user's previous clipboard back. */
+    clipboardRestored?: boolean;
 }) {
     const ready = Math.min(waiting, queued);
     const queueTitle = ready === queued
@@ -234,6 +291,8 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
     const isDone = phase === "done";
     const tone = isLive ? "live" : PROCESSING.has(phase) ? "busy" : isDone ? "ok" : WARNING.has(phase) ? "warn" : "muted";
     const usedWords = isDone ? words : [];
+    // The words it used say more; otherwise "Clipboard restored" replaces "Pasted".
+    const restoredLabel = isDone && clipboardRestored && !usedWords.length;
     const wordsTitle = usedWords.length ? `Used your words: ${usedWords.join(", ")}` : undefined;
     const status = isDone
         ? `Transcription finished in ${formatLatency(latencyMs)}${wordsTitle ? `. ${wordsTitle}` : ""}`
@@ -251,7 +310,11 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
             {profile && <span style={{position:"absolute",bottom:2,left:40,fontSize:9,maxWidth:170,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{profile}</span>}
             <PhaseGlyph phase={phase} />
 
-            {isLive ? (
+            {phase === "recording" && micSwitched ? (
+                <span className="ov-label" data-testid="overlay-mic-switched">{MIC_SWITCHED_LABEL}</span>
+            ) : phase === "recording" && micWaiting ? (
+                <span className="ov-label" data-testid="overlay-mic-waiting">{MIC_WAITING_LABEL}</span>
+            ) : isLive ? (
                 <div className="ov-wave" aria-hidden="true">
                     {levels.map((level, index) => (
                         <span
@@ -263,9 +326,14 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
                 </div>
             ) : (
                 <span className="ov-label" key={phase} title={wordsTitle} data-testid="overlay-label">
-                    {usedWords.length > 0
+                    {usedWords.length > 2
+                        // More than two words: drop "Used" and show a count, so no word is cut mid-way
+                        // (the full list stays in the title and the accessible status).
+                        ? <><span className="ov-words" data-testid="overlay-words">{usedWords.slice(0, 2).join(", ")}</span> <span className="ov-words-more">+{usedWords.length - 2}</span></>
+                        : usedWords.length > 0
                         // The check mark already says it pasted; the pill has room for the words.
                         ? <>Used <span className="ov-words" data-testid="overlay-words">{usedWords.join(", ")}</span></>
+                        : restoredLabel ? CLIPBOARD_RESTORED_LABEL
                         : phase === "transcribing" && queued > 0 ? `Transcribing ${queued + 1} clips…` : getStatusLabel(phase)}
                 </span>
             )}
@@ -287,10 +355,11 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
             <span
                 id="overlay-time-label"
                 data-testid="overlay-time-label"
-                className={`ov-meta${isLive || (isDone && !usedWords.length) ? "" : " ov-meta--empty"}`}
+                className={`ov-meta${isLive ? "" : " ov-meta--empty"}`}
                 aria-label={`Overlay status: ${status}`}
             >
-                {isDone && !usedWords.length ? formatLatency(latencyMs) : isLive ? formatElapsed(elapsedMs) : ""}
+                {/* Done says just "Pasted"; the time it took stays in the accessible status. */}
+                {isLive ? formatElapsed(elapsedMs) : ""}
             </span>
         </div>
     );

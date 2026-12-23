@@ -19,6 +19,7 @@ export type SessionErrorCode =
   | "engine_loading"
   | "paste_blocked_secure_input"
   | "paste_blocked_console"
+  | "paste_blocked_elevated"
   | "audio_device_disconnected"
   | "recording_too_short"
   | "nothing_heard"
@@ -57,6 +58,10 @@ export interface RecordingOutcome {
     | { status: "saved"; id: number }
     | { status: "not_saved"; error: string; recording_path: string | null }
     | { status: "skipped" };
+  /** One-time grant that lets `type_text` paste this dictation. */
+  paste_token?: string | null;
+  /** The window in front when it stopped, for `type_text`'s `onlyInto`. */
+  target_window?: string | null;
 }
 
 export interface EngineSelectionState {

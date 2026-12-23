@@ -91,6 +91,7 @@ test("notices: history problems first, then capture, then grammar", () => {
 test("paste failures are worded by cause", () => {
   expect(pasteFailure("secure_input_enabled").code).toBe("paste_blocked_secure_input");
   expect(pasteFailure("console_window").code).toBe("paste_blocked_console");
+  expect(pasteFailure("elevated")).toEqual({ message: "Couldn't paste — that app is running as administrator, so copy the text from here", code: "paste_blocked_elevated" });
   expect(pasteFailure("whatever")).toEqual({ message: "Couldn't paste — transcript is shown above", code: "paste_failed" });
   expect(preview("x".repeat(61))).toBe(`${"x".repeat(60)}…`);
   expect(preview("short")).toBe("short");

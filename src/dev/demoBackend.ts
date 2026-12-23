@@ -72,14 +72,14 @@ const DEMO_CALL_INFO = DEMO_CHAT
 const MISSING_MODEL = "Model not found: 'ggml-tiny.en-q5_1.bin'. Please download the Base model from Settings > Download Manager.";
 const LONG_PATH = "/Users/me/Library/Application Support/Taurscribe/meetings/audio/meeting_import_2026-11-08_22-41-07_combined_recording_with_a_very_long_name.wav";
 const DEMO_FAILURES: Record<string, string> = {
-    generate_meeting_action_items: "NuExtract stopped unexpectedly: the model ran out of memory while reading this 2 h 14 min transcript (context 32768 tokens). Close other apps or try a shorter meeting.",
+    generate_meeting_action_items: "Taurscribe Actions stopped unexpectedly: the model ran out of memory while reading this 2 h 14 min transcript (context 32768 tokens). Close other apps or try a shorter meeting.",
     update_meeting_title: "database is locked: another Taurscribe process is writing to transcript_history.db",
     set_meeting_tags: "Could not save tags: database is locked",
     add_meeting_bookmark: "Could not add the bookmark: database is locked",
     list_meeting_bookmarks: "Could not load bookmarks: no such table: meeting_bookmarks",
     rename_speaker: "Could not rename the speaker: the voiceprint store is busy relabelling 48 other meetings",
-    suggest_meeting_title: "FlowScribe V3 is not loaded",
-    summarize_meeting: "FlowScribe V3 is not loaded",
+    suggest_meeting_title: "FlowScribe is not loaded",
+    summarize_meeting: "FlowScribe is not loaded",
     export_meeting_excerpt: `Failed to write ${LONG_PATH}: Permission denied (os error 13)`,
     reseparate_meeting_speakers: `Meeting recording is missing; existing transcript is unchanged (${LONG_PATH})`,
     reprocess_meeting: `Meeting recording is missing; existing transcript is unchanged (${LONG_PATH})`,
@@ -252,7 +252,7 @@ let demoSpeechLoaded = !DEMO_NO_MODEL;
 
 const INSTALLED = new Set([
     ...(DEMO_NO_MODEL ? [] : ["granite-speech-5-nc", "cohere-transcribe-2.0-nano", "whisper-base-en-q5_1", "whisper-small-en-q5_1"]),
-    "flowscribe-qwen3.5-0.8b-v3", "nuextract3-4b-q4", "speaker-campplus-en", "diarization-nemotron3", "whisper-base-en-coreml",
+    "flowscribe-350m", "taurscribe-actions-4b-q4", "speaker-campplus-en", "diarization-nemotron3", "whisper-base-en-coreml",
 ]);
 
 // ── Events ──────────────────────────────────────────────────────────────────
@@ -556,7 +556,7 @@ const demoSync: Record<string, DemoCommand> = {
 
 const demoMeetings: Record<string, DemoCommand> = {
     "get_meeting_action_model_status": (_input) => {
-        return {downloaded:true, model_id:"nuextract3-4b-q4", download_url:"https://huggingface.co/numind/NuExtract3-GGUF"};
+        return {downloaded:true, model_id:"taurscribe-actions-4b-q4", download_url:"https://huggingface.co/Abdullahu5mani/Taurscribe-Actions-4B-GGUF"};
     },
     "cancel_meeting_action_generation": (_input) => {
         return;
@@ -566,7 +566,7 @@ const demoMeetings: Record<string, DemoCommand> = {
         {
             const meeting = meetings.find(m => m.id === Number(args?.meetingId));
             const turn = meeting?.turns?.find(t => t.text.includes("take that this week"));
-            return {items:turn ? [{id:"nu_demo_draft",task:"Check meeting detection in Webex this week",assignee:turn.speaker_name,status:"todo",evidence:{model:"nuextract3-4b-q4",turn_id:1,start_ms:turn.start_ms,quote:turn.text,deadline:null,kind:"requested",needs_review:true}}] : [], discarded:0,passages:1};
+            return {items:turn ? [{id:"nu_demo_draft",task:"Check meeting detection in Webex this week",assignee:turn.speaker_name,status:"todo",evidence:{model:"taurscribe-actions-4b-q4",turn_id:1,start_ms:turn.start_ms,quote:turn.text,deadline:null,kind:"requested",needs_review:true}}] : [], discarded:0,passages:1};
         }
     },
     "save_meeting_action_items": (input) => {
@@ -631,6 +631,7 @@ const demoMeetings: Record<string, DemoCommand> = {
         const args = demoRecord(input);
         if (!args.paused) startDemoCatchUp(); return demoLive(!!args.paused, args.paused ? null : 0);
     },
+    "get_meeting_live_draft": (_input) => [],
     "get_meeting_live_transcript": (_input) => {
         {
             const active = DEMO_CALL && levelTimer !== null && demoRecordingSource !== "mic";
@@ -769,8 +770,8 @@ const demoMeetings: Record<string, DemoCommand> = {
     },
     "get_meeting_detection_status": (_input) => {
         return DEMO_CALL && !demoCallIgnored
-            ? { is_watching: true, active_meetings_count: 1, active_meetings: [DEMO_CALL_INFO] }
-            : { is_watching: true, active_meetings_count: 0, active_meetings: [] };
+            ? { is_watching: true, supported: true, active_meetings: [DEMO_CALL_INFO] }
+            : { is_watching: true, supported: true, active_meetings: [] };
     },
     "list_meetings": (input) => {
         const args = demoRecord(input);
@@ -993,7 +994,7 @@ const demoSettings: Record<string, DemoCommand> = {
         return true;
     },
     "init_llm": (_input) => {
-        return "FlowScribe V3 (beta) ready";
+        return "FlowScribe (beta) ready";
     },
     "init_granite": (_input) => {
         demoSpeechLoaded = true; return ok("Granite Speech 5 loaded");

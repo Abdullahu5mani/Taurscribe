@@ -112,13 +112,16 @@ export class DictationQueue {
  * null when the text was inserted. `skip` refuses the paste (a meeting took
  * the foreground) without inserting.
  */
-export async function pasteDictation(clip: ClipTicket, text: string, skip: () => boolean): Promise<string | null> {
+export async function pasteDictation(clip: ClipTicket, text: string, skip: () => boolean, pasteToken?: string | null, window?: string | null): Promise<string | null> {
     await clip.turn();
     try {
-        if (skip()) {
+        // A meeting that has just started must not get this text. The window the
+        // user stopped dictating in still may, while it stays in front.
+        const meetingStarted = skip();
+        if (meetingStarted && !window) {
             throw new Error("Paste skipped because a new meeting is recording; transcript saved in history");
         }
-        const typeResult = await invoke<CommandResult<null>>("type_text", { text });
+        const typeResult = await invoke<CommandResult<null>>("type_text", { text, ...(pasteToken && { pasteToken }), ...(meetingStarted && { onlyInto: window }) });
         if (typeResult && !typeResult.ok) {
             return typeResult.error?.code ?? typeResult.error?.message ?? "paste_failed";
         }

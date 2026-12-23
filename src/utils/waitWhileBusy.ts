@@ -1,5 +1,5 @@
 /**
- * Long jobs (importing recordings, NuExtract naming / summaries / action items,
+ * Long jobs (importing recordings, Taurscribe Actions naming / summaries / action items,
  * aligning timings) share one lock in the backend, so only one runs at a time.
  * A job that finds the lock taken gets one of these "busy" errors. Batches wait
  * for their turn instead of failing every remaining item.
@@ -17,7 +17,7 @@ const BUSY_CODE = new Set([
 const BUSY = [
     "A recording is starting or finishing",
     "A model switch is in progress",
-    "NuExtract3 is busy",
+    "Taurscribe Actions is busy",
     "Action-item generation is already running",
     "Wait for the speech model to finish loading",
     "A model is already loading",

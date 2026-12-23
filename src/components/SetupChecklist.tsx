@@ -1,5 +1,8 @@
+import { useEffect, useState } from "react";
 import type { MicrophonePermission } from "../utils/microphonePermission";
 import type { MacPermission } from "../hooks/useMacPermissions";
+import { HOTKEY_CHANGED_EVENT, loadHotkeyBinding } from "../utils/hotkey";
+import { comboOf } from "./setup/chrome";
 
 export interface SetupState {
   mic: MicrophonePermission | null;
@@ -15,6 +18,19 @@ export interface SetupState {
 export function setupProgress(s: Pick<SetupState, "mic" | "shortcutMissing" | "pastingMissing">) {
   const steps = [s.mic === "granted", !s.shortcutMissing, !s.pastingMissing];
   return { done: steps.filter(Boolean).length, total: steps.length, complete: steps.every(Boolean) };
+}
+
+/** What the shortcut row asks for, naming the shortcut in use. */
+function ShortcutDetail() {
+  const [combo, setCombo] = useState("");
+  useEffect(() => {
+    let alive = true;
+    const load = () => void loadHotkeyBinding().then(binding => { if (alive) setCombo(comboOf(binding)); });
+    load();
+    window.addEventListener(HOTKEY_CHANGED_EVENT, load);
+    return () => { alive = false; window.removeEventListener(HOTKEY_CHANGED_EVENT, load); };
+  }, []);
+  return <>Lets {combo || "your shortcut"} start dictation from any app.</>;
 }
 
 /**
@@ -35,7 +51,7 @@ export function SetupChecklist({ state, onMic, onMicSettings, onMicRecheck, onAl
   const micOk = state.mic === "granted";
   const micBlocked = state.mic === "denied" || state.mic === "restricted" || state.mic === "error";
   const anyAsked = state.askedPermissions.length > 0;
-  const row = (id: string, ok: boolean, label: string, detail: string, action?: React.ReactNode) => (
+  const row = (id: string, ok: boolean, label: string, detail: React.ReactNode, action?: React.ReactNode) => (
     <li className={`setup-row${ok ? " setup-row--done" : ""}`} data-testid={`setup-step-${id}`}>
       <span className="setup-row-mark" aria-hidden="true">{ok ? "✓" : ""}</span>
       <span className="setup-row-text"><strong>{label}</strong><span>{ok ? "Done" : detail}</span></span>
@@ -60,9 +76,9 @@ export function SetupChecklist({ state, onMic, onMicSettings, onMicRecheck, onAl
               </span>
             : <span className="setup-row-actions">
                 <button type="button" className="setup-row-btn" id="grant-mic-permission-btn" data-testid="grant-mic-permission-btn" disabled={state.micBusy} onClick={onMic}>{state.micBusy ? "Asking…" : "Allow"}</button>
-                <button type="button" className="setup-row-link" id="recheck-mic-permission-btn" data-testid="recheck-mic-permission-btn" disabled={state.micBusy} onClick={onMicRecheck}>Check again</button>
+                <button type="button" className="setup-row-link" id="recheck-mic-denied-btn" data-testid="recheck-mic-permission-btn" disabled={state.micBusy} onClick={onMicRecheck}>Check again</button>
               </span>)}
-        {row("shortcut", !state.shortcutMissing, "Shortcut", "Lets Ctrl + Option start dictation from any app.",
+        {row("shortcut", !state.shortcutMissing, "Shortcut", <ShortcutDetail />,
           <button type="button" className="setup-row-btn" id="enable-input-monitoring-btn" data-testid="enable-input-monitoring-btn" disabled={state.permissionBusy !== null} onClick={() => onAllow("input_monitoring")}>Allow</button>)}
         {row("pasting", !state.pastingMissing, "Pasting", "Puts your words into the app you're typing in.",
           <button type="button" className="setup-row-btn" id="enable-accessibility-btn" data-testid="enable-accessibility-btn" disabled={state.permissionBusy !== null} onClick={() => onAllow("accessibility")}>Allow</button>)}

@@ -101,7 +101,7 @@ test("a quick hold-to-talk tap during a meeting doesn't leave the dictation runn
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
     responses.set("start_meeting_dictation", () => gate);
-    responses.set("stop_meeting_dictation", () => "");
+    responses.set("stop_meeting_dictation", () => ({ text: "", history_id: null }));
     await mount();
     const starting = fire("hotkey-start-recording");
     await wait(0);
@@ -190,7 +190,7 @@ test("toggle pressed twice while a meeting dictation starts starts it once, then
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
     responses.set("start_meeting_dictation", () => gate);
-    responses.set("stop_meeting_dictation", () => "");
+    responses.set("stop_meeting_dictation", () => ({ text: "", history_id: null }));
     await mount();
     const starting = fire("hotkey-toggle-recording");
     await wait(0);

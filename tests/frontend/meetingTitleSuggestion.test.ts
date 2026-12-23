@@ -22,7 +22,7 @@ test("a suggested name is offered, never applied by itself", async () => {
   expect(v.handle.current.suggestion.status).toBe("idle");
 });
 
-test("the button is hidden until NuExtract is downloaded, and failures are shown", async () => {
+test("the button is hidden until Taurscribe Actions is downloaded, and failures are shown", async () => {
   downloaded = false; reply = async () => { throw new Error("no transcript"); };
   const v = renderHook(() => useMeetingTitleSuggestion(80)); await v.settle();
   expect(v.handle.current.available).toBe(false);

@@ -10,12 +10,15 @@ let calls: Calls;
 let saved: Record<string, unknown>;
 let storeFails: boolean;
 let backendFails: boolean;
+let listsFail: string | null;
 let granite = [{ id: "granite-speech-5-nc" }, { id: "granite-speech-5-q4" }];
 let cohere: { id: string }[] = [];
 let engineState: any;
 let holdLoad: Promise<void> | null;
 let loadError: string | null;
 let resetJustRan = false;
+let resetFailure: string | null = null;
+let notice: any = null;
 
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({
@@ -24,10 +27,11 @@ mock.module("@tauri-apps/api/core", () => ({
         calls.push({ cmd, args });
         switch (cmd) {
             case "take_factory_reset_completed": { const ran = resetJustRan; resetJustRan = false; return ran; }
+            case "take_factory_reset_failure": { const why = resetFailure; resetFailure = null; return why; }
             case "get_backend_info": if (backendFails) throw "backend unavailable"; return "Metal";
             case "get_download_status": return [];
-            case "list_models": return [{ id: "base.en" }, { id: "small.en" }];
-            case "list_granite_models": return granite;
+            case "list_models": if (listsFail) throw listsFail; return [{ id: "base.en" }, { id: "small.en" }];
+            case "list_granite_models": if (listsFail) throw listsFail; return granite;
             case "list_cohere2_models": return cohere;
             case "init_cohere2": case "switch_model": return { ok: true, data: "loaded" };
             case "get_engine_selection_state": return engineState;
@@ -71,6 +75,7 @@ const params = () => {
         setBackendInfo: set("backend"), setHeaderStatus: (msg: string) => { statuses.push(msg); },
         setShowSetupWizard: set("showSetup"), setIsInitialLoading: set("initialLoading"),
         setCloseBehavior: set("closeBehavior"), storeRef: { current: null as any },
+        setSessionNotice: (next: unknown) => { notice = next; },
     };
 };
 const launch = async () => {
@@ -87,9 +92,12 @@ beforeEach(() => {
     statuses = [];
     storeFails = false;
     backendFails = false;
+    listsFail = null;
     holdLoad = null;
     loadError = null;
     resetJustRan = false;
+    resetFailure = null;
+    notice = null;
     granite = [{ id: "granite-speech-5-nc" }, { id: "granite-speech-5-q4" }];
     cohere = [];
     engineState = { active_engine: "whisper", selected_model_id: null, loaded_engine: null, loaded_model_id: null };
@@ -247,6 +255,25 @@ test("a failed model load is reported and leaves the app usable", async () => {
     expect(invoked("show_main_window")).toHaveLength(1);
 });
 
+test("a models folder on a missing drive doesn't take the saved settings with it", async () => {
+    listsFail = "The models folder is on a drive that is not connected";
+    saved = { setup_complete: true, start_hidden: true, close_behavior: "quit", hotkey_binding: { keys: ["ControlLeft", "Space"] }, input_device: "USB Mic",
+        active_engine: "granite", granite_model: "granite-speech-5-q4" };
+    await launch();
+    expect(invoked("set_hotkey")[0].args).toEqual({ binding: { keys: ["ControlLeft", "Space"] } });
+    expect(invoked("set_input_device")[0].args).toEqual({ name: "USB Mic" });
+    expect(state.closeBehavior).toBe("quit");
+    expect(state.showSetup).toBe(false);
+    expect(state.activeEngine).toBe("granite");
+    // Still the chosen model: it couldn't be looked for, which isn't the same as gone.
+    expect(state.currentGranite).toBe("granite-speech-5-q4");
+    expect(invoked("init_granite")).toHaveLength(0);
+    expect(saved.granite_model).toBe("granite-speech-5-q4");
+    expect(statuses).toEqual([`Error loading models: ${listsFail}`]);
+    // Start hidden holds too.
+    expect(invoked("show_main_window")).toHaveLength(0);
+});
+
 test("a backend that cannot start still shows the window with the error", async () => {
     backendFails = true;
     await launch();
@@ -321,4 +348,23 @@ test("the first launch after a factory reset empties the webview's storage befor
     } finally {
         delete (globalThis as any).localStorage;
     }
+});
+
+test("a factory reset that didn't finish is shown until the user dismisses it", async () => {
+    saved = { setup_complete: true };
+    resetFailure = "A file couldn't be removed.";
+    const view = await launch();
+    expect(notice.title).toBe("Factory reset didn't finish");
+    expect(notice.message).toBe("A file couldn't be removed.");
+    expect(notice.level).toBe("error");
+    notice.actions[0].onClick();
+    expect(notice).toBeNull();
+    view.unmount();
+});
+
+test("an ordinary launch shows no reset notice", async () => {
+    saved = { setup_complete: true };
+    const view = await launch();
+    expect(notice).toBeNull();
+    view.unmount();
 });

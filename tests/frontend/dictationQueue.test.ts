@@ -200,7 +200,7 @@ test("meeting dictation joins shared DictationQueue order without counting as an
     let releaseClip!: () => void;
     const clipGate = new Promise<void>((resolve) => { releaseClip = resolve; });
     const typed: string[] = [];
-    handlers.set("stop_meeting_dictation", () => "meeting follow-up");
+    handlers.set("stop_meeting_dictation", () => ({ text: "meeting follow-up", history_id: null }));
     handlers.set("type_text", async (args) => {
         const text = String(args?.text ?? "");
         typed.push(text);
@@ -256,7 +256,7 @@ test("meeting dictation without direct queue waits until overlay pending clips d
     let releaseClip!: () => void;
     const clipGate = new Promise<void>((resolve) => { releaseClip = resolve; });
     const typed: string[] = [];
-    handlers.set("stop_meeting_dictation", () => "meeting via overlay");
+    handlers.set("stop_meeting_dictation", () => ({ text: "meeting via overlay", history_id: null }));
     handlers.set("type_text", async (args) => {
         const text = String(args?.text ?? "");
         typed.push(text);

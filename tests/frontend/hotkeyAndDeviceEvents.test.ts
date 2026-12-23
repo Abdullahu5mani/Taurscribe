@@ -211,6 +211,9 @@ test("a disconnected microphone stops the recording once and says why", async ()
     let release!: () => void;
     stopGate = new Promise((r) => { release = r; });
     refs.isRecordingRef.current = true;
+    // As useRecording does: not recording any more from the moment it stops.
+    const stop = refs.handleStopRecordingRef.current;
+    refs.handleStopRecordingRef.current = () => { const stopping = stop(); refs.isRecordingRef.current = false; return stopping; };
     await mount();
     await fire("audio-disconnected", { code: "audio_device_disconnected", message: "The requested device is no longer available." });
     await fire("audio-disconnected", { code: "audio_device_disconnected", message: "The requested device is no longer available." });
@@ -219,6 +222,23 @@ test("a disconnected microphone stops the recording once and says why", async ()
     await wait(0);
     expect(events).toEqual(["stop"]);
     expect(statuses[0]).toBe("Microphone disconnected: The requested device is no longer available.");
+});
+
+test("the hotkey dictates while a meeting that ended by itself is still being transcribed", async () => {
+    refs.isRecordingRef.current = true;
+    // As useRecording does: the recording ends at once, the promise only once the meeting is transcribed.
+    let transcribed!: () => void;
+    refs.handleStopRecordingRef.current = async () => {
+        events.push("stop"); refs.isRecordingRef.current = false;
+        await new Promise<void>((r) => { transcribed = r; });
+    };
+    await mount();
+    await fire("audio-disconnected", { code: "meeting_capture_lost", message: "lost" });
+    await wait(0);
+    await fire("hotkey-start-recording");
+    await wait(20);
+    expect(events).toEqual(["stop", "start"]);
+    transcribed();
 });
 
 test("a disconnect when not recording only shows the message; older string payloads still work", async () => {

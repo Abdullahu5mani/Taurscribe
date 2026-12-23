@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useHoldViews } from "./useWindowParked";
 
 export type Suggestion<T> =
   | { status: "idle" }
@@ -13,13 +14,14 @@ export type TitleSuggestion =
   | { status: "error"; message: string };
 
 /**
- * One NuExtract3 request for a meeting (a name, a summary). It only suggests:
+ * One Taurscribe Actions request for a meeting (a name, a summary). It only suggests:
  * the caller saves it when the user picks "Use". Switching meetings cancels it.
  */
 export function useNuExtractSuggestion<T>(command: string, meetingId: number | null, useGpu?: boolean) {
   const [available, setAvailable] = useState(false);
   const [suggestion, setSuggestion] = useState<Suggestion<T>>({ status: "idle" });
   const request = useRef<string | null>(null), alive = useRef(true);
+  useHoldViews(suggestion.status === "busy");
 
   useEffect(() => {
     alive.current = true;

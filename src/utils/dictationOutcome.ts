@@ -1,9 +1,46 @@
-// Steps after a dictation is transcribed that need none of the recording
-// hook's state: storing the final text in history and wording the notices.
+// Steps of a dictation that need none of the recording hook's state: reading
+// the app it goes into, storing the final text in history and wording the
+// notices.
 import { invoke } from "@tauri-apps/api/core";
+import { matchAppProfile, type AppProfile } from "./appProfiles";
 import type { RecordingOutcome, SessionNotice } from "../types/session";
 import type { SaveTranscriptHistoryArgs } from "../types/transcript";
 import { log } from "./log";
+
+/** The app a dictation goes into and its profile, fixed when the dictation starts. */
+export interface DictationTarget {
+  profile: AppProfile | null;
+  context: string;
+}
+
+export const NO_TARGET: DictationTarget = { profile: null, context: "" };
+
+export async function readDictationTarget(profiles: AppProfile[]): Promise<DictationTarget> {
+  if (!profiles.length) return NO_TARGET;
+  try {
+    const found = await invoke<{ active_window?: string }>("get_active_context_preview", { customVocab: [], includeWindow: true });
+    const context = found?.active_window ?? "";
+    const profile = matchAppProfile(profiles, context);
+    return { profile: profile ? { ...profile, vocabulary: [...profile.vocabulary] } : null, context };
+  } catch {
+    // Unsupported app detection falls back to global settings.
+    return NO_TARGET;
+  }
+}
+
+/**
+ * The `correct_text` arguments for a dictation, or null when it isn't
+ * rewritten. `style` is the global one, null while FlowScribe is off.
+ */
+export function cleanupRequest(text: string, style: string | null, { profile, context }: DictationTarget) {
+  if (style === null || profile?.style === "Original") return null;
+  return {
+    text,
+    style: profile && profile.style !== "Default" ? profile.style : style,
+    vocabulary: profile?.vocabulary,
+    appContext: context || undefined,
+  };
+}
 
 export interface FinalText {
   outcome: RecordingOutcome;
@@ -100,6 +137,9 @@ export function pasteFailure(pasteError: string): { message: string; code: Sessi
   }
   if (pasteError.includes("console")) {
     return { message: "Couldn't paste — right-click → Paste in console windows", code: "paste_blocked_console" };
+  }
+  if (pasteError.includes("elevated")) {
+    return { message: "Couldn't paste — that app is running as administrator, so copy the text from here", code: "paste_blocked_elevated" };
   }
   return { message: "Couldn't paste — transcript is shown above", code: "paste_failed" };
 }

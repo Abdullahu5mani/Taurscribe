@@ -87,7 +87,7 @@ test("hold-to-talk during an in-person meeting: the release does nothing after t
 });
 
 test("a dictation into a call pastes its text; an empty one pastes nothing", async () => {
-    responses.set("stop_meeting_dictation", () => "Send the deck to Priya.");
+    responses.set("stop_meeting_dictation", () => ({ text: "Send the deck to Priya.", history_id: null }));
     responses.set("type_text", () => ({ ok: true }));
     await mount();
     await fire("hotkey-toggle-recording");
@@ -95,7 +95,7 @@ test("a dictation into a call pastes its text; an empty one pastes nothing", asy
     expect(invoked.filter((c) => c.cmd === "type_text").map((c) => c.args)).toEqual([{ text: "Send the deck to Priya." }]);
 
     invoked.length = 0;
-    responses.set("stop_meeting_dictation", () => "   ");
+    responses.set("stop_meeting_dictation", () => ({ text: "   ", history_id: null }));
     await fire("hotkey-toggle-recording");
     await fire("hotkey-toggle-recording");
     expect(commands()).toContain("stop_meeting_dictation");

@@ -55,3 +55,28 @@ test("the matched app profile is named on the capsule", () => {
     render(<OverlayPill {...base} phase="recording" />);
     expect(screen.getByTestId("overlay-pill").textContent).not.toContain("Terminal");
 });
+
+test("moving to a working microphone is said in place of the waveform", () => {
+    const { container } = render(<OverlayPill {...base} phase="recording" micSwitched micWaiting />);
+    expect(screen.getByTestId("overlay-mic-switched").textContent).toBe("Switched mic");
+    expect(container.querySelector(".ov-wave")).toBeNull();
+    cleanup();
+    render(<OverlayPill {...base} phase="done" micSwitched />);
+    expect(screen.queryByTestId("overlay-mic-switched")).toBeNull();
+});
+
+test("a microphone that hasn't sent sound yet says it's connecting instead of a flat waveform", () => {
+    const { container } = render(<OverlayPill {...base} phase="recording" micWaiting />);
+    expect(screen.getByTestId("overlay-mic-waiting").textContent).toBe("Connecting mic…");
+    expect(container.querySelector(".ov-wave")).toBeNull();
+    cleanup();
+
+    const sound = render(<OverlayPill {...base} phase="recording" micWaiting={false} />);
+    expect(screen.queryByTestId("overlay-mic-waiting")).toBeNull();
+    expect(sound.container.querySelector(".ov-wave")).not.toBeNull();
+    cleanup();
+
+    // Paused keeps its paused look.
+    render(<OverlayPill {...base} phase="paused" micWaiting />);
+    expect(screen.queryByTestId("overlay-mic-waiting")).toBeNull();
+});

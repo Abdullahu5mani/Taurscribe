@@ -14,6 +14,8 @@ import { MODELS } from "../components/settings/types";
 import { DEMO_DEVICES, DEMO_SPEEDS } from "./deviceFixtures";
 // Last, as in App.tsx: the paper-and-ink layer sits over every component style.
 import "../identity.css";
+// The motion tokens (--motion-in, …) component sheets use, and Reduce Motion.
+import "../motion.css";
 
 function settingsTab(segment: string): Tab {
   switch (segment) {
@@ -32,7 +34,7 @@ const FAKE: Record<string, unknown> = {
     { model_id: "cohere-transcribe-2.0-nano", engine: "cohere2", backend: "MTL0", load_ms: 1516, dictation_ms: 102, realtime_factor: 83, wer: 0, error: null },
     { model_id: "whisper-large-v3-turbo", engine: "whisper", backend: "Metal", load_ms: 2100, dictation_ms: 480, realtime_factor: 21, wer: 0.05, error: null },
   ] },
-  get_meeting_detection_status: { is_watching: true, active_meetings_count: 0, active_meetings: [] },
+  get_meeting_detection_status: { is_watching: true, supported: true, active_meetings: [] },
   get_audio_source_mode: "mic",
   get_auto_record_meetings: false,
   get_speaker_match_threshold: 0.6,

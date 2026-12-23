@@ -40,7 +40,6 @@ export function MeetingDetectionSection({
             <div className="setting-card">
                 <div className="setting-card-header">
                     <div className="setting-card-label">
-                        <span className="status-dot" style={{ background: detectionEnabled ? 'var(--success)' : 'var(--text-muted)' }} />
                         <span>Auto-detect meetings</span>
                         <span className="setting-card-meta">Zoom · Teams · Meet · Slack · Discord · Webex</span>
                     </div>
@@ -74,7 +73,6 @@ export function MeetingDetectionSection({
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <div className="setting-card-header">
                     <div className="setting-card-label">
-                        <span className="status-dot" style={{ background: autoRecord ? 'var(--success)' : 'var(--text-muted)' }} />
                         <span>Auto-record meetings</span>
                     </div>
                     {toggle('auto-record-meetings-toggle', 'Auto-record detected meetings', autoRecord, handleAutoRecord, !detectionEnabled)}
@@ -86,7 +84,6 @@ export function MeetingDetectionSection({
                     className="recording-mode-seg"
                     role="radiogroup"
                     aria-label="Time to discard an auto-recording"
-                    style={{ opacity: autoRecord && detectionEnabled ? 1 : 0.4 }}
                 >
                     {AUTORECORD_DELAYS.map(s => (
                         <button

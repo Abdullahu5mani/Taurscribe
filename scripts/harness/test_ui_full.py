@@ -332,7 +332,7 @@ def section_nav(app: App, report: UIReport) -> None:
 def section_quick(app: App, report: UIReport) -> None:
     """Quick Settings panel toggles (shown next to every section)."""
     app.go("mic")
-    for label in ("Background noise reduction", "Floating transcript overlay", "Mute mic background audio", "Mute sounds"):
+    for label in ("Background noise reduction", "Recording overlay", "Mute other audio while recording", "Mute sounds"):
         toggle_roundtrip(app, report, label, reopen=lambda: (app.go("files"), app.go("mic")))
     # Tone styles need the grammar model: disabled without it.
     tones = [e for e in app.elements() if e["text"].endswith("transcription style")]
@@ -1209,7 +1209,7 @@ def section_tray(app: App, report: UIReport) -> None:
 
     # Overlay: a floating panel during hotkey recordings (the in-app REC button
     # records with the window already in view, so no overlay there by design).
-    report.check(bool(app.checked("Floating transcript overlay", "AXCheckBox")), "Overlay setting is on")
+    report.check(bool(app.checked("Recording overlay", "AXCheckBox")), "Overlay setting is on")
     idle = app_windows(app.pid)
     safe_paste_target(app)
     hold = subprocess.Popen([str(HARNESS_DIR / "bin" / "hotkeyhold"), "3", "ctrl", "alt"], stdout=subprocess.PIPE, text=True)

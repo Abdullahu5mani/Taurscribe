@@ -107,6 +107,8 @@ export function useHotkeyListeners({
         let unlistenModelUnloaded: (() => void) | undefined;
         let unlistenAudioLevel: (() => void) | undefined;
         let unlistenMeetingLive: (() => void) | undefined;
+        let unlistenCancelDictation: (() => void) | undefined;
+        let unlistenMicSwitched: (() => void) | undefined;
 
         const SILENCE_THRESHOLD = 0.02;
         const SILENCE_DELAY_MS = 3000;
@@ -251,6 +253,8 @@ export function useHotkeyListeners({
                 else await handleStopHotkey(event);
             });
 
+            const unsubCancelDictation = await listen(EVENTS.hotkeyCancelDictation, () => meeting().cancel());
+
             const unsubMeetingLive = await listen<{ active?: boolean }>(EVENTS.meetingLiveStatus, (event) => {
                 if (event.payload?.active === false) meeting().meetingEnded();
             });
@@ -270,17 +274,16 @@ export function useHotkeyListeners({
                 setHeaderStatusRef.current?.(`Mic lost, using fallback: ${deviceName}`, 6000);
             });
 
+            const unsubMicSwitched = await listen<{ from: string; to: string }>(EVENTS.micSwitched, ({ payload }) => {
+                setHeaderStatusRef.current?.(`No sound from ${payload.from}. Switched to ${payload.to}.`, 8000);
+            });
+
             const stopBecause = (message: string, durationMs: number) => {
                 setHeaderStatusRef.current?.(message, durationMs);
                 wantRecordingRef.current = false;
-                if (isRecordingRef.current && !stopInProgressRef.current) {
-                    stopInProgressRef.current = true;
-                    const stop = handleStopRecordingRef.current;
-                    if (stop) void stop().finally(() => {
-                        stopInProgressRef.current = false;
-                    });
-                    else stopInProgressRef.current = false;
-                }
+                // Like the hotkey's own stop: a meeting's transcription runs on
+                // for minutes, and the hotkey dictates meanwhile.
+                if (isRecordingRef.current && !stopInProgressRef.current) void stopNow();
             };
 
             const unsub6 = await listen<{ code?: string; message?: string } | string>(EVENTS.audioDisconnected, (event) => {
@@ -365,11 +368,14 @@ export function useHotkeyListeners({
                 unlistenModelUnloaded = unsub8;
                 unlistenAudioLevel = unsub9;
                 unlistenMeetingLive = unsubMeetingLive;
+                unlistenCancelDictation = unsubCancelDictation;
+                unlistenMicSwitched = unsubMicSwitched;
                 // Lets the `taurscribe` CLI know dictation events will now be heard.
                 invoke("cli_ui_ready").catch(() => {});
             } else {
                 unsub1(); unsub2(); unsubToggle(); unsub3(); unsub4();
                 unsub5(); unsub6(); unsubWriteError(); unsubAudioDropped(); unsubLengthLimit(); unsub8(); unsub9(); unsubMeetingLive();
+                unsubCancelDictation(); unsubMicSwitched();
             }
         };
 
@@ -390,6 +396,8 @@ export function useHotkeyListeners({
             unlistenModelUnloaded?.();
             unlistenAudioLevel?.();
             unlistenMeetingLive?.();
+            unlistenCancelDictation?.();
+            unlistenMicSwitched?.();
         };
     }, []); // eslint-disable-line react-hooks/exhaustive-deps -- listeners subscribe once and read state through refs
 }

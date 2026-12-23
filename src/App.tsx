@@ -37,6 +37,7 @@ import { EnginePicker } from "./components/EnginePicker";
 import { useSpeechMachine } from "./hooks/useSpeechMachine";
 import { speechChoices } from "./utils/speechChoices";
 import { MeetingBanner } from "./components/MeetingBanner";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { MeetingsPanel } from "./components/MeetingsPanel";
 import { speechModelChoices } from "./utils/meetingModel";
 import { ignoreSite } from "./utils/ignoredSites";
@@ -56,10 +57,11 @@ import type { DownloadableModel } from "./components/settings/types";
 import { beautifyModelName } from "./utils/modelDisplay";
 import "./components/TitleBar.css";
 import "./App.css";
-import { IconFileText, IconBolt, IconEject, IconDownload, IconMic, IconVideo, IconLightbulb, IconSettings, IconSearch } from "./components/Icons";
+import { IconFileText, IconBolt, IconClock, IconEject, IconDownload, IconMic, IconVideo, IconLightbulb, IconSettings, IconSearch } from "./components/Icons";
 import { InPersonPanel } from "./components/InPersonPanel";
 import { getEngineForModelId, whisperCatalogId, whisperListId } from "./utils/engineUtils";
 import { useAutoUnload, AUTO_UNLOAD_OPTIONS, formatTimeoutLabel } from "./hooks/useAutoUnload";
+import { autoUnloadPillLabel, computeLabel, modelStateLabel } from "./utils/statusLabels";
 import { useSlidingIndicator } from "./hooks/useSlidingIndicator";
 import { useWindowParked } from "./hooks/useWindowParked";
 import { Menu } from "./components/Menu";
@@ -361,6 +363,7 @@ function App() {
   const [libraryOpen,setLibraryOpen]=useState(false);
   const [libraryReview,setLibraryReview]=useState<number|null>(null);
   const [meetingFocus,setMeetingFocus]=useState<MeetingFocus|null>(null);
+  const clearMeetingFocus=useCallback(()=>setMeetingFocus(null),[]);
   // A recording sent from Files to Meetings' import ("Process as meeting…").
   const [meetingImportRequest, setMeetingImportRequest] = useState<MeetingImportRequest | null>(null);
   const [fileFocus, setFileFocus] = useState<{ id: number; request: number } | null>(null);
@@ -386,7 +389,7 @@ function App() {
 
   const {
     isRecording, isRecordingRef, isPaused, isProcessingTranscript, pendingDictations, waitingDictations, isVoiceEnrolling,
-    isDualChannelRecording, isInPersonRecording, getRecordingMs, getLiveTranscript, hotkeyMayStop, overlaySession,
+    isDualChannelRecording, isInPersonRecording, getRecordingMs, getLiveTranscript, hotkeyMayStop, overlaySession, dictationQueue,
     handleStartRecording, handleStopRecording, handleTranscriptionChunk, handleCancelRecording,
     handleAddBookmark, handlePauseRecording, handleResumeRecording,
   } = useRecording({
@@ -510,7 +513,13 @@ function App() {
 
   // handleDeleteModel moved here so setLoadedEngine is in scope
   const handleDeleteModel = async (id: string, _name: string) => {
-    const isActiveModel = id === currentModel || id === currentGraniteModel || id === currentCohere2Model;
+    // Settings passes catalog ids; currentModel holds Whisper's list id.
+    const engineForModel = getEngineForModelId(id);
+    const whisperId = engineForModel === "whisper" ? whisperListId(id) : null;
+    const removesWhisper = whisperId !== null && whisperId === currentModel;
+    const removesGranite = id === currentGraniteModel;
+    const removesCohere2 = id === currentCohere2Model;
+    const isActiveModel = removesWhisper || removesGranite || removesCohere2;
     if (isFileTranscribing && isActiveModel) {
       throw new Error("Cannot delete the active model while a file is being transcribed.");
     }
@@ -520,7 +529,8 @@ function App() {
         throw new Error(result.error?.message ?? "Failed to delete model");
       }
       setSettingsModels(prev => prev.map(m => m.id === id ? { ...m, downloaded: false, verified: false } : m));
-      if (currentModel === id || currentGraniteModel === id || currentCohere2Model === id) {
+      // Only the engine in use (or loaded) loses its model; another engine's pick just resets.
+      if (isActiveModel && engineForModel !== null && (engineForModel === activeEngine || engineForModel === loadedEngine)) {
         setLoadedEngine(null);
         setSessionNotice({
           level: "warning",
@@ -530,9 +540,9 @@ function App() {
           sticky: true,
         });
       }
-      if (currentModel === id) setCurrentModel(null);
-      if (currentGraniteModel === id) setCurrentGraniteModel(null);
-      if (currentCohere2Model === id) setCurrentCohere2Model(null);
+      if (removesWhisper) setCurrentModel(null);
+      if (removesGranite) setCurrentGraniteModel(null);
+      if (removesCohere2) setCurrentCohere2Model(null);
       await refreshModels(false);
     } catch (e) {
       log.error("Failed to delete model", e);
@@ -617,13 +627,19 @@ function App() {
     setSettingsModels,
     setLoadedEngine, setActiveEngine, activeEngineRef,
     isLoadingRef, setIsLoading, setLoadingMessage,
-    setBackendInfo, setHeaderStatus,
+    setBackendInfo, setHeaderStatus, setSessionNotice,
     setShowSetupWizard, setIsInitialLoading,
     setCloseBehavior,
     storeRef,
   });
 
-  const meetingDictation = useMeetingDictation({ overlay: overlaySession, playErrorRef, setHeaderStatusRef });
+  const meetingDictation = useMeetingDictation({ overlay: overlaySession, queue: dictationQueue, playErrorRef, setHeaderStatusRef,
+    text: {
+      dictionary: () => dictionaryRef.current ?? [], snippets: () => snippetsRef.current ?? [],
+      cleanup: () => enableGrammarLMRef.current ? transcriptionStyleRef.current : null,
+      profiles: () => appProfiles.profilesRef.current,
+      onSaved: () => setHistoryRefreshKey(k => k + 1),
+    } });
   const meetingDictationRef = useSyncedRef(meetingDictation);
 
   useHotkeyListeners({
@@ -844,19 +860,21 @@ function App() {
   );
   const recordBtnBusy = loadBlocksDictation || isProcessingTranscript || isVoiceEnrolling;
   const loadControlsBusy = modelUnloadBusy || isUnloadingModel;
+  // A meeting can record with another engine's model: Stop must keep working.
+  const recordNeedsModel = noModel && !isRecording;
   const recordBtnClass =
-    noModel ? "record-btn disabled" :
+    recordNeedsModel ? "record-btn disabled" :
       isMeetingImporting ? "record-btn disabled" :
         isRecording ? "record-btn recording" :
           recordBtnBusy ? "record-btn processing" :
             "record-btn idle";
   const recordBtnLabel =
-    noModel ? "No model" :
+    recordNeedsModel ? "Record" :
       isMeetingImporting ? "Busy" :
         isRecording ? "Stop" :
           recordBtnBusy ? "Working…" : "Record";
   const recordBtnAriaLabel =
-    noModel ? "Download a model first in Settings" :
+    recordNeedsModel ? "Download a model first in Settings" :
       isMeetingImporting ? "Wait for the meeting import to finish" :
         isRecording ? "Stop recording" :
           recordBtnBusy ? "Please wait…" :
@@ -864,7 +882,7 @@ function App() {
   const recordBtnDisabled = isVoiceEnrolling || isMeetingImporting || (loadBlocksDictation && !isRecording) || isProcessingTranscript;
 
   const onRecordClick = () => {
-    if (noModel) { setIsSettingsOpen(true); return; }
+    if (recordNeedsModel) { setIsSettingsOpen(true); return; }
     if (isRecording) handleStopRecording();
     else handleStartRecording(false, "mic");
   };
@@ -996,7 +1014,7 @@ function App() {
   // The last message stays while the rail fades away, instead of vanishing first.
   const lastStatusRef = useRef("");
   if (headerStatusMessage) lastStatusRef.current = headerStatusMessage;
-  const statusPresence = usePresence(headerStatusMessage !== null, 180);
+  const statusPresence = usePresence(headerStatusMessage !== null, EXIT_MS);
   const colorizedStatus = headerStatusMessage ?? lastStatusRef.current;
 
   // FlowScribe chosen in setup is turned on once its download finishes.
@@ -1021,9 +1039,19 @@ function App() {
   }, [activeEngine, activeSpeechModelId, settingsModels]);
 
   useEffect(() => {
+    // A queued job that finishes or is cancelled leaves the running one going.
+    let activeJob: string | undefined;
     const unlisten = [
-      listen(EVENTS.meetingProcessingStarted, () => setIsMeetingProcessing(true)),
-      listen(EVENTS.meetingProcessingFinished, () => setIsMeetingProcessing(false)),
+      listen<{ job_id?: string } | null>(EVENTS.meetingProcessingStarted, e => {
+        activeJob = e.payload?.job_id;
+        setIsMeetingProcessing(true);
+      }),
+      listen<{ job_id?: string } | null>(EVENTS.meetingProcessingFinished, e => {
+        const jobId = e.payload?.job_id;
+        if (jobId && activeJob && jobId !== activeJob) return;
+        activeJob = undefined;
+        setIsMeetingProcessing(false);
+      }),
     ];
     return () => { unlisten.forEach(p => p.then(fn => fn()).catch(() => {})); };
   }, []);
@@ -1038,10 +1066,15 @@ function App() {
   }, [handleModelChange, handleSwitchToGranite, handleSwitchToCohere2]);
 
   const handleSetupComplete = useCallback(({ openSettings, useCase, modelId, pendingModelId, uses, enableFlowScribe }: SetupResult) => {
-    storeRef.current?.set("setup_complete", true);
-    storeRef.current?.set("onboarding_use_case", useCase);
-    if (uses) storeRef.current?.set("onboarding_uses", uses);
-    storeRef.current?.save().catch(log.error);
+    // Every value is set before the file is saved. With no store from launch
+    // (it failed to load), load it now, or setup would show again next launch.
+    void (async () => {
+      const store = storeRef.current ?? await settingsStore();
+      await store.set("setup_complete", true);
+      await store.set("onboarding_use_case", useCase);
+      if (uses) await store.set("onboarding_uses", uses);
+      await store.save();
+    })().catch(log.error);
     setShowSetupWizard(false);
     setSetupRerun(false);
     if (enableFlowScribe) setFlowScribeWanted(true);
@@ -1114,7 +1147,7 @@ function App() {
             <div className={`bottom-bar${navMode === "files" ? " bottom-bar--files" : ` dictation-card${isRecording ? " dictation-card--live" : isProcessingTranscript ? " dictation-card--working" : ""}`}`}>
               {navMode === "mic" && <DictationStatus isRecording={isRecording} isPaused={isPaused}
                 isProcessing={isProcessingTranscript} pendingCount={pendingDictations} waitingCount={waitingDictations} getRecordingMs={getRecordingMs}
-                message={isRecording ? null : headerStatusMessage} />}
+                message={isRecording ? null : headerStatusMessage} noModel={noModel} />}
               <div className="bottom-left">
               {/* Microphone selector — lists all available input devices;
                   selecting one persists the choice to settings.json.
@@ -1179,11 +1212,15 @@ function App() {
                 {((isLoading && loadingTargetEngine === activeEngine) || isProcessingTranscript) && (
                   <span className="eng-status-dot eng-status-dot--loading" aria-hidden="true" />
                 )}
-                <span className="eng-chip-text">{engineShortName}{navMode === "mic" && !recordReadinessMeta.activeModelLoaded
-                  ? (isLoading ? " · loading…" : " · loads when you record") : ""}</span>
-                {navMode === "files" && <span className={`eng-chip-backend eng-chip-backend--${recordReadinessMeta.backendKey}`}>
-                  {recordReadinessMeta.backend}
+                <span className="eng-chip-label">Model</span>
+                <span className="eng-chip-text">{engineShortName}</span>
+                {navMode === "files" && computeLabel(recordReadinessMeta.backend) && <span className={`eng-chip-backend eng-chip-backend--${recordReadinessMeta.backendKey}`}
+                  title={`Runs on ${recordReadinessMeta.backend}`}>
+                  · {computeLabel(recordReadinessMeta.backend)}
                 </span>}
+                <span className={`eng-chip-state eng-chip-state--${recordReadinessMeta.phase.toLowerCase().replace(/[^a-z]+/g, "-")}`}>
+                  · {modelStateLabel(recordReadinessMeta.phase, navMode === "files" ? "files" : "mic")}
+                </span>
                 <span className="eng-chip-caret" aria-hidden="true">▾</span>
               </button>
               <SpeechModelUnloadButton
@@ -1233,8 +1270,8 @@ function App() {
                       title={`Unload the model after ${formatTimeoutLabel(autoUnloadTimeout)} idle (click to change)`}
                       aria-label="Configure model memory auto-unload"
                     >
-                      <span className="auto-unload-pill-icon">⏱️</span>
-                      <span className="auto-unload-pill-text">{formatTimeoutLabel(autoUnloadTimeout)}</span>
+                      <IconClock size={12} className="auto-unload-pill-icon" aria-hidden="true" />
+                      <span className="auto-unload-pill-text">{autoUnloadPillLabel(autoUnloadTimeout)}</span>
                       <span className="auto-unload-pill-caret" aria-hidden="true">▾</span>
                     </button>
 
@@ -1257,7 +1294,7 @@ function App() {
                             }}
                           >
                             <IconEject size={13} />
-                            <span>Unload Now (Free VRAM)</span>
+                            <span>Free memory now</span>
                           </button>
 
                           <div className="auto-unload-menu-divider" />
@@ -1335,6 +1372,7 @@ function App() {
                   choices={speechOffer?.choices}
                   moreModels={speechOffer?.more}
                   onDownload={handleDownloadWithCoreml}
+                  onCancelDownload={handleCancelDownloadWithSelection}
                 />
               )}
             </div>
@@ -1348,9 +1386,9 @@ function App() {
                 aria-pressed={isRecording}
                 aria-label={recordBtnAriaLabel}
                 className={recordBtnClass}
-                disabled={!noModel && recordBtnDisabled}
+                disabled={recordNeedsModel || recordBtnDisabled}
                 onClick={onRecordClick}
-                title={noModel ? "Download a model first in Settings" : isMeetingImporting ? "Wait for the meeting import to finish" : recordBtnBusy ? "Please wait…" : isRecording ? "Stop recording" : "Start recording"}
+                title={recordNeedsModel ? "Download a model first in Settings" : isMeetingImporting ? "Wait for the meeting import to finish" : recordBtnBusy ? "Please wait…" : isRecording ? "Stop recording" : "Start recording"}
               >
                 {recordBtnLabel}
               </button>
@@ -1415,9 +1453,12 @@ function App() {
               </div>
             )}
 
+            <UpdateBanner />
+
             <MeetingBanner
               meeting={activeMeeting}
               isRecording={isRecording}
+              isDictating={isRecording && !isDualChannelRecording && !isInPersonRecording}
               isProcessing={isVoiceEnrolling}
               onStartDualRecording={() => handleStartRecording(false, "dual_channel")}
               onDiscardRecording={() => { void handleCancelRecording(); }}
@@ -1525,7 +1566,7 @@ function App() {
           {navMode !== "mic" && <div className={`app-status-rail${headerStatusMessage ? " app-status-rail--visible" : ""}`}>
             {statusPresence.render && (
               <span
-                className={`header-status-message ${headerStatusIsProcessing ? "header-status-message--processing" : ""}`}
+                className={`header-status-message${headerStatusIsProcessing ? " header-status-message--processing" : ""}${statusPresence.leaving ? " is-dismissing" : ""}`}
                 key={colorizedStatus}
               >
                 {colorizedStatus}
@@ -1597,6 +1638,7 @@ function App() {
             <div className="meetings-view-frame" style={{ display: navMode === "meetings" ? "flex" : "none" }}>
               <MeetingsPanel
                 focusRequest={meetingFocus}
+                onFocusHandled={clearMeetingFocus}
                 onBookmarkRecording={isDualChannelRecording || isInPersonRecording ? handleAddBookmark : undefined}
                 isVisible={navMode === "meetings"}
                 modelId={activeSpeechModelId}
@@ -1673,9 +1715,9 @@ function App() {
                 {!noAnyAsrModel && (
                   <p className="empty-state-hint">
                     {activeEngine === "whisper" && !noGraniteModel
-                      ? <><IconLightbulb size={14} /> You already have a Granite model — click the Granite card above to switch.</>
+                      ? <><IconLightbulb size={14} /> You already have a Granite model: choose it under Model above to switch.</>
                       : activeEngine === "granite" && !noWhisperModel
-                        ? <><IconLightbulb size={14} /> You already have a Whisper model — click the Whisper card above to switch.</>
+                        ? <><IconLightbulb size={14} /> You already have a Whisper model: choose it under Model above to switch.</>
                         : null}
                   </p>
                 )}

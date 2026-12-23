@@ -71,7 +71,6 @@ export function RecordingTab({
             <div className="setting-card">
                 <div className="setting-card-header">
                     <div className="setting-card-label">
-                        <span className="status-dot" style={{ background: enableOverlay ? 'var(--success)' : 'var(--text-muted)' }} />
                         <span>Recording overlay</span>
                     </div>
                     <label className="switch" htmlFor="recording-overlay-toggle">
@@ -96,6 +95,7 @@ export function RecordingTab({
 
             <div className="setting-card">
                 <div className="setting-card-header">
+                    <label className="setting-card-label" htmlFor="recording-device-select">Microphone</label>
                     {audioSaved && (
                         <span
                             id="recording-audio-saved"
@@ -144,7 +144,6 @@ export function RecordingTab({
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <div className="setting-card-header">
                     <div className="setting-card-label">
-                        <span className="status-dot" style={{ background: enableDenoise ? 'var(--success)' : 'var(--text-muted)' }} />
                         <span>RNNoise</span>
                         <span className="setting-card-meta">CPU · real-time</span>
                     </div>
@@ -168,7 +167,6 @@ export function RecordingTab({
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <div className="setting-card-header">
                     <div className="setting-card-label">
-                        <span className="status-dot" style={{ background: muteBackgroundAudio ? 'var(--success)' : 'var(--text-muted)' }} />
                         <span>Mute while recording</span>
                     </div>
                     <label className="switch" htmlFor="recording-mute-bg-toggle">
@@ -184,18 +182,6 @@ export function RecordingTab({
                         />
                         <span className="slider round" />
                     </label>
-                </div>
-            </div>
-
-            <div className="setting-card" style={{ marginTop: '12px' }}>
-                <h4 className="setting-card-label-plain">Voice activity detection</h4>
-                <div className="info-row">
-                    <span className="info-row-label">Method</span>
-                    <span className="info-row-value">Energy-based (RMS threshold)</span>
-                </div>
-                <div className="info-row">
-                    <span className="info-row-label">Min recording</span>
-                    <span className="info-row-value">1500 ms</span>
                 </div>
             </div>
 

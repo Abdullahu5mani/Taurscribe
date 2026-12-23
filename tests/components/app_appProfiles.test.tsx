@@ -82,7 +82,7 @@ test("invalid saved profiles are reported and replaced on the next Save", async 
     fireEvent.click(screen.getByTestId("profile-preset-terminal"));
     fireEvent.click(screen.getByTestId("profile-save"));
     await waitFor(() => expect((backend.settings.app_profiles as any[]).length).toBe(1));
-    await waitFor(() => expect(screen.queryByTestId("profiles-error")).toBeNull());
+    await waitFor(() => expect(!!screen.queryByTestId("profiles-error")).toBe(false));
 });
 
 test("a disabled profile stays saved but switched off", async () => {
