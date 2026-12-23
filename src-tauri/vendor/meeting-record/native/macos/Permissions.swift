@@ -8,8 +8,11 @@ import Foundation
 /// microphone and from screen recording, surfaced in System Settings under
 /// "Screen & System Audio Recording".
 ///
-/// There is no preflight or request API, so status is probed by building a
-/// throwaway tap and aggregate and checking whether IO starts.
+/// Taurscribe patch: the answer comes from TCC itself. The original probe built
+/// a throwaway tap and called it allowed if IO started, but macOS 26 runs a
+/// refused tap too and feeds it silence, so a refusal read as "granted" (seen
+/// 2026-12-23). The probe also showed the prompt on a mere status check. It is
+/// kept only for a macOS without the TCC functions.
 ///
 /// The prompt requires a running `NSApplication`. Without one TCC has nowhere to
 /// draw it and the CoreAudio call blocks instead of failing; calling from the main
@@ -23,9 +26,32 @@ enum Permissions {
     private static var cachedStatus: Int32 = 0
     private static var probeInFlight = false
 
-    /// Returns GRANTED or DENIED when knowable within `timeout`, UNKNOWN when the
-    /// probe blocks — meaning TCC has not been asked and a GUI prompt is required.
-    static func audioCaptureStatus(timeout: TimeInterval = 0.05) -> Int32 {
+    private typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int
+    private typealias Request = @convention(c) (CFString, CFDictionary?, @escaping @convention(block) (Bool) -> Void) -> Void
+    private static let tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/TCC", RTLD_NOW)
+    private static let preflight: Preflight? = symbol("TCCAccessPreflight")
+    private static let request: Request? = symbol("TCCAccessRequest")
+    private static let service = "kTCCServiceAudioCapture" as CFString
+
+    private static func symbol<T>(_ name: String) -> T? {
+        guard let tcc, let found = dlsym(tcc, name) else { return nil }
+        return unsafeBitCast(found, to: T.self)
+    }
+
+    /// Returns GRANTED or DENIED when macOS has an answer, UNKNOWN when it has
+    /// not asked yet. Never prompts, except through the old probe, which waits
+    /// up to `timeout`.
+    static func audioCaptureStatus(timeout: TimeInterval = 1.5) -> Int32 {
+        if request != nil, let preflight {
+            switch preflight(service, nil) {
+            case 0: return 1
+            case 1: return 2
+            default: break // not asked, or answered since this process first looked
+            }
+            cacheLock.lock()
+            defer { cacheLock.unlock() }
+            return cachedStatus
+        }
         cacheLock.lock()
         let cached = cachedStatus
         cacheLock.unlock()
@@ -109,7 +135,15 @@ enum Permissions {
     /// `audioCaptureStatus()` for the answer.
     static func requestAudioCapture() -> Int32 {
         guard #available(macOS 14.2, *) else { return -1 /* UNSUPPORTED_OS */ }
-        _ = beginProbeIfNeeded()
+        guard preflight != nil, let request else {
+            _ = beginProbeIfNeeded()
+            return 0
+        }
+        request(service, nil) { granted in
+            cacheLock.lock()
+            cachedStatus = granted ? 1 : 2
+            cacheLock.unlock()
+        }
         return 0
     }
 

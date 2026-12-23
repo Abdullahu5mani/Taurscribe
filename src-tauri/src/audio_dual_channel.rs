@@ -47,6 +47,10 @@ const AUDIO_PROCESS_CHECK: std::time::Duration = std::time::Duration::from_secs(
 /// restarts wait 0, 1, 2, 4, then 8 s apart; the count resets once capture has
 /// run cleanly for a while; and a microphone that will not come back no longer
 /// ends a meeting whose call audio is still recording.
+///
+/// With no microphone left at all (the only one was unplugged), nothing opens,
+/// since a capture asks for both tracks. After two such failures it opens
+/// without the microphone, and looks for one every few seconds from then on.
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
 mod recovery {
     use std::time::{Duration, Instant};
@@ -58,6 +62,11 @@ mod recovery {
     pub const MAX_DELAY: Duration = Duration::from_secs(8);
     /// Clean running time after which the restart count starts over.
     pub const HEALTHY_AFTER: Duration = Duration::from_secs(30);
+    /// Failed starts after which a capture without the microphone is tried.
+    pub const STARTS_WITH_MIC: u32 = 2;
+    /// While recording without the microphone, how long until the first look for one, and at most.
+    pub const MIC_CHECK: Duration = Duration::from_secs(5);
+    pub const MAX_MIC_CHECK: Duration = Duration::from_secs(60);
 
     #[derive(Debug, PartialEq, Eq)]
     pub enum Step {
@@ -71,6 +80,18 @@ mod recovery {
         GiveUp,
     }
 
+    /// What to do after a restart that could not open a capture.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum FailedStart {
+        /// Try again after the next wait.
+        Retry,
+        /// Try now without the microphone: it may be the part that's gone.
+        /// `last`: when that fails too, nothing is left to try.
+        TryWithoutMic { last: bool },
+        /// Nothing opens, not even the call audio alone.
+        GiveUp,
+    }
+
     #[derive(Default)]
     pub struct Recovery {
         delay: Duration,
@@ -79,6 +100,10 @@ mod recovery {
         failed_starts: u32,
         last_restart: Option<Instant>,
         mic_given_up: bool,
+        /// Recording without the microphone since a restart with it kept failing.
+        without_mic: bool,
+        mic_check_at: Option<Instant>,
+        mic_check_delay: Duration,
     }
 
     impl Recovery {
@@ -135,10 +160,53 @@ mod recovery {
             self.failed_starts = 0;
         }
 
-        /// A restart could not open a capture. True when it is time to give up.
-        pub fn start_failed(&mut self) -> bool {
+        /// A restart could not open a capture.
+        pub fn start_failed(&mut self) -> FailedStart {
             self.failed_starts += 1;
-            self.failed_starts >= MAX_FAILED_STARTS
+            let last = self.failed_starts >= MAX_FAILED_STARTS;
+            if !self.without_mic && self.failed_starts >= STARTS_WITH_MIC {
+                FailedStart::TryWithoutMic { last }
+            } else if last {
+                FailedStart::GiveUp
+            } else {
+                FailedStart::Retry
+            }
+        }
+
+        /// Whether captures open without the microphone for now.
+        pub fn without_mic(&self) -> bool {
+            self.without_mic
+        }
+
+        /// A capture without the microphone opened: the call records again.
+        pub fn opened_without_mic(&mut self, now: Instant) {
+            *self = Self {
+                without_mic: true,
+                mic_check_delay: MIC_CHECK,
+                mic_check_at: Some(now + MIC_CHECK),
+                ..Self::default()
+            };
+        }
+
+        /// Whether to look for a microphone now. Each look waits longer than
+        /// the last: bringing one back restarts the call audio too.
+        pub fn mic_check_due(&mut self, now: Instant) -> bool {
+            if !self.without_mic || self.mic_check_at.is_none_or(|at| now < at) {
+                return false;
+            }
+            self.mic_check_at = Some(now + self.mic_check_delay);
+            true
+        }
+
+        /// A microphone was there but a capture with it didn't open.
+        pub fn mic_check_failed(&mut self, now: Instant) {
+            self.mic_check_delay = (self.mic_check_delay * 2).min(MAX_MIC_CHECK);
+            self.mic_check_at = Some(now + self.mic_check_delay);
+        }
+
+        /// The capture has a microphone again.
+        pub fn mic_returned(&mut self) {
+            *self = Self::default();
         }
     }
 }
@@ -200,9 +268,49 @@ struct CallAudioHealth {
     warned: bool,
 }
 
+/// Whether any sample is more than digital silence.
+pub(crate) fn has_sound(frames: &[f32]) -> bool {
+    frames.iter().any(|s| s.is_finite() && s.abs() > 0.000001)
+}
+
+/// Whether the user's own microphone is giving sound during a call.
+#[derive(Default)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+struct MicHealth {
+    silent_samples: usize,
+    warned: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+enum MicNews {
+    Silent,
+    Heard,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+impl MicHealth {
+    /// A working microphone sends at least its noise floor, so this much pure
+    /// silence means it is muted, switched off or broken.
+    const LIMIT: usize = 48_000 * 10;
+
+    fn observe(&mut self, frames: &[f32]) -> Option<MicNews> {
+        if has_sound(frames) {
+            self.silent_samples = 0;
+            return std::mem::take(&mut self.warned).then_some(MicNews::Heard);
+        }
+        self.silent_samples += frames.len();
+        if self.silent_samples < Self::LIMIT || self.warned {
+            return None;
+        }
+        self.warned = true;
+        Some(MicNews::Silent)
+    }
+}
+
 impl CallAudioHealth {
     fn observe(&mut self, frames: &[f32]) -> bool {
-        if frames.iter().any(|s| s.is_finite() && s.abs() > 0.000001) {
+        if has_sound(frames) {
             self.seen = true;
             return std::mem::take(&mut self.warned);
         }
@@ -216,19 +324,41 @@ impl CallAudioHealth {
             false
         }
     }
+    /// Whether a finished capture that never had a sound is worth a warning:
+    /// after 15 s, or at any length when the recording waited for others.
+    fn warns_at_stop(&self, elapsed: std::time::Duration, waiting: bool) -> bool {
+        !self.seen && (waiting || elapsed >= std::time::Duration::from_secs(15))
+    }
 }
 
 /// A track this far behind the other has stopped delivering (a stalled or
 /// restarted tap), not jittered: arrival jitter is tens of milliseconds.
 const MAX_TRACK_LAG: usize = 48_000; // 1 s @ 48 kHz
 
-/// When one track is more than MAX_TRACK_LAG behind the other, fills the gap
-/// with silence so the other track is still recorded in step, and the backlog
-/// can't grow without bound. Returns the samples filled.
 /// One channel's audio chunks from a capture rig.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 type ChunkReceiver = crossbeam_channel::Receiver<Vec<f32>>;
 
+/// Arrival jitter between the two tracks: a smaller lead is not a late start.
+const START_JITTER: usize = 4_800; // 100 ms @ 48 kHz
+
+/// Puts a track's first `arriving` samples after a (re)start in step with the
+/// other track: a microphone that opens later, or was unplugged for a moment,
+/// otherwise sits that much too early for the rest of the call. Returns the
+/// silence added.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn start_in_step(own: &mut VecDeque<f32>, other: &VecDeque<f32>, arriving: usize) -> usize {
+    let late = other.len().saturating_sub(own.len() + arriving);
+    if late <= START_JITTER {
+        return 0;
+    }
+    own.extend(std::iter::repeat_n(0.0, late));
+    late
+}
+
+/// When one track is more than MAX_TRACK_LAG behind the other, fills the gap
+/// with silence so the other track is still recorded in step, and the backlog
+/// can't grow without bound. Returns the samples filled.
 fn fill_stalled_track(mic: &mut VecDeque<f32>, sys: &mut VecDeque<f32>) -> usize {
     let lag = mic.len().abs_diff(sys.len());
     if lag <= MAX_TRACK_LAG {
@@ -290,6 +420,7 @@ pub fn request_system_audio_retry() -> Result<(), String> {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn emit_call_audio_status(app: &AppHandle, status: &str, message: &str) {
+    log::info!("[CAPTURE] {status}: {message}");
     let _ = app.emit(
         crate::events::MEETING_AUDIO_STATUS,
         serde_json::json!({ "status": status, "message": message }),
@@ -310,6 +441,17 @@ fn announce_mic_fallback(app: &AppHandle, fell_back: bool) {
     let _ = app.emit(crate::events::AUDIO_FALLBACK, name);
 }
 
+/// Tells the user the call goes on without their voice.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn announce_mic_lost(app: &AppHandle, loss: &crate::audio::CaptureLoss) {
+    loss.warn_meeting("Your microphone stopped; the other participants are still being recorded.".into());
+    emit_call_audio_status(
+        app,
+        "mic_lost",
+        "Your microphone stopped. Still recording the other participants.",
+    );
+}
+
 /// Snapshot of the current (or last) dual-channel capture's diagnostics.
 pub fn capture_diagnostics() -> Option<CaptureDiagnostics> {
     DIAGNOSTICS.lock().ok().and_then(|d| d.clone())
@@ -325,10 +467,30 @@ fn update_diagnostics(f: impl FnOnce(&mut CaptureDiagnostics)) {
     }
 }
 
+/// Which microphone a capture opens.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mic<'a> {
+    /// The system's default microphone.
+    Default,
+    /// The one chosen in Settings, else the default.
+    Named(&'a str),
+    /// None: only the call is recorded.
+    Off,
+}
+
+/// Whether this computer has a microphone right now.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn microphone_present() -> bool {
+    use cpal::traits::HostTrait;
+    cpal::default_host().default_input_device().is_some()
+}
+
 /// One capture session plus the reader threads feeding its two tracks.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 struct CaptureRig {
-    session: Arc<meeting_record::CaptureSession>,
+    /// None in a rig that is closed or never opened.
+    session: Option<Arc<meeting_record::CaptureSession>>,
     mic_rx: crossbeam_channel::Receiver<Vec<f32>>,
     sys_rx: crossbeam_channel::Receiver<Vec<f32>>,
     mic_thread: Option<std::thread::JoinHandle<()>>,
@@ -337,10 +499,28 @@ struct CaptureRig {
     mic_stop: Arc<AtomicBool>,
     /// The microphone chosen in Settings could not be opened, so the default is in use.
     mic_fell_back: bool,
+    /// Whether each track has delivered anything since this rig opened.
+    mic_arrived: bool,
+    sys_arrived: bool,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl CaptureRig {
+    /// Nothing open: what is left while a rig is being replaced.
+    fn closed() -> Self {
+        Self {
+            session: None,
+            mic_rx: crossbeam_channel::never(),
+            sys_rx: crossbeam_channel::never(),
+            mic_thread: None,
+            sys_thread: None,
+            mic_stop: Arc::default(),
+            mic_fell_back: false,
+            mic_arrived: false,
+            sys_arrived: false,
+        }
+    }
+
     /// Drain while joining so buffered audio is kept before the reader threads exit.
     fn shutdown(
         &mut self,
@@ -348,14 +528,96 @@ impl CaptureRig {
         crossbeam_channel::Receiver<Vec<f32>>,
         crossbeam_channel::Receiver<Vec<f32>>,
     ) {
-        self.session.stop();
-        self.mic_stop.store(true, Ordering::Relaxed);
+        self.stop();
         drain_capture_readers(
             &self.mic_rx,
             &self.sys_rx,
             self.mic_thread.take(),
             self.sys_thread.take(),
         )
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl CaptureRig {
+    fn stop(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.stop();
+        }
+        self.mic_stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A rig that opened after everyone stopped waiting for it must not stay open.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl Drop for CaptureRig {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Runs `work` on its own thread and waits at most `limit` for it, or a second
+/// once `stop` is set. The system's audio service can freeze, and then every
+/// call into it hangs: the recording must still be able to end and be saved.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+fn within<T: Send + 'static>(
+    limit: std::time::Duration,
+    stop: &AtomicBool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (done, result) = crossbeam_channel::bounded(0);
+    std::thread::spawn(move || {
+        // Nobody waiting any more: the value is dropped here.
+        let _ = done.send(work());
+    });
+    let mut deadline = std::time::Instant::now() + limit;
+    let mut stopping = false;
+    loop {
+        if !stopping && stop.load(Ordering::Relaxed) {
+            stopping = true;
+            deadline = deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        }
+        match result.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(value) => return Some(value),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return None,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) if std::time::Instant::now() >= deadline => return None,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+const AUDIO_FROZEN: &str = "The computer's sound system isn't responding";
+/// How long opening a capture may take. The first one may show a permission prompt.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const FIRST_OPEN: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const REOPEN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The apps producing sound, looked up once a second on their own thread: the
+/// lookup asks the audio service, which must not be able to stop the recording.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct AudioProcessWatch {
+    latest: Arc<std::sync::Mutex<Vec<(u32, std::path::PathBuf)>>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl AudioProcessWatch {
+    fn start(mut sys: sysinfo::System) -> Self {
+        let latest = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = Arc::downgrade(&latest);
+        std::thread::spawn(move || {
+            while let Some(latest) = shared.upgrade() {
+                let now = current_audio_processes(&mut sys);
+                *latest.lock_or_recover() = now;
+                drop(latest);
+                std::thread::sleep(AUDIO_PROCESS_CHECK);
+            }
+        });
+        Self { latest }
+    }
+
+    fn now(&self) -> Vec<(u32, std::path::PathBuf)> {
+        self.latest.lock_or_recover().clone()
     }
 }
 
@@ -379,20 +641,23 @@ fn drain_capture_readers(
             let _ = sys_tx.send(frames);
         }
     };
+    // A finished thread's channel is disconnected and answers at once: it is
+    // swapped for one that never does, instead of being slept on (audit F27).
+    let never = crossbeam_channel::never::<Vec<f32>>();
+    let (mut mic_open, mut sys_open) = (true, true);
     while mic_thread.as_ref().is_some_and(|t| !t.is_finished()) || sys_thread.as_ref().is_some_and(|t| !t.is_finished())
     {
         drain();
         // Wake as soon as either capture thread hands over audio; otherwise
         // check every few milliseconds whether both have finished.
         crossbeam_channel::select! {
-            recv(mic) -> frames => match frames {
+            recv(if mic_open { &mic } else { &never }) -> frames => match frames {
                 Ok(frames) => { let _ = mic_tx.send(frames); }
-                // A finished thread's channel is disconnected; don't spin on it.
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(_) => mic_open = false,
             },
-            recv(sys) -> frames => match frames {
+            recv(if sys_open { &sys } else { &never }) -> frames => match frames {
                 Ok(frames) => { let _ = sys_tx.send(frames); }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(_) => sys_open = false,
             },
             default(std::time::Duration::from_millis(5)) => {}
         }
@@ -411,7 +676,7 @@ fn drain_capture_readers(
 fn start_rig(
     target: DualChannelTarget,
     stop_signal: &Arc<AtomicBool>,
-    mic_device: Option<&str>,
+    mic: Mic<'_>,
     loss: Arc<crate::audio::CaptureLoss>,
 ) -> Result<CaptureRig, String> {
     use meeting_record::{capture, CaptureOptions, CaptureTarget, MicrophoneSource};
@@ -424,18 +689,19 @@ fn start_rig(
     let (mic_tx, mic_rx) = bounded::<Vec<f32>>(256);
     let (sys_tx, sys_rx) = bounded::<Vec<f32>>(256);
 
-    // meeting-record can only open the system default microphone, so a mic
-    // chosen in Settings is captured through cpal instead.
+    // meeting-record can only open the system default microphone, and moves
+    // along when the system changes it. A mic chosen in Settings is captured
+    // through cpal instead, also when it is the default right now.
     let mic_stop = Arc::new(AtomicBool::new(false));
     let mut mic_fell_back = false;
-    let custom_mic = if let Some(name) = mic_device {
+    let custom_mic = if let Mic::Named(name) = mic {
         match spawn_named_mic_capture(
             name,
             mic_tx.clone(),
             [stop_signal.clone(), mic_stop.clone()],
             loss.clone(),
         ) {
-            Ok(handle) => handle,
+            Ok(handle) => Some(handle),
             Err(e) => {
                 log::warn!("[WARN] Selected microphone '{name}' unavailable for the meeting ({e}); using the default");
                 mic_fell_back = true;
@@ -450,7 +716,7 @@ fn start_rig(
         capture_target,
         CaptureOptions {
             mono: true,
-            microphone: if custom_mic.is_some() {
+            microphone: if custom_mic.is_some() || mic == Mic::Off {
                 None
             } else {
                 Some(MicrophoneSource::Default)
@@ -475,16 +741,18 @@ fn start_rig(
     );
 
     let mic_thread = if let Some(handle) = custom_mic {
-        handle
+        Some(handle)
+    } else if mic == Mic::Off {
+        None
     } else {
         let session_mic = session.clone();
         let stop_mic = stop_signal.clone();
         let loss_mic = loss.clone();
-        std::thread::spawn(move || {
+        Some(std::thread::spawn(move || {
             crate::platform_tuning::apply_thread_performance_affinity();
             let mut mic_frames = 0usize;
             let mic_started = std::time::Instant::now();
-            let mut to_48k = MonoTo48k::new();
+            let mut to_48k = MonoTrack::new();
             if let Some(track) = session_mic.microphone() {
                 log::info!(
                     "[INFO] Dual-channel mic track started: rate={:.1}Hz, channels={}",
@@ -514,7 +782,7 @@ fn start_rig(
                 mic_frames as f64 / 48_000.0,
                 mic_started.elapsed().as_secs_f64()
             );
-        })
+        }))
     };
 
     let session_sys = session.clone();
@@ -524,7 +792,7 @@ fn start_rig(
         crate::platform_tuning::apply_thread_performance_affinity();
         let mut sys_frames = 0usize;
         let sys_started = std::time::Instant::now();
-        let mut to_48k = MonoTo48k::new();
+        let mut to_48k = MonoTrack::new();
         let track = session_sys.system_audio();
         log::info!(
             "[INFO] Dual-channel sys track started: rate={:.1}Hz, channels={}",
@@ -556,13 +824,15 @@ fn start_rig(
     });
 
     Ok(CaptureRig {
-        session,
+        session: Some(session),
         mic_rx,
         sys_rx,
-        mic_thread: Some(mic_thread),
+        mic_thread,
         sys_thread: Some(sys_thread),
         mic_stop,
         mic_fell_back,
+        mic_arrived: false,
+        sys_arrived: false,
     })
 }
 
@@ -600,31 +870,33 @@ pub fn start_dual_channel_capture(
     // Snapshot BEFORE opening the tap. Taking this afterwards could classify a
     // helper that started in between as already tapped and never recover it.
     let mut sys = sysinfo::System::new().map_err(|e| format!("Couldn't list running apps: {e}"))?;
-    let meeting_app = match target {
-        DualChannelTarget::Process(pid) => app_path_of(&mut sys, pid),
-        DualChannelTarget::System => None,
-    };
-    let initial_tapped: std::collections::HashSet<u32> = meeting_app
-        .as_deref()
-        .map(|app| {
-            current_audio_processes(&mut sys)
-                .into_iter()
-                .filter(|(_, path)| path.as_path() == app)
-                .map(|(pid, _)| pid)
-                .collect()
-        })
-        .unwrap_or_default();
+    let snapshot = within(REOPEN, &stop_signal, move || {
+        let meeting_app = match target {
+            DualChannelTarget::Process(pid) => app_path_of(&mut sys, pid),
+            DualChannelTarget::System => None,
+        };
+        let tapped: std::collections::HashSet<u32> = meeting_app
+            .as_deref()
+            .map(|app| {
+                current_audio_processes(&mut sys)
+                    .into_iter()
+                    .filter(|(_, path)| path.as_path() == app)
+                    .map(|(pid, _)| pid)
+                    .collect()
+            })
+            .unwrap_or_default();
+        (sys, meeting_app, tapped)
+    });
+    let (sys, meeting_app, initial_tapped) = snapshot.ok_or(AUDIO_FROZEN)?;
     SYSTEM_AUDIO_RETRY.store(false, Ordering::Release);
-    let rig = match start_rig(target, &stop_signal, mic_device.as_deref(), loss.clone()) {
-        Ok(rig) => {
-            crate::commands::permissions::note_system_audio_works();
-            rig
-        }
-        Err(e) => {
-            crate::commands::permissions::forget_system_audio_grant();
-            return Err(e);
-        }
+    let first = {
+        let (stop, mic_device, loss) = (stop_signal.clone(), mic_device.clone(), loss.clone());
+        within(FIRST_OPEN, &stop_signal, move || {
+            let mic = mic_device.as_deref().map_or(Mic::Default, Mic::Named);
+            start_rig(target, &stop, mic, loss)
+        })
     };
+    let rig = first.unwrap_or_else(|| Err(AUDIO_FROZEN.into()))?;
     announce_mic_fallback(&app_handle, rig.mic_fell_back);
     *DIAGNOSTICS.lock_or_recover() = Some(CaptureDiagnostics {
         active: true,
@@ -651,6 +923,8 @@ pub fn start_dual_channel_capture(
         let mut gap_filled_samples: u64 = 0;
         let started = std::time::Instant::now();
         let mut call_health = CallAudioHealth::default();
+        let mut mic_health = MicHealth::default();
+        let audio_apps = meeting_app.as_ref().map(|_| AudioProcessWatch::start(sys));
         let mut current_target = target;
         let mut recovery = recovery::Recovery::default();
         let mut recovery_waiting = false;
@@ -660,6 +934,7 @@ pub fn start_dual_channel_capture(
         let mut session_failed = false;
         let mut interrupted_noted = false;
         let mut last_call_packet = std::time::Instant::now();
+        let mut last_mic_packet = std::time::Instant::now();
         let mut last_health_check = std::time::Instant::now();
 
         // Callers-track watchdog (meeting-process captures only): the tap covers
@@ -703,6 +978,21 @@ pub fn start_dual_channel_capture(
             // Drain incoming microphone packets
             while let Ok(frames) = rig.mic_rx.try_recv() {
                 got_anything = true;
+                last_mic_packet = std::time::Instant::now();
+                if !std::mem::replace(&mut rig.mic_arrived, true) {
+                    start_in_step(&mut mic_deque, &sys_deque, frames.len());
+                }
+                match mic_health.observe(&frames) {
+                    Some(MicNews::Silent) => emit_call_audio_status(
+                        &app_handle,
+                        "mic_silent",
+                        "No sound is coming from your microphone. If you haven't muted it, check it or choose another one in Settings.",
+                    ),
+                    Some(MicNews::Heard) => {
+                        emit_call_audio_status(&app_handle, "restored", "Your microphone is working again.")
+                    }
+                    None => {}
+                }
                 for s in frames {
                     mic_deque.push_back(s);
                     mic_sum_sq += s * s;
@@ -713,6 +1003,9 @@ pub fn start_dual_channel_capture(
             while let Ok(frames) = rig.sys_rx.try_recv() {
                 got_anything = true;
                 if !frames.is_empty() {
+                    if !std::mem::replace(&mut rig.sys_arrived, true) {
+                        start_in_step(&mut sys_deque, &mic_deque, frames.len());
+                    }
                     last_call_packet = std::time::Instant::now();
                     if recovery_waiting {
                         recovery_waiting = false;
@@ -728,12 +1021,16 @@ pub fn start_dual_channel_capture(
                 }
             }
 
+            // Without a microphone every restart opens the call alone, until one is back.
+            let wanted_mic = mic_device.as_deref().map_or(Mic::Default, Mic::Named);
+            let mic = if recovery.without_mic() { Mic::Off } else { wanted_mic };
+
             if SYSTEM_AUDIO_RETRY.swap(false, Ordering::AcqRel) {
                 let (mic_tail, sys_tail, restarted) = restart_rig(
                     &mut rig,
                     DualChannelTarget::System,
                     &stop_for_rig,
-                    mic_device.as_deref(),
+                    mic,
                     &app_handle,
                     loss.clone(),
                 );
@@ -752,6 +1049,7 @@ pub fn start_dual_channel_capture(
                     "Retrying with all system audio. Other apps' sounds may also be recorded.",
                 );
                 last_call_packet = std::time::Instant::now();
+                last_mic_packet = last_call_packet;
             }
 
             if stop_combiner.load(Ordering::Relaxed) {
@@ -764,14 +1062,16 @@ pub fn start_dual_channel_capture(
                 last_health_check = std::time::Instant::now();
                 stalled = !rig_dead
                     && last_call_packet.elapsed() >= std::time::Duration::from_secs(5)
-                    && meeting_app.as_deref().is_some_and(|app| {
-                        current_audio_processes(&mut sys)
-                            .iter()
-                            .any(|(_, path)| path.as_path() == app)
-                    });
-                session_failed = !rig_dead && rig.session.failure().is_some();
+                    && meeting_app
+                        .as_deref()
+                        .zip(audio_apps.as_ref())
+                        .is_some_and(|(app, apps)| apps.now().iter().any(|(_, path)| path.as_path() == app));
+                session_failed = !rig_dead && rig.session.as_ref().is_some_and(|s| s.failure().is_some());
             }
-            let mic_down = rig_dead || rig.mic_thread.as_ref().is_some_and(|t| t.is_finished());
+            // An open microphone sends something all the time, even in a silent
+            // room. Nothing at all means it, or the whole sound system, froze.
+            let mic_frozen = last_mic_packet.elapsed() >= std::time::Duration::from_secs(5);
+            let mic_down = rig_dead || rig.mic_thread.as_ref().is_some_and(|t| mic_frozen || t.is_finished());
             let sys_down = rig_dead || rig.sys_thread.as_ref().is_some_and(|t| t.is_finished());
             let now = std::time::Instant::now();
 
@@ -793,16 +1093,10 @@ pub fn start_dual_channel_capture(
                     recovery::Step::Wait => {}
                     recovery::Step::KeepWithoutMic => {
                         log::warn!("[WARN] Microphone did not come back; recording the call without it");
-                        loss.warn_meeting(
-                            "Your microphone stopped; the other participants are still being recorded.".into(),
-                        );
-                        emit_call_audio_status(
-                            &app_handle,
-                            "mic_lost",
-                            "Your microphone stopped. Still recording the other participants.",
-                        );
+                        announce_mic_lost(&app_handle, &loss);
                     }
                     recovery::Step::GiveUp => {
+                        crate::meeting_wait::capture_failed();
                         emit_call_audio_status(
                             &app_handle,
                             "failed",
@@ -819,18 +1113,13 @@ pub fn start_dual_channel_capture(
                         } else {
                             current_target
                         };
-                        let (mic_tail, sys_tail, restarted) = restart_rig(
-                            &mut rig,
-                            retry_target,
-                            &stop_for_rig,
-                            mic_device.as_deref(),
-                            &app_handle,
-                            loss.clone(),
-                        );
+                        let (mic_tail, sys_tail, restarted) =
+                            restart_rig(&mut rig, retry_target, &stop_for_rig, mic, &app_handle, loss.clone());
                         mic_deque.extend(mic_tail.try_iter().flatten());
                         sys_deque.extend(sys_tail.try_iter().flatten());
                         (stalled, session_failed) = (false, false);
                         last_call_packet = std::time::Instant::now();
+                        last_mic_packet = last_call_packet;
                         match restarted {
                             Ok(()) => {
                                 rig_dead = false;
@@ -849,7 +1138,43 @@ pub fn start_dual_channel_capture(
                             }
                             Err(e) => {
                                 rig_dead = true;
-                                if recovery.start_failed() {
+                                let give_up = match recovery.start_failed() {
+                                    recovery::FailedStart::Retry => false,
+                                    recovery::FailedStart::GiveUp => true,
+                                    recovery::FailedStart::TryWithoutMic { last } => {
+                                        let (_, _, alone) = restart_rig(
+                                            &mut rig,
+                                            retry_target,
+                                            &stop_for_rig,
+                                            Mic::Off,
+                                            &app_handle,
+                                            loss.clone(),
+                                        );
+                                        rig_dead = alone.is_err();
+                                        last && rig_dead
+                                    }
+                                };
+                                if !rig_dead {
+                                    log::warn!("[WARN] No microphone opens ({e}); recording the call without it");
+                                    recovery.opened_without_mic(std::time::Instant::now());
+                                    interrupted_noted = false;
+                                    last_call_packet = std::time::Instant::now();
+                                    last_mic_packet = last_call_packet;
+                                    current_target = if capture_diagnostics().is_some_and(|d| d.fell_back_to_system) {
+                                        DualChannelTarget::System
+                                    } else {
+                                        retry_target
+                                    };
+                                    update_diagnostics(|d| {
+                                        d.tap_restarts += 1;
+                                        d.target = format!("{:?}", current_target);
+                                    });
+                                    // The status below is the news, not "reconnected".
+                                    recovery_waiting = false;
+                                    announce_mic_lost(&app_handle, &loss);
+                                }
+                                if give_up {
+                                    crate::meeting_wait::capture_failed();
                                     loss.warn_meeting(format!("Meeting audio stopped and could not restart: {e}"));
                                     emit_call_audio_status(&app_handle, "failed", "Meeting audio capture could not recover. The captured recording will be saved.");
                                     let _ = app_handle.emit(crate::events::AUDIO_DISCONNECTED, serde_json::json!({
@@ -868,14 +1193,56 @@ pub fn start_dual_channel_capture(
                 }
             }
 
-            if wait_gate.is_none() && call_health.needs_warning(started.elapsed()) {
+            if !rig_dead && recovery.mic_check_due(now) && microphone_present() {
+                log::info!("[INFO] A microphone is back; adding it to the call recording");
+                let (_, sys_tail, restarted) = restart_rig(
+                    &mut rig,
+                    current_target,
+                    &stop_for_rig,
+                    wanted_mic,
+                    &app_handle,
+                    loss.clone(),
+                );
+                sys_deque.extend(sys_tail.try_iter().flatten());
+                last_call_packet = std::time::Instant::now();
+                last_mic_packet = last_call_packet;
+                match restarted {
+                    Ok(()) => {
+                        recovery.mic_returned();
+                        emit_call_audio_status(&app_handle, "restored", "Your microphone is being recorded again.");
+                    }
+                    Err(e) => {
+                        log::warn!("[WARN] That microphone didn't open ({e}); carrying on without it");
+                        recovery.mic_check_failed(std::time::Instant::now());
+                        let (_, _, alone) = restart_rig(
+                            &mut rig,
+                            current_target,
+                            &stop_for_rig,
+                            Mic::Off,
+                            &app_handle,
+                            loss.clone(),
+                        );
+                        // A failed restart is picked up by the recovery above on the next pass.
+                        rig_dead = alone.is_err();
+                    }
+                }
+                if capture_diagnostics().is_some_and(|d| d.fell_back_to_system) {
+                    current_target = DualChannelTarget::System;
+                }
+            }
+
+            if call_health.needs_warning(started.elapsed()) {
                 emit_call_audio_status(&app_handle, "silent", "No sound from other participants has been captured yet. If someone is speaking, retry call audio or check System Audio Recording permission.");
             }
 
             if let (Some(app), DualChannelTarget::Process(pid), false) = (&meeting_app, current_target, rig_dead) {
                 if last_process_check.elapsed() >= AUDIO_PROCESS_CHECK {
                     last_process_check = std::time::Instant::now();
-                    let new_pids = untapped_meeting_audio_pids(&tapped, app, &current_audio_processes(&mut sys));
+                    let new_pids = untapped_meeting_audio_pids(
+                        &tapped,
+                        app,
+                        &audio_apps.as_ref().map(AudioProcessWatch::now).unwrap_or_default(),
+                    );
                     if !new_pids.is_empty() {
                         log::warn!(
                             "[WARN] Meeting app started audio in process(es) {:?} outside the callers tap; restarting the tap",
@@ -885,7 +1252,7 @@ pub fn start_dual_channel_capture(
                             &mut rig,
                             DualChannelTarget::Process(pid),
                             &stop_for_rig,
-                            mic_device.as_deref(),
+                            mic,
                             &app_handle,
                             loss.clone(),
                         );
@@ -900,6 +1267,7 @@ pub fn start_dual_channel_capture(
                             sys_deque.extend(frames);
                         }
                         last_call_packet = std::time::Instant::now();
+                        last_mic_packet = last_call_packet;
                         // Keep the pre-start snapshot; a helper starting during
                         // restart must remain eligible for the next check.
                         tapped.extend(new_pids);
@@ -1004,18 +1372,31 @@ pub fn start_dual_channel_capture(
             }
         }
 
+        // Stopped while the call audio was not coming through.
+        if rig_dead || stalled {
+            crate::meeting_wait::capture_failed();
+        }
+
         // On stop: close session to unblock reader threads
-        let (mic_rx, sys_rx) = rig.shutdown();
+        let mut closing = std::mem::replace(&mut rig, CaptureRig::closed());
+        let tail = within(std::time::Duration::from_secs(5), &AtomicBool::new(false), move || {
+            closing.shutdown()
+        });
+        if tail.is_none() {
+            log::warn!("[WARN] {AUDIO_FROZEN}; saving the recording without its last moment");
+        }
 
         // Drain any remaining buffered frames
-        while let Ok(frames) = mic_rx.try_recv() {
-            mic_deque.extend(frames);
+        if let Some((mic_rx, sys_rx)) = tail {
+            while let Ok(frames) = mic_rx.try_recv() {
+                mic_deque.extend(frames);
+            }
+            while let Ok(frames) = sys_rx.try_recv() {
+                call_health.observe(&frames);
+                sys_deque.extend(frames);
+            }
         }
-        while let Ok(frames) = sys_rx.try_recv() {
-            call_health.observe(&frames);
-            sys_deque.extend(frames);
-        }
-        if wait_gate.is_none() && !call_health.seen && started.elapsed() >= std::time::Duration::from_secs(15) {
+        if call_health.warns_at_stop(started.elapsed(), wait_gate.is_some()) {
             loss.warn_meeting("No sound was captured from other participants. They may have been silent; verify call audio before relying on this recording.".into());
         }
 
@@ -1075,29 +1456,51 @@ fn restart_rig(
     rig: &mut CaptureRig,
     target: DualChannelTarget,
     stop_signal: &Arc<AtomicBool>,
-    mic_device: Option<&str>,
+    mic: Mic<'_>,
     app: &AppHandle,
     loss: Arc<crate::audio::CaptureLoss>,
 ) -> (ChunkReceiver, ChunkReceiver, Result<(), String>) {
     // The crate allows one capture session at a time: stop before starting anew.
     // A cpal microphone has to be released too before the new rig reopens it.
-    let tail = rig.shutdown();
-    let fresh = start_rig(target, stop_signal, mic_device, loss.clone()).or_else(|e| {
-        if target == DualChannelTarget::System {
-            return Err(e);
+    let mut old = std::mem::replace(rig, CaptureRig::closed());
+    let work = {
+        let (stop_signal, app) = (stop_signal.clone(), app.clone());
+        let off = mic == Mic::Off;
+        let named = match mic {
+            Mic::Named(name) => Some(name.to_string()),
+            _ => None,
+        };
+        move || {
+            let mic = match named.as_deref() {
+                _ if off => Mic::Off,
+                Some(name) => Mic::Named(name),
+                None => Mic::Default,
+            };
+            let tail = old.shutdown();
+            let fresh = start_rig(target, &stop_signal, mic, loss.clone()).or_else(|e| {
+                if target == DualChannelTarget::System {
+                    return Err(e);
+                }
+                log::warn!(
+                    "[WARN] Restarting the meeting tap failed ({}); falling back to system audio",
+                    e
+                );
+                update_diagnostics(|d| d.fell_back_to_system = true);
+                emit_call_audio_status(
+                    &app,
+                    "fallback",
+                    "Using all system audio because meeting-only capture failed. Other apps' sounds may also be recorded.",
+                );
+                start_rig(DualChannelTarget::System, &stop_signal, mic, loss.clone())
+            });
+            (tail, fresh)
         }
-        log::warn!(
-            "[WARN] Restarting the meeting tap failed ({}); falling back to system audio",
-            e
-        );
-        update_diagnostics(|d| d.fell_back_to_system = true);
-        emit_call_audio_status(
-            app,
-            "fallback",
-            "Using all system audio because meeting-only capture failed. Other apps' sounds may also be recorded.",
-        );
-        start_rig(DualChannelTarget::System, stop_signal, mic_device, loss.clone())
-    });
+    };
+    let Some((tail, fresh)) = within(REOPEN, stop_signal, work) else {
+        log::warn!("[WARN] {AUDIO_FROZEN}; could not restart the call capture");
+        let nothing = crossbeam_channel::never;
+        return (nothing(), nothing(), Err(AUDIO_FROZEN.into()));
+    };
     match fresh {
         Ok(new_rig) => {
             let fell_back = new_rig.mic_fell_back;
@@ -1116,23 +1519,17 @@ fn restart_rig(
 
 /// Captures the input device named `name` through cpal on its own thread,
 /// sending mono 48 kHz chunks to `tx` until either `stops` flag is set.
-/// Returns Ok(None) when `name` is the system default microphone (the capture
-/// session's own microphone track is used then), and an error when the device
-/// is missing or cannot be opened.
+/// Returns an error when the device is missing or cannot be opened.
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn spawn_named_mic_capture(
     name: &str,
     tx: Sender<Vec<f32>>,
     stops: [Arc<AtomicBool>; 2],
     loss: Arc<crate::audio::CaptureLoss>,
-) -> Result<Option<std::thread::JoinHandle<()>>, String> {
+) -> Result<std::thread::JoinHandle<()>, String> {
     use cpal::traits::{DeviceTrait, HostTrait};
 
     let host = cpal::default_host();
-    let default_name = host.default_input_device().and_then(|d| d.name().ok());
-    if default_name.as_deref() == Some(name) {
-        return Ok(None);
-    }
     if !host
         .input_devices()
         .map_err(|e| e.to_string())?
@@ -1156,7 +1553,7 @@ fn spawn_named_mic_capture(
             let format = supported.sample_format();
             let config: cpal::StreamConfig = supported.into();
             let (channels, rate) = (config.channels as u32, config.sample_rate.0);
-            let to_48k = std::sync::Arc::new(std::sync::Mutex::new(MonoTo48k::new()));
+            let to_48k = std::sync::Arc::new(std::sync::Mutex::new(MonoTrack::new()));
             let callback_resampler = to_48k.clone();
             let callback_tx = tx.clone();
             let callback_stops = stops.clone();
@@ -1213,7 +1610,7 @@ fn spawn_named_mic_capture(
         }
     });
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(Some(handle)),
+        Ok(Ok(())) => Ok(handle),
         Ok(Err(e)) => {
             let _ = handle.join();
             Err(e)
@@ -1248,23 +1645,30 @@ fn send_track_frames(
     }
 }
 
-/// One track's audio as mono 48 kHz, through a single resampler for the whole
+/// One track's audio as mono at one rate (48 kHz for a call), through a single resampler for the whole
 /// stream. Resampling each chunk on its own rounds every chunk's length, and
 /// the mic and callers tracks drift apart over a long meeting.
-struct MonoTo48k {
+pub(crate) struct MonoTrack {
+    target: u32,
     rate: u32,
     resampler: Option<crate::audio_preprocess::StreamingResampler>,
 }
 
-impl MonoTo48k {
+impl MonoTrack {
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
     fn new() -> Self {
+        Self::at(48_000)
+    }
+
+    pub(crate) fn at(target: u32) -> Self {
         Self {
+            target,
             rate: 0,
             resampler: None,
         }
     }
 
-    fn push(&mut self, frames: &[f32], channels: u32, sample_rate: f64) -> Vec<f32> {
+    pub(crate) fn push(&mut self, frames: &[f32], channels: u32, sample_rate: f64) -> Vec<f32> {
         let mono = crate::audio_preprocess::downmix_interleaved_to_mono(frames, channels as usize);
         let rate = sample_rate.round() as u32;
         if rate < 1000 {
@@ -1279,7 +1683,7 @@ impl MonoTo48k {
                 out = old.finish().unwrap_or_default();
             }
             // 1024-frame blocks keep the added latency around 20 ms.
-            match crate::audio_preprocess::StreamingResampler::with_target(rate, 48_000, 1024) {
+            match crate::audio_preprocess::StreamingResampler::with_target(rate, self.target, 1024) {
                 Ok(r) => {
                     self.resampler = Some(r);
                     self.rate = rate;
@@ -1327,12 +1731,57 @@ pub fn start_dual_channel_capture(
 mod track_tests {
     use super::*;
 
+    #[test]
+    fn a_microphone_that_starts_late_stays_in_step() {
+        // Unplugged for 0.8 s while the call went on.
+        let mut mic = VecDeque::from(vec![0.5; 100]);
+        let sys = VecDeque::from(vec![0.1; 38_980]);
+        assert_eq!(start_in_step(&mut mic, &sys, 480), 38_400);
+        assert_eq!(mic.len() + 480, sys.len());
+        // Ordinary jitter is left alone.
+        let mut mic = VecDeque::new();
+        assert_eq!(start_in_step(&mut mic, &VecDeque::from(vec![0.1; 2_000]), 480), 0);
+        assert!(mic.is_empty());
+    }
+
+    #[test]
+    fn a_microphone_that_sends_only_silence_is_reported_once() {
+        let mut health = MicHealth::default();
+        let second = vec![0.0; 48_000];
+        for _ in 0..9 {
+            assert_eq!(health.observe(&second), None);
+        }
+        assert_eq!(health.observe(&second), Some(MicNews::Silent));
+        assert_eq!(health.observe(&second), None);
+        assert_eq!(health.observe(&[0.001; 480]), Some(MicNews::Heard));
+        assert_eq!(health.observe(&[0.001; 480]), None);
+    }
+
+    #[test]
+    fn a_frozen_sound_system_is_not_waited_for() {
+        let started = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let running = AtomicBool::new(false);
+        assert_eq!(within(ms(5_000), &running, || 7), Some(7));
+        assert_eq!(within(ms(100), &running, move || std::thread::sleep(ms(4_000))), None);
+        // Once the user stops, a long limit no longer applies.
+        let stopped = AtomicBool::new(true);
+        assert_eq!(
+            within(ms(60_000), &stopped, move || std::thread::sleep(ms(4_000))),
+            None
+        );
+        assert!(started.elapsed() < ms(3_000));
+    }
+
     fn deque(n: usize, v: f32) -> VecDeque<f32> {
         std::iter::repeat_n(v, n).collect()
     }
 
     mod restart_policy {
-        use super::super::recovery::{Recovery, Step, HEALTHY_AFTER, MAX_FAILED_STARTS, MAX_RESTARTS};
+        use super::super::recovery::{
+            FailedStart, Recovery, Step, HEALTHY_AFTER, MAX_FAILED_STARTS, MAX_MIC_CHECK, MAX_RESTARTS, MIC_CHECK,
+            STARTS_WITH_MIC,
+        };
         use std::time::{Duration, Instant};
 
         /// Steps the policy at `now` until it does something other than wait.
@@ -1440,17 +1889,71 @@ mod track_tests {
 
         #[test]
         fn repeated_failures_to_open_a_capture_give_up() {
+            // Failing with the microphone and without it, every time.
             let mut r = Recovery::default();
-            for _ in 1..MAX_FAILED_STARTS {
-                assert!(!r.start_failed());
+            for n in 1..=MAX_FAILED_STARTS {
+                let expected = if n < STARTS_WITH_MIC {
+                    FailedStart::Retry
+                } else {
+                    FailedStart::TryWithoutMic {
+                        last: n == MAX_FAILED_STARTS,
+                    }
+                };
+                assert_eq!(r.start_failed(), expected, "failure {n}");
             }
-            assert!(r.start_failed());
             let mut r = Recovery::default();
             for _ in 1..MAX_FAILED_STARTS {
                 r.start_failed();
             }
             r.started();
-            assert!(!r.start_failed());
+            assert_eq!(r.start_failed(), FailedStart::Retry);
+        }
+
+        /// Unplugging the only microphone ended the meeting after 15 s of
+        /// failed restarts, though the call itself could still be recorded.
+        #[test]
+        fn losing_the_only_microphone_keeps_recording_the_call() {
+            let mut r = Recovery::default();
+            let t0 = Instant::now();
+            let mut now = t0;
+            // Both tracks look dead: a capture with a microphone doesn't open.
+            loop {
+                assert!(matches!(next(&mut r, &mut now, false).0, Step::Restart { .. }));
+                if let FailedStart::TryWithoutMic { last } = r.start_failed() {
+                    assert!(!last);
+                    break;
+                }
+            }
+            assert!(now - t0 <= Duration::from_secs(2), "took {:?}", now - t0);
+            r.opened_without_mic(now);
+            assert!(r.without_mic());
+            // The call alone is healthy. A microphone is looked for every few seconds.
+            r.healthy(now);
+            assert!(!r.mic_check_due(now));
+            now += MIC_CHECK;
+            assert!(r.mic_check_due(now));
+            assert!(!r.mic_check_due(now), "once per wait");
+            now += MIC_CHECK;
+            assert!(r.mic_check_due(now), "still none: same wait");
+            // One that doesn't open is tried less and less often.
+            for _ in 0..10 {
+                r.mic_check_failed(now);
+            }
+            assert!(!r.mic_check_due(now + MAX_MIC_CHECK - Duration::from_secs(1)));
+            assert!(r.mic_check_due(now + MAX_MIC_CHECK));
+            r.mic_returned();
+            assert!(!r.without_mic());
+            assert!(!r.mic_check_due(now + MAX_MIC_CHECK * 2));
+        }
+
+        #[test]
+        fn without_a_microphone_a_call_audio_failure_can_still_give_up() {
+            let mut r = Recovery::default();
+            r.opened_without_mic(Instant::now());
+            for _ in 1..MAX_FAILED_STARTS {
+                assert_eq!(r.start_failed(), FailedStart::Retry);
+            }
+            assert_eq!(r.start_failed(), FailedStart::GiveUp);
         }
     }
 
@@ -1520,6 +2023,17 @@ mod tests {
         assert!(health.seen);
         assert!(!health.needs_warning(std::time::Duration::from_secs(600)));
         assert!(!health.observe(&[0.0]));
+    }
+
+    #[test]
+    fn a_silent_call_that_waited_for_others_is_warned_about_however_short() {
+        let mut health = super::CallAudioHealth::default();
+        let short = std::time::Duration::from_secs(5);
+        assert!(health.warns_at_stop(short, true));
+        assert!(!health.warns_at_stop(short, false));
+        assert!(health.warns_at_stop(std::time::Duration::from_secs(15), false));
+        health.observe(&[0.00001]);
+        assert!(!health.warns_at_stop(short, true));
     }
 
     #[test]
@@ -1641,7 +2155,7 @@ mod tests {
 
     #[test]
     fn mono_48k_downmixes_and_keeps_the_stream_length() {
-        let mut t = super::MonoTo48k::new();
+        let mut t = super::MonoTrack::new();
         let mono_48k = t.push(&[0.2, 0.4, 0.6, 0.8], 2, 48000.0); // 2 stereo frames, no resampling
         assert_eq!(mono_48k.len(), 2);
         assert!((mono_48k[0] - 0.3).abs() < 1e-5);
@@ -1650,7 +2164,7 @@ mod tests {
         // 44.1 kHz in 512-frame chunks: resampled per chunk this lost 0.28 samples
         // every time (about 2 230 over these 8 000 chunks). One resampler only lags
         // by what is still buffered: less than one 1024-frame block (1 115 samples).
-        let mut t = super::MonoTo48k::new();
+        let mut t = super::MonoTrack::new();
         let chunk = vec![0.5f32; 512];
         let out: usize = (0..8000).map(|_| t.push(&chunk, 1, 44100.0).len()).sum();
         let exact = 8000.0 * 512.0 * 48000.0 / 44100.0;
@@ -1660,7 +2174,7 @@ mod tests {
         );
 
         // A rate change flushes what the old resampler held instead of dropping it.
-        let mut t = super::MonoTo48k::new();
+        let mut t = super::MonoTrack::new();
         assert!(
             t.push(&vec![0.5f32; 700], 1, 44100.0).is_empty(),
             "less than one block is buffered"
@@ -1675,7 +2189,7 @@ mod tests {
 
     #[test]
     fn stopping_returns_audio_the_resampler_was_still_holding() {
-        let mut t = super::MonoTo48k::new();
+        let mut t = super::MonoTrack::new();
         assert!(t.push(&vec![0.5f32; 700], 1, 44100.0).is_empty());
         assert_eq!(t.finish().len(), 762);
         assert!(t.finish().is_empty());
