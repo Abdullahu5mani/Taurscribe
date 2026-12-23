@@ -260,6 +260,153 @@ fn long_transcripts_are_thinned_evenly_to_fit() {
     assert_eq!(doc.lines().count(), 4);
     assert!(doc.starts_with("Sam: line 0") && doc.contains("line 9"));
 }
+fn said(id: i64, speaker: &str, text: &str) -> SourceTurn {
+    SourceTurn {
+        id,
+        speaker: speaker.into(),
+        start_ms: id as u64 * 1000,
+        text: text.into(),
+    }
+}
+fn owners(out: &DraftResult) -> Vec<&str> {
+    out.items.iter().map(|item| item.assignee.as_str()).collect()
+}
+
+#[test]
+fn two_people_with_the_same_worded_task_both_keep_it() {
+    let turns = [
+        said(1, "Priya", "I will fill in the security survey by Friday."),
+        said(2, "Marcus", "I will fill in the security survey too."),
+    ];
+    let task = "Fill in the security survey";
+    let mut out = draft();
+    let raw = wrap(&[
+        action(
+            task,
+            "Priya",
+            "committed",
+            "T1",
+            "I will fill in the security survey by Friday.",
+        ),
+        action(
+            task,
+            "Marcus",
+            "committed",
+            "T2",
+            "I will fill in the security survey too.",
+        ),
+    ]);
+    validate(&raw, &turns, 3, &mut out).unwrap();
+    assert_eq!(owners(&out), ["Priya", "Marcus"]);
+    assert_ne!(out.items[0].id, out.items[1].id);
+}
+
+#[test]
+fn the_same_task_found_with_and_without_an_owner_is_listed_once() {
+    let turns = [
+        said(1, "Priya", "Somebody should send the deck."),
+        said(2, "Marcus", "I will send the deck."),
+    ];
+    let unowned = action("Send the deck", "", "requested", "T1", "Somebody should send the deck.");
+    let owned = action("Send the deck", "Marcus", "committed", "T2", "I will send the deck.");
+    for raw in [[unowned.clone(), owned.clone()], [owned, unowned]] {
+        let mut out = draft();
+        validate(&wrap(&raw), &turns, 3, &mut out).unwrap();
+        assert_eq!(owners(&out), ["Marcus"]);
+        assert_eq!(out.items[0].evidence.as_ref().unwrap().turn_id, 2);
+    }
+}
+
+#[test]
+fn a_task_for_everyone_is_not_given_to_whoever_said_it() {
+    for (quote, owner) in [
+        ("Everyone needs to submit their timesheets today.", ""),
+        ("We will all submit timesheets before five.", ""),
+        ("we all need to submit timesheets", ""),
+        ("All of us have timesheets to submit.", ""),
+        ("Everybody submits their timesheets today.", "everyone"),
+        ("Timesheets get submitted by the team.", "team"),
+    ] {
+        let turns = [said(1, "Sam", quote)];
+        let mut out = draft();
+        let raw = wrap(&[action("Submit timesheets", owner, "committed", "T1", quote)]);
+        validate(&raw, &turns, 3, &mut out).unwrap();
+        assert_eq!(owners(&out), ["Unassigned"], "{quote}");
+    }
+    // The model may quote only part of the sentence that says who.
+    let turns = [said(1, "Sam", "Before five today, everyone submits a timesheet.")];
+    let mut out = draft();
+    let raw = wrap(&[action(
+        "Submit timesheets",
+        "",
+        "committed",
+        "T1",
+        "submits a timesheet",
+    )]);
+    validate(&raw, &turns, 3, &mut out).unwrap();
+    assert_eq!(owners(&out), ["Unassigned"]);
+}
+
+#[test]
+fn a_promise_to_everyone_still_belongs_to_the_speaker() {
+    for text in [
+        "I will email everyone the notes.",
+        "Thanks everyone. Will send the notes tonight.",
+        "I'll send you all the notes.",
+        "Thank you all, will send the notes.",
+        "Let me send all of us the notes.",
+        "We'll send the notes tonight.",
+        "Will send over all the notes.",
+    ] {
+        let turns = [said(1, "Sam", text)];
+        let quote = text.strip_prefix("Thanks everyone. ").unwrap_or(text);
+        let mut out = draft();
+        let raw = wrap(&[action("Send the notes", "", "committed", "T1", quote)]);
+        validate(&raw, &turns, 3, &mut out).unwrap();
+        assert_eq!(owners(&out), ["Sam"], "{text}");
+    }
+}
+
+#[test]
+fn a_long_turn_reaches_the_summary_whole() {
+    let mut update = "Quick update on the launch from my side. ".repeat(12);
+    update.push_str("And the big decision: we are moving the launch to March the third.");
+    let turns = [said(1, "Priya", &update), said(2, "Sam", "Sounds good to me.")];
+    let doc = title_document(&turns, |doc| Ok(doc.len() < 6800 * 3)).unwrap();
+    assert!(doc.contains("moving the launch to March the third"), "{doc}");
+    assert_eq!(doc.matches("Quick update").count(), 12, "{doc}");
+    assert!(doc
+        .lines()
+        .all(|line| line.starts_with("Priya: ") || line.starts_with("Sam: ")));
+}
+
+#[test]
+fn a_long_meeting_fills_the_budget_and_keeps_its_start_and_end() {
+    // About two hours of talk, in turns of a minute.
+    let turns: Vec<_> = (0..120)
+        .map(|i| {
+            said(
+                i,
+                "Priya",
+                &format!("Minute {i} begins. {}", "We talked it through. ".repeat(40)),
+            )
+        })
+        .collect();
+    let budget = 6800 * 4;
+    let doc = title_document(&turns, |doc| Ok(doc.len() <= budget)).unwrap();
+    assert!(
+        doc.len() <= budget && doc.len() > budget * 9 / 10,
+        "{} of {budget}",
+        doc.len()
+    );
+    assert!(doc.starts_with("Priya: Minute 0 begins"));
+    assert!(doc.ends_with("We talked it through."));
+    assert!(
+        (55..65).any(|i| doc.contains(&format!("Minute {i} "))),
+        "the middle is gone"
+    );
+}
+
 #[test]
 fn old_action_items_still_deserialize() {
     let a: ActionItem =
@@ -268,8 +415,35 @@ fn old_action_items_still_deserialize() {
     assert_eq!(a.status, "done");
 }
 #[test]
-#[ignore = "Requires TAURSCRIBE_NUEXTRACT_GGUF and real benchmark cases"]
-fn native_nuextract_real_meeting_smoke() {
+#[ignore = "Requires the installed Taurscribe Actions model; tokenizes only."]
+fn a_long_meeting_fits_the_summary_budget_in_real_tokens() {
+    let models = std::env::var("TAURSCRIBE_TEST_MODELS").expect("--models");
+    let path = std::path::Path::new(&models).join(MODEL_DIR).join(MODEL_FILE);
+    let backend = crate::llm::shared_backend();
+    let model = LlamaModel::load_from_file(&backend, path, &LlamaModelParams::default().with_n_gpu_layers(0)).unwrap();
+    let count = |s: &str| model.str_to_token(s, AddBos::Never).unwrap().len();
+    // Two and a half hours: real words, numbers and names, in long and short turns.
+    let turns: Vec<_> = (0..300)
+        .map(|i| {
+            let update =
+                "so the onboarding numbers were flat at 4,120 this week and Priya says support saw about the same ";
+            said(
+                i,
+                ["Priya", "Marcus", "Speaker 3"][i as usize % 3],
+                &update.repeat(1 + i as usize % 9),
+            )
+        })
+        .collect();
+    let whole: usize = turns.iter().map(|t| t.text.len()).sum();
+    let doc = title_document(&turns, |doc| Ok(count(&summary_prompt(doc)) <= 6800)).unwrap();
+    let tokens = count(&summary_prompt(&doc));
+    println!("{whole} chars said, {} reach the model in {tokens} tokens", doc.len());
+    assert!((6500..=6800).contains(&tokens), "{tokens}");
+}
+
+#[test]
+#[ignore = "Requires TAURSCRIBE_ACTIONS_GGUF and real benchmark cases"]
+fn native_real_meeting_smoke() {
     let path = std::env::var("TAURSCRIBE_ACTION_CASES").unwrap();
     let cases: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     for (id, owner) in [("E05", "Abdullah"), ("E06", "Grace"), ("E08", "")] {
@@ -289,6 +463,7 @@ fn native_nuextract_real_meeting_smoke() {
             7,
             case["meeting_date"].as_str().unwrap(),
             &turns,
+            Include::default(),
             true,
             &AtomicBool::new(false),
             |_, _| {},
@@ -299,6 +474,117 @@ fn native_nuextract_real_meeting_smoke() {
             assert!(output.items.is_empty());
         } else {
             assert!(output.items.iter().any(|a| a.assignee == owner));
+        }
+    }
+}
+
+#[test]
+fn the_old_model_serves_until_the_new_one_is_whole() {
+    let models = crate::test_support::TempDir::new();
+    let install = |dir: &str, file: &str, bytes: u64| {
+        std::fs::create_dir_all(models.path().join(dir)).unwrap();
+        let file = std::fs::File::create(models.path().join(dir).join(file)).unwrap();
+        file.set_len(bytes).unwrap();
+    };
+    let used = |downloading: &str| installed_in(models.path(), |id| id == downloading).map(|(_, id)| id);
+    assert_eq!(used(""), None);
+    install(OLD_MODEL_DIR, OLD_MODEL_FILE, OLD_MODEL_BYTES);
+    assert_eq!(used(MODEL_ID), Some(OLD_MODEL_ID));
+    install(MODEL_DIR, MODEL_FILE, 1_000);
+    assert_eq!(used(""), Some(OLD_MODEL_ID));
+    install(MODEL_DIR, MODEL_FILE, MODEL_BYTES);
+    assert_eq!(used(""), Some(MODEL_ID));
+}
+
+const EVERY_CHOICE: [(bool, bool, bool); 8] = [
+    (false, false, true),
+    (false, true, true),
+    (true, false, true),
+    (true, true, true),
+    (false, false, false),
+    (false, true, false),
+    (true, false, false),
+    (true, true, false),
+];
+fn include((group_suggestions, own_events, maybes): (bool, bool, bool)) -> Include {
+    Include {
+        group_suggestions,
+        own_events,
+        maybes,
+    }
+}
+
+#[test]
+fn the_settings_line_is_the_trained_one_and_absent_by_default() {
+    assert_eq!(Include::default().instructions(), INSTRUCTIONS);
+    let text = prompt(
+        &include((true, false, true)).instructions(),
+        "2026-12-23",
+        "[T1 0ms] You: Hi",
+    );
+    let line = r#"Return {"actions": [...]} or {"actions": []}. Settings for this user: include suggestions to the group that nobody takes on: yes. Include a person's own upcoming meetings, events and ongoing work: no. Include tentative maybe-plans: yes."#;
+    assert_eq!(text.matches(&format!("{line}\n\n{{")).count(), 2);
+}
+
+#[test]
+fn the_model_is_never_told_to_leave_maybes_out() {
+    for (suggestions, own, maybes) in EVERY_CHOICE {
+        let text = include((suggestions, own, maybes)).instructions();
+        assert!(!text.contains("maybe-plans: no"));
+        assert_eq!(text, include((suggestions, own, true)).instructions());
+        assert_eq!(text.contains("maybe-plans: yes."), suggestions || own);
+    }
+}
+
+#[test]
+fn turning_maybes_off_keeps_the_commitment_a_maybe_became() {
+    let turns = [
+        said(1, "Priya", "I might send the deck."),
+        said(2, "Priya", "OK, I will send the deck."),
+    ];
+    let raw = r#"{"actions":[
+        {"task":"Send the deck","owner":"Priya","deadline":null,"kind":"tentative","source_ids":["T1"],"evidence_quote":"I might send the deck."},
+        {"task":"Send the deck","owner":"Priya","deadline":null,"kind":"committed","source_ids":["T2"],"evidence_quote":"I will send the deck."}]}"#;
+    let mut out = DraftResult {
+        items: vec![],
+        discarded: 0,
+        passages: 1,
+    };
+    validate(&without_maybes(raw), &turns, 1, &mut out).unwrap();
+    assert_eq!(out.items.len(), 1);
+    assert_eq!(out.items[0].evidence.as_ref().unwrap().kind, "committed");
+    assert_eq!(without_maybes("{cut off"), "{cut off");
+}
+
+/// Runs the choices that give the model different instructions over the cases in
+/// TAURSCRIBE_ACTION_CASES (`[{"id","date","turns":[{id,speaker,start_ms,text}]}]`)
+/// and prints the answers.
+#[test]
+#[ignore = "Requires TAURSCRIBE_ACTIONS_GGUF and TAURSCRIBE_ACTION_CASES"]
+fn the_model_follows_each_setting() {
+    let path = std::env::var("TAURSCRIBE_ACTION_CASES").unwrap();
+    let cases: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for case in &cases {
+        let turns: Vec<SourceTurn> = serde_json::from_value(case["turns"].clone()).unwrap();
+        for choice in &EVERY_CHOICE[..4] {
+            let choice = *choice;
+            let date = case["date"].as_str().unwrap();
+            let out = extract(
+                7,
+                date,
+                &turns,
+                include(choice),
+                true,
+                &AtomicBool::new(false),
+                |_, _| {},
+            )
+            .unwrap();
+            println!(
+                "RESULT {}",
+                serde_json::json!({"id": case["id"], "choice": choice, "out": out})
+            );
+            let kept_maybe = |a: &ActionItem| a.evidence.as_ref().is_some_and(|e| e.kind == "tentative");
+            assert!(choice.2 || !out.items.iter().any(kept_maybe));
         }
     }
 }

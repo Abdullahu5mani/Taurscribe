@@ -58,7 +58,7 @@ pub struct ActionModelStatus {
     download_url: &'static str,
     model_id: &'static str,
 }
-/// NuExtract3 needs about 3 GB. On Macs and PCs with 16 GB or less, drop the
+/// Taurscribe Actions needs about 3 GB. On Macs and PCs with 16 GB or less, drop the
 /// speech model first (as idle auto-unload does) instead of holding both.
 fn make_room(app: &tauri::AppHandle, state: &AudioState, operation: &crate::state::ModelOperationGuard) {
     let Ok(mut sys) = sysinfo::System::new() else {
@@ -85,37 +85,56 @@ fn make_room(app: &tauri::AppHandle, state: &AudioState, operation: &crate::stat
         crate::events::MODEL_AUTO_UNLOADED,
         serde_json::json!({ "timeout_seconds": 0, "unloaded_engines": unloaded, "reason": "nuextract" }),
     );
-    log::warn!("[NuExtract] Unloaded {unloaded:?} to make room");
+    log::warn!("[Actions] Unloaded {unloaded:?} to make room");
 }
-/// A recording comes before NuExtract work (action items, a suggested name,
+/// What happened to Taurscribe Actions work when a recording asked it to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Yield {
+    /// Nothing was running.
+    Idle,
+    /// It stopped and let go of the recorder and the models.
+    Stopped,
+    /// Still running when the wait ran out (audit F4: this used to count as stopped).
+    StillRunning,
+}
+
+/// A recording comes before Taurscribe Actions work (action items, a suggested name,
 /// a summary): stops it and waits up to `timeout` for it to let go of the
-/// recorder and the models. True when something was stopped. The meeting's
-/// saved items are kept; the drafting can be run again from the meeting.
-pub fn yield_to_recording(timeout: std::time::Duration) -> bool {
+/// recorder and the models. The meeting's saved items are kept; the drafting
+/// can be run again from the meeting.
+pub fn yield_to_recording(timeout: std::time::Duration) -> Yield {
     if !ACTIVE.lock().map(|a| a.is_some()).unwrap_or(false) {
-        return false;
+        return Yield::Idle;
     }
     CANCEL.store(true, Ordering::Release);
-    log::warn!("[NuExtract] Stopping for a recording");
+    log::warn!("[Actions] Stopping for a recording");
     let until = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < until {
         if !ACTIVE.lock().map(|a| a.is_some()).unwrap_or(false) {
             // Its recorder and model guards drop right after.
             std::thread::sleep(std::time::Duration::from_millis(50));
-            break;
+            return Yield::Stopped;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    true
+    log::warn!("[Actions] Still running after {timeout:?}; the recording can't start yet");
+    Yield::StillRunning
 }
 
 #[tauri::command]
-pub fn get_meeting_action_model_status() -> ActionModelStatus {
-    ActionModelStatus {
-        downloaded: action_extraction::model_path().is_ok(),
+pub async fn get_meeting_action_model_status() -> ActionModelStatus {
+    // Off the UI thread: it looks on disk (audit F22).
+    tauri::async_runtime::spawn_blocking(|| ActionModelStatus {
+        downloaded: action_extraction::installed_model().is_ok(),
         download_url: action_extraction::MODEL_URL,
         model_id: action_extraction::MODEL_ID,
-    }
+    })
+    .await
+    .unwrap_or(ActionModelStatus {
+        downloaded: false,
+        download_url: action_extraction::MODEL_URL,
+        model_id: action_extraction::MODEL_ID,
+    })
 }
 #[tauri::command]
 pub fn cancel_meeting_action_generation(request_id: String) -> AppResult<()> {
@@ -191,9 +210,11 @@ where
         *active = Some(request_id);
     }
     let job = ActiveJob;
-    make_room(app, state, &operation);
+    let (room_app, room_state) = (app.clone(), state.clone());
     tauri::async_runtime::spawn_blocking(move || {
         let (_job, _transition, _operation) = (job, transition, operation);
+        // Dropping GBs of speech model weights, off the async worker (audit F22).
+        make_room(&room_app, &room_state, &_operation);
         let input = {
             let conn = super::meetings::open_connection()?;
             load(&conn)?
@@ -210,6 +231,7 @@ pub async fn generate_meeting_action_items(
     meeting_id: i64,
     request_id: String,
     use_gpu: Option<bool>,
+    include: Option<action_extraction::Include>,
 ) -> AppResult<DraftResult> {
     let progress_app = app.clone();
     let progress_id = request_id.clone();
@@ -223,9 +245,14 @@ pub async fn generate_meeting_action_items(
             cancelled: "Action-item generation cancelled",
         },
         move |conn| {
-            let date: String =
-                conn.query_row("SELECT created_at FROM meetings WHERE id=?1", [meeting_id], |r| r.get(0))?;
-            let turns = load_turns(conn, meeting_id, "This meeting has no transcript to extract actions from")?;
+            let date: String = conn.query_row("SELECT created_at FROM meetings WHERE id=?1", [meeting_id], |r| {
+                r.get(0)
+            })?;
+            let turns = load_turns(
+                conn,
+                meeting_id,
+                "This meeting has no transcript to extract actions from",
+            )?;
             Ok((date, turns))
         },
         move |(date, turns)| {
@@ -233,6 +260,7 @@ pub async fn generate_meeting_action_items(
                 meeting_id,
                 &date,
                 &turns,
+                include.unwrap_or_default(),
                 use_gpu.unwrap_or(true),
                 &CANCEL,
                 |passage, total| {
@@ -246,7 +274,7 @@ pub async fn generate_meeting_action_items(
     )
     .await
 }
-/// Suggest a name for a meeting with NuExtract3. The caller decides whether to use it.
+/// Suggest a name for a meeting with Taurscribe Actions. The caller decides whether to use it.
 #[tauri::command]
 pub async fn suggest_meeting_title(
     app: tauri::AppHandle,
@@ -261,15 +289,21 @@ pub async fn suggest_meeting_title(
         request_id,
         NuExtractErrors {
             invalid_request: "Invalid suggestion request",
-            busy: "NuExtract3 is busy with another request",
+            busy: "Taurscribe Actions is busy with another request",
             cancelled: "Name suggestion cancelled.",
         },
         move |conn| load_turns(conn, meeting_id, "This meeting has no transcript to name it from"),
-        move |turns| Ok(action_extraction::suggest_title(&turns, use_gpu.unwrap_or(true), &CANCEL)?),
+        move |turns| {
+            Ok(action_extraction::suggest_title(
+                &turns,
+                use_gpu.unwrap_or(true),
+                &CANCEL,
+            )?)
+        },
     )
     .await
 }
-/// Write a short summary of a meeting with NuExtract3. The caller decides whether to save it.
+/// Write a short summary of a meeting with Taurscribe Actions. The caller decides whether to save it.
 #[tauri::command]
 pub async fn summarize_meeting(
     app: tauri::AppHandle,
@@ -284,7 +318,7 @@ pub async fn summarize_meeting(
         request_id,
         NuExtractErrors {
             invalid_request: "Invalid summary request",
-            busy: "NuExtract3 is busy with another request",
+            busy: "Taurscribe Actions is busy with another request",
             cancelled: "Summary cancelled.",
         },
         move |conn| load_turns(conn, meeting_id, "This meeting has no transcript to summarise"),
@@ -421,7 +455,7 @@ pub struct OwedItem {
 
 /// `my_name` is "Your name" from Settings: items assigned to it count as yours too.
 pub(super) fn my_action_items_in(conn: &rusqlite::Connection, my_name: Option<&str>) -> AppResult<Vec<OwedItem>> {
-    let my_name = my_name.map(str::trim).filter(|n| !n.is_empty());
+    let my_name = my_name.map(str::trim).filter(|n| !n.is_empty()).map(str::to_lowercase);
     let mut stmt = conn
         .prepare("SELECT id, title, created_at, action_items FROM meetings WHERE action_items IS NOT NULL AND action_items != '[]' ORDER BY created_at DESC, id DESC")?;
     let rows = stmt.query_map([], |r| {
@@ -440,7 +474,7 @@ pub(super) fn my_action_items_in(conn: &rusqlite::Connection, my_name: Option<&s
         };
         for item in items {
             let who = item.assignee.trim();
-            if who.eq_ignore_ascii_case("you") || my_name.is_some_and(|n| who.eq_ignore_ascii_case(n)) {
+            if who.eq_ignore_ascii_case("you") || my_name.as_deref().is_some_and(|n| who.to_lowercase() == n) {
                 out.push(OwedItem {
                     meeting_id,
                     meeting_title: meeting_title.clone(),
@@ -506,13 +540,17 @@ pub async fn set_action_item_status(meeting_id: i64, item_id: String, status: Ac
 
 #[cfg(test)]
 mod tests {
+    /// Both yield tests use the global ACTIVE slot.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_recording_stops_nuextract_and_waits_for_it_to_let_go() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{ActiveJob, ACTIVE, CANCEL};
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
         // Nothing running: nothing to wait for.
-        assert!(!super::yield_to_recording(Duration::from_secs(1)));
+        assert_eq!(super::yield_to_recording(Duration::from_secs(1)), super::Yield::Idle);
         *ACTIVE.lock().unwrap() = Some("draft".into());
         CANCEL.store(false, Ordering::Release);
         let worker = std::thread::spawn(|| {
@@ -523,10 +561,27 @@ mod tests {
             drop(job);
         });
         let began = Instant::now();
-        assert!(super::yield_to_recording(Duration::from_secs(5)));
+        assert_eq!(super::yield_to_recording(Duration::from_secs(5)), super::Yield::Stopped);
         assert!(ACTIVE.lock().unwrap().is_none());
         assert!(began.elapsed() < Duration::from_secs(2));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn nuextract_that_wont_let_go_is_reported_not_counted_as_stopped() {
+        // Audit F4: a job stuck in its model load ignored the stop and the
+        // recording then failed with an unrelated "starting or finishing".
+        use super::{ActiveJob, ACTIVE};
+        use std::time::Duration;
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *ACTIVE.lock().unwrap() = Some("stuck".into());
+        let job = ActiveJob;
+        assert_eq!(
+            super::yield_to_recording(Duration::from_millis(60)),
+            super::Yield::StillRunning
+        );
+        drop(job);
+        assert!(ACTIVE.lock().unwrap().is_none());
     }
 
     #[test]

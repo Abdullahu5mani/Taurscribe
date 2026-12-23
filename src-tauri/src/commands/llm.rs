@@ -5,8 +5,11 @@ use tauri::State;
 
 /// Returns true if the FlowScribe model file exists and can be loaded.
 #[tauri::command]
-pub fn check_grammar_llm_available() -> bool {
-    crate::llm::v3_model_path().is_some()
+pub async fn check_grammar_llm_available() -> bool {
+    // Off the UI thread: it looks on disk (audit F22).
+    tauri::async_runtime::spawn_blocking(|| crate::llm::installed_model().is_some())
+        .await
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -109,13 +112,14 @@ pub async fn correct_text(
                     log::info!("[LLM] Correction finished. Output length: {}", formatted.len());
                     Ok(formatted)
                 }
+                // The caller keeps its own text and says that this step failed.
                 Err(e) => {
                     log::warn!("[LLM] Correction failed: {}", e);
-                    Ok(text)
+                    Err(e.to_string())
                 }
             }
         } else {
-            Err("LLM not initialized. Download FlowScribe V3 from the Models tab.".to_string())
+            Err("LLM not initialized. Download FlowScribe from the Models tab.".to_string())
         }
     })
     .await

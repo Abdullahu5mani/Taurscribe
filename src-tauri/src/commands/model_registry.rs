@@ -17,7 +17,9 @@ pub struct ModelConfig {
 
 // Hugging Face defaults
 const DEFAULT_HF_REPO: &str = "ggerganov/whisper.cpp";
-const DEFAULT_HF_BRANCH: &str = "main";
+// Commits, never "main": a file its owner replaces no longer matches the
+// checksum here, and every new download fails (the speaker model, Nov 2026).
+const DEFAULT_HF_BRANCH: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
 
 /// Build a single-file Whisper model config using the default HF repo.
 fn single_file_whisper(filename: &'static str, sha256: &'static str) -> ModelConfig {
@@ -88,14 +90,14 @@ pub const SPEAKER_MODEL_FILE: &str = "3dspeaker_speech_campplus_sv_en_voxceleb_1
 
 /// Speaker diarization ("who spoke when") for the call channel: NVIDIA
 /// Nemotron-3 Diarization. One model choice everywhere; the download is the
-/// MLX BF16 conversion on Apple Silicon and the F16 GGUF (transcribe.cpp)
+/// MLX BF16 conversion on Apple Silicon and transcribe.cpp's own BF16 GGUF
 /// elsewhere. Neither is quantized.
 pub const DIARIZATION_MODEL_ID: &str = "diarization-nemotron3";
 pub const DIARIZATION_MODEL_DIR: &str = "diarization-nemotron3";
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub const DIARIZATION_MODEL_FILE: &str = "model.safetensors";
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-pub const DIARIZATION_MODEL_FILE: &str = "nemotron-3-diarization-F16.gguf";
+pub const DIARIZATION_MODEL_FILE: &str = "Nemotron-3-Diarization-BF16.gguf";
 
 /// The meeting speaker models that are not installed, by the name Settings
 /// shows. Meetings need both: separation tells the people apart, recognition
@@ -132,9 +134,10 @@ fn diarization_model_config() -> ModelConfig {
     );
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let (repo, commit, sha) = (
-        "Glimpse-Dictation/Nemotron-3-Diarization-gguf",
-        "3bf8566b2a36b54e5951142298f806053865a297",
-        "5513da21cc39fc3ab5a36bd945324aeb013369b63172849b4ef174686e15f27c",
+        // From the engine's own project: other conversions miss fields it reads.
+        "handy-computer/Nemotron-3-Diarization-gguf",
+        "dfb4385f5adcd8a108821404b787dbf3835b4590",
+        "652f1355abeaca953a126f4241828f60ca45d07c6b4648228e571faffc358c6d",
     );
     ModelConfig {
         repo,
@@ -177,20 +180,24 @@ pub fn whisper_list_id(catalog_id: &str) -> Option<String> {
     }
     let config = get_model_config(catalog_id)?;
     let weights = config.files.iter().find(|f| f.filename.ends_with(".bin"))?;
-    Some(weights.filename.trim_start_matches("ggml-").trim_end_matches(".bin").to_string())
+    Some(
+        weights
+            .filename
+            .trim_start_matches("ggml-")
+            .trim_end_matches(".bin")
+            .to_string(),
+    )
 }
 
 pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
     match model_id {
         DIARIZATION_MODEL_ID => Some(diarization_model_config()),
         SPEAKER_MODEL_ID => Some(ModelConfig {
-            repo: "github-release:k2-fsa/sherpa-onnx",
-            branch: "speaker-recongition-models", // (sic) the release tag's spelling
+            repo: "csukuangfj/speaker-embedding-models",
+            branch: "0743f301363dec56491a490f6d6cbc9d67f9a3bf",
             files: vec![ModelFile {
                 filename: SPEAKER_MODEL_FILE,
                 remote_path: SPEAKER_MODEL_FILE,
-                // SHA-256 of the 29,596,978-byte release asset (no digest is published
-                // upstream; pinned from the first download, size matched GitHub's API).
                 sha1: "357a834f702b80161e5b981182c038e18553c1f2ca752ed6cec2052365d4129b",
             }],
             subdirectory: Some(SPEAKER_MODEL_DIR),
@@ -476,7 +483,7 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
         // SHA-256 from Hugging Face's LFS metadata (lfs.oid).
         "granite-speech-5" => Some(ModelConfig {
             repo: "handy-computer/granite-speech-5.0-470m-turboctc-gguf",
-            branch: "main",
+            branch: "0cf5be9f4bcd479989e6a24d142094d34d552daa",
             files: vec![ModelFile {
                 filename: "granite-speech-5.0-470m-turboctc-F16.gguf",
                 remote_path: "granite-speech-5.0-470m-turboctc-F16.gguf",
@@ -486,7 +493,7 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
         }),
         "cohere-transcribe-2.0-nano" => Some(ModelConfig {
             repo: "handy-computer/cohere-transcribe-2.0-nano-gguf",
-            branch: "main",
+            branch: "e964315c3683c5c767418452ccce0819f455ac11",
             files: vec![ModelFile {
                 filename: "cohere-transcribe-2.0-nano-Q8_0.gguf",
                 remote_path: "cohere-transcribe-2.0-nano-Q8_0.gguf",
@@ -496,7 +503,7 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
         }),
         "cohere-transcribe-2.0" => Some(ModelConfig {
             repo: "handy-computer/cohere-transcribe-2.0-gguf",
-            branch: "main",
+            branch: "c5ee570b152bafdede71a08da15a10526d889209",
             files: vec![ModelFile {
                 filename: "cohere-transcribe-2.0-Q8_0.gguf",
                 remote_path: "cohere-transcribe-2.0-Q8_0.gguf",
@@ -506,7 +513,7 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
         }),
         "granite-speech-5-nc" => Some(ModelConfig {
             repo: "handy-computer/granite-speech-5.0-470m-turboctc-nc-gguf",
-            branch: "main",
+            branch: "73e511af2e488994672379a3e5f9307b51d173c9",
             files: vec![ModelFile {
                 filename: "granite-speech-5.0-470m-turboctc-nc-F16.gguf",
                 remote_path: "granite-speech-5.0-470m-turboctc-nc-F16.gguf",
@@ -515,6 +522,17 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
             subdirectory: Some("granite-speech-5-nc"),
         }),
 
+        "taurscribe-actions-4b-q4" => Some(ModelConfig {
+            repo: "Abdullahu5mani/Taurscribe-Actions-4B-GGUF",
+            branch: "98b0d23ef2f7a11d522225a29c6ecb702afbf306",
+            files: vec![ModelFile {
+                filename: "taurscribe-actions-4b-Q4_0.gguf",
+                remote_path: "taurscribe-actions-4b-Q4_0.gguf",
+                sha1: "7672a699dc4bee0e82b62d14aac276ef13b96b9665fea998113c46e7d19cd796",
+            }],
+            subdirectory: Some("taurscribe_actions"),
+        }),
+        // Replaced by Taurscribe Actions; still used and deletable where installed.
         "nuextract3-4b-q4" => Some(ModelConfig {
             repo: "numind/NuExtract3-GGUF",
             branch: "28a1aae6288c5d50bdf999ca2e572240966d669b",
@@ -528,10 +546,22 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
 
         // ── LLM ───────────────────────────────────────────────────────────────
         // SHA-256 sourced from HuggingFace LFS metadata (lfs.oid).
-        // FlowScribe v3: Qwen3.5-0.8B fine-tune, F16 (see scripts/flowscribe_train).
+        // FlowScribe 350M: Granite 4.0 H 350M fine-tune, Q8_0.
+        "flowscribe-350m" => Some(ModelConfig {
+            repo: "Abdullahu5mani/FlowScribe-350M-GGUF",
+            branch: "367d945ec3a65d755546850204f604ad56da3b19",
+            files: vec![ModelFile {
+                filename: "flowscribe-350m-Q8_0.gguf",
+                remote_path: "flowscribe-350m-Q8_0.gguf",
+                sha1: "7fff9f2f75b690ce420fc714cd4564b3a9d094137bc51c4d2eae054c1b0c7e9d",
+            }],
+            subdirectory: Some("flowscribe_350m"),
+        }),
+        // FlowScribe v3 (Qwen3.5-0.8B, F16), replaced by the 350M model; still
+        // used and deletable where installed.
         "flowscribe-qwen3.5-0.8b-v3" => Some(ModelConfig {
             repo: "Abdullahu5mani/flowscribe-qwen3.5-0.8b-v3",
-            branch: "main",
+            branch: "14c78821d7ce37cdc57672b7993888b6da53303c",
             files: vec![ModelFile {
                 filename: "flowscribe-v3-f16.gguf",
                 remote_path: "flowscribe-v3-f16.gguf",
@@ -551,7 +581,10 @@ mod tests {
     #[test]
     fn quantized_gguf_models_have_pinned_downloads() {
         for (id, repo) in [
-            ("cohere-transcribe-2.0-nano", "handy-computer/cohere-transcribe-2.0-nano-gguf"),
+            (
+                "cohere-transcribe-2.0-nano",
+                "handy-computer/cohere-transcribe-2.0-nano-gguf",
+            ),
             ("cohere-transcribe-2.0", "handy-computer/cohere-transcribe-2.0-gguf"),
         ] {
             let config = get_model_config(id).expect("GGUF registry entry");
@@ -687,10 +720,11 @@ mod model_page_tests {
         );
         assert_eq!(
             model_page_url(SPEAKER_MODEL_ID).as_deref(),
-            Some("https://github.com/k2-fsa/sherpa-onnx/releases")
+            Some("https://huggingface.co/csukuangfj/speaker-embedding-models")
         );
         assert_eq!(model_page_url("no-such-model"), None);
-        for url in get_model_page_urls(vec!["granite-speech-5-nc".into(), "cohere-transcribe-2.0-nano".into()]).values() {
+        for url in get_model_page_urls(vec!["granite-speech-5-nc".into(), "cohere-transcribe-2.0-nano".into()]).values()
+        {
             assert!(!url.contains("/resolve/") && !url.ends_with(".gguf"), "{url}");
         }
     }
@@ -704,9 +738,11 @@ mod path_safety_tests {
     const IDS: &[&str] = &[
         "cohere-transcribe-2.0",
         "cohere-transcribe-2.0-nano",
+        "flowscribe-350m",
         "flowscribe-qwen3.5-0.8b-v3",
         "granite-speech-5-nc",
         "nuextract3-4b-q4",
+        "taurscribe-actions-4b-q4",
         "whisper-base",
         "whisper-base-coreml",
         "whisper-base-en",
@@ -807,5 +843,40 @@ mod catalog_tests {
         for id in [SPEAKER_MODEL_ID, DIARIZATION_MODEL_ID] {
             assert!(ids.iter().any(|listed| listed == id), "{id} is missing from Settings");
         }
+    }
+
+    #[test]
+    fn every_download_is_pinned_to_a_commit() {
+        for id in catalog_ids() {
+            let branch = get_model_config(&id).unwrap().branch;
+            assert!(
+                branch.len() == 40 && branch.chars().all(|c| c.is_ascii_hexdigit()),
+                "{id}: {branch}"
+            );
+        }
+    }
+
+    /// Asks Hugging Face for every file's checksum: run it before a release.
+    #[test]
+    #[ignore = "needs the internet"]
+    fn every_download_still_matches_its_checksum() {
+        let mut wrong = Vec::new();
+        for id in catalog_ids() {
+            let config = get_model_config(&id).unwrap();
+            for file in &config.files {
+                let url = format!(
+                    "https://huggingface.co/{}/resolve/{}/{}",
+                    config.repo, config.branch, file.remote_path
+                );
+                let head = std::process::Command::new("curl")
+                    .args(["-sI", "-m", "30", &url])
+                    .output()
+                    .unwrap();
+                if !String::from_utf8_lossy(&head.stdout).contains(file.sha1) {
+                    wrong.push(format!("{id}: {url}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

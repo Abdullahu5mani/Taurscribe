@@ -39,7 +39,11 @@ fn main() {
     for d in transcribe_cpp::devices() {
         println!("device: {d:?}");
     }
-    let options = transcribe_cpp::ModelOptions { backend, device, ..Default::default() };
+    let options = transcribe_cpp::ModelOptions {
+        backend,
+        device,
+        ..Default::default()
+    };
     let mut gguf = taurscribe_lib::gguf_asr::GgufAsr::load_with(Path::new(&a[1]), &options).expect("gguf load");
     println!("gguf loaded on {} in {:.2}s", gguf.backend(), t.elapsed().as_secs_f32());
 

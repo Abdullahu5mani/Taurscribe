@@ -134,8 +134,8 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
     const olderModels = models.filter(m => m.retired && m.downloaded);
     const whisperModel = offered.find(m => m.type === 'Whisper');
     const whisperEncoder = offered.find(m => m.type === 'CoreML');
-    const llmModels = models.filter(m => m.type === 'LLM' && m.id !== 'nuextract3-4b-q4');
-    const actionModels = models.filter(m => m.id === 'nuextract3-4b-q4');
+    const llmModels = models.filter(m => m.type === 'LLM' && !m.retired && m.id !== 'taurscribe-actions-4b-q4');
+    const actionModels = models.filter(m => m.id === 'taurscribe-actions-4b-q4');
     // The two speaker models are one "Meeting speakers" download.
     const speakerBundle = meetingSpeakersModel(models);
     const speakerBundleProgress = meetingSpeakersProgress(models, downloadProgress);

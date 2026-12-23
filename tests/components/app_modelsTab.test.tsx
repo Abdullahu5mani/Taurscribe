@@ -187,10 +187,10 @@ test("extras are plain rows named for what they do, each with its size", async (
     const extras = await screen.findByTestId("models-group-extras");
     const titles = Array.from(extras.querySelectorAll("h3")).map((h) => h.textContent);
     expect(titles).toEqual(["Extras", "Clean up my dictation", "Tell speakers apart", "Draft meeting action items"]);
-    expect(within(extras).getByTestId("models-group-postprocessing").textContent).toContain(model("flowscribe-qwen3.5-0.8b-v3").size);
-    expect(within(extras).getByTestId("models-group-actions").textContent).toContain(model("nuextract3-4b-q4").size);
+    expect(within(extras).getByTestId("models-group-postprocessing").textContent).toContain(model("flowscribe-350m").size);
+    expect(within(extras).getByTestId("models-group-actions").textContent).toContain(model("taurscribe-actions-4b-q4").size);
     expect(within(extras).getByTestId("models-group-speaker").textContent).toContain("227 MB");
-    expect(extras.textContent).not.toMatch(/NuExtract|Qwen3\.5|Q4_K_M|Nemotron|CAM\+\+/);
+    expect(extras.textContent).not.toMatch(/Taurscribe Actions|Qwen3\.5|Q4_K_M|Nemotron|CAM\+\+/);
     // The speaker row keeps the name the rest of the app uses for it ("Install Meeting speakers…").
     expect(within(extras).getByTestId("models-group-speaker").textContent).toContain("Meeting speakers");
 });

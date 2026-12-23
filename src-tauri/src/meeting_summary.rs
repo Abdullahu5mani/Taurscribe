@@ -1,4 +1,4 @@
-//! Saved notes are heuristic. NuExtract drafts are generated separately and
+//! Saved notes are heuristic. Taurscribe Actions drafts are generated separately and
 //! reviewed before acceptance.
 
 use crate::diarization::DiarizedTurn;
@@ -160,7 +160,7 @@ fn is_placeholder_title(title: &str, app_name: &str) -> bool {
         )
 }
 
-/// Metadata remains immediate; action items are generated with NuExtract3 and reviewed.
+/// Metadata remains immediate; action items are generated with Taurscribe Actions and reviewed.
 pub fn extract_summary_metadata(turns: &[DiarizedTurn], title: &str) -> MeetingSummaryOutput {
     let notes = extract_summary_heuristics(turns, title);
     MeetingSummaryOutput {
@@ -276,7 +276,11 @@ pub fn extract_summary_heuristics(turns: &[DiarizedTurn], default_title: &str) -
         }
     }
 
-    HeuristicNotes { title, category, summary }
+    HeuristicNotes {
+        title,
+        category,
+        summary,
+    }
 }
 
 pub struct HeuristicNotes {
