@@ -30,9 +30,7 @@ use taurscribe_lib::whisper::WhisperManager;
 
 #[path = "support/eval_common.rs"]
 mod eval_common;
-use eval_common::{
-    load_manifest, print_wer_summary, transcribe_granite_chunked, transcribe_whisper_chunked, wer,
-};
+use eval_common::{load_manifest, print_wer_summary, transcribe_granite_chunked, transcribe_whisper_chunked, wer};
 
 // ── File preprocessing ────────────────────────────────────────────────────────
 

@@ -20,6 +20,8 @@ pub const FILE_TRANSCRIPTION_PAUSED: &str = "file-transcription-paused";
 pub const FILE_TRANSCRIPTION_PROGRESS: &str = "file-transcription-progress";
 pub const GRAMMAR_LLM_UNLOADED: &str = "grammar-llm-unloaded";
 pub const HOTKEY_BOOKMARK: &str = "hotkey-bookmark";
+/// Escape while a dictation into a recorded call is on.
+pub const HOTKEY_CANCEL_DICTATION: &str = "hotkey-cancel-dictation";
 pub const HOTKEY_START_RECORDING: &str = "hotkey-start-recording";
 pub const HOTKEY_STOP_RECORDING: &str = "hotkey-stop-recording";
 pub const HOTKEY_TOGGLE_RECORDING: &str = "hotkey-toggle-recording";

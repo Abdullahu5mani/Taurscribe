@@ -87,6 +87,11 @@ pub fn compute_topology_from_cores(cores: &[(u8, usize)]) -> Option<HybridCpuTop
         total_cores: cores.len(),
     })
 }
+/// Bytes a RelationProcessorCore record needs before GroupMask[0] can be read:
+/// the 8-byte header, PROCESSOR_RELATIONSHIP's 24-byte head, then
+/// GroupMask[0].Mask (a KAFFINITY, pointer-sized) and GroupMask[0].Group (u16).
+pub const MIN_CORE_RECORD: usize = 32 + std::mem::size_of::<usize>() + 2;
+
 /// Serializes or parses raw binary buffer representation of Windows `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` records.
 pub fn parse_processor_info_bytes(buffer: &[u8]) -> Option<Vec<(u8, usize)>> {
     let mut offset = 0usize;
@@ -94,36 +99,51 @@ pub fn parse_processor_info_bytes(buffer: &[u8]) -> Option<Vec<(u8, usize)>> {
 
     while offset + 8 <= buffer.len() {
         let rel = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().ok()?);
-        let size = u32::from_ne_bytes(buffer[offset + 4..offset + 8].try_into().ok()?);
-        if size == 0 || offset + (size as usize) > buffer.len() {
+        let size = u32::from_ne_bytes(buffer[offset + 4..offset + 8].try_into().ok()?) as usize;
+        // A record smaller than its own header, or running past the buffer,
+        // means the rest can't be trusted: stop rather than slide mid-record.
+        let Some(end) = offset.checked_add(size).filter(|&end| size >= 8 && end <= buffer.len()) else {
             break;
-        }
+        };
+        let record = &buffer[offset..end];
 
-        // RelationProcessorCore = 0
-        if rel == 0 && size >= 36 {
-            let eff = buffer[offset + 9];
-            let group_count = u16::from_ne_bytes(buffer[offset + 30..offset + 32].try_into().ok()?);
-            if group_count > 0 && offset + 32 + std::mem::size_of::<usize>() <= buffer.len() {
-                let mask = usize::from_ne_bytes(
-                    buffer[offset + 32..offset + 32 + std::mem::size_of::<usize>()]
-                        .try_into()
-                        .ok()?,
-                );
-                cores.push((eff, mask));
+        // RelationProcessorCore = 0; every field read lies inside this record.
+        if rel == 0 && size >= MIN_CORE_RECORD {
+            let eff = record[9];
+            let group_count = u16::from_ne_bytes(record[30..32].try_into().ok()?);
+            if group_count > 0 {
+                let mask_end = 32 + std::mem::size_of::<usize>();
+                let mask = usize::from_ne_bytes(record[32..mask_end].try_into().ok()?);
+                let group = u16::from_ne_bytes(record[mask_end..mask_end + 2].try_into().ok()?);
+                cores.push((eff, group, mask));
             }
         }
-        offset += size as usize;
+        offset = end;
     }
 
-    if cores.is_empty() {
-        None
-    } else {
-        Some(cores)
+    single_group_cores(cores)
+}
+
+/// `(efficiency_class, mask)` per core when every core is in one processor
+/// group, else None. An affinity mask only addresses one group: ORing masks
+/// from several groups (machines with more than 64 logical CPUs) would pin
+/// the thread to the wrong CPUs of whichever group it runs in.
+pub fn single_group_cores(cores: Vec<(u8, u16, usize)>) -> Option<Vec<(u8, usize)>> {
+    let first_group = cores.first()?.1;
+    if cores.iter().any(|&(_, group, _)| group != first_group) {
+        log::info!("[PERF] CPU cores span several processor groups; skipping P-core pinning");
+        return None;
     }
+    Some(cores.into_iter().map(|(eff, _, mask)| (eff, mask)).collect())
 }
 
 /// Helper to synthesize a raw binary buffer for a processor core record.
 pub fn build_synthetic_core_record(efficiency_class: u8, mask: usize) -> Vec<u8> {
+    build_synthetic_core_record_in_group(efficiency_class, mask, 0)
+}
+
+/// Same, with GroupMask[0].Group set to `group`.
+pub fn build_synthetic_core_record_in_group(efficiency_class: u8, mask: usize, group: u16) -> Vec<u8> {
     let mut rec = Vec::with_capacity(48);
     rec.extend_from_slice(&0u32.to_ne_bytes()); // RelationProcessorCore = 0
     let size = (32 + std::mem::size_of::<usize>() + 8) as u32;
@@ -133,7 +153,7 @@ pub fn build_synthetic_core_record(efficiency_class: u8, mask: usize) -> Vec<u8>
     rec.extend_from_slice(&[0u8; 20]); // Reserved[20]
     rec.extend_from_slice(&1u16.to_ne_bytes()); // GroupCount = 1
     rec.extend_from_slice(&mask.to_ne_bytes()); // GroupMask[0].Mask
-    rec.extend_from_slice(&0u16.to_ne_bytes()); // Group
+    rec.extend_from_slice(&group.to_ne_bytes()); // Group
     rec.extend_from_slice(&[0u8; 6]); // Reserved2[3]
     rec
 }
@@ -161,35 +181,51 @@ mod windows_impl {
                 return None;
             }
 
-            let mut buffer = vec![0u8; length as usize];
+            // u64 words so the records start 8-byte aligned, as the struct needs.
+            let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
             let p_info = buffer.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
 
             if GetLogicalProcessorInformationEx(RelationProcessorCore, Some(p_info), &mut length).is_err() {
                 return None;
             }
 
+            let bytes = (length as usize).min(buffer.len() * 8);
+            let base = buffer.as_ptr() as *const u8;
             let mut offset = 0usize;
             let mut cores = Vec::new();
+            // Relationship (u32) + Size (u32) open every record.
+            const HEADER: usize = 8;
 
-            while offset < length as usize {
-                let item = &*(buffer.as_ptr().add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
-                if item.Relationship == RelationProcessorCore {
-                    let proc = &item.Anonymous.Processor;
-                    let eff = proc.EfficiencyClass;
-                    let mask = if proc.GroupCount > 0 { proc.GroupMask[0].Mask } else { 0 };
-                    cores.push((eff, mask));
-                }
-                if item.Size == 0 {
+            // Records are variable length (a core's is shorter than the full
+            // struct), so read fields through raw pointers, never a reference
+            // to the whole struct, and only within the record's own Size.
+            while offset + HEADER <= bytes {
+                let p = base.add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
+                // SAFETY: the header lies inside the buffer (loop condition);
+                // read_unaligned needs no alignment.
+                let size = std::ptr::addr_of!((*p).Size).read_unaligned() as usize;
+                let relationship = std::ptr::addr_of!((*p).Relationship).read_unaligned();
+                if size < HEADER || offset + size > bytes {
                     break;
                 }
-                offset += item.Size as usize;
+                // Only a record whose own Size covers GroupMask[0] is read: a
+                // truncated one would put those reads in the next record.
+                if relationship == RelationProcessorCore && size >= MIN_CORE_RECORD {
+                    // SAFETY: Size (checked above) covers the PROCESSOR_RELATIONSHIP
+                    // head and GroupMask[0], all inside the buffer.
+                    let proc = std::ptr::addr_of!((*p).Anonymous.Processor);
+                    let eff = std::ptr::addr_of!((*proc).EfficiencyClass).read_unaligned();
+                    let groups = std::ptr::addr_of!((*proc).GroupCount).read_unaligned();
+                    if groups > 0 {
+                        let mask = std::ptr::addr_of!((*proc).GroupMask[0].Mask).read_unaligned();
+                        let group = std::ptr::addr_of!((*proc).GroupMask[0].Group).read_unaligned();
+                        cores.push((eff, group, mask));
+                    }
+                }
+                offset += size;
             }
 
-            if cores.is_empty() {
-                None
-            } else {
-                Some(cores)
-            }
+            single_group_cores(cores)
         }
     }
 
@@ -213,11 +249,18 @@ mod windows_impl {
             // 1. Thread affinity pinning (if hybrid CPU detected)
             if let Some(mask) = get_performance_core_affinity_mask() {
                 let prev_mask = SetThreadAffinityMask(thread, mask);
-                log::info!(
-                    "[PERF] Windows P-core thread affinity applied (mask={:#x}, previous={:#x})",
-                    mask,
-                    prev_mask
-                );
+                if prev_mask == 0 {
+                    log::warn!(
+                        "[WARN] SetThreadAffinityMask({mask:#x}) failed: {:?}",
+                        windows::core::Error::from_win32()
+                    );
+                } else {
+                    log::info!(
+                        "[PERF] Windows P-core thread affinity applied (mask={:#x}, previous={:#x})",
+                        mask,
+                        prev_mask
+                    );
+                }
             }
 
             // 2. Thread priority elevation
@@ -228,21 +271,79 @@ mod windows_impl {
             }
 
             // 3. Disable EcoQoS power throttling
-            let mut throttle = THREAD_POWER_THROTTLING_STATE {
-                Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-                ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-                StateMask: 0,
-            };
-            let res = SetThreadInformation(
-                thread,
+            if disable_power_throttling() {
+                log::info!("[PERF] Windows EcoQoS power throttling disabled for worker thread");
+            }
+        }
+    }
+
+    /// For the calling thread.
+    fn disable_power_throttling() -> bool {
+        let mut throttle = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let res = unsafe {
+            SetThreadInformation(
+                GetCurrentThread(),
                 ThreadPowerThrottling,
                 &mut throttle as *mut _ as *const _,
                 std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
-            );
-            if let Err(e) = res {
-                log::warn!("[WARN] Failed to disable Windows thread power throttling: {:?}", e);
+            )
+        };
+        if let Err(e) = &res {
+            log::warn!("[WARN] Failed to disable Windows thread power throttling: {:?}", e);
+        }
+        res.is_ok()
+    }
+
+    /// Background inference (a meeting's processing, files, imports, the live
+    /// catch-up) isn't throttled by EcoQoS, without the priority boost and
+    /// P-core pinning that would make it compete with a dictation (audit F23).
+    pub fn keep_background_inference_at_speed() {
+        disable_power_throttling();
+    }
+
+    /// Puts the whole process back at normal CPU and memory priority when it
+    /// was started lower. Task Scheduler starts programs at BelowNormal with low
+    /// memory priority, and then a model's small reads ran at ~90 MB/s instead
+    /// of ~1.4 GB/s: Cohere Transcribe took 28 s to load on an RTX 4070 laptop
+    /// instead of ~2.5 s. A higher priority someone chose is left alone.
+    pub fn restore_normal_process_priority() {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetPriorityClass, ProcessMemoryPriority, SetPriorityClass, SetProcessInformation,
+            BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL,
+            NORMAL_PRIORITY_CLASS,
+        };
+        unsafe {
+            let process = GetCurrentProcess();
+            let class = GetPriorityClass(process);
+            if class != BELOW_NORMAL_PRIORITY_CLASS.0 && class != IDLE_PRIORITY_CLASS.0 {
+                return;
+            }
+            let was = if class == IDLE_PRIORITY_CLASS.0 {
+                "Idle"
             } else {
-                log::info!("[PERF] Windows EcoQoS power throttling disabled for worker thread");
+                "BelowNormal"
+            };
+            if let Err(e) = SetPriorityClass(process, NORMAL_PRIORITY_CLASS) {
+                log::warn!("[PERF] Started at {was} priority and couldn't raise it: {e:?}");
+                return;
+            }
+            let memory = MEMORY_PRIORITY_INFORMATION {
+                MemoryPriority: MEMORY_PRIORITY_NORMAL,
+            };
+            let memory_set = SetProcessInformation(
+                process,
+                ProcessMemoryPriority,
+                &memory as *const _ as *const _,
+                std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+            );
+            if let Err(e) = memory_set {
+                log::warn!("[PERF] Raised from {was} to Normal priority, but not memory priority: {e:?}");
+            } else {
+                log::info!("[PERF] Started at {was} priority (e.g. by Task Scheduler); raised to Normal");
             }
         }
     }
@@ -250,8 +351,15 @@ mod windows_impl {
 
 #[cfg(target_os = "windows")]
 pub use windows_impl::{
-    apply_thread_performance_affinity, get_performance_core_affinity_mask, query_logical_processor_cores,
+    apply_thread_performance_affinity, get_performance_core_affinity_mask, keep_background_inference_at_speed,
+    query_logical_processor_cores, restore_normal_process_priority,
 };
+
+#[cfg(not(target_os = "windows"))]
+pub fn restore_normal_process_priority() {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn keep_background_inference_at_speed() {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn get_performance_core_affinity_mask() -> Option<usize> {
@@ -472,5 +580,28 @@ mod tests {
             assert_eq!(get_performance_core_affinity_mask(), None);
             apply_thread_performance_affinity();
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetPriorityClass, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    };
+
+    #[test]
+    fn a_process_started_low_comes_back_to_normal_and_workers_run_unthrottled() {
+        unsafe {
+            SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS).unwrap();
+        }
+        super::restore_normal_process_priority();
+        assert_eq!(
+            unsafe { GetPriorityClass(GetCurrentProcess()) },
+            NORMAL_PRIORITY_CLASS.0
+        );
+        // Must not fail or panic on a background thread.
+        std::thread::spawn(super::keep_background_inference_at_speed)
+            .join()
+            .unwrap();
     }
 }

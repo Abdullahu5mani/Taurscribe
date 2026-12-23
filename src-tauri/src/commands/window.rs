@@ -165,6 +165,7 @@ pub fn set_overlay_state(
             queued,
             waiting,
             words,
+            clipboard_restored: None,
         },
     );
 }
@@ -210,7 +211,9 @@ pub fn open_app_folder(app: tauri::AppHandle, folder: AppFolder) -> Result<(), S
 /// is only sent where WebKit answers to it.
 #[cfg(target_os = "macos")]
 pub(crate) fn collect_hidden_page_garbage(app: &tauri::AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
     let _ = window.with_webview(|webview| unsafe {
         use objc2::runtime::AnyObject;
         use objc2::{msg_send, sel};

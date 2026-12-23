@@ -1,21 +1,98 @@
 #[test]
 fn the_final_meeting_model_defaults_to_cohere_2b_then_nano_and_live_keeps_the_live_transcript() {
     use super::capture_plan::final_model_choice;
-    let both = vec!["cohere-transcribe-2.0-nano".to_string(), "cohere-transcribe-2.0".to_string()];
-    assert_eq!(final_model_choice(None, &both).as_deref(), Some("cohere-transcribe-2.0"));
-    assert_eq!(final_model_choice(None, &both[..1]).as_deref(), Some("cohere-transcribe-2.0-nano"));
+    let both = vec![
+        "cohere-transcribe-2.0-nano".to_string(),
+        "cohere-transcribe-2.0".to_string(),
+    ];
+    assert_eq!(
+        final_model_choice(None, &both).as_deref(),
+        Some("cohere-transcribe-2.0")
+    );
+    assert_eq!(
+        final_model_choice(None, &both[..1]).as_deref(),
+        Some("cohere-transcribe-2.0-nano")
+    );
     assert_eq!(final_model_choice(None, &[]), None);
     // Without Cohere, Granite (as Settings shows); a Granite live pass then keeps its transcript.
     let granite = vec!["granite-speech-5-nc".to_string()];
-    assert_eq!(final_model_choice(None, &granite).as_deref(), Some("granite-speech-5-nc"));
+    assert_eq!(
+        final_model_choice(None, &granite).as_deref(),
+        Some("granite-speech-5-nc")
+    );
     assert_eq!(
         super::capture_plan::CapturePlan::meeting_model_for(
-            ASREngine::Granite, Some("granite-speech-5-nc"), Some("granite-speech-5-nc"), &granite, &granite),
+            ASREngine::Granite,
+            Some("granite-speech-5-nc"),
+            Some("granite-speech-5-nc"),
+            &granite,
+            &granite
+        ),
         None
     );
     assert_eq!(final_model_choice(Some("live"), &both), None);
     // A saved choice is passed on; meeting_model_for checks it is still installed.
-    assert_eq!(final_model_choice(Some("granite-speech-5"), &both).as_deref(), Some("granite-speech-5"));
+    assert_eq!(
+        final_model_choice(Some("granite-speech-5"), &both).as_deref(),
+        Some("granite-speech-5")
+    );
+}
+
+#[test]
+fn a_deleted_meeting_model_gives_way_to_the_default_settings_shows() {
+    let granite = vec!["granite-speech-5".to_string()];
+    let installed = vec![
+        "granite-speech-5".to_string(),
+        "cohere-transcribe-2.0".to_string(),
+        "tiny.en-q5_1".to_string(),
+    ];
+    let pick = |engine, model, chosen| {
+        super::capture_plan::CapturePlan::meeting_model_for(engine, model, chosen, &installed, &granite)
+    };
+    let deleted = Some("cohere-transcribe-2.0-nano");
+    let cohere = Some((ASREngine::Cohere, "cohere-transcribe-2.0".to_string()));
+    assert_eq!(pick(ASREngine::Granite, Some("granite-speech-5"), deleted), cohere);
+    assert_eq!(pick(ASREngine::Whisper, Some("tiny.en-q5_1"), deleted), cohere);
+    // Already loaded for the live preview: its transcript is the final one.
+    assert_eq!(pick(ASREngine::Cohere, Some("cohere-transcribe-2.0"), deleted), None);
+    // With no default installed either, the small-model upgrade still applies.
+    let only = vec!["tiny.en-q5_1".to_string()];
+    assert_eq!(
+        super::capture_plan::CapturePlan::meeting_model_for(
+            ASREngine::Whisper,
+            Some("tiny.en-q5_1"),
+            deleted,
+            &only,
+            &[],
+        ),
+        None
+    );
+}
+
+#[test]
+fn a_second_pass_saved_under_its_catalog_name_still_runs() {
+    use super::capture_plan::{final_model_choice, meeting_model_setting, set_meeting_model, CapturePlan};
+    let installed = vec!["large-v3-turbo-q5_0".to_string(), "tiny.en-q5_1".to_string()];
+    for saved in ["whisper-large-v3-turbo-q5_0", "large-v3-turbo-q5_0"] {
+        set_meeting_model(Some(saved.into()));
+        let chosen = final_model_choice(meeting_model_setting().as_deref(), &installed);
+        assert_eq!(
+            CapturePlan::meeting_model_for(
+                ASREngine::Whisper,
+                Some("tiny.en-q5_1"),
+                chosen.as_deref(),
+                &installed,
+                &[],
+            ),
+            Some((ASREngine::Whisper, "large-v3-turbo-q5_0".to_string())),
+            "{saved}"
+        );
+    }
+    set_meeting_model(Some("whisper-tiny-en-q5_1".into()));
+    assert_eq!(meeting_model_setting().as_deref(), Some("tiny.en-q5_1"));
+    set_meeting_model(Some("live".into()));
+    assert_eq!(meeting_model_setting().as_deref(), Some("live"));
+    set_meeting_model(None);
 }
 
 #[test]
@@ -68,6 +145,8 @@ fn incomplete_meeting_event_includes_warning_and_recovery_path() {
         history: HistoryOutcome::Skipped,
         warnings: vec!["960 frames were lost".into()],
         recording_path: Some("/tmp/retained-stereo.wav".into()),
+        paste_token: None,
+        target_window: None,
     };
     let payload = meeting_finished_payload(&Ok(outcome));
     assert_eq!(payload["meeting_id"], 12);
@@ -291,7 +370,8 @@ fn installed_cohere_keeps_words_across_dictation_and_file_chunk_boundaries() {
         let mut pcm = vec![0.0; lead_ms * 16];
         pcm.extend_from_slice(&speech);
         audio_preprocess::preprocess_assembled_speech_16k(&mut pcm);
-        let text = transcribe_final_pass_chunks(&pcm, None, |chunk| cohere.transcribe_chunk(chunk, 16000, None)).unwrap();
+        let text =
+            transcribe_final_pass_chunks(&pcm, None, |chunk| cohere.transcribe_chunk(chunk, 16000, None)).unwrap();
         eprintln!("Cohere final ({lead_ms} ms lead): {text}");
         assert!(text.to_lowercase().contains("weeks leading"), "{text}");
     }
@@ -353,7 +433,10 @@ fn an_abandoned_call_is_deleted_and_no_longer_live() {
     assert!(finish.discard_abandoned_call(true, source.to_str()));
     assert!(!source.exists());
     assert!(!crate::recording_recovery::open_marker(&source).exists());
-    assert!(!crate::recording_recovery::is_live(&source), "the discarded call stayed registered as live");
+    assert!(
+        !crate::recording_recovery::is_live(&source),
+        "the discarded call stayed registered as live"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -372,6 +455,45 @@ fn window_seams_do_not_repeat_words_when_an_edge_word_is_cut() {
     let mut t = "she said no".to_string();
     append_transcript_with_word_overlap(&mut t, "well no way");
     assert_eq!(t, "she said no well no way");
+}
+
+#[test]
+fn text_without_spaces_is_joined_by_its_characters() {
+    for (first, second, expected) in [
+        (
+            "今日はいい天気ですね散歩に",
+            "散歩に行きましょう",
+            "今日はいい天気ですね散歩に行きましょう",
+        ),
+        // The first window ended its last sentence too soon.
+        (
+            "今日はいい天気ですね。散歩に。",
+            "散歩に行きましょう。",
+            "今日はいい天気ですね。散歩に行きましょう。",
+        ),
+        // Cut off inside a word at both edges.
+        (
+            "明日の会議は三時からでつ",
+            "あ会議は三時からですよね",
+            "明日の会議は三時からですよね",
+        ),
+        // Nothing shared: no space either.
+        (
+            "今日はいい天気ですね。",
+            "明日は雨です。",
+            "今日はいい天気ですね。明日は雨です。",
+        ),
+        // One character in common is chance.
+        ("これは本", "本当ですか", "これは本本当ですか"),
+        ("สวัสดีครับ", "ครับผม", "สวัสดีครับผม"),
+        // Korean and English have spaces.
+        ("안녕하세요 오늘은", "오늘은 회의가", "안녕하세요 오늘은 회의가"),
+        ("we use 東京", "tokyo office", "we use 東京 tokyo office"),
+    ] {
+        let mut text = first.to_string();
+        append_transcript_with_word_overlap(&mut text, second);
+        assert_eq!(text, expected);
+    }
 }
 
 #[test]
@@ -563,7 +685,11 @@ fn a_dictation_whose_final_pass_failed_keeps_its_recording() {
 }
 
 fn meeting_for_saving<M>(at_start: Option<M>, at_stop: Option<M>, meeting: bool) -> Option<M> {
-    let mode = if meeting { CaptureMode::Call } else { CaptureMode::Dictation };
+    let mode = if meeting {
+        CaptureMode::Call
+    } else {
+        CaptureMode::Dictation
+    };
     super::capture_plan::CapturePlan::resolve(mode, None, None)
         .finish()
         .meeting_for_saving(at_start, at_stop)
@@ -668,9 +794,7 @@ fn whisper_final_pass_leaves_whisper_unlocked_during_load_and_vad() {
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("worker reached load_audio");
     {
-        let _guard = whisper
-            .try_lock()
-            .expect("Whisper must stay unlocked during WAV load");
+        let _guard = whisper.try_lock().expect("Whisper must stay unlocked during WAV load");
     }
     load_go_tx.send(()).unwrap();
 
@@ -678,9 +802,7 @@ fn whisper_final_pass_leaves_whisper_unlocked_during_load_and_vad() {
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("worker reached VAD");
     {
-        let _guard = whisper
-            .try_lock()
-            .expect("Whisper must stay unlocked during VAD");
+        let _guard = whisper.try_lock().expect("Whisper must stay unlocked during VAD");
     }
     vad_go_tx.send(()).unwrap();
 

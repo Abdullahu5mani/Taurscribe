@@ -77,7 +77,14 @@ impl Status {
     fn request(&mut self, state: AppState, detail: Option<String>, now: Instant) -> bool {
         if hold_for(state).is_some() {
             // A dictation's outcome ends its processing: don't go back to it.
-            if matches!(self.base, AppState::Processing | AppState::ProcessingSpeech | AppState::Grammar) {
+            // A discard ends the recording itself.
+            let discarded = state == AppState::Cancelled && is_recording_state(self.base);
+            if discarded
+                || matches!(
+                    self.base,
+                    AppState::Processing | AppState::ProcessingSpeech | AppState::Grammar
+                )
+            {
                 self.base = AppState::Ready;
             }
         } else {
@@ -204,13 +211,23 @@ pub fn set_keeping_meeting(app: &AppHandle, state: AppState) -> Result<(), Strin
 
 /// Changes only the call the tray shows; the state (processing, downloading,
 /// an error…) stays.
-pub fn set_meeting(app: &AppHandle, platform: Option<&str>, process: Option<&str>, pid: Option<u32>) -> Result<(), String> {
+pub fn set_meeting(
+    app: &AppHandle,
+    platform: Option<&str>,
+    process: Option<&str>,
+    pid: Option<u32>,
+) -> Result<(), String> {
     STATUS.lock().map_err(|e| e.to_string())?.meeting = meeting_of(platform, process, pid);
     render(app)
 }
 
 /// `meeting`: None keeps the current call, Some(call or none) replaces it.
-fn set_with(app: &AppHandle, state: AppState, meeting: Option<Option<Meeting>>, detail: Option<String>) -> Result<(), String> {
+fn set_with(
+    app: &AppHandle,
+    state: AppState,
+    meeting: Option<Option<Meeting>>,
+    detail: Option<String>,
+) -> Result<(), String> {
     let generation = {
         let mut s = STATUS.lock().map_err(|e| e.to_string())?;
         if let Some(meeting) = meeting {
@@ -254,6 +271,7 @@ pub fn render(app: &AppHandle) -> Result<(), String> {
         let s = STATUS.lock().map_err(|e| e.to_string())?;
         (s.state, s.base, s.meeting.clone(), s.detail.clone(), s.recording_since)
     };
+    let meeting = meeting.filter(|_| shows_meeting(state, records_call(app)));
     // Before the tray lookup: the badge shows even with the tray icon turned off.
     set_app_badge(app, app_badge(state, base), false);
     let (icon, template) = icon_for(app, state, meeting.as_ref());
@@ -277,8 +295,38 @@ pub fn render(app: &AppHandle) -> Result<(), String> {
     };
     tray.set_tooltip(Some(format!("Taurscribe — {tooltip}")))
         .map_err(|e| format!("Failed to set tooltip: {e}"))?;
-    log::info!("[TRAY] {:?}: {}", state, tooltip.replace('\n', " | "));
+    if changed_since_last_log(state, &tooltip) {
+        log::info!("[TRAY] {:?}: {}", state, tooltip.replace('\n', " | "));
+    }
     Ok(())
+}
+
+/// Whether the recording in progress (or the last one) is of a call.
+pub(super) fn records_call(app: &AppHandle) -> bool {
+    app.try_state::<crate::state::AudioState>().is_some_and(|state| {
+        state
+            .last_recording_is_dual_channel
+            .load(std::sync::atomic::Ordering::SeqCst)
+    })
+}
+
+/// A dictation while a call is open but not recorded is only a dictation.
+fn shows_meeting(state: AppState, records_call: bool) -> bool {
+    records_call || !matches!(state, AppState::Recording | AppState::Paused)
+}
+
+/// The tray is redrawn for many reasons with nothing new to say: an unload
+/// redrew it three times, and a missing permission was logged on every
+/// redraw (audit F25). A line goes to the log only when what it shows changes.
+static LAST_LOGGED: Mutex<Option<(AppState, String)>> = Mutex::new(None);
+
+fn changed_since_last_log(state: AppState, tooltip: &str) -> bool {
+    let mut last = LAST_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_ref().is_some_and(|(s, t)| *s == state && t == tooltip) {
+        return false;
+    }
+    *last = Some((state, tooltip.to_string()));
+    true
 }
 
 // ── app badge ───────────────────────────────────────────────────────────────
@@ -304,7 +352,10 @@ static APP_BADGE: Mutex<Option<Option<Dot>>> = Mutex::new(None);
 /// Puts the badge back after the main window reappears: Windows drops a
 /// taskbar button's overlay icon when the window hides.
 pub fn refresh_app_badge(app: &AppHandle) {
-    let (state, base) = STATUS.lock().map(|s| (s.state, s.base)).unwrap_or((AppState::Ready, AppState::Ready));
+    let (state, base) = STATUS
+        .lock()
+        .map(|s| (s.state, s.base))
+        .unwrap_or((AppState::Ready, AppState::Ready));
     set_app_badge(app, app_badge(state, base), true);
 }
 
@@ -336,7 +387,15 @@ fn set_app_badge(app: &AppHandle, badge: Option<Dot>, force: bool) {
         let icon = badge.map(|dot| {
             const SIZE: u32 = 32;
             let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-            fill_dot(&mut rgba, SIZE, SIZE, SIZE as f32 / 2.0, SIZE as f32 / 2.0, SIZE as f32 / 2.0 - 0.5, dot);
+            fill_dot(
+                &mut rgba,
+                SIZE,
+                SIZE,
+                SIZE as f32 / 2.0,
+                SIZE as f32 / 2.0,
+                SIZE as f32 / 2.0 - 0.5,
+                dot,
+            );
             Image::new_owned(rgba, SIZE, SIZE)
         });
         if let Err(e) = window.set_overlay_icon(icon) {
@@ -366,6 +425,7 @@ pub fn mark_shortcut_ready(app: &AppHandle) {
 }
 
 /// Says the shortcut lacks macOS permissions (checked at launch).
+#[cfg(target_os = "macos")]
 pub fn mark_shortcut_blocked(blocked: bool) {
     SHORTCUT_BLOCKED.store(blocked, Ordering::Relaxed);
 }
@@ -528,7 +588,15 @@ fn meeting_icon(m: &Meeting, dot: Dot) -> (Image<'static>, bool) {
 /// A status dot with a white ring in the bottom-right corner.
 pub fn draw_dot(rgba: &mut [u8], w: u32, h: u32, dot: Dot) {
     let radius = w as f32 * 0.22;
-    fill_dot(rgba, w, h, w as f32 - radius - 0.5, h as f32 - radius - 0.5, radius, dot);
+    fill_dot(
+        rgba,
+        w,
+        h,
+        w as f32 - radius - 0.5,
+        h as f32 - radius - 0.5,
+        radius,
+        dot,
+    );
 }
 
 /// A status dot with a white ring, centred at (`cx`, `cy`).
@@ -642,17 +710,36 @@ fn engine_name(app: &AppHandle) -> &'static str {
 }
 
 pub(super) fn idle_tooltip(app: &AppHandle) -> String {
-    let shortcut = shortcut_label(app);
-    match idle_kind(app) {
-        _ if SHORTCUT_BLOCKED.load(Ordering::Relaxed) => {
-            "The shortcut needs permission\nAllow Taurscribe in System Settings → Privacy & Security → Accessibility and Input Monitoring".to_string()
+    idle_text(
+        idle_kind(app),
+        SHORTCUT_BLOCKED.load(Ordering::Relaxed),
+        &shortcut_label(app),
+        engine_name(app),
+    )
+}
+
+/// A missing permission no longer hides that the app is starting or loading
+/// a model (audit F25): it's said after that.
+fn idle_text(kind: &str, blocked: bool, shortcut: &str, engine: &str) -> String {
+    const BLOCKED: &str = "The shortcut needs permission\nAllow Taurscribe in System Settings → Privacy & Security → Accessibility and Input Monitoring";
+    match kind {
+        "starting" | "loading-model" => {
+            let busy = if kind == "starting" {
+                "Starting… the shortcut isn't ready yet".to_string()
+            } else {
+                format!("Loading {engine}… almost ready")
+            };
+            if blocked {
+                format!("{busy}\n{BLOCKED}")
+            } else {
+                busy
+            }
         }
-        "starting" => "Starting… the shortcut isn't ready yet".to_string(),
-        "loading-model" => format!("Loading {}… almost ready", engine_name(app)),
+        _ if blocked => BLOCKED.to_string(),
         "ready" => format!("Ready · press {shortcut} to dictate"),
-        "model-unloaded" => format!(
-            "Ready · press {shortcut} to dictate\nThe model loads when you start (or choose Load Model)"
-        ),
+        "model-unloaded" => {
+            format!("Ready · press {shortcut} to dictate\nThe model loads when you start (or choose Load Model)")
+        }
         _ => "No speech model downloaded (open Settings → Models)".to_string(),
     }
 }
@@ -731,11 +818,21 @@ fn tooltip_for(
             } else {
                 "Recording"
             };
-            format!("{verb} {plat} call ({label})\nYour microphone + {source}\nTranscribing with {engine} · since {started}")
+            let load = crate::meeting_load::tray_note()
+                .map(|note| format!("\n{note}"))
+                .unwrap_or_default();
+            format!("{verb} {plat} call ({label})\nYour microphone + {source}\nTranscribing with {engine} · since {started}{load}")
+        }
+        // The call's details can be gone for a moment, as when its process restarts.
+        (AppState::Recording, None) if records_call(app) => {
+            format!(
+                "Recording a call\nYour microphone + the call's audio\nTranscribing with {engine} · since {started}"
+            )
         }
         (AppState::Recording, None) => {
             format!("Recording dictation from your microphone\nTranscribing with {engine} · since {started}")
         }
+        (AppState::Paused, None) if records_call(app) => format!("Call recording paused · started {started}"),
         (AppState::Paused, None) => format!("Dictation paused · started {started}"),
         (AppState::Ready, Some(m)) => {
             let plat = platform_display_name(&m.platform);
@@ -771,8 +868,10 @@ fn tooltip_for(
             .map(|d| format!("Error: {d}"))
             .unwrap_or_else(|| "Something went wrong — open Taurscribe".to_string()),
         (AppState::MicBlocked, _) => {
-            "Microphone access is blocked\nAllow Taurscribe in System Settings → Privacy & Security → Microphone"
-                .to_string()
+            format!(
+                "Microphone access is blocked\nAllow Taurscribe in {}",
+                crate::commands::permissions::MICROPHONE_SETTINGS
+            )
         }
         (AppState::Cancelled, _) => "Recording discarded".to_string(),
     }
@@ -780,7 +879,45 @@ fn tooltip_for(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unchanged_tray_is_logged_once() {
+        assert!(super::changed_since_last_log(AppState::Ready, "F25 test line"));
+        assert!(!super::changed_since_last_log(AppState::Ready, "F25 test line"));
+        assert!(super::changed_since_last_log(AppState::Ready, "F25 test line 2"));
+    }
+
+    #[test]
+    fn a_missing_permission_does_not_hide_a_model_load() {
+        let loading = super::idle_text("loading-model", true, "Ctrl", "Granite Speech 5");
+        assert!(loading.starts_with("Loading Granite Speech 5"), "{loading}");
+        assert!(loading.contains("needs permission"));
+        assert!(super::idle_text("starting", true, "Ctrl", "x").starts_with("Starting"));
+        assert!(super::idle_text("ready", true, "Ctrl", "x").starts_with("The shortcut needs permission"));
+        assert_eq!(
+            super::idle_text("ready", false, "Ctrl", "x"),
+            "Ready · press Ctrl to dictate"
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn discarding_a_recording_takes_the_recording_badge_away_at_once() {
+        let now = Instant::now();
+        for state in [AppState::Recording, AppState::Paused] {
+            let mut status = Status::new();
+            status.request(state, None, now);
+            status.request(AppState::Cancelled, None, now);
+            assert_eq!(app_badge(status.state, status.base), None);
+            assert!(!is_recording_state(status.base));
+            assert!(status.since().is_none());
+        }
+        // Another outcome during a recording leaves it recording.
+        let mut status = Status::new();
+        status.request(AppState::Recording, None, now);
+        status.request(AppState::PasteFailed, None, now);
+        assert!(is_recording_state(status.base));
+    }
 
     #[test]
     fn shortcut_keys_get_the_names_people_know() {
@@ -800,7 +937,13 @@ mod tests {
         assert!(shows_low_memory_dot(AppState::Ready));
         assert!(shows_low_memory_dot(AppState::LoadingModel));
         assert!(shows_low_memory_dot(AppState::ProcessingSpeech));
-        for s in [AppState::Recording, AppState::Paused, AppState::Done, AppState::Error, AppState::PasteFailed] {
+        for s in [
+            AppState::Recording,
+            AppState::Paused,
+            AppState::Done,
+            AppState::Error,
+            AppState::PasteFailed,
+        ] {
             assert!(!shows_low_memory_dot(s), "{s:?}");
         }
     }
@@ -836,7 +979,12 @@ mod tests {
     fn only_a_running_or_paused_recording_badges_the_app_icon() {
         assert_eq!(recording_badge(AppState::Recording), Some(Dot::Red));
         assert_eq!(recording_badge(AppState::Paused), Some(Dot::Paused));
-        for s in [AppState::Ready, AppState::ProcessingSpeech, AppState::Done, AppState::Error] {
+        for s in [
+            AppState::Ready,
+            AppState::ProcessingSpeech,
+            AppState::Done,
+            AppState::Error,
+        ] {
             assert_eq!(recording_badge(s), None, "{s:?}");
         }
     }
@@ -916,6 +1064,14 @@ mod tests {
         s.request(AppState::Done, None, now);
         s.settle(None);
         assert_eq!(s.state, AppState::Ready);
+    }
+
+    #[test]
+    fn a_dictation_beside_an_open_call_is_not_called_a_call_recording() {
+        assert!(!super::shows_meeting(AppState::Recording, false));
+        assert!(!super::shows_meeting(AppState::Paused, false));
+        assert!(super::shows_meeting(AppState::Recording, true));
+        assert!(super::shows_meeting(AppState::Ready, false));
     }
 
     #[test]

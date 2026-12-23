@@ -1,11 +1,77 @@
+use cpal::traits::StreamTrait;
 use crossbeam_channel::Sender;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-// Held in RecordingHandle solely for RAII ownership — dropped when recording stops.
-pub struct SendStream(pub cpal::Stream);
-unsafe impl Send for SendStream {}
-unsafe impl Sync for SendStream {}
+/// Pause (true) or resume (false), and where to send the result.
+type PauseRequest = (bool, Sender<Result<(), String>>);
+
+/// The microphone stream of a recording, on a thread of its own. A cpal stream
+/// has to stay on the thread that opened it, while Pause, Stop and Cancel each
+/// come from another one. Dropping this closes the stream and waits for it.
+pub struct MicStream {
+    /// Taken on drop, which ends the thread.
+    requests: Option<Sender<PauseRequest>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MicStream {
+    /// Runs `open` on the stream's thread and returns once it is recording.
+    pub fn open<S: StreamTrait>(open: impl FnOnce() -> Result<S, String> + Send + 'static) -> Result<Self, String> {
+        let (requests, inbox) = crossbeam_channel::unbounded::<PauseRequest>();
+        let (opened, result) = crossbeam_channel::bounded(1);
+        let thread = std::thread::Builder::new()
+            .name("microphone".into())
+            .spawn(move || {
+                let stream = match open() {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        let _ = opened.send(Err(e));
+                        return;
+                    }
+                };
+                let _ = opened.send(Ok(()));
+                for (pause, reply) in inbox {
+                    let done = if pause {
+                        stream.pause().map_err(|e| e.to_string())
+                    } else {
+                        stream.play().map_err(|e| e.to_string())
+                    };
+                    let _ = reply.send(done);
+                }
+                let _ = stream.pause();
+            })
+            .map_err(|e| format!("Could not start the microphone thread: {e}"))?;
+        let mic = Self {
+            requests: Some(requests),
+            thread: Some(thread),
+        };
+        result
+            .recv()
+            .unwrap_or_else(|_| Err("The microphone thread stopped unexpectedly".into()))?;
+        Ok(mic)
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        let stopped = || "The microphone stream has stopped".to_string();
+        let (reply, result) = crossbeam_channel::bounded(1);
+        self.requests
+            .as_ref()
+            .ok_or_else(stopped)?
+            .send((paused, reply))
+            .map_err(|_| stopped())?;
+        result.recv().map_err(|_| stopped())?
+    }
+}
+
+impl Drop for MicStream {
+    fn drop(&mut self) {
+        self.requests = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 /// What a recording captures, from the `audio_source` the UI starts it with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +112,7 @@ pub type TailFlush = Box<dyn FnOnce(&Arc<std::sync::Mutex<String>>) + Send>;
 pub struct RecordingHandle {
     pub capture_loss: Arc<CaptureLoss>,
     /// None in dual-channel mode.
-    pub stream: Option<SendStream>,
+    pub stream: Option<MicStream>,
     pub file_tx: Sender<Vec<f32>>,
     pub whisper_tx: Sender<Vec<f32>>,
     pub writer_thread: std::thread::JoinHandle<Result<(), String>>,
@@ -158,6 +224,18 @@ where
     out.extend(src.iter().map(|&s| f32::from_sample_(s)));
 }
 
+/// How much sound Windows keeps for us while the app can't read it. cpal's
+/// default asks for the smallest buffer there is (about 20 ms), so a busy
+/// computer that paused the app for longer cut that much out of the recording.
+/// It adds no delay: Windows still hands over every 10 ms as it arrives.
+#[cfg(any(target_os = "windows", test))]
+fn with_room_for_stalls(config: &cpal::StreamConfig) -> cpal::StreamConfig {
+    cpal::StreamConfig {
+        buffer_size: cpal::BufferSize::Fixed(config.sample_rate.0), // 1 second
+        ..config.clone()
+    }
+}
+
 /// Opens an input stream in the device's own sample format and hands
 /// `on_data` f32 samples. Asking cpal for f32 from a device configuration that
 /// only delivers integers (common for USB mics and on Windows/Linux) fails to
@@ -175,6 +253,8 @@ where
 {
     use cpal::traits::DeviceTrait;
     use cpal::SampleFormat as F;
+    #[cfg(target_os = "windows")]
+    let config = &with_room_for_stalls(config);
     let mut on_data = on_data;
     match format {
         F::F32 => device.build_input_stream(
@@ -224,6 +304,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_microphone_buffer_covers_a_one_second_stall() {
+        let config = cpal::StreamConfig {
+            channels: 2,
+            sample_rate: cpal::SampleRate(44_100),
+            buffer_size: cpal::BufferSize::Default,
+        };
+        let roomy = with_room_for_stalls(&config);
+        assert_eq!(roomy.buffer_size, cpal::BufferSize::Fixed(44_100));
+        assert_eq!((roomy.channels, roomy.sample_rate), (2, config.sample_rate));
+    }
 
     #[test]
     fn wav_capacity_matches_the_u32_data_length() {
@@ -365,5 +457,85 @@ mod capture_loss_tests {
                 "Recording is incomplete: 480 frames could not be written and 96 input frames were lost.",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod mic_stream_tests {
+    use super::MicStream;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::thread::ThreadId;
+
+    type Calls = Arc<Mutex<Vec<(&'static str, ThreadId)>>>;
+
+    /// Like a cpal stream, it can't be moved to another thread.
+    struct FakeStream {
+        calls: Calls,
+        _stays_here: Rc<()>,
+    }
+
+    impl FakeStream {
+        fn open(calls: Calls) -> Self {
+            let stream = Self {
+                calls,
+                _stays_here: Rc::new(()),
+            };
+            stream.note("open");
+            stream
+        }
+
+        fn note(&self, call: &'static str) {
+            self.calls.lock().unwrap().push((call, std::thread::current().id()));
+        }
+    }
+
+    impl cpal::traits::StreamTrait for FakeStream {
+        fn play(&self) -> Result<(), cpal::PlayStreamError> {
+            self.note("play");
+            Ok(())
+        }
+
+        fn pause(&self) -> Result<(), cpal::PauseStreamError> {
+            self.note("pause");
+            Err(cpal::PauseStreamError::DeviceNotAvailable)
+        }
+    }
+
+    impl Drop for FakeStream {
+        fn drop(&mut self) {
+            self.note("close");
+        }
+    }
+
+    #[test]
+    fn a_stream_is_only_used_on_the_thread_that_opened_it() {
+        let calls = Calls::default();
+        let theirs = calls.clone();
+        let mic = MicStream::open(move || Ok(FakeStream::open(theirs))).unwrap();
+        // Pause, Resume and Stop come from different threads.
+        let mic = std::thread::spawn(move || {
+            assert!(mic.set_paused(true).is_err(), "the device's error reaches the caller");
+            mic
+        })
+        .join()
+        .unwrap();
+        mic.set_paused(false).unwrap();
+        std::thread::spawn(move || drop(mic)).join().unwrap();
+
+        let calls = calls.lock().unwrap();
+        let names: Vec<_> = calls.iter().map(|(name, _)| *name).collect();
+        // Closed by the time the drop returns, so the next recording can open it.
+        assert_eq!(names, ["open", "pause", "play", "pause", "close"]);
+        assert!(calls.iter().all(|(_, thread)| *thread == calls[0].1));
+        assert_ne!(calls[0].1, std::thread::current().id());
+    }
+
+    #[test]
+    fn a_stream_that_does_not_open_reports_why() {
+        let failed = MicStream::open(|| Err::<FakeStream, _>("no microphone".to_string()));
+        assert_eq!(failed.err().as_deref(), Some("no microphone"));
+        let crashed = MicStream::open(|| -> Result<FakeStream, String> { panic!("driver") });
+        assert!(crashed.is_err());
     }
 }

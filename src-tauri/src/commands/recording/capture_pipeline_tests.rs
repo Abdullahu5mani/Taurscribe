@@ -50,7 +50,10 @@ fn capture_mode_separates_dictation_in_person_and_call() {
     assert!(!dictation_capture.dual_channel);
     assert!(!dictation_capture.in_person);
     assert_eq!(dictation_capture.recovery_marker, None);
-    assert_eq!(dictation_plan.finish().whisper_decoding(), crate::whisper::Decoding::Fast);
+    assert_eq!(
+        dictation_plan.finish().whisper_decoding(),
+        crate::whisper::Decoding::Fast
+    );
     assert!(dictation_plan.finish().runs_whole_file_pass(ASREngine::Cohere));
     assert!(!dictation_plan.finish().runs_whole_file_pass(ASREngine::Whisper));
 
@@ -59,13 +62,18 @@ fn capture_mode_separates_dictation_in_person_and_call() {
     assert!(!room_capture.denoise);
     assert_eq!(room_capture.speakers, Some(3));
     assert_eq!(room_capture.route, capture_plan::CaptureRoute::Microphone);
-    assert!(!room_capture.defer_tail);
+    // A meeting's stop no longer transcribes the tail while holding the start
+    // lock (audit F1): a dictation pressed as the call ends must get in.
+    assert!(room_capture.defer_tail);
     assert!(!room_capture.keep_gpu_ready);
     assert!(room_capture.meeting_preview);
     assert!(!room_capture.dual_channel);
     assert!(room_capture.in_person);
     assert_eq!(room_capture.recovery_marker, Some("in_person"));
-    assert_eq!(room_plan.finish().whisper_decoding(), crate::whisper::Decoding::Accurate);
+    assert_eq!(
+        room_plan.finish().whisper_decoding(),
+        crate::whisper::Decoding::Accurate
+    );
     assert_eq!(room_plan.finish().meeting_for_saving(Some(1), Some(2)), None);
     let room_identity = room_plan.finish().processing_identity(None);
     assert_eq!(room_identity["platform"], "In person");
@@ -81,23 +89,35 @@ fn capture_mode_separates_dictation_in_person_and_call() {
             sample_rate: 48_000
         }
     );
-    assert!(!call_capture.defer_tail);
+    assert!(call_capture.defer_tail);
     assert!(call_capture.meeting_preview);
     assert!(call_capture.dual_channel);
     assert!(!call_capture.in_person);
     assert_eq!(call_capture.recovery_marker, Some("call"));
-    assert_eq!(call_plan.finish().whisper_decoding(), crate::whisper::Decoding::Accurate);
-    assert!(call_plan.finish().runs_whole_file_pass(ASREngine::Cohere));
+    assert_eq!(
+        call_plan.finish().whisper_decoding(),
+        crate::whisper::Decoding::Accurate
+    );
+    // A meeting is transcribed turn by turn when saved: no whole-file pass (E-07).
+    assert!(!call_plan.finish().runs_whole_file_pass(ASREngine::Cohere));
     assert!(!call_plan.finish().runs_whole_file_pass(ASREngine::Whisper));
-    assert!(call_plan.finish().runs_whole_file_pass(ASREngine::Granite));
+    assert!(!call_plan.finish().runs_whole_file_pass(ASREngine::Granite));
     assert_eq!(call_plan.finish().meeting_for_saving(Some(1), Some(2)), Some(1));
     assert_eq!(call_plan.finish().meeting_for_saving(None::<i32>, Some(2)), Some(2));
     let call_identity = call_plan.finish().processing_identity(None);
     assert_eq!(call_identity["platform"], "Direct Audio");
     assert_eq!(call_identity["title"], "Direct Audio recording");
 
-    assert!(capture_plan::CapturePlan::resolve(CaptureMode::Dictation, None, None).capture().denoise);
-    assert!(!capture_plan::CapturePlan::resolve(CaptureMode::Dictation, Some(false), None).capture().denoise);
+    assert!(
+        capture_plan::CapturePlan::resolve(CaptureMode::Dictation, None, None)
+            .capture()
+            .denoise
+    );
+    assert!(
+        !capture_plan::CapturePlan::resolve(CaptureMode::Dictation, Some(false), None)
+            .capture()
+            .denoise
+    );
 }
 
 /// Helper: `CapturePlan::meeting_model_for` (`meeting_model_upgrade` when no
@@ -114,16 +134,19 @@ fn meeting_model_for_upgrades_a_small_whisper_preview() {
         "granite-speech-5".to_string(),
     ];
     assert_eq!(
-        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("TINY.en-q5_1"), &granite).as_deref(),
+        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("TINY.en-q5_1"), &granite)
+            .as_deref(),
         Some("granite-speech-5")
     );
     assert_eq!(
-        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("BASE.en-q5_1"), &granite).as_deref(),
+        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("BASE.en-q5_1"), &granite)
+            .as_deref(),
         Some("granite-speech-5")
     );
     let nc_first = vec!["granite-speech-4".to_string(), "granite-speech-5-nc".to_string()];
     assert_eq!(
-        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("tiny.en"), &nc_first).as_deref(),
+        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("tiny.en"), &nc_first)
+            .as_deref(),
         Some("granite-speech-5-nc")
     );
     let other = vec!["granite-speech-3.3".to_string(), "granite-speech-4".to_string()];
@@ -137,7 +160,11 @@ fn meeting_model_for_upgrades_a_small_whisper_preview() {
         None
     );
     assert_eq!(
-        super::capture_plan::CapturePlan::meeting_model_upgrade(ASREngine::Whisper, Some("large-v3-turbo-q5_0"), &granite),
+        super::capture_plan::CapturePlan::meeting_model_upgrade(
+            ASREngine::Whisper,
+            Some("large-v3-turbo-q5_0"),
+            &granite
+        ),
         None
     );
     assert_eq!(
@@ -165,7 +192,7 @@ fn meeting_model_for_upgrades_a_small_whisper_preview() {
         ),
         Some((ASREngine::Cohere, "cohere-transcribe-2.0-nano".into()))
     );
-    // A choice that is not installed falls back to that upgrade.
+    // A choice that is not installed falls back to the default Settings shows.
     assert_eq!(
         super::capture_plan::CapturePlan::meeting_model_for(
             ASREngine::Whisper,
@@ -174,7 +201,7 @@ fn meeting_model_for_upgrades_a_small_whisper_preview() {
             &installed,
             &granite
         ),
-        Some((ASREngine::Granite, "granite-speech-5".into()))
+        Some((ASREngine::Cohere, "cohere-transcribe-2.0-nano".into()))
     );
     // No choice, and the preview is already a large Whisper: nothing to swap.
     assert_eq!(

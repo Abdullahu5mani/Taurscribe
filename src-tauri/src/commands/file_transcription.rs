@@ -156,6 +156,32 @@ pub async fn cancel_file_transcription(path: String, job_id: Option<String>) -> 
 /// Longest a file job waits for a busy engine before giving up.
 const FILE_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// Takes the speech engine, waiting while something else has it: a file that
+/// waited for a recording starts as the recording stops, while its last words
+/// are still being transcribed on the same engine.
+fn lock_engine<'a, T>(
+    engine: &'a Mutex<T>,
+    name: &str,
+    cancel: &AtomicBool,
+) -> Result<std::sync::MutexGuard<'a, T>, String> {
+    let deadline = std::time::Instant::now() + FILE_SLOT_WAIT;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Transcription cancelled".into());
+        }
+        match engine.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() >= deadline => {
+                return Err(format!(
+                    "{name} is still busy with another transcription; try this file again"
+                ));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
 /// Takes the model gate and the recording-transition gate together, retrying
 /// while either is busy. Nothing is held between attempts, so a waiting file job
 /// never blocks the recording, load or import it is waiting for.
@@ -196,26 +222,31 @@ async fn wait_for_file_slot(
     }
 }
 
-async fn reserve_file_job(
-    state: &AudioState,
-    path: &str,
-    job_id: Option<String>,
-) -> Result<
-    (
-        Arc<AtomicBool>,
-        FileJobRegistration,
-        crate::state::ModelOperationGuard,
-        crate::state::RecordingTransitionGuard,
-    ),
-    String,
-> {
+/// A reserved file job: its cancel flag, registration, turn and gates.
+struct FileReservation {
+    cancel: Arc<AtomicBool>,
+    registration: FileJobRegistration,
+    turn: FileTurn,
+    operation: crate::state::ModelOperationGuard,
+    transition: crate::state::RecordingTransitionGuard,
+}
+
+async fn reserve_file_job(state: &AudioState, path: &str, job_id: Option<String>) -> Result<FileReservation, String> {
     let cancel = register_cancel_flag(path, job_id)?;
     let registration = FileJobRegistration {
         path: path.into(),
         flag: cancel.clone(),
     };
+    // The turn first, holding nothing: the model gate only once it's this file's go.
+    let turn = wait_for_file_turn(&cancel, FILE_SLOT_WAIT).await?;
     let (operation, transition) = wait_for_file_slot(state, &cancel).await?;
-    Ok((cancel, registration, operation, transition))
+    Ok(FileReservation {
+        cancel,
+        registration,
+        turn,
+        operation,
+        transition,
+    })
 }
 
 /// Transcribe an audio file using the currently active ASR engine.
@@ -235,12 +266,24 @@ pub async fn transcribe_file(
         return Err("A storage folder is being moved (Settings → Storage); try again when the move finishes".into());
     }
 
+    // Said now, not after the wait below: that can be a whole meeting.
+    let checked = std::path::PathBuf::from(&path);
+    tauri::async_runtime::spawn_blocking(move || crate::audio_decode::check_readable(&checked))
+        .await
+        .map_err(|e| format!("Could not check the file: {e}"))??;
+
     // New file requests wait behind a recording that is starting or stopping
     // (including a meeting's final pass), a model load or a meeting import,
     // instead of failing: the Files queue advances the moment one job ends, so
     // failing here would fail every remaining queued file at once. Per-chunk
     // priority then protects the live recording on the shared engine.
-    let (cancel, registration, model_operation, transition) = reserve_file_job(&state, &path, job_id).await?;
+    let FileReservation {
+        cancel,
+        registration,
+        turn,
+        operation: model_operation,
+        transition,
+    } = reserve_file_job(&state, &path, job_id).await?;
     let model_operation = Arc::new(model_operation);
     drop(transition);
     let whisper = state.whisper.clone();
@@ -261,6 +304,8 @@ pub async fn transcribe_file(
     let res = crate::memory::spawn_inference_worker(move || {
         let _registration = registration;
         let _operation = worker_operation;
+        // Held for the whole job; waiting jobs can still be cancelled.
+        let _turn = turn;
         let result = transcribe_file_blocking(
             &app_for_task,
             &path_for_task,
@@ -319,7 +364,9 @@ pub async fn retranscribe_transcript_history(
     }
     let engine = *state.active_engine.lock_or_recover();
     let model_id = match engine {
-        ASREngine::Whisper => state.whisper.lock_or_recover().get_current_model().cloned(),
+        // The snapshot, not the engine lock: a running transcription held
+        // that lock and stalled this async worker behind it (audit F22).
+        ASREngine::Whisper => state.whisper_snapshot().model,
         other => state
             .gguf_snapshot(other)
             .and_then(|s| if s.loaded { s.model_id } else { None }),
@@ -494,7 +541,17 @@ fn wait_for_background(
         ensure_not_cancelled(app, path, cancel)?;
         let by_user = priority.user_paused();
         if reported != Some(by_user) {
-            emit_progress(app, path, 0, if by_user { FileProgressStatus::PausedByUser } else { FileProgressStatus::Paused }, None);
+            emit_progress(
+                app,
+                path,
+                0,
+                if by_user {
+                    FileProgressStatus::PausedByUser
+                } else {
+                    FileProgressStatus::Paused
+                },
+                None,
+            );
             reported = Some(by_user);
         }
         Ok(())
@@ -563,57 +620,87 @@ pub async fn reveal_file_source(app: AppHandle, path: String) -> Result<(), Stri
         .map_err(|e| format!("Could not show the file: {e}"))
 }
 
-static FILE_JOB_TURN: Mutex<()> = Mutex::new(());
+/// One file job uses the engines at a time. A token rather than a mutex guard:
+/// the turn is taken before the job's model gate (audit F13: a queued file
+/// held the gate for up to 30 minutes while it waited, refusing every model
+/// switch and unload), then moves to the job's worker thread.
+static FILE_JOB_BUSY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug)]
+pub(crate) struct FileTurn(());
+
+/// Tests that take the global file turn run one at a time.
+#[cfg(test)]
+pub(crate) static TURN_TESTS: Mutex<()> = Mutex::new(());
+
+impl Drop for FileTurn {
+    fn drop(&mut self) {
+        FILE_JOB_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn try_take_file_turn() -> Option<FileTurn> {
+    FILE_JOB_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| FileTurn(()))
+}
+
+const TURN_TIMEOUT_MESSAGE: &str =
+    "Timed out waiting for another file transcription to finish; try again when it completes";
 
 /// Waits until no other file job is transcribing, checking for cancellation and
 /// failing closed after `timeout` so a stuck holder cannot stall queued jobs forever.
-fn wait_for_file_turn_with_timeout<C>(
-    timeout: std::time::Duration,
-    mut check_cancelled: C,
-) -> Result<std::sync::MutexGuard<'static, ()>, String>
+#[cfg(test)]
+fn wait_for_file_turn_with_timeout<C>(timeout: std::time::Duration, mut check_cancelled: C) -> Result<FileTurn, String>
 where
     C: FnMut() -> Result<(), String>,
 {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         check_cancelled()?;
-        match FILE_JOB_TURN.try_lock() {
-            Ok(turn) => {
-                check_cancelled()?;
-                return Ok(turn);
-            }
-            Err(std::sync::TryLockError::Poisoned(e)) => {
-                let turn = e.into_inner();
-                check_cancelled()?;
-                return Ok(turn);
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    return Err(
-                        "Timed out waiting for another file transcription to finish; try again when it completes"
-                            .into(),
-                    );
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
-            }
+        if let Some(turn) = try_take_file_turn() {
+            check_cancelled()?;
+            return Ok(turn);
         }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(TURN_TIMEOUT_MESSAGE.into());
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(std::time::Duration::from_millis(100)),
+        );
     }
 }
 
-/// Waits until no other file job is transcribing, checking for cancellation.
-fn wait_for_file_turn(
-    app: &AppHandle,
-    path: &str,
-    cancel: &Arc<AtomicBool>,
-) -> Result<std::sync::MutexGuard<'static, ()>, String> {
-    wait_for_file_turn_with_timeout(FILE_SLOT_WAIT, || ensure_not_cancelled(app, path, cancel))
+/// The same wait for a queued request, holding nothing else meanwhile.
+async fn wait_for_file_turn(cancel: &AtomicBool, timeout: std::time::Duration) -> Result<FileTurn, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Transcription cancelled".into());
+        }
+        if let Some(turn) = try_take_file_turn() {
+            return Ok(turn);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(TURN_TIMEOUT_MESSAGE.into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 fn ensure_not_cancelled(app: &AppHandle, path: &str, cancel: &Arc<AtomicBool>) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
-        emit_progress(app, path, 0, FileProgressStatus::Cancelled, Some("Cancelled by user".to_string()));
+        emit_progress(
+            app,
+            path,
+            0,
+            FileProgressStatus::Cancelled,
+            Some("Cancelled by user".to_string()),
+        );
         Err("Transcription cancelled".to_string())
     } else {
         Ok(())
@@ -672,11 +759,9 @@ fn transcribe_file_blocking(
 
     ensure_not_cancelled(app, path, &cancel)?;
 
-    // One file job uses the engines at a time: the windows below take the
-    // engine with try_lock, so a second job running alongside (the CLI next to
-    // the Files panel, or several CLI calls) would fail with "busy". Held for
-    // the whole job; waiting jobs can still be cancelled.
-    let _turn = wait_for_file_turn(app, path, &cancel)?;
+    // One file job uses the engines at a time (the caller holds its
+    // `FileTurn`): the windows below take the engine with try_lock, so a
+    // second job running alongside would fail with "busy".
 
     // Validate and reload under the same model lock, on the blocking worker.
     // An unloaded selected model is normal after auto-unload; a different
@@ -767,7 +852,6 @@ use windows::{stream_file_windows, transcribe_file_window};
 #[cfg(test)]
 use windows::{prepare_file_window_edges, quiet_cut};
 
-
 #[cfg(test)]
 mod vm_feature_tests;
 
@@ -788,7 +872,6 @@ impl Drop for FileJobRegistration {
     }
 }
 
-
 #[cfg(test)]
 mod tests;
 
@@ -799,10 +882,11 @@ mod turn_wait_tests {
 
     #[test]
     fn file_turn_wait_times_out_when_held_and_honors_cancellation() {
+        let _serial = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
-            let _turn = FILE_JOB_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            let _turn = try_take_file_turn().expect("free at the start");
             locked_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });

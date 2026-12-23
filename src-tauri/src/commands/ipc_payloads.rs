@@ -35,6 +35,8 @@ fn generate() -> String {
                 duration_ms: Some(2_400),
                 too_short: false,
                 history: HistoryOutcome::Saved { id: 7 },
+                paste_token: None,
+                target_window: None,
             }))
             .unwrap(),
         ),
@@ -53,6 +55,8 @@ fn generate() -> String {
                     error: "disk full".into(),
                     recording_path: Some("/tmp/recording.wav".into()),
                 },
+                paste_token: None,
+                target_window: None,
             })
             .unwrap(),
         ),

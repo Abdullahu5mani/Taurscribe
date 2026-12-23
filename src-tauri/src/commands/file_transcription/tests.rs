@@ -1,3 +1,6 @@
+// TURN_TESTS runs these one at a time, each on its own runtime.
+#![allow(clippy::await_holding_lock)]
+
 use super::*;
 use crate::audio_preprocess;
 
@@ -12,6 +15,7 @@ fn idle_state() -> AudioState {
 
 #[tokio::test]
 async fn cancel_waiting_file_exits_before_the_busy_model_is_released() {
+    let _serial = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let state = idle_state();
     let busy = state.begin_exclusive_model_operation().unwrap();
     let path = format!("/tmp/waiting-file-{}", rand::random::<u64>());
@@ -33,13 +37,13 @@ async fn cancel_waiting_file_exits_before_the_busy_model_is_released() {
     assert!(matches!(result, Err(ref error) if error == "Transcription cancelled"));
     assert!(!cancel_flags().lock().unwrap().contains_key(&path));
     drop(busy);
-    let (_, registration, operation, transition) = reserve_file_job(&state, &path, Some("retry".into())).await.unwrap();
-    drop((registration, operation, transition));
+    drop(reserve_file_job(&state, &path, Some("retry".into())).await.unwrap());
     assert!(!cancel_flags().lock().unwrap().contains_key(&path));
 }
 
 #[tokio::test]
 async fn abandoned_waiting_request_releases_its_registration() {
+    let _serial = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let state = idle_state();
     let _busy = state.begin_exclusive_model_operation().unwrap();
     let path = format!("/tmp/abandoned-file-{}", rand::random::<u64>());
@@ -195,4 +199,57 @@ fn ipc_lock_file_cancel_before_first_window() {
     .unwrap_err();
     assert_eq!(error, "Transcription cancelled");
     assert_eq!(windows, 0);
+}
+
+#[tokio::test]
+async fn a_file_waiting_for_its_turn_does_not_hold_the_model_gate() {
+    let _serial = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    // Audit F13: a queued file took the model gate first, then waited up to
+    // 30 minutes for the running file, refusing every model switch meanwhile.
+    let state = idle_state();
+    let running = try_take_file_turn().expect("no file running at the start");
+    let path = format!("/tmp/queued-file-{}", rand::random::<u64>());
+    let queued = {
+        let state = state.clone();
+        let path = path.clone();
+        tokio::spawn(async move { reserve_file_job(&state, &path, Some("queued".into())).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let switch = state.begin_exclusive_model_operation();
+    assert!(
+        switch.is_ok(),
+        "a model switch must get in while a file only waits its turn"
+    );
+    drop(switch);
+    drop(running);
+    let reserved = tokio::time::timeout(std::time::Duration::from_secs(2), queued)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(reserved);
+}
+
+#[test]
+fn a_waiting_file_takes_the_engine_once_the_recording_lets_go() {
+    let engine = std::sync::Arc::new(Mutex::new(7));
+    let go = AtomicBool::new(false);
+    let held = engine.clone();
+    let (locked, ready) = std::sync::mpsc::channel();
+    let recording = std::thread::spawn(move || {
+        let _guard = held.lock().unwrap();
+        locked.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    });
+    ready.recv().unwrap();
+    assert_eq!(*lock_engine(&engine, "Whisper", &go).unwrap(), 7);
+    recording.join().unwrap();
+
+    // Cancelling ends the wait.
+    let _busy = engine.lock().unwrap();
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(
+        lock_engine(&engine, "Whisper", &cancelled).unwrap_err(),
+        "Transcription cancelled"
+    );
 }

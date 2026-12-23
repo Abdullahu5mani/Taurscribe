@@ -61,6 +61,7 @@ pub enum CaptureRoute {
 #[derive(Clone, Copy, Debug)]
 pub struct Capture {
     pub denoise: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub speakers: Option<usize>,
     pub route: CaptureRoute,
     pub defer_tail: bool,
@@ -152,10 +153,7 @@ impl CapturePlan {
             crate::meeting_continuation::claim_for_recording(&key);
         }
         // Auto-record on Discord or Slack keeps the call only if someone else talks (meeting_wait.rs).
-        crate::meeting_wait::begin(
-            meeting_at_start.as_ref().map(|m| m.platform.as_str()),
-            self.is_call(),
-        );
+        crate::meeting_wait::begin(meeting_at_start.as_ref().map(|m| m.platform.as_str()), self.is_call());
         crate::meeting_wait::emit(app);
         *state.recording_meeting.lock_or_recover() = meeting_at_start;
 
@@ -196,7 +194,11 @@ impl CapturePlan {
             } else {
                 CaptureRoute::Microphone
             },
-            defer_tail: !meeting,
+            // Meetings too: the stop held the start lock while the tail was
+            // transcribed (up to 20 s of audio on a busy computer), so a
+            // dictation pressed as a call ended was refused. A meeting's text
+            // comes from its full pass; the tail is needed only if that fails.
+            defer_tail: true,
             keep_gpu_ready: !meeting && crate::gpu_ready::enabled(),
             meeting_preview: meeting,
             recovery_marker: self.recovery_marker(),
@@ -223,6 +225,11 @@ impl CapturePlan {
 
     pub fn take_session() -> Option<Self> {
         SESSION.lock_or_recover().take()
+    }
+
+    /// The recording open now is a call (two channels: your microphone on its own).
+    pub fn session_is_call() -> bool {
+        SESSION.lock_or_recover().is_some_and(|plan| plan.is_call())
     }
 
     /// The Granite model a meeting is transcribed with instead of a small Whisper
@@ -253,8 +260,9 @@ impl CapturePlan {
     }
 
     /// The engine and model a meeting's final pass runs on when it differs from
-    /// the live preview's: the user's choice while it is still downloaded,
-    /// otherwise the automatic Granite upgrade for a small Whisper preview.
+    /// the live preview's: the user's choice while it is still downloaded, the
+    /// default once it is deleted, otherwise the automatic Granite upgrade for a
+    /// small Whisper preview.
     pub fn meeting_model_for(
         engine: ASREngine,
         model: Option<&str>,
@@ -262,7 +270,15 @@ impl CapturePlan {
         installed: &[String],
         granite_installed: &[String],
     ) -> Option<(ASREngine, String)> {
-        if let Some(id) = chosen.filter(|id| installed.iter().any(|m| m == id)) {
+        let fallback;
+        let chosen = match chosen {
+            Some(id) if !installed.iter().any(|m| m == id) => {
+                fallback = final_model_choice(None, installed);
+                fallback.as_deref()
+            }
+            other => other,
+        };
+        if let Some(id) = chosen {
             let chosen_engine = crate::commands::meeting_import::engine_for_model(Some(id), engine);
             return (chosen_engine != engine || model != Some(id)).then(|| (chosen_engine, id.to_string()));
         }
@@ -300,9 +316,12 @@ impl Finish {
         }
     }
 
-    /// Granite and Cohere read the saved file, for a dictation and a meeting.
+    /// Granite and Cohere read a dictation's saved file once more for its
+    /// final text. A meeting doesn't: it is transcribed turn by turn when it
+    /// is saved, which would throw a whole-file transcript away (see
+    /// `stop_recording_blocking` for its fallback).
     pub fn runs_whole_file_pass(self, engine: ASREngine) -> bool {
-        is_gguf_engine(engine)
+        is_gguf_engine(engine) && !self.plan.is_meeting()
     }
 
     /// Fallback when the GGUF whole-file pass cannot run: keep the live
@@ -401,8 +420,12 @@ pub const KEEP_LIVE_TRANSCRIPT: &str = "live";
 /// The final pass when the user hasn't chosen one: Cohere Transcribe 2, then
 /// Nano, then Granite (as Settings shows it). A default that is also the live
 /// model keeps the live transcript. Mirrored in utils/meetingModel.ts.
-pub const DEFAULT_FINAL_MODELS: [&str; 4] =
-    ["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano", "granite-speech-5", "granite-speech-5-nc"];
+pub const DEFAULT_FINAL_MODELS: [&str; 4] = [
+    "cohere-transcribe-2.0",
+    "cohere-transcribe-2.0-nano",
+    "granite-speech-5",
+    "granite-speech-5-nc",
+];
 
 /// The model a meeting's final pass is asked to use: the stored setting, or the
 /// first default that is installed. None keeps the live transcript.
@@ -422,7 +445,12 @@ pub fn meeting_model_setting() -> Option<String> {
 }
 
 pub fn set_meeting_model(model_id: Option<String>) {
-    let model_id = model_id.map(|id| id.trim().to_string()).filter(|id| !id.is_empty());
+    let model_id = model_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        // Setup saved Whisper choices by catalog id ("whisper-tiny-en"); the
+        // downloaded models are listed, and loaded, by their list id.
+        .map(|id| crate::commands::model_registry::whisper_list_id(&id).unwrap_or(id));
     *MEETING_MODEL.lock_or_recover() = model_id;
 }
 
@@ -458,6 +486,44 @@ pub fn meeting_turn_transcriber<'a>(
     Some(Box::new(move |samples: &[f32], rate: u32| {
         inner(samples, rate).map(|text| known.correct(&text))
     }))
+}
+
+/// Transcribes the pieces a live transcript catches up on (meeting_live.rs):
+/// like a meeting turn, at background priority so a dictation goes first, but
+/// it stops when `keep_going` says the recording ended or paused, not when an
+/// earlier meeting's processing job is cancelled.
+pub fn live_catch_up_transcriber<'a>(
+    active_engine: ASREngine,
+    whisper_arc: &'a Arc<std::sync::Mutex<crate::whisper::WhisperManager>>,
+    gguf: Option<&'a Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
+    keep_going: impl Fn() -> bool + 'a,
+) -> crate::diarization::BoxedTurnTranscriber<'a> {
+    let known = crate::known_names::KnownNames::load();
+    let prompt = known.prompt();
+    Box::new(move |samples: &[f32], rate: u32| {
+        let check = || {
+            if keep_going() {
+                Ok(())
+            } else {
+                Err("Live catch-up stopped".to_string())
+            }
+        };
+        check()?;
+        let audio = crate::audio_preprocess::resample_mono_to_16k(samples, rate)?;
+        let _turn = crate::asr_priority::shared().meeting_chunk(check)?;
+        let text = match active_engine {
+            ASREngine::Whisper => whisper_arc
+                .lock()
+                .map_err(|e| e.to_string())?
+                .transcribe_audio_data(&audio, prompt.as_deref())?,
+            ASREngine::Granite | ASREngine::Cohere => gguf
+                .ok_or("Meeting's ASR engine is unavailable")?
+                .lock()
+                .map_err(|e| e.to_string())?
+                .transcribe_chunk(&audio, 16000, None)?,
+        };
+        Ok(known.correct(&crate::utils::clean_transcript(&text)))
+    })
 }
 
 fn meeting_turn_transcriber_with<'a>(

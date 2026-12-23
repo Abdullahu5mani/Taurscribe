@@ -9,7 +9,7 @@ use std::sync::{
 };
 use tauri::{AppHandle, Emitter, State};
 
-use crate::audio::{CaptureLoss, CaptureMode, RecordingHandle, SendStream, TailFlush};
+use crate::audio::{CaptureLoss, CaptureMode, MicStream, RecordingHandle, TailFlush};
 use crate::audio_preprocess;
 use crate::denoise::Denoiser;
 use crate::state::AudioState;
@@ -19,8 +19,8 @@ use crate::utils::{clean_transcript, get_recordings_dir, strip_whitelisted_sound
 #[path = "../capture_plan.rs"]
 pub(crate) mod capture_plan;
 
-pub use capture_plan::IN_PERSON_PLATFORM;
 pub(crate) use capture_plan::meeting_turn_transcriber;
+pub use capture_plan::IN_PERSON_PLATFORM;
 
 /// The GGUF final pass transcribes the saved recording in one go up to this
 /// length, and in overlapping windows beyond it.
@@ -103,6 +103,10 @@ pub(super) fn append_transcript_with_word_overlap(base: &mut String, next: &str)
     let next_words: Vec<&str> = next.split_whitespace().collect();
     let (base_cut, next_skip, overlap) = seam_overlap(&base_words, &next_words);
 
+    if overlap == 0 && base.trim_end().ends_with(is_unspaced) && next.starts_with(is_unspaced) {
+        append_unspaced(base, next);
+        return;
+    }
     if overlap > 0 {
         // Prefer the later window's punctuation at the seam: it heard the
         // continuation, whereas the first window may have invented a full stop.
@@ -129,6 +133,55 @@ pub(super) fn append_transcript_with_word_overlap(base: &mut String, next: &str)
         }
         base.push_str(&remainder);
     }
+}
+
+/// A character of a script written without spaces between words (Chinese,
+/// Japanese, Thai, Lao, Khmer, Burmese), its punctuation included.
+fn is_unspaced(c: char) -> bool {
+    matches!(u32::from(c),
+        0x0E00..=0x0EFF | 0x1000..=0x109F | 0x1780..=0x17FF | 0x3000..=0x30FF | 0x31F0..=0x31FF
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF01..=0xFF9F | 0x20000..=0x3FFFF)
+}
+
+/// Joins two windows written without spaces: there are no words to compare, so
+/// the characters are, and nothing goes between them. The windows share a
+/// couple of seconds, up to about 40 characters. As in `seam_overlap`, a piece
+/// of a character's word may be cut off at either edge, and then more has to match.
+fn append_unspaced(base: &mut String, next: &str) {
+    const LONGEST: usize = 40;
+    // Letters only: (where it ends in `base`, where it starts in `next`).
+    let letters =
+        |text: &str| -> Vec<(usize, char)> { text.char_indices().filter(|(_, c)| c.is_alphanumeric()).collect() };
+    let (ours, theirs) = (letters(base), letters(next));
+    let same = |base_end: usize, next_start: usize, n: usize| {
+        ours[base_end - n..base_end]
+            .iter()
+            .zip(&theirs[next_start..next_start + n])
+            .all(|(a, b)| a.1 == b.1)
+    };
+    let mut best = (0, 0, 0);
+    for base_cut in 0..=2usize.min(ours.len()) {
+        for next_skip in 0..=2usize.min(theirs.len()) {
+            let base_end = ours.len() - base_cut;
+            let max = base_end.min(theirs.len() - next_skip).min(LONGEST);
+            let min = if base_cut + next_skip > 0 { 4 } else { 2 };
+            if let Some(n) = (min..=max).rev().find(|&n| same(base_end, next_skip, n)) {
+                if n > best.2 {
+                    best = (base_cut, next_skip, n);
+                }
+            }
+        }
+    }
+    let (base_cut, next_skip, overlap) = best;
+    if overlap == 0 {
+        base.truncate(base.trim_end().len());
+        base.push_str(next);
+        return;
+    }
+    // The shared part is taken from the later window: its punctuation heard
+    // what comes after.
+    base.truncate(ours[ours.len() - base_cut - overlap].0);
+    base.push_str(&next[theirs[next_skip].0..]);
 }
 
 /// Where two windows' transcripts overlap: (words to drop from the end of
@@ -180,6 +233,18 @@ fn transcribe_final_pass(
     })
 }
 
+/// The stretches of a saved recording that Whisper's final pass reads.
+fn final_pass_speech(
+    vad_arc: &Arc<std::sync::Mutex<crate::vad::VADManager>>,
+    audio: &[f32],
+    padding_ms: usize,
+    threshold: f32,
+) -> Result<Vec<(f32, f32)>, String> {
+    vad_arc
+        .lock_or_recover()
+        .get_dictation_speech_timestamps(audio, padding_ms, threshold, threshold * 0.5)
+}
+
 /// Whisper's final pass over a saved recording: the speech VAD finds, through
 /// the higher-accuracy decoder.
 fn whisper_final_pass(
@@ -197,11 +262,7 @@ fn whisper_final_pass(
             log::info!("[I/O] Loading audio file: {}", path);
             crate::audio_decode::decode_audio_mono_16k(Path::new(path))
         },
-        |audio_data, padding, threshold| {
-            vad_arc
-                .lock_or_recover()
-                .get_speech_timestamps_hysteresis(audio_data, padding, threshold, threshold * 0.5)
-        },
+        |audio_data, padding, threshold| final_pass_speech(vad_arc, audio_data, padding, threshold),
         |whisper, chunk| {
             whisper
                 .transcribe_full(chunk, prompt, cancel.clone(), decoding)
@@ -356,18 +417,24 @@ pub async fn start_recording(
     super::meeting_import::validate_speaker_hint(speakers)?;
     // Drafting a meeting's action items holds the recorder and the models for
     // minutes after a meeting; pressing the hotkey then failed to start.
-    let _ = tauri::async_runtime::spawn_blocking(|| {
+    let nuextract = tauri::async_runtime::spawn_blocking(|| {
         super::meeting_actions::yield_to_recording(std::time::Duration::from_secs(10))
     })
     .await;
+    if matches!(nuextract, Ok(super::meeting_actions::Yield::StillRunning)) {
+        return Ok(CommandResult::err(
+            "action_items_busy",
+            "Action items are still stopping; try again in a moment",
+        ));
+    }
     let _recording_transition = Arc::new(state.begin_recording_session_transition()?);
     // Resolved once and kept on the session. Stop asks this plan; it does not match the mode again.
     let mode = capture_mode(&state, audio_source.as_deref());
     let (model_operation, joined_load) = match state.begin_model_operation() {
         Ok(operation) => (operation, false),
-        // A model is loading (the one restored at launch, say). A dictation
-        // that wants that same model shares the load and starts listening now.
-        Err(busy) => match joinable_load_request(mode, engine.as_deref(), model_id.as_deref()) {
+        // A model is loading (the one restored at launch, say). A recording
+        // that wants that same model shares the load and starts capturing now.
+        Err(busy) => match joinable_load_request(engine.as_deref(), model_id.as_deref()) {
             Some((target_engine, id)) => {
                 let join_state = (*state).clone();
                 let joined = tauri::async_runtime::spawn_blocking(move || {
@@ -393,7 +460,7 @@ pub async fn start_recording(
     let mut file_priority = crate::asr_priority::shared().foreground();
 
     let plan = capture_plan::CapturePlan::resolve(mode, denoise, speakers);
-    // A call's permission check can probe system audio and wait up to 1.5 s.
+    // A call's permission check asks macOS, which can wait.
     let admit_state = (*state).clone();
     let admit_app = app_handle.clone();
     let (file_priority, admitted) = tauri::async_runtime::spawn_blocking(move || {
@@ -440,13 +507,16 @@ pub async fn start_recording(
                     serde_json::json!({ "loading": true, "model_id": model_id }),
                 );
             } else if let Some(id) = model_id.as_deref() {
-                if state.final_pass_active() && model_is_unloaded(&state, target_engine, id)? {
-                    return Err(
-                        "Use an already loaded speech model while the previous meeting is being transcribed".into(),
-                    );
-                }
+                let model_in_use = state.final_pass_active() && load_would_replace_a_model(&state, target_engine, id);
+                may_start_beside_final_pass(model_in_use, plan.is_meeting())?;
                 let cpu = !use_gpu.unwrap_or(true);
-                if background_load.unwrap_or(false) && model_is_unloaded(&state, target_engine, id)? {
+                if model_in_use {
+                    // A call can't wait or be said again: record it, with its live
+                    // text from the model the earlier meeting is using. Its final
+                    // transcript is made with its own model either way.
+                    log::info!("[RECORDING] The previous meeting is using another model; live text uses it too");
+                    *state.active_engine.lock_or_recover() = target_engine;
+                } else if background_load.unwrap_or(false) && model_is_unloaded(&state, target_engine, id)? {
                     // Start listening now and load the model beside the recording:
                     // the live transcriber waits on the model's lock, the audio is
                     // already being written, and the final pass uses the whole file.
@@ -454,7 +524,10 @@ pub async fn start_recording(
                     // The loader reports back once it holds the model's lock; a
                     // running file chunk holds that lock for longer than the
                     // loader's start is given. New chunks already wait for us.
-                    file_priority.wait_for_file_chunk();
+                    // Bounded: listening starts regardless (audit F6).
+                    if !file_priority.wait_for_file_chunk_for(START_CHUNK_WAIT) {
+                        log::info!("[RECORDING] A background chunk is still running; listening anyway");
+                    }
                     spawn_background_model_load(
                         &app_handle,
                         &state,
@@ -528,19 +601,13 @@ pub async fn start_recording(
         .map_err(|e| format!("start_recording task failed: {}", e))
 }
 
-/// How long a dictation waits for a load that has not taken its engine's lock yet.
+/// How long a recording waits for a load that has not taken its engine's lock yet.
 const JOIN_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The engine and model a recording may share an in-flight load of: only a
-/// dictation that names both. Meetings keep waiting for loads to finish.
-fn joinable_load_request(
-    mode: crate::audio::CaptureMode,
-    engine: Option<&str>,
-    model_id: Option<&str>,
-) -> Option<(ASREngine, String)> {
-    if mode.is_meeting() {
-        return None;
-    }
+/// The engine and model a recording may share an in-flight load of: only one
+/// that names both. A meeting shares it like a dictation does: a call that
+/// starts while the launch model loads must be recorded from its first second.
+fn joinable_load_request(engine: Option<&str>, model_id: Option<&str>) -> Option<(ASREngine, String)> {
     let engine = parse_engine(engine?)?;
     let id = model_id?.trim();
     if id.is_empty() {
@@ -585,13 +652,38 @@ fn parse_engine(name: &str) -> Option<ASREngine> {
 /// True when `model_id` is not the model loaded for `engine`. Reads the status
 /// snapshots, so it never waits on a load that is already running.
 fn model_is_unloaded(state: &AudioState, engine: ASREngine, model_id: &str) -> Result<bool, String> {
-    let loaded = match engine {
+    Ok(recording_model_needs_load(
+        model_id,
+        loaded_model(state, engine).as_deref(),
+    ))
+}
+
+/// The model loaded in `engine`, from the status snapshots (never the engine lock).
+fn loaded_model(state: &AudioState, engine: ASREngine) -> Option<String> {
+    match engine {
         ASREngine::Whisper => state.whisper_snapshot().model,
         other => state
             .gguf_snapshot(other)
             .and_then(|s| if s.loaded { s.model_id } else { None }),
-    };
-    Ok(recording_model_needs_load(model_id, loaded.as_deref()))
+    }
+}
+
+/// While a stopped recording's final pass runs, a dictation may load its
+/// model into an empty engine, but not replace another model there, which
+/// that pass may be using. Refusing every load (audit F3) refused dictation
+/// for the whole of a meeting's processing whenever its model was unloaded.
+fn load_would_replace_a_model(state: &AudioState, engine: ASREngine, model_id: &str) -> bool {
+    loaded_model(state, engine).is_some_and(|loaded| loaded != model_id)
+}
+
+/// Whether a recording may start while an earlier meeting is transcribed with
+/// another model of its engine. A dictation is refused and can be said again;
+/// a call can't, so it records with that model for its live text.
+fn may_start_beside_final_pass(model_in_use: bool, is_meeting: bool) -> Result<(), String> {
+    if model_in_use && !is_meeting {
+        return Err("Use an already loaded speech model while the previous meeting is being transcribed".into());
+    }
+    Ok(())
 }
 
 /// Whether starting a recording with `requested` must load it. Unlike a queued
@@ -615,13 +707,7 @@ fn spawn_background_model_load(
     force_cpu: bool,
     hold: Arc<crate::state::ModelOperationGuard>,
 ) -> Result<(), String> {
-    if state
-        .engine_loading
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        return Err("A model is already loading — please wait".into());
-    }
+    let loading_guard = crate::state::EngineLoadingGuard::acquire(state)?;
     let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
     let (app, state) = (app.clone(), state.clone());
     let _ = app.emit(
@@ -632,15 +718,19 @@ fn spawn_background_model_load(
         .name("model-load-during-recording".into())
         .spawn(move || {
             let _hold = hold; // no exclusive model operation may start meanwhile
+            let loading_guard = loading_guard;
             let result: Result<String, String> = (|| {
                 log::info!("[INFO] Loading {engine:?} model '{model_id}' while recording");
+                let unload_others = background_load_may_unload_other_engines(&state);
                 match engine {
                     ASREngine::Whisper => {
                         let mut whisper = state.whisper.lock().map_err(|e| e.to_string())?;
                         let _ = locked_tx.send(());
-                        for other in [ASREngine::Granite, ASREngine::Cohere] {
-                            if let Some(m) = state.gguf_manager(other) {
-                                m.lock().map_err(|e| e.to_string())?.unload();
+                        if unload_others {
+                            for other in [ASREngine::Granite, ASREngine::Cohere] {
+                                if let Some(m) = state.gguf_manager(other) {
+                                    m.lock().map_err(|e| e.to_string())?.unload();
+                                }
                             }
                         }
                         whisper.initialize(Some(&model_id), force_cpu)
@@ -649,13 +739,15 @@ fn spawn_background_model_load(
                         let target = state.gguf_manager(gguf).ok_or("unknown engine")?;
                         let mut target = target.lock().map_err(|e| e.to_string())?;
                         let _ = locked_tx.send(());
-                        state.whisper.lock().map_err(|e| e.to_string())?.unload();
-                        for other in [ASREngine::Granite, ASREngine::Cohere]
-                            .into_iter()
-                            .filter(|e| *e != gguf)
-                        {
-                            if let Some(m) = state.gguf_manager(other) {
-                                m.lock().map_err(|e| e.to_string())?.unload();
+                        if unload_others {
+                            state.whisper.lock().map_err(|e| e.to_string())?.unload();
+                            for other in [ASREngine::Granite, ASREngine::Cohere]
+                                .into_iter()
+                                .filter(|e| *e != gguf)
+                            {
+                                if let Some(m) = state.gguf_manager(other) {
+                                    m.lock().map_err(|e| e.to_string())?.unload();
+                                }
                             }
                         }
                         target.initialize(Some(&model_id), force_cpu)
@@ -663,7 +755,7 @@ fn spawn_background_model_load(
                 }
             })();
             let _ = locked_tx.send(()); // never leave the starter waiting
-            state.engine_loading.store(false, Ordering::Relaxed);
+            drop(loading_guard);
             match result {
                 Ok(_) => {
                     state.model_loaded.store(true, Ordering::Relaxed);
@@ -685,10 +777,27 @@ fn spawn_background_model_load(
             }
         })
         .map_err(|e| format!("could not start the model loader: {e}"))?;
-    locked_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .map_err(|_| "The model loader did not start".to_string())
+    // The live transcriber should find the loader holding the model; if a
+    // background chunk still has the engine, record anyway: the audio is
+    // kept, and the final pass reads the whole file once the model is in.
+    if locked_rx.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
+        log::warn!("[RECORDING] The model loader is still waiting for the engine; recording anyway");
+    }
+    Ok(())
 }
+
+/// Other ASR engines may be unloaded during a background dictation load only
+/// when no meeting final pass, meeting job, file job, or second shared model
+/// operation can be using them.
+pub(crate) fn background_load_may_unload_other_engines(state: &AudioState) -> bool {
+    !state.final_pass_active()
+        && crate::meeting_job::idle()
+        && !crate::commands::file_transcription::file_job_active()
+        && state.active_model_operations() <= 1
+}
+
+/// How long a start waits for a running background chunk before opening the microphone.
+const START_CHUNK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A microphone stream to open: the device and the configuration (with its
 /// native sample format) picked by `select_input_device`.
@@ -696,6 +805,24 @@ pub(crate) struct MicConfig {
     pub(crate) device: cpal::Device,
     pub(crate) config: cpal::StreamConfig,
     pub(crate) sample_format: cpal::SampleFormat,
+}
+
+/// The same microphone, but one whose stream reports being unplugged. On a Mac
+/// cpal watches for that only on a device taken from the list, never on "the
+/// default input": a recording on it went on in silence with nobody told.
+fn noticing_unplug(host: &cpal::Host, default: cpal::Device) -> cpal::Device {
+    if !cfg!(target_os = "macos") {
+        return default;
+    }
+    let (Ok(name), Ok(devices)) = (default.name(), host.devices()) else {
+        return default;
+    };
+    let mut same = devices.filter(|d| d.name().is_ok_and(|n| n == name) && d.default_input_config().is_ok());
+    match (same.next(), same.next()) {
+        (Some(listed), None) => listed,
+        // Two microphones share the name: only the system knows which is meant.
+        _ => default,
+    }
 }
 
 /// Picks the microphone: the one chosen in Settings, else (Linux with
@@ -760,12 +887,38 @@ pub(crate) fn select_input_device(app_handle: &AppHandle, state: &AudioState) ->
         }
     }
 
+    // A Bluetooth default (AirPods) takes about a second to start and drops
+    // its playback to call quality, so unless it was picked, use the built-in mic.
     if device_opt.is_none() {
-        device_opt = host.default_input_device();
+        if let Some(name) = crate::mic_transport::built_in_instead_of_bluetooth() {
+            device_opt = host
+                .input_devices()
+                .ok()
+                .and_then(|mut iter| iter.find(|d| d.name().ok().as_deref() == Some(name.as_str())));
+            if device_opt.is_some() {
+                log::info!("[INFO] The default microphone is Bluetooth; using {name} instead (pick the headset in Settings to use it)");
+            }
+        }
     }
 
-    let device = device_opt.ok_or("No input device found. Check that a microphone is connected.")?;
-    let device_name = device.name().unwrap_or_else(|_| "Unknown Device".to_string());
+    if device_opt.is_none() {
+        device_opt = host.default_input_device().map(|device| noticing_unplug(&host, device));
+    }
+
+    let mut device = device_opt.ok_or("No input device found. Check that a microphone is connected.")?;
+    let mut device_name = device.name().unwrap_or_else(|_| "Unknown Device".to_string());
+    // It gave nothing moments ago and another one was hearing the user.
+    if let Some(working) = crate::mic_rescue::instead_of(&device_name) {
+        let found = host
+            .input_devices()
+            .ok()
+            .and_then(|mut iter| iter.find(|d| d.name().ok().as_deref() == Some(working.as_str())));
+        if let Some(found) = found {
+            log::info!("[MIC] '{device_name}' was silent last time; starting on '{working}'");
+            device = found;
+            device_name = working;
+        }
+    }
 
     log::info!("[INFO] Using input device: {}", device_name);
 
@@ -792,8 +945,7 @@ pub(crate) fn select_input_device(app_handle: &AppHandle, state: &AudioState) ->
             // CoreAudio error during config or stream creation.
             let msg = e.to_string();
             if msg.contains("permission") || msg.contains("denied") || msg.contains("not supported") {
-                "Microphone permission denied. Grant access in System Settings → Privacy & Security → Microphone."
-                    .to_string()
+                microphone_denied()
             } else {
                 format!("Failed to get audio config: {}", msg)
             }
@@ -1266,6 +1418,8 @@ impl LiveTranscriber {
             received += samples.len() as u64;
             if self.meeting {
                 crate::meeting_live::set_position(to_ms(received));
+                // The load watcher reads the thermal state and ends its pauses (once a second).
+                crate::meeting_load::tick(&self.app);
                 // Paused to save power: skip it, noting where for the catch-up.
                 if crate::meeting_live::is_paused() {
                     crate::meeting_live::note_skipped_from(to_ms(before - buffer.len() as u64));
@@ -1295,6 +1449,9 @@ impl LiveTranscriber {
             loop {
                 if buffer.len() > max_buffer_size {
                     log::info!("[WARNING] Buffer full, dropping old audio to catch up");
+                    if self.meeting {
+                        crate::meeting_load::dropped(&self.app);
+                    }
                     self.capture_loss
                         .preview_frames
                         .fetch_add(chunk_size as u64, Ordering::Relaxed);
@@ -1321,6 +1478,7 @@ impl LiveTranscriber {
                 let piece_start = received - buffer.len() as u64;
                 pop_audio_chunk(&mut buffer, end, &mut chunk);
                 let text_before = self.session_transcript.lock_or_recover().len();
+                let piece_started = std::time::Instant::now();
                 self.transcribe_gated(
                     &mut chunk,
                     buffer.len(),
@@ -1328,6 +1486,11 @@ impl LiveTranscriber {
                     &self.session_transcript,
                 );
                 if self.meeting {
+                    // Silence is skipped in milliseconds; only real work says how loaded we are.
+                    let took = piece_started.elapsed();
+                    if took >= std::time::Duration::from_millis(50) {
+                        crate::meeting_load::piece(&self.app, end as f32 / sample_rate.max(1) as f32, took);
+                    }
                     let text = self
                         .session_transcript
                         .lock_or_recover()
@@ -1438,28 +1601,83 @@ impl LiveTranscriber {
 fn spawn_level_thread(
     app: AppHandle,
     audio_level: Arc<AtomicU32>,
+    heard: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        let mut mic = MicWait::new(std::time::Instant::now());
         while !stop.load(Ordering::Relaxed) {
             // Parked rather than asleep, so Stop can wake it instead of waiting out the 50 ms.
             std::thread::park_timeout(std::time::Duration::from_millis(50));
             if stop.load(Ordering::Relaxed) {
                 break;
             }
+            if let Some(waiting) = mic.update(heard.load(Ordering::Relaxed), std::time::Instant::now()) {
+                crate::overlay::set_mic_waiting(&app, waiting);
+            }
             let level = f32::from_bits(audio_level.swap(0, Ordering::Relaxed));
             let _ = app.emit(crate::events::AUDIO_LEVEL, level);
             crate::overlay::push_level(&app, level);
         }
+        if mic.shown {
+            crate::overlay::set_mic_waiting(&app, false);
+        }
     })
 }
 
+/// Shows "Connecting mic…" while an opened microphone stays silent. A
+/// Bluetooth headset switching into call mode sends nothing for about a
+/// second; a working mic sends at least its noise floor at once.
+struct MicWait {
+    opened: std::time::Instant,
+    heard: bool,
+    shown: bool,
+}
+
+impl MicWait {
+    /// Silence shorter than this isn't worth a label.
+    const GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+    fn new(opened: std::time::Instant) -> Self {
+        Self {
+            opened,
+            heard: false,
+            shown: false,
+        }
+    }
+
+    /// The new "waiting" state to show, when it changes.
+    fn update(&mut self, heard: bool, now: std::time::Instant) -> Option<bool> {
+        if self.heard {
+            return None;
+        }
+        if heard {
+            self.heard = true;
+            log::info!(
+                "[TIMING] first sound from the microphone after {} ms",
+                (now - self.opened).as_millis()
+            );
+            return std::mem::take(&mut self.shown).then_some(false);
+        }
+        if !self.shown && now - self.opened >= Self::GRACE {
+            self.shown = true;
+            return Some(true);
+        }
+        None
+    }
+}
+
 /// Where the capture side sends audio, and the counters it updates.
+#[derive(Clone)]
 struct CaptureSinks {
     capture_loss: Arc<CaptureLoss>,
     file_tx: crossbeam_channel::Sender<Vec<f32>>,
     whisper_tx: crossbeam_channel::Sender<Vec<f32>>,
     audio_level: Arc<AtomicU32>,
+    /// Set by the first callback that carries any sound.
+    heard: Arc<AtomicBool>,
+    /// What the microphone in use has given lately.
+    signal: Arc<crate::mic_rescue::Signal>,
     dropped_callbacks: Arc<AtomicU64>,
     dropped_samples: Arc<AtomicU64>,
     /// Set at Stop: the stream may take a while to close, and audio after this
@@ -1467,9 +1685,110 @@ struct CaptureSinks {
     stop: Arc<AtomicBool>,
 }
 
+/// Takes in one microphone's audio (interleaved, in the recording's format).
+/// Never blocks: it `try_send`s raw audio to the WAV writer and a mono mix to
+/// the transcriber.
+struct Intake {
+    app: AppHandle,
+    sinks: CaptureSinks,
+    channels: usize,
+    sample_rate: f32,
+    level_meter: LevelMeter,
+    /// Set once another microphone took over: what this one still sends is dropped.
+    replaced: Arc<AtomicBool>,
+}
+
+impl Intake {
+    fn new(app: AppHandle, sinks: CaptureSinks, channels: usize, sample_rate: u32) -> Self {
+        Self {
+            app,
+            sinks,
+            channels: channels.max(1),
+            sample_rate: sample_rate as f32,
+            level_meter: LevelMeter::default(),
+            replaced: Arc::default(),
+        }
+    }
+
+    /// Mono audio from a microphone that took over a recording with more channels.
+    fn take_mono(&mut self, mono: &[f32]) {
+        if self.channels == 1 {
+            return self.take(mono);
+        }
+        let interleaved: Vec<f32> = mono
+            .iter()
+            .flat_map(|&s| std::iter::repeat_n(s, self.channels))
+            .collect();
+        self.take(&interleaved);
+    }
+
+    fn take(&mut self, data: &[f32]) {
+        if self.sinks.stop.load(Ordering::Relaxed) || self.replaced.load(Ordering::Relaxed) {
+            return;
+        }
+        // File writer always gets raw (unprocessed) audio
+        if self
+            .sinks
+            .capture_loss
+            .send_file(&self.sinks.file_tx, data.to_vec(), self.channels)
+        {
+            let _ = self.app.emit(
+                crate::events::RECORDING_AUDIO_DROPPED,
+                "The disk fell behind and a moment of audio was lost. Recording continues; the recording will be kept.",
+            );
+        }
+
+        let mono_data: Vec<f32> = if self.channels > 1 {
+            data.chunks(self.channels)
+                .map(|chunk| chunk.iter().sum::<f32>() / self.channels as f32)
+                .collect()
+        } else {
+            data.to_vec()
+        };
+
+        // RNNoise + universal chain run in the transcriber thread (48 kHz → 16 kHz order).
+
+        // Keep short syllables even when several callbacks arrive between
+        // display frames. The emitter drains this peak every 50 ms.
+        if !self.sinks.heard.load(Ordering::Relaxed) && mono_data.iter().any(|s| s.abs() > 1e-6) {
+            self.sinks.heard.store(true, Ordering::Relaxed);
+        }
+        if !mono_data.is_empty() {
+            let rms = (mono_data.iter().map(|&s| s * s).sum::<f32>() / mono_data.len() as f32).sqrt();
+            let level = self.level_meter.level(rms, mono_data.len() as f32 / self.sample_rate);
+            self.sinks.audio_level.fetch_max(level.to_bits(), Ordering::Relaxed);
+            self.sinks.signal.observe(&mono_data, level, self.sample_rate);
+        }
+
+        let mono_len = mono_data.len();
+        if self.sinks.whisper_tx.try_send(mono_data).is_err() {
+            self.sinks
+                .capture_loss
+                .preview_frames
+                .fetch_add(mono_len as u64, Ordering::Relaxed);
+            let dropped = self.sinks.dropped_callbacks.fetch_add(1, Ordering::Relaxed) + 1;
+            self.sinks.dropped_samples.fetch_add(mono_len as u64, Ordering::Relaxed);
+            if dropped == 1 || dropped % 100 == 0 {
+                log::warn!(
+                    "[AUDIO_DROP] Transcriber queue dropped {} callback(s); latest={} samples",
+                    dropped,
+                    mono_len
+                );
+            }
+        }
+    }
+}
+
+fn microphone_denied() -> String {
+    format!(
+        "Microphone permission denied. Grant access in {}.",
+        crate::commands::permissions::MICROPHONE_SETTINGS
+    )
+}
+
 fn permission_aware_stream_error(msg: String, what: &str) -> String {
     if msg.contains("permission") || msg.contains("denied") {
-        "Microphone permission denied. Grant access in System Settings → Privacy & Security → Microphone.".to_string()
+        microphone_denied()
     } else {
         format!("Failed to {} audio stream: {}", what, msg)
     }
@@ -1513,69 +1832,22 @@ impl LevelMeter {
     }
 }
 
-/// Opens and starts the microphone stream. The callback never blocks: it
-/// `try_send`s raw audio to the WAV writer and a mono mix to the transcriber.
-fn start_mic_stream(app_handle: &AppHandle, mic: MicConfig, sinks: CaptureSinks) -> Result<cpal::Stream, String> {
-    let channels = mic.config.channels as usize;
-    let sample_rate = mic.config.sample_rate.0 as f32;
-    let CaptureSinks {
-        capture_loss,
-        file_tx,
-        whisper_tx,
-        audio_level,
-        dropped_callbacks,
-        dropped_samples,
-        stop,
-    } = sinks;
-    let mut level_meter = LevelMeter::default();
+/// Opens and starts the microphone stream.
+fn start_mic_stream(app_handle: &AppHandle, mic: MicConfig, mut intake: Intake) -> Result<cpal::Stream, String> {
     let app_for_error = app_handle.clone();
-    let app_for_capture = app_handle.clone();
+    let replaced = intake.replaced.clone();
     let stream = crate::audio::build_input_stream_f32(
         &mic.device,
         &mic.config,
         mic.sample_format,
         move |data: &[f32]| {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            // File writer always gets raw (unprocessed) audio
-            if capture_loss.send_file(&file_tx, data.to_vec(), channels) {
-                let _ = app_for_capture.emit(crate::events::RECORDING_AUDIO_DROPPED, "The disk fell behind and a moment of audio was lost. Recording continues; the recording will be kept.");
-            }
-
-            let mono_data: Vec<f32> = if channels > 1 {
-                data.chunks(channels)
-                    .map(|chunk| chunk.iter().sum::<f32>() / channels as f32)
-                    .collect()
-            } else {
-                data.to_vec()
-            };
-
-            // RNNoise + universal chain run in the transcriber thread (48 kHz → 16 kHz order).
-
-            // Keep short syllables even when several callbacks arrive between
-            // display frames. The emitter drains this peak every 50 ms.
-            if !mono_data.is_empty() {
-                let rms = (mono_data.iter().map(|&s| s * s).sum::<f32>() / mono_data.len() as f32).sqrt();
-                let level = level_meter.level(rms, mono_data.len() as f32 / sample_rate);
-                audio_level.fetch_max(level.to_bits(), Ordering::Relaxed);
-            }
-
-            let mono_len = mono_data.len();
-            if whisper_tx.try_send(mono_data).is_err() {
-                capture_loss.preview_frames.fetch_add(mono_len as u64, Ordering::Relaxed);
-                let dropped = dropped_callbacks.fetch_add(1, Ordering::Relaxed) + 1;
-                dropped_samples.fetch_add(mono_len as u64, Ordering::Relaxed);
-                if dropped == 1 || dropped % 100 == 0 {
-                    log::warn!(
-                        "[AUDIO_DROP] Transcriber queue dropped {} callback(s); latest={} samples",
-                        dropped, mono_len
-                    );
-                }
-            }
+            intake.take(data);
         },
         move |err| {
             log::error!("[ERROR] Audio input stream error: {}", err);
+            if replaced.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = app_for_error.emit(
                 crate::events::AUDIO_DISCONNECTED,
                 serde_json::json!({
@@ -1591,6 +1863,97 @@ fn start_mic_stream(app_handle: &AppHandle, mic: MicConfig, sinks: CaptureSinks)
         .play()
         .map_err(|e| permission_aware_stream_error(e.to_string(), "start"))?;
     Ok(stream)
+}
+
+/// Watches a recording's microphone and, while it gives nothing, moves the
+/// recording to the one that hears the user (see `mic_rescue`).
+struct MicRescue {
+    app: AppHandle,
+    state: AudioState,
+    microphone: String,
+    replaced: Arc<AtomicBool>,
+    sinks: CaptureSinks,
+    channels: usize,
+    sample_rate: u32,
+    dictation: bool,
+}
+
+impl MicRescue {
+    fn watch(mut self) {
+        use crate::mic_rescue::{Scan, Watch};
+        let mut watch = Watch::new(&self.microphone, self.dictation);
+        let mut scan: Option<Scan> = None;
+        let mut gave_up = false;
+        // The sinks hold senders the writer waits on: gone within one tick of Stop.
+        while !self.sinks.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if self.state.recording_paused.load(Ordering::Relaxed) {
+                self.sinks.signal.restart();
+                scan = None;
+                continue;
+            }
+            let Some(need) = watch.need(&self.sinks.signal) else {
+                scan = None;
+                gave_up = false;
+                continue;
+            };
+            if gave_up {
+                continue;
+            }
+            let current = scan.get_or_insert_with(|| {
+                log::info!(
+                    "[MIC] '{}' gives nothing; listening on the other microphones",
+                    self.microphone
+                );
+                Scan::start(&self.microphone, self.sample_rate)
+            });
+            if watch.wants_bluetooth(need, current.age()) {
+                current.add_bluetooth();
+            }
+            let Some(chosen) = current.poll(need) else {
+                if current.age() > Scan::GIVE_UP {
+                    log::info!("[MIC] No other microphone hears anyone either");
+                    (scan, gave_up) = (None, true);
+                }
+                continue;
+            };
+            scan = None;
+            if !self.switch_to(chosen) {
+                return;
+            }
+            watch = Watch::new(&self.microphone, self.dictation);
+        }
+    }
+
+    /// Hands the recording to `chosen`. False when it has already ended.
+    fn switch_to(&mut self, chosen: crate::mic_rescue::Chosen) -> bool {
+        let name = chosen.name().to_string();
+        let old = {
+            let mut handle = self.state.recording_handle.lock_or_recover();
+            let Some(recording) = handle
+                .as_mut()
+                .filter(|recording| Arc::ptr_eq(&recording.level_stop, &self.sinks.stop))
+            else {
+                return false;
+            };
+            self.replaced.store(true, Ordering::Relaxed);
+            self.sinks.signal.restart();
+            let mut intake = Intake::new(self.app.clone(), self.sinks.clone(), self.channels, self.sample_rate);
+            self.replaced = intake.replaced.clone();
+            recording
+                .stream
+                .replace(chosen.record_into(move |mono| intake.take_mono(mono)))
+        };
+        if let Some(old) = old {
+            // A dead device can take long to close: nothing waits for it.
+            std::thread::spawn(move || drop(old));
+        }
+        let from = std::mem::replace(&mut self.microphone, name);
+        log::info!("[MIC] '{from}' was silent; now recording from '{}'", self.microphone);
+        crate::mic_rescue::remember(&from, &self.microphone);
+        crate::overlay::mic_switched(&self.app, &from, &self.microphone);
+        true
+    }
 }
 
 /// Starts two-channel meeting capture (mic + the detected meeting app's audio,
@@ -1692,7 +2055,11 @@ fn prepare_session(
     sample_rate: u32,
 ) -> Result<(std::path::PathBuf, hound::WavWriter<std::io::BufWriter<std::fs::File>>), String> {
     let recordings_dir = get_recordings_dir()?;
-    let prefix = if recovery_marker.is_some() { "meeting" } else { "recording" };
+    let prefix = if recovery_marker.is_some() {
+        "meeting"
+    } else {
+        "recording"
+    };
     let filename = format!(
         "{}_{}_{:016x}.wav",
         prefix,
@@ -1808,6 +2175,17 @@ fn start_recording_blocking(
 
     // 2. Session WAV and per-session state.
     let (path, writer) = prepare_session(&state, setup.recovery_marker, channels, sample_rate)?;
+    let recorded_call = state.recording_meeting.lock_or_recover().clone();
+    if let Some(call) = recorded_call.filter(|_| setup.dual_channel) {
+        crate::recording_recovery::note_recorded_call(
+            &path,
+            &crate::recording_recovery::RecordedCall {
+                platform: call.platform,
+                app_name: call.app_name,
+                title: call.title,
+            },
+        );
+    }
 
     // 3. Channels. Bounded so a slow writer or transcriber cannot grow memory
     // without limit; the capture side uses try_send and never blocks.
@@ -1822,6 +2200,8 @@ fn start_recording_blocking(
     let dropped_callbacks = Arc::new(AtomicU64::new(0));
     let dropped_samples = Arc::new(AtomicU64::new(0));
     let audio_level = Arc::new(AtomicU32::new(0));
+    // A call recording has no single mic to wait for.
+    let heard = Arc::new(AtomicBool::new(mic.is_none()));
     let level_stop = Arc::new(AtomicBool::new(false));
 
     // 4. Worker threads.
@@ -1864,10 +2244,16 @@ fn start_recording_blocking(
     if setup.meeting_preview {
         crate::meeting_live::begin(&app_handle, path.clone());
     }
-    let level_thread = spawn_level_thread(app_handle.clone(), audio_level.clone(), level_stop.clone());
+    let level_thread = spawn_level_thread(
+        app_handle.clone(),
+        audio_level.clone(),
+        heard.clone(),
+        level_stop.clone(),
+    );
 
     // 5. Capture. On failure stop the level thread too (the writer and
     // transcriber exit on their own once the senders are dropped).
+    let mut rescue = None;
     let capture = match mic {
         None => start_meeting_capture(
             &app_handle,
@@ -1881,16 +2267,32 @@ fn start_recording_blocking(
             (None, Some(handle))
         }),
         Some(mic) => {
+            use cpal::traits::DeviceTrait as _;
+            let signal = Arc::new(crate::mic_rescue::Signal::default());
             let sinks = CaptureSinks {
                 capture_loss: capture_loss.clone(),
                 file_tx: file_tx.clone(),
                 whisper_tx: whisper_tx.clone(),
                 audio_level,
+                heard,
+                signal: signal.clone(),
                 dropped_callbacks,
                 dropped_samples,
                 stop: level_stop.clone(),
             };
-            start_mic_stream(&app_handle, mic, sinks).map(|s| (Some(SendStream(s)), None))
+            let intake = Intake::new(app_handle.clone(), sinks.clone(), channels as usize, sample_rate);
+            rescue = Some(MicRescue {
+                app: app_handle.clone(),
+                state: state.clone(),
+                microphone: mic.device.name().unwrap_or_default(),
+                replaced: intake.replaced.clone(),
+                sinks,
+                channels: channels as usize,
+                sample_rate,
+                dictation: plan.mode() == CaptureMode::Dictation,
+            });
+            let app = app_handle.clone();
+            MicStream::open(move || start_mic_stream(&app, mic, intake)).map(|s| (Some(s), None))
         }
     };
     let (stream, dual) = match capture {
@@ -1939,6 +2341,9 @@ fn start_recording_blocking(
         return Err(message);
     }
 
+    if let Some(rescue) = rescue {
+        std::thread::spawn(move || rescue.watch());
+    }
     plan.retain_for_session();
     Ok(format!("Recording started: {}", path.display()))
 }
@@ -1963,11 +2368,9 @@ fn log_stop_step(started: std::time::Instant, step: &str) {
 static CLOSING_STREAM: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 /// Closes a recording's microphone stream on its own thread.
-fn close_stream_in_background(stream: SendStream) {
+fn close_stream_in_background(stream: MicStream) {
     let closing = std::thread::spawn(move || {
-        use cpal::traits::StreamTrait;
         let started = std::time::Instant::now();
-        let _ = stream.0.pause();
         drop(stream);
         log::info!(
             "[TIMING] microphone stream closed in {}ms",
@@ -2071,8 +2474,27 @@ fn close_recording(recording: RecordingHandle, tail_capture_ms: u64) -> (Result<
     (saved, tail)
 }
 
+/// Async, with the stream call on a blocking worker: a sync command runs on
+/// the macOS main thread, and pausing or resuming a CoreAudio stream is an
+/// IPC to the audio server (slow on Bluetooth headsets) that froze the window.
 #[tauri::command]
-pub fn pause_recording(state: State<'_, AudioState>) -> Result<CommandResult<String>, String> {
+pub async fn pause_recording(state: State<'_, AudioState>) -> Result<CommandResult<String>, String> {
+    let state = (*state).clone();
+    tauri::async_runtime::spawn_blocking(move || set_recording_paused(&state, true))
+        .await
+        .map_err(|e| format!("pause_recording task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn resume_recording(state: State<'_, AudioState>) -> Result<CommandResult<String>, String> {
+    let state = (*state).clone();
+    tauri::async_runtime::spawn_blocking(move || set_recording_paused(&state, false))
+        .await
+        .map_err(|e| format!("resume_recording task failed: {e}"))?
+}
+
+/// Pauses or resumes the recording's microphone stream.
+pub(crate) fn set_recording_paused(state: &AudioState, paused: bool) -> Result<CommandResult<String>, String> {
     let guard = state.recording_handle.lock_or_recover();
     let Some(handle) = guard.as_ref() else {
         return Ok(CommandResult::err("not_recording", "Not recording"));
@@ -2086,32 +2508,17 @@ pub fn pause_recording(state: State<'_, AudioState>) -> Result<CommandResult<Str
         ));
     };
     stream
-        .0
-        .pause()
-        .map_err(|e| format!("Failed to pause recording: {}", e))?;
-    state.recording_paused.store(true, Ordering::Relaxed);
-    Ok(CommandResult::ok("Recording paused".to_string()))
-}
-
-#[tauri::command]
-pub fn resume_recording(state: State<'_, AudioState>) -> Result<CommandResult<String>, String> {
-    let guard = state.recording_handle.lock_or_recover();
-    let Some(handle) = guard.as_ref() else {
-        return Ok(CommandResult::err("not_recording", "Not recording"));
-    };
-
-    let Some(ref stream) = handle.stream else {
-        return Ok(CommandResult::err(
-            "pause_unsupported",
-            "Call recordings can't be paused",
-        ));
-    };
-    stream
-        .0
-        .play()
-        .map_err(|e| format!("Failed to resume recording: {e}"))?;
-    state.recording_paused.store(false, Ordering::Relaxed);
-    Ok(CommandResult::ok("Recording resumed".to_string()))
+        .set_paused(paused)
+        .map_err(|e| format!("Failed to {} recording: {e}", if paused { "pause" } else { "resume" }))?;
+    state.recording_paused.store(paused, Ordering::Relaxed);
+    Ok(CommandResult::ok(
+        if paused {
+            "Recording paused"
+        } else {
+            "Recording resumed"
+        }
+        .to_string(),
+    ))
 }
 
 #[tauri::command]
@@ -2123,7 +2530,8 @@ pub async fn cancel_recording(state: State<'_, AudioState>, app: AppHandle) -> R
     let Some(recording) = state.recording_handle.lock_or_recover().take() else {
         return Ok(CommandResult::err("not_recording", "Not recording"));
     };
-    let meeting = capture_plan::CapturePlan::take_session().map_or(recording.mode.is_meeting(), |plan| plan.is_meeting());
+    let meeting =
+        capture_plan::CapturePlan::take_session().map_or(recording.mode.is_meeting(), |plan| plan.is_meeting());
     let file_priority = state.recording_file_priority.lock_or_recover().take();
     emit_recording_state(&app, &state);
     let last_recording_path = state.last_recording_path.lock_or_recover().clone();
@@ -2152,16 +2560,109 @@ pub async fn cancel_recording(state: State<'_, AudioState>, app: AppHandle) -> R
     result.map_err(|e| format!("cancel_recording task failed: {}", e))?
 }
 
+/// Largest text `type_text` pastes. A long dictation is tens of KB; anything
+/// near this is not a dictation.
+pub(crate) const MAX_TYPE_TEXT_BYTES: usize = 512 * 1024;
+/// How long a finished dictation's paste grant stays usable (it waits behind
+/// earlier pastes and the text cleanup first).
+pub(crate) const PASTE_GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Grants kept at most; older ones are dropped first.
+pub(crate) const MAX_PASTE_GRANTS: usize = 32;
+
+/// One-time paste grants, one per finished dictation that has text: a paste
+/// keystroke into whatever app is in front is only sent for a dictation that
+/// just finished, not whenever a page script asks.
+static PASTE_GRANTS: Mutex<VecDeque<(String, std::time::Instant)>> = Mutex::new(VecDeque::new());
+
+/// Adds a grant to `grants` and returns its token.
+pub(crate) fn mint_paste_grant_in(
+    grants: &mut VecDeque<(String, std::time::Instant)>,
+    now: std::time::Instant,
+) -> String {
+    let token = format!("{:032x}", rand::random::<u128>());
+    grants.push_back((token.clone(), now));
+    while grants.len() > MAX_PASTE_GRANTS {
+        grants.pop_front();
+    }
+    token
+}
+
+/// Uses up a live grant: the one named by `token`, or (callers that don't
+/// pass one yet) the oldest. False when there is none.
+pub(crate) fn redeem_paste_grant_in(
+    grants: &mut VecDeque<(String, std::time::Instant)>,
+    token: Option<&str>,
+    now: std::time::Instant,
+) -> bool {
+    grants.retain(|(_, minted)| now.saturating_duration_since(*minted) < PASTE_GRANT_TTL);
+    match token {
+        Some(token) => match grants.iter().position(|(grant, _)| grant == token) {
+            Some(index) => grants.remove(index).is_some(),
+            None => false,
+        },
+        None => grants.pop_front().is_some(),
+    }
+}
+
+/// A grant for one paste of a dictation that just finished.
+pub(crate) fn mint_paste_grant() -> String {
+    mint_paste_grant_in(&mut PASTE_GRANTS.lock_or_recover(), std::time::Instant::now())
+}
+
+/// Why `type_text` refuses a request (error code, message), or None to go
+/// ahead. `redeem` runs last, so a refused request never uses up a grant.
+pub(crate) fn type_text_refusal(
+    from_main_window: bool,
+    too_long: bool,
+    redeem: impl FnOnce() -> bool,
+) -> Option<(&'static str, &'static str)> {
+    if !from_main_window {
+        return Some(("paste_refused", "Only the main window can paste"));
+    }
+    if too_long {
+        return Some(("paste_refused", "The text is too long to paste"));
+    }
+    if !redeem() {
+        return Some(("paste_refused", "No finished dictation is waiting to be pasted"));
+    }
+    None
+}
+
 /// COMMAND: Insert text into the focused application.
 /// macOS:         AXUIElement (kAXSelectedTextAttribute) — inserts at cursor, no clipboard touch
 ///                → fallback: clipboard + Cmd+V
 /// Windows/Linux: clipboard save → set text → Ctrl+V → restore clipboard
 /// Returns Err with a short error code on failure so the frontend can show
 /// a "couldn't paste" indicator without silently dropping the transcript.
+///
+/// Only the main window may call it, with at most `MAX_TYPE_TEXT_BYTES`, and
+/// each call uses up one paste grant from a finished dictation (`paste_token`
+/// from `stop_recording`, or the oldest grant when the caller passes none).
+/// With `only_into` (`target_window` from `stop_recording`) it types only while
+/// that window is still in front: a call that started meanwhile gets nothing.
 #[tauri::command]
-pub async fn type_text(app: AppHandle, text: String) -> Result<CommandResult<()>, String> {
+pub async fn type_text(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    text: String,
+    paste_token: Option<String>,
+    only_into: Option<String>,
+) -> Result<CommandResult<()>, String> {
     if text.trim().is_empty() || text.trim() == "[silence]" {
         return Ok(CommandResult::ok(()));
+    }
+    // The overlay (or any other window) can't paste, nor send a novel.
+    let from_main_window = window.label() == "main";
+    let too_long = text.len() > MAX_TYPE_TEXT_BYTES;
+    if let Some((code, message)) = type_text_refusal(from_main_window, too_long, || {
+        redeem_paste_grant_in(
+            &mut PASTE_GRANTS.lock_or_recover(),
+            paste_token.as_deref(),
+            std::time::Instant::now(),
+        )
+    }) {
+        log::warn!("[INSERT] Paste refused ({code}): {message}");
+        return Ok(CommandResult::err(code, message));
     }
     let text_to_type = text.trim().to_string();
     // Answer as soon as the paste keystroke is out: the clipboard restore that
@@ -2170,12 +2671,19 @@ pub async fn type_text(app: AppHandle, text: String) -> Result<CommandResult<()>
     let (pasted_tx, mut pasted_rx) = tokio::sync::oneshot::channel::<()>();
     let pasted_tx = std::sync::Mutex::new(Some(pasted_tx));
     let mut task = tauri::async_runtime::spawn_blocking(move || {
+        if only_into.is_some_and(|window| crate::context::front_window_key(&app).as_ref() != Some(&window)) {
+            return Err("window_changed".into());
+        }
         let on_pasted = || {
             if let Some(tx) = pasted_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = tx.send(());
             }
         };
-        crate::text_injection::insert_text(&app, &text_to_type, &on_pasted)
+        let result = crate::text_injection::insert_text(&app, &text_to_type, &on_pasted);
+        if crate::text_injection::take_clipboard_restored() {
+            crate::overlay::clipboard_restored(&app);
+        }
+        result
     });
     let finished = tokio::select! {
         signal = &mut pasted_rx => match signal {
@@ -2191,6 +2699,8 @@ pub async fn type_text(app: AppHandle, text: String) -> Result<CommandResult<()>
                 let code = match message.as_str() {
                     "secure_input" => "paste_blocked_secure_input",
                     "console" => "paste_blocked_console",
+                    "elevated" => "paste_blocked_elevated",
+                    "window_changed" => "paste_window_changed",
                     _ => "paste_failed",
                 };
                 // The frontend's own notice isn't in the log file; this is
@@ -2206,6 +2716,13 @@ pub async fn type_text(app: AppHandle, text: String) -> Result<CommandResult<()>
             }
         })
         .map_err(|e| format!("thread_panic:{e:?}"))
+}
+
+/// Whether a paste is still holding the transcript on the clipboard; the
+/// overlay stays up until the user's clipboard is back.
+#[tauri::command]
+pub fn clipboard_restore_pending() -> bool {
+    crate::text_injection::clipboard_restore_pending()
 }
 
 #[tauri::command]
@@ -2262,6 +2779,16 @@ fn wav_duration_ms(path: &std::path::Path) -> u64 {
 /// tap of the hotkey.
 pub(crate) const MIN_DICTATION_MS: u64 = 300;
 
+/// A dictation with nothing to transcribe: a tap too short to keep, or no
+/// speech. Never a meeting. The length is checked first: a tap released before
+/// a slow microphone sent anything leaves an empty file that can't be decoded.
+fn nothing_to_transcribe(finish: capture_plan::Finish, path: &str, duration_ms: Option<u64>) -> Result<bool, String> {
+    if !finish.is_meeting() && duration_ms.is_some_and(|ms| ms < MIN_DICTATION_MS) {
+        return Ok(true);
+    }
+    finish.dictation_lacks_speech(path)
+}
+
 /// Whether a recording is a dictation or a meeting. Decided when it starts (a
 /// call or in-person recording is a meeting), never guessed afterwards.
 #[derive(serde::Serialize, Debug, Clone, Copy, PartialEq)]
@@ -2301,6 +2828,14 @@ pub struct RecordingOutcome {
     /// A dictation shorter than MIN_DICTATION_MS: not saved, and not pasted.
     pub too_short: bool,
     pub history: HistoryOutcome,
+    /// One-time grant for `type_text` to paste this dictation's text. Only
+    /// set for a dictation with text to paste.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paste_token: Option<String>,
+    /// The window that was in front when this dictation stopped, for
+    /// `type_text`'s `only_into`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_window: Option<String>,
 }
 
 fn engine_id(engine: ASREngine) -> &'static str {
@@ -2442,6 +2977,8 @@ impl Finishing<'_> {
             duration_ms: self.duration_ms,
             too_short,
             history,
+            paste_token: None,
+            target_window: None,
         })
     }
 }
@@ -2494,7 +3031,20 @@ struct StopRequest {
     started: std::time::Instant,
     app: AppHandle,
     vocabulary: (Vec<String>, bool),
+    /// A meeting's final model, loaded once the microphone is closed and the
+    /// recording transition is released. Loading it first (5 s for Cohere on
+    /// a MacBook Air) kept the microphone open and refused the dictation
+    /// pressed right after the call ended.
+    prepare_engine: Option<PrepareEngine>,
 }
+
+/// The engine, its manager and model id that a stop's final pass uses.
+type PreparedEngine = (
+    ASREngine,
+    Option<Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
+    Option<String>,
+);
+type PrepareEngine = Box<dyn FnOnce() -> PreparedEngine + Send>;
 
 /// macOS fix: Extracted the heavy blocking core of stop_recording into a
 /// separate function so it can be dispatched via spawn_blocking. This keeps
@@ -2523,6 +3073,7 @@ fn stop_recording_blocking(
         started,
         app,
         vocabulary,
+        prepare_engine,
     } = request;
     // Brief tail capture for OS audio scheduling; silence padding in the
     // transcriber thread handles the actual word-boundary safety margin.
@@ -2548,6 +3099,8 @@ fn stop_recording_blocking(
             duration_ms: None,
             too_short: false,
             history: HistoryOutcome::Skipped,
+            paste_token: None,
+            target_window: None,
         });
     }
     // The microphone is closed and the live transcriber has stopped: a
@@ -2562,9 +3115,20 @@ fn stop_recording_blocking(
         }
     };
     let _final_pass = transition.take().map(|t| t.into_final_pass(final_passes));
+    // A meeting waits for its turn before its model loads: an earlier meeting
+    // (or an import) still processing keeps the engine it is using.
     if let Some(processing) = meeting_processing {
         processing.start(&app)?;
     }
+    // The next recording may start from here, so the meeting's model loads now.
+    let (active_engine, gguf, model_id) = match prepare_engine {
+        Some(prepare) => {
+            let prepared = prepare();
+            log_stop_step(started, "meeting model ready");
+            prepared
+        }
+        None => (active_engine, gguf, model_id),
+    };
     let mut finishing = Finishing {
         warnings: capture_loss.warnings(),
         kind,
@@ -2604,8 +3168,8 @@ fn stop_recording_blocking(
     // In particular, Granite/Cohere's final pass and Whisper's no-segment fallback
     // must never turn a quiet recording into a guessed phrase or reuse live text.
     if let Some(path) = last_recording_path.as_deref() {
-        if finish.dictation_lacks_speech(path)? {
-            log::info!("[DICTATION] No sustained speech; skipping inference, history and paste");
+        if nothing_to_transcribe(finish, path, finishing.duration_ms)? {
+            log::info!("[DICTATION] Too short or no sustained speech; skipping inference, history and paste");
             return finishing.conclude(String::new(), false);
         }
         if !finish.is_meeting() {
@@ -2615,6 +3179,51 @@ fn stop_recording_blocking(
 
     // Ensure final inference pass runs on P-cores with elevated priority on Windows
     crate::platform_tuning::apply_thread_performance_affinity();
+
+    // A meeting is transcribed turn by turn when it is saved (diarization in
+    // `process_meeting_at`), which threw away a whole-file pass made here.
+    // Its live transcript goes along only as the fallback for a recording
+    // where no turn gets text. With no live text at all (the live transcript
+    // was paused throughout) the whole-file pass still runs, as that fallback;
+    // its failing no longer stops the meeting being saved.
+    if finish.is_meeting() {
+        complete_live_text();
+        let live = session_transcript.lock_or_recover().clone();
+        let (custom_vocab, _) = vocabulary.clone();
+        let mut fallback = live;
+        if fallback.trim().is_empty() {
+            if let Some(path) = last_recording_path.as_deref() {
+                match meeting_whole_file_text(
+                    active_engine,
+                    &whisper_arc,
+                    gguf.as_ref(),
+                    &vad_arc,
+                    path,
+                    &custom_vocab,
+                    finish,
+                ) {
+                    Ok(text) => {
+                        log_stop_step(started, "whole-file fallback transcription");
+                        fallback = text;
+                    }
+                    Err(e) => {
+                        crate::meeting_job::check_current()?;
+                        log::warn!("[MEETING] No live transcript and the whole-file pass failed; saving from the speaker turns: {e}");
+                    }
+                }
+            }
+        }
+        let final_text = if fallback.trim().is_empty() {
+            String::new()
+        } else {
+            crate::context::apply_custom_vocabulary_casing(&clean_transcript(&fallback), &custom_vocab)
+        };
+        log::info!(
+            "[FINAL_TRANSCRIPT] (meeting fallback)\n{}",
+            crate::log_file::spoken(&final_text)
+        );
+        return finishing.conclude(final_text, false);
+    }
 
     // Final dictation text must not inherit word cuts from the live preview.
     // Fixed-length preview chunks can split a word even without queue loss.
@@ -2700,7 +3309,11 @@ fn stop_recording_blocking(
         };
         let prompt = crate::context::build_dynamic_prompt(&custom_vocab, active_window.as_deref());
         if let Some(ref p) = prompt {
-            log::info!("[CONTEXT] Dynamic decoder prompt ({} chars): \"{}\"", p.len(), p);
+            log::info!(
+                "[CONTEXT] Dynamic decoder prompt ({} chars): \"{}\"",
+                p.len(),
+                crate::log_file::spoken(p)
+            );
         }
 
         let cancel = finish.final_pass_cancel();
@@ -2726,10 +3339,9 @@ fn stop_recording_blocking(
                     .push(format!("Final transcription failed; live text may be incomplete: {e}"));
                 log::error!("[ERROR] Final transcription failed: {}", e);
                 complete_live_text();
+                // With no live text either, the dictation is saved with its audio
+                // and no text: History offers to transcribe it again.
                 let live = session_transcript.lock_or_recover().clone();
-                if live.trim().is_empty() {
-                    return Err(format!("Final transcription failed: {e}; recording retained at {path}"));
-                }
                 let fallback = clean_transcript(&live);
                 let (custom_vocab, _) = vocabulary.clone();
                 let fallback = crate::context::apply_custom_vocabulary_casing(&fallback, &custom_vocab);
@@ -2739,6 +3351,38 @@ fn stop_recording_blocking(
         }
     } else {
         Err("The recording file is missing".to_string())
+    }
+}
+
+/// A meeting's whole recording as one transcript, for a meeting with no live
+/// text (see `stop_recording_blocking`). Cancelled with the meeting's job.
+fn meeting_whole_file_text(
+    engine: ASREngine,
+    whisper_arc: &Arc<std::sync::Mutex<crate::whisper::WhisperManager>>,
+    gguf: Option<&Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
+    vad_arc: &Arc<std::sync::Mutex<crate::vad::VADManager>>,
+    path: &str,
+    custom_vocab: &[String],
+    finish: capture_plan::Finish,
+) -> Result<String, String> {
+    let cancel = finish.final_pass_cancel();
+    match (engine, gguf) {
+        (ASREngine::Whisper, _) => {
+            let prompt = crate::context::build_dynamic_prompt(custom_vocab, None);
+            whisper_final_pass(
+                whisper_arc,
+                vad_arc,
+                path,
+                prompt.as_deref(),
+                cancel,
+                finish.whisper_decoding(),
+            )
+        }
+        (_, Some(gguf)) => {
+            let audio = load_recording_for_final_pass(path)?;
+            transcribe_final_pass(gguf, audio, cancel.as_ref())
+        }
+        (_, None) => Err("The meeting's speech model is unavailable".into()),
     }
 }
 
@@ -2806,9 +3450,8 @@ pub async fn stop_recording(
     let gguf = state.gguf_manager(active_engine);
     let vad_arc = state.vad.clone();
 
-    let plan = capture_plan::CapturePlan::take_session().unwrap_or_else(|| {
-        capture_plan::CapturePlan::resolve(recording.mode, None, recording.speakers)
-    });
+    let plan = capture_plan::CapturePlan::take_session()
+        .unwrap_or_else(|| capture_plan::CapturePlan::resolve(recording.mode, None, recording.speakers));
     let finish = plan.finish();
     let active_meeting = finish.meeting_for_saving(
         state.recording_meeting.lock_or_recover().take(),
@@ -2823,6 +3466,11 @@ pub async fn stop_recording(
         RecordingKind::Dictation
     };
     let is_meeting = kind == RecordingKind::Meeting;
+    // Off the async worker: on macOS this waits for the main thread.
+    let target_window = (!is_meeting).then(|| {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || crate::context::front_window_key(&app))
+    });
     let model_id = match active_engine {
         ASREngine::Whisper => state.whisper_snapshot().model,
         other => state.gguf_snapshot(other).and_then(|s| s.model_id),
@@ -2830,8 +3478,11 @@ pub async fn stop_recording(
     // A meeting is transcribed again in full once it ends, with the final model
     // from Settings → Meetings (Cohere Transcribe 2 by default). With none,
     // a small Whisper preview is still redone with Granite. The preview's
-    // model keeps serving dictation.
-    let meeting_upgrade = if is_meeting {
+    // model keeps serving dictation. "Keep live transcript" means no other
+    // model at all, not even that automatic Granite upgrade.
+    let meeting_setting = capture_plan::meeting_model_setting();
+    let keep_live_model = meeting_setting.as_deref() == Some(capture_plan::KEEP_LIVE_TRANSCRIPT);
+    let meeting_upgrade = if is_meeting && !keep_live_model {
         // Read from disk, not the managers: the live preview can still hold
         // an engine's lock here, and a busy lock read as "nothing installed".
         let gguf_ids = |models: &[crate::gguf_asr::GgufModelSpec]| -> Vec<String> {
@@ -2842,10 +3493,7 @@ pub async fn stop_recording(
         let granite_installed = gguf_ids(crate::gguf_asr::GRANITE_MODELS);
         let cohere_installed = gguf_ids(crate::gguf_asr::COHERE_MODELS);
         let defaults_installed: Vec<String> = cohere_installed.iter().chain(&granite_installed).cloned().collect();
-        let chosen = capture_plan::final_model_choice(
-            capture_plan::meeting_model_setting().as_deref(),
-            &defaults_installed,
-        );
+        let chosen = capture_plan::final_model_choice(meeting_setting.as_deref(), &defaults_installed);
         let installed: Vec<String> = if chosen.is_some() {
             let mut all = granite_installed.clone();
             all.extend(cohere_installed);
@@ -2886,6 +3534,7 @@ pub async fn stop_recording(
         let mut payload = finish.processing_identity(active_meeting.as_ref());
         let queued = crate::meeting_job::QueuedMeetingJob::enqueue();
         payload["job_id"] = serde_json::json!(queued.id);
+        crate::meeting_live::assign_job(&queued.id);
         meeting_processing = Some(RecordedMeetingProcessing {
             queued: Some(queued),
             active: None,
@@ -2915,33 +3564,51 @@ pub async fn stop_recording(
             .and_then(|p| p.payload["job_id"].as_str())
             .map(str::to_owned);
         let bookmark_path = last_recording_path.clone();
+        let unprocessed_title = active_meeting.as_ref().map(|meeting| meeting.title.clone());
         // Load the meeting's model; if it can't load, the preview's model does the pass.
         let restore_whisper = whisper_arc.clone();
-        let restore_gguf = preview_gguf.clone();
-        let restore_model = preview_model.clone();
-        let mut swapped_preview_model = false;
-        let (active_engine, gguf, model_id) = match &meeting_upgrade {
-            Some((engine, id)) => {
-                match super::meeting_import::load_import_engine(*engine, &whisper_arc, gguf.as_ref(), Some(id), false) {
-                    Ok(()) => {
-                        // Same engine as the preview, so the preview's model was replaced.
-                        swapped_preview_model = *engine == preview_engine;
-                        (active_engine, gguf, model_id)
-                    }
+        let prepare_engine: Option<PrepareEngine> = meeting_upgrade.clone().map(|(engine, id)| {
+            let (whisper_arc, gguf) = (whisper_arc.clone(), gguf.clone());
+            let model_id = model_id.clone();
+            let (preview_gguf, preview_model) = (preview_gguf.clone(), preview_model.clone());
+            Box::new(move || {
+                // Runs once this meeting owns its turn. The device the dictation
+                // model runs on (the user's GPU setting) applies to this load too.
+                let force_cpu = loaded_on_cpu(preview_engine, &whisper_arc, preview_gguf.as_ref());
+                // Same engine as the preview: its model is replaced until the
+                // last meeting job out puts it back.
+                if engine == preview_engine {
+                    remember_dictation_model(preview_engine, preview_model.clone(), force_cpu);
+                }
+                match super::meeting_import::load_import_engine(
+                    engine,
+                    &whisper_arc,
+                    gguf.as_ref(),
+                    Some(&id),
+                    force_cpu,
+                ) {
+                    Ok(()) => (active_engine, gguf, model_id),
                     Err(error) => {
                         log::warn!(
                             "[MEETING] Could not load {id} for the meeting; using {}: {error}",
                             preview_model.as_deref().unwrap_or("the active model")
                         );
-                        // An earlier meeting that skipped its restore (this job
-                        // was waiting) may have left its model loaded there.
-                        swapped_preview_model = *engine == preview_engine;
+                        // A failed load on the preview's engine may have unloaded
+                        // the preview's model: load it again for the pass.
+                        if let Err(error) = super::meeting_import::load_import_engine(
+                            preview_engine,
+                            &whisper_arc,
+                            preview_gguf.as_ref(),
+                            preview_model.as_deref(),
+                            force_cpu,
+                        ) {
+                            log::warn!("[MEETING] Could not reload the dictation model: {error}");
+                        }
                         (preview_engine, preview_gguf, preview_model)
                     }
                 }
-            }
-            None => (active_engine, gguf, model_id),
-        };
+            }) as PrepareEngine
+        });
         let mut result = stop_recording_blocking(
             StopRequest {
                 recording,
@@ -2958,6 +3625,7 @@ pub async fn stop_recording(
                 started,
                 app: app_for_final.clone(),
                 vocabulary,
+                prepare_engine,
             },
             (&mut transition, &final_passes),
             &mut meeting_processing,
@@ -2974,12 +3642,21 @@ pub async fn stop_recording(
                 }
             }
         }
+        // Processing was stopped or failed: put the recording in the library now.
+        // It used to come back only when the app next started.
+        let kept_as = match (&result, bookmark_path.as_deref()) {
+            (Err(_), Some(path)) if is_meeting => {
+                crate::recording_recovery::keep_unprocessed(std::path::Path::new(path), unprocessed_title.as_deref())
+            }
+            _ => None,
+        };
         // Publish from the worker even when its command future was cancelled.
         if is_meeting {
             let id = processing_id.as_deref().unwrap_or_default();
             super::meeting_import::finish_recorded_meeting_processing(id, result.as_ref().err().map(String::as_str));
             let mut finished = meeting_finished_payload(&result);
             finished["job_id"] = serde_json::json!(id);
+            finished["kept_recording_id"] = serde_json::json!(kept_as);
             let _ = app_for_final.emit(crate::events::MEETING_PROCESSING_FINISHED, finished);
             if let Ok(outcome) = &result {
                 if let Some(meeting_id) = outcome.meeting_id {
@@ -2995,16 +3672,24 @@ pub async fn stop_recording(
         // Put the dictation model back once the meeting is saved, unless another
         // stopped meeting is waiting to process: it loaded (or kept) the meeting
         // model already, and restoring now would swap it out from under that
-        // job. The last job out restores.
-        if swapped_preview_model && !crate::meeting_job::recorded_jobs_waiting() {
-            if let Err(error) = super::meeting_import::load_import_engine(
-                preview_engine,
-                &restore_whisper,
-                restore_gguf.as_ref(),
-                restore_model.as_deref(),
-                false,
-            ) {
-                log::warn!("[MEETING] Could not reload the dictation model: {error}");
+        // job. The last job out restores, whether or not it swapped itself (a
+        // chained meeting finds the meeting model already loaded).
+        if let Some(processing) = meeting_processing.as_mut() {
+            // Never got its turn (cancelled while waiting): leave the queue first.
+            drop(processing.queued.take());
+        }
+        let owns_turn = meeting_processing.as_ref().is_some_and(|p| p.active.is_some()) || crate::meeting_job::idle();
+        if is_meeting && owns_turn {
+            if let Some((engine, model, force_cpu)) = take_dictation_model_to_restore() {
+                if let Err(error) = super::meeting_import::load_import_engine(
+                    engine,
+                    &restore_whisper,
+                    worker_state.gguf_manager(engine).as_ref(),
+                    model.as_deref(),
+                    force_cpu,
+                ) {
+                    log::warn!("[MEETING] Could not reload the dictation model: {error}");
+                }
             }
         }
         // The unload waits for no model operation, transition or meeting job
@@ -3018,8 +3703,52 @@ pub async fn stop_recording(
     log_stop_step(started, "returned to the app");
 
     match outcome {
-        Ok(outcome) => Ok(CommandResult::ok(outcome)),
+        Ok(mut outcome) => {
+            // A dictation with text is what the UI pastes next: allow one paste.
+            if outcome.kind == RecordingKind::Dictation && !outcome.too_short && !outcome.transcript.trim().is_empty() {
+                outcome.paste_token = Some(mint_paste_grant());
+                if let Some(window) = target_window {
+                    outcome.target_window = window.await.ok().flatten();
+                }
+            }
+            Ok(CommandResult::ok(outcome))
+        }
         Err(message) => Ok(CommandResult::err("recording_stop_failed", message)),
+    }
+}
+
+/// The dictation model (engine, model, on the CPU) a meeting's model replaced
+/// on the same engine. Shared, not per stop: a second meeting stopped while
+/// the first processes finds the meeting model already loaded, and it is the
+/// last of them that puts the dictation model back.
+static DICTATION_MODEL_TO_RESTORE: std::sync::Mutex<Option<(ASREngine, Option<String>, bool)>> =
+    std::sync::Mutex::new(None);
+
+/// Notes the dictation model a meeting is about to replace. The first note
+/// stands: a later meeting's "preview" may already be the meeting model.
+pub(crate) fn remember_dictation_model(engine: ASREngine, model: Option<String>, force_cpu: bool) {
+    DICTATION_MODEL_TO_RESTORE
+        .lock_or_recover()
+        .get_or_insert((engine, model, force_cpu));
+}
+
+/// The dictation model to put back, once no other stopped meeting waits to process.
+pub(crate) fn take_dictation_model_to_restore() -> Option<(ASREngine, Option<String>, bool)> {
+    if crate::meeting_job::recorded_jobs_waiting() {
+        return None;
+    }
+    DICTATION_MODEL_TO_RESTORE.lock_or_recover().take()
+}
+
+/// Whether `engine`'s loaded model runs on the CPU (the user turned the GPU off).
+fn loaded_on_cpu(
+    engine: ASREngine,
+    whisper: &Arc<std::sync::Mutex<crate::whisper::WhisperManager>>,
+    gguf: Option<&Arc<std::sync::Mutex<crate::gguf_asr::GgufAsrManager>>>,
+) -> bool {
+    match engine {
+        ASREngine::Whisper => whisper.lock_or_recover().device_key() == crate::gpu::CPU_DEVICE,
+        _ => gguf.is_some_and(|g| g.lock_or_recover().device_key() == crate::gpu::CPU_DEVICE),
     }
 }
 
@@ -3036,19 +3765,11 @@ fn release_models_after_stop(state: &AudioState, app: &AppHandle, meeting_engine
     // (this hung the app on the MacBook Air).
     let dictation_engine = *state.active_engine.lock_or_recover();
     if let Some(engine) = meeting_engine_to_unload(meeting_engine, dictation_engine, crate::meeting_job::idle()) {
-        match engine {
-            ASREngine::Whisper => {
-                if let Ok(mut whisper) = state.whisper.lock() {
-                    whisper.unload();
-                }
-            }
-            other => {
-                if let Some(Ok(mut gguf)) = state.gguf_manager(other).as_ref().map(|g| g.lock()) {
-                    gguf.unload();
-                }
-            }
+        if state.unload_engine_if_idle(engine) {
+            crate::tray::reconcile_model_loaded_tray(app, state);
+        } else {
+            log::info!("[MEETING] Kept {engine:?} loaded: a recording or model operation started meanwhile");
         }
-        crate::tray::reconcile_model_loaded_tray(app, state);
     }
 
     // If configured to unload immediately after each transcription, free VRAM
@@ -3217,9 +3938,11 @@ mod meeting_save_regression_tests {
         let saved = save(&f, true).unwrap();
         let (duration, audio): (i64, String) = f
             .conn
-            .query_row("SELECT duration_ms, audio_path FROM meetings WHERE id=?1", [saved.id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT duration_ms, audio_path FROM meetings WHERE id=?1",
+                [saved.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         let _ = std::fs::remove_dir_all(&f.root);
         assert_eq!(saved.id, f.pending.meeting_id);
@@ -3272,11 +3995,9 @@ mod meeting_save_regression_tests {
             .unwrap();
         let turn_text: String = f
             .conn
-            .query_row(
-                "SELECT text FROM meeting_turns WHERE meeting_id=?1",
-                [saved.id],
-                |r| r.get(0),
-            )
+            .query_row("SELECT text FROM meeting_turns WHERE meeting_id=?1", [saved.id], |r| {
+                r.get(0)
+            })
             .unwrap();
         let own_audio = std::fs::read(&saved.audio).unwrap();
         let part2_audio = std::fs::read(&f.part2).unwrap();
@@ -3285,13 +4006,22 @@ mod meeting_save_regression_tests {
         let live = save(&f, false).unwrap();
         let live_text: String = f
             .conn
-            .query_row("SELECT transcript_raw FROM meetings WHERE id=?1", [live.id], |r| r.get(0))
+            .query_row("SELECT transcript_raw FROM meetings WHERE id=?1", [live.id], |r| {
+                r.get(0)
+            })
             .unwrap();
         let _ = std::fs::remove_dir_all(&f.root);
         assert_ne!(saved.id, f.pending.meeting_id);
         assert!(audio_exists && in_audio_dir, "part 2's own audio copy is missing");
         assert_ne!(saved.audio, f.joined);
-        assert_eq!(row, (30_000, saved.audio.to_string_lossy().into_owned(), "part two".to_string()));
+        assert_eq!(
+            row,
+            (
+                30_000,
+                saved.audio.to_string_lossy().into_owned(),
+                "part two".to_string()
+            )
+        );
         assert_eq!(turns.len(), 1);
         assert_eq!((turns[0].2, turns[0].3), (0, 30_000));
         assert_eq!(deleted_still_there, 0);
@@ -3318,9 +4048,15 @@ mod meeting_save_regression_tests {
             Some(ASREngine::Granite)
         );
         // Another stopped meeting is queued or processing: keep it.
-        assert_eq!(meeting_engine_to_unload(Some(ASREngine::Granite), ASREngine::Whisper, false), None);
+        assert_eq!(
+            meeting_engine_to_unload(Some(ASREngine::Granite), ASREngine::Whisper, false),
+            None
+        );
         // Dictation uses that engine itself, or no engine was swapped in.
-        assert_eq!(meeting_engine_to_unload(Some(ASREngine::Granite), ASREngine::Granite, true), None);
+        assert_eq!(
+            meeting_engine_to_unload(Some(ASREngine::Granite), ASREngine::Granite, true),
+            None
+        );
         assert_eq!(meeting_engine_to_unload(None, ASREngine::Whisper, true), None);
     }
 
@@ -3335,5 +4071,43 @@ mod meeting_save_regression_tests {
         assert!(keeps_capture(RecordingKind::Dictation, false, false, true, false));
         assert!(keeps_capture(RecordingKind::Dictation, false, false, false, true));
         assert!(!keeps_capture(RecordingKind::Dictation, false, false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod mic_wait_tests {
+    use super::MicWait;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_mic_that_sends_sound_at_once_never_says_connecting() {
+        let opened = Instant::now();
+        let mut mic = MicWait::new(opened);
+        assert_eq!(mic.update(true, opened + Duration::from_millis(30)), None);
+        assert_eq!(
+            mic.update(false, opened + Duration::from_secs(2)),
+            None,
+            "later silence is just silence"
+        );
+    }
+
+    #[test]
+    fn a_silent_mic_says_connecting_until_its_first_sound() {
+        let opened = Instant::now();
+        let mut mic = MicWait::new(opened);
+        assert_eq!(
+            mic.update(false, opened + Duration::from_millis(100)),
+            None,
+            "a short gap shows nothing"
+        );
+        assert_eq!(mic.update(false, opened + Duration::from_millis(300)), Some(true));
+        assert_eq!(
+            mic.update(false, opened + Duration::from_millis(600)),
+            None,
+            "said once"
+        );
+        assert_eq!(mic.update(true, opened + Duration::from_millis(1100)), Some(false));
+        assert!(!mic.shown);
+        assert_eq!(mic.update(false, opened + Duration::from_secs(3)), None);
     }
 }

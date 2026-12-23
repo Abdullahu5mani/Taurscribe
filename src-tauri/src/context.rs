@@ -97,8 +97,7 @@ unsafe fn ax_copy(element: &core_foundation::base::CFType, attr: &str) -> Option
     AXUIElementSetMessagingTimeout(element.as_CFTypeRef() as _, AX_TIMEOUT_SECS);
     let key = CFString::new(attr);
     let mut out = std::ptr::null();
-    (AXUIElementCopyAttributeValue(element.as_CFTypeRef() as _, key.as_concrete_TypeRef(), &mut out)
-        == kAXErrorSuccess
+    (AXUIElementCopyAttributeValue(element.as_CFTypeRef() as _, key.as_concrete_TypeRef(), &mut out) == kAXErrorSuccess
         && !out.is_null())
     .then(|| CFType::wrap_under_create_rule(out))
 }
@@ -327,11 +326,27 @@ const APP_CATEGORIES: &[(&[&str], &str)] = &[
         "code_editor",
     ),
     (
-        &["chatgpt", "claude", "gemini", "perplexity", "copilot", "grok", "deepseek"],
+        &[
+            "chatgpt",
+            "claude",
+            "gemini",
+            "perplexity",
+            "copilot",
+            "grok",
+            "deepseek",
+        ],
         "ai_prompt",
     ),
     (
-        &["mail", "outlook", "gmail", "thunderbird", "spark", "superhuman", "proton"],
+        &[
+            "mail",
+            "outlook",
+            "gmail",
+            "thunderbird",
+            "spark",
+            "superhuman",
+            "proton",
+        ],
         "email",
     ),
     (
@@ -365,7 +380,9 @@ const APP_CATEGORIES: &[(&[&str], &str)] = &[
         "calendar_task",
     ),
     (
-        &["notes", "obsidian", "notion", "bear", "evernote", "onenote", "logseq", "craft"],
+        &[
+            "notes", "obsidian", "notion", "bear", "evernote", "onenote", "logseq", "craft",
+        ],
         "notes",
     ),
     (
@@ -428,6 +445,25 @@ pub fn active_app_category(app: &tauri::AppHandle) -> &'static str {
 /// thread except the main thread (on macOS it waits for the main thread).
 pub fn active_window_title(app: &tauri::AppHandle) -> Option<String> {
     on_main_thread(app, get_active_context).flatten()
+}
+
+/// Stands for the window in front: the same app and title give the same key.
+/// None when either can't be read. Same threads as `active_window_title`.
+pub fn front_window_key(app: &tauri::AppHandle) -> Option<String> {
+    on_main_thread(app, || {
+        let context = get_active_context()?;
+        #[cfg(target_os = "macos")]
+        let context = format!("{context}\n{}", macos_focused_window_title()?);
+        Some(window_key(&context))
+    })
+    .flatten()
+}
+
+/// A hash: the window's title itself never leaves the backend.
+fn window_key(context: &str) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static KEYS: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    format!("{:016x}", KEYS.hash_one(context))
 }
 
 /// How long a worker waits for the main thread to answer an Accessibility query.
@@ -530,7 +566,10 @@ pub fn apply_custom_vocabulary_casing(text: &str, custom_vocab: &[String]) -> St
         if clean_term.is_empty() {
             continue;
         }
-        result = replace_whole_word_ci(&result, clean_term, clean_term);
+        // "liability" has no spelling of its own to keep, so a sentence may
+        // still start with it. "useCallback" stays as written anywhere.
+        let ordinary = !clean_term.chars().any(char::is_uppercase);
+        result = replace_whole_word_ci(&result, clean_term, clean_term, ordinary);
     }
     result
 }
@@ -538,22 +577,46 @@ pub fn apply_custom_vocabulary_casing(text: &str, custom_vocab: &[String]) -> St
 /// Case-insensitive whole-word replacement. `\b` only works when the term starts
 /// and ends with a word character, so "C++" or ".NET" never matched; instead
 /// each match is kept only when the characters around it are not word characters.
+/// An apostrophe and more letters make one word too ("don't" holds no "don"),
+/// except a possessive "'s".
 /// The replacement is inserted literally (a `$` in a term is not a group reference).
-fn replace_whole_word_ci(text: &str, term: &str, replacement: &str) -> String {
+/// `keep_sentence_capital`: a capital that starts a sentence stays.
+fn replace_whole_word_ci(text: &str, term: &str, replacement: &str, keep_sentence_capital: bool) -> String {
     let Ok(re) = regex::Regex::new(&format!("(?i){}", regex::escape(term))) else {
         return text.to_string();
     };
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let contracted = |rest: &str| {
+        rest.strip_prefix(['\'', '’']).is_some_and(|tail| {
+            let letters: String = tail.chars().take_while(|c| c.is_alphabetic()).collect();
+            !letters.is_empty() && !letters.eq_ignore_ascii_case("s")
+        })
+    };
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for m in re.find_iter(text) {
         let before = text[..m.start()].chars().next_back();
         let after = text[m.end()..].chars().next();
-        if before.is_some_and(is_word) || after.is_some_and(is_word) {
+        if before.is_some_and(is_word) || after.is_some_and(is_word) || contracted(&text[m.end()..]) {
             continue;
         }
         out.push_str(&text[last..m.start()]);
-        out.push_str(replacement);
+        let starts_sentence = || {
+            let before = text[..m.start()]
+                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '“' | '‘' | '('));
+            before.is_empty()
+                || before.ends_with(['.', '!', '?', ':', '…'])
+                || text[before.len()..m.start()].contains('\n')
+        };
+        let capital = keep_sentence_capital && m.as_str().starts_with(char::is_uppercase) && starts_sentence();
+        let mut letters = replacement.chars();
+        match letters.next().filter(|_| capital) {
+            Some(first) => {
+                out.extend(first.to_uppercase());
+                out.push_str(letters.as_str());
+            }
+            None => out.push_str(replacement),
+        }
         last = m.end();
     }
     out.push_str(&text[last..]);
@@ -564,51 +627,50 @@ fn replace_whole_word_ci(text: &str, term: &str, replacement: &str) -> String {
 /// Called on the main thread before showing the non-activating overlay.
 #[cfg(target_os = "macos")]
 pub(crate) fn focused_window_bounds() -> Option<(f64, f64, f64, f64)> {
-    use accessibility_sys::*;
-    use core_foundation::{
-        base::{CFType, TCFType},
-        string::CFString,
-    };
+    use accessibility_sys::AXUIElementCreateSystemWide;
+    use core_foundation::base::{CFType, TCFType};
     use core_graphics::geometry::{CGPoint, CGSize};
     unsafe {
-        let system = CFType::wrap_under_create_rule(AXUIElementCreateSystemWide() as _);
-        let copy = |element: &CFType, name: &str| -> Option<CFType> {
-            let key = CFString::new(name);
-            let mut out = std::ptr::null();
-            (AXUIElementCopyAttributeValue(element.as_CFTypeRef() as _, key.as_concrete_TypeRef(), &mut out)
-                == kAXErrorSuccess
-                && !out.is_null())
-            .then(|| CFType::wrap_under_create_rule(out))
-        };
-        let app = copy(&system, "AXFocusedApplication")?;
-        AXUIElementSetMessagingTimeout(app.as_CFTypeRef() as _, 0.15);
-        let window = copy(&app, "AXFocusedWindow")?;
-        let position = copy(&window, "AXPosition")?;
-        let size = copy(&window, "AXSize")?;
-        if AXValueGetType(position.as_CFTypeRef() as _) != kAXValueTypeCGPoint
-            || AXValueGetType(size.as_CFTypeRef() as _) != kAXValueTypeCGSize
-        {
+        let system = AXUIElementCreateSystemWide();
+        if system.is_null() {
             return None;
         }
-        let mut point = CGPoint::new(0.0, 0.0);
-        let mut dimensions = CGSize::new(0.0, 0.0);
-        if !AXValueGetValue(
-            position.as_CFTypeRef() as _,
-            kAXValueTypeCGPoint,
-            &mut point as *mut _ as _,
-        ) || !AXValueGetValue(
-            size.as_CFTypeRef() as _,
-            kAXValueTypeCGSize,
-            &mut dimensions as *mut _ as _,
-        ) {
-            return None;
-        }
+        let system = CFType::wrap_under_create_rule(system as _);
+        // ax_copy puts the short timeout on system, app and window alike, so a
+        // hung foreground app can't stall the main thread for seconds.
+        let app = ax_copy(&system, "AXFocusedApplication")?;
+        let window = ax_copy(&app, "AXFocusedWindow")?;
+        let position = ax_copy(&window, "AXPosition")?;
+        let size = ax_copy(&window, "AXSize")?;
+        let point: CGPoint = ax_value(&position, accessibility_sys::kAXValueTypeCGPoint)?;
+        let dimensions: CGSize = ax_value(&size, accessibility_sys::kAXValueTypeCGSize)?;
         (dimensions.width > 0.0 && dimensions.height > 0.0).then_some((
             point.x,
             point.y,
             dimensions.width,
             dimensions.height,
         ))
+    }
+}
+
+/// Reads an AXValue of `kind` out of `value`, or None when `value` isn't an
+/// AXValue at all (an app can answer AXPosition/AXSize with any CF type, and
+/// AXValueGetType on a CFString or CFNull reads the wrong object layout).
+/// `T` must be the plain C struct `kind` names (CGPoint for CGPoint, ...).
+#[cfg(target_os = "macos")]
+pub(crate) fn ax_value<T: Default>(
+    value: &core_foundation::base::CFType,
+    kind: accessibility_sys::AXValueType,
+) -> Option<T> {
+    use accessibility_sys::{AXValueGetType, AXValueGetTypeID, AXValueGetValue};
+    use core_foundation::base::{CFGetTypeID, TCFType};
+    unsafe {
+        let raw = value.as_CFTypeRef();
+        if raw.is_null() || CFGetTypeID(raw) != AXValueGetTypeID() || AXValueGetType(raw as _) != kind {
+            return None;
+        }
+        let mut out = T::default();
+        AXValueGetValue(raw as _, kind, &mut out as *mut T as _).then_some(out)
     }
 }
 
@@ -622,6 +684,38 @@ mod context_tests {
         let raw = "Welcome to taurscribe, make sure you use USECALLBACK here.";
         let cleaned = apply_custom_vocabulary_casing(raw, &vocab);
         assert_eq!(cleaned, "Welcome to Taurscribe, make sure you use useCallback here.");
+
+        // An ordinary word in the dictionary doesn't take a sentence's capital away.
+        let vocab = vec!["liability".to_string(), "élan".to_string(), "useCallback".to_string()];
+        assert_eq!(
+            apply_custom_vocabulary_casing(
+                "Liability is limited. LIABILITY ends. The Liability clause. Élan!\nLiability",
+                &vocab
+            ),
+            "Liability is limited. Liability ends. The liability clause. Élan!\nLiability"
+        );
+        assert_eq!(
+            apply_custom_vocabulary_casing("Usecallback works.", &vocab),
+            "useCallback works."
+        );
+    }
+
+    #[test]
+    fn a_dictionary_name_does_not_capitalise_contractions() {
+        let casing = |text: &str, term: &str| apply_custom_vocabulary_casing(text, &[term.to_string()]);
+        for (said, term, want) in [
+            ("i don't think don is coming", "Don", "i don't think Don is coming"),
+            ("we won't know until won calls", "Won", "we won't know until Won calls"),
+            ("i can’t reach can today", "Can", "i can’t reach Can today"),
+        ] {
+            assert_eq!(casing(said, term), want);
+        }
+        // A possessive is still the name, as are quotes and a particle before it.
+        assert_eq!(casing("that is don's car", "Don"), "that is Don's car");
+        assert_eq!(casing("ask don’s team", "Don"), "ask Don’s team");
+        assert_eq!(casing("say 'don' twice", "Don"), "say 'Don' twice");
+        assert_eq!(casing("d'artagnan and o'brien", "Artagnan"), "d'Artagnan and o'brien");
+        assert_eq!(casing("ask o'brien", "O'Brien"), "ask O'Brien");
     }
 
     #[test]
@@ -821,7 +915,10 @@ mod context_tests {
     #[test]
     fn ax_title_that_is_not_a_string_is_ignored() {
         use core_foundation::{base::TCFType, number::CFNumber, string::CFString};
-        assert_eq!(owned_cf_string(CFString::new("Notes").as_CFType()).as_deref(), Some("Notes"));
+        assert_eq!(
+            owned_cf_string(CFString::new("Notes").as_CFType()).as_deref(),
+            Some("Notes")
+        );
         assert_eq!(owned_cf_string(CFNumber::from(42i32).as_CFType()), None);
     }
 }

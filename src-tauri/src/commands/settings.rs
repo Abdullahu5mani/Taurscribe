@@ -116,7 +116,11 @@ pub fn set_hotkey_suppressed(state: State<AudioState>, suppressed: bool) {
 /// Set the preferred input device. Pass None to revert to the system default.
 #[tauri::command]
 pub fn set_input_device(state: State<AudioState>, name: Option<String>) {
-    *state.selected_input_device.lock_or_recover() = name;
+    let mut selected = state.selected_input_device.lock_or_recover();
+    if *selected != name {
+        crate::mic_rescue::forget();
+        *selected = name;
+    }
 }
 
 /// Set the close-button behavior. "tray" hides to tray; "quit" exits the process.
@@ -234,11 +238,7 @@ mod status_tests {
 
     #[test]
     fn status_commands_do_not_wait_for_a_transcribing_engine() {
-        for engine in [
-            ASREngine::Whisper,
-            ASREngine::Granite,
-            ASREngine::Cohere,
-        ] {
+        for engine in [ASREngine::Whisper, ASREngine::Granite, ASREngine::Cohere] {
             let state = test_state();
             *state.active_engine.lock().unwrap() = engine;
             // Read once while idle, like the UI's first poll.

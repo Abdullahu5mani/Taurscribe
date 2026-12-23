@@ -86,10 +86,37 @@ fn save_marker(state: &MutedByUs) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string(state) {
-        if let Err(e) = std::fs::write(&path, json) {
+        // Replaced whole or not at all: a crash mid-write must not leave an
+        // empty record, or the watchdog and next launch can't unmute.
+        if let Err(e) = crate::storage::write_atomic(&path, json.as_bytes()) {
             log::warn!("[AUDIO] Could not record mute state: {}", e);
         }
     }
+}
+
+/// Test hook: under the mute lock, records a mute of one made-up device (so
+/// nothing real is ever unmuted from it), then returns what `load_marker`
+/// reads back, with the marker's path.
+#[cfg(test)]
+pub(crate) fn with_marker_for_test<R>(f: impl FnOnce(&std::path::Path, &dyn Fn()) -> R) -> Option<R> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = marker_path()?;
+    let save = || {
+        save_marker(&MutedByUs {
+            devices: vec![MutedDevice {
+                id: "bughunt-nonexistent-device".into(),
+                previous_volume: None,
+            }],
+            ..Default::default()
+        })
+    };
+    let result = f(&path, &save);
+    Some(result)
+}
+
+#[cfg(test)]
+pub(crate) fn marker_names_test_device() -> bool {
+    load_marker().is_some_and(|m| m.devices.iter().any(|d| d.id == "bughunt-nonexistent-device"))
 }
 
 fn clear_marker() {
@@ -440,8 +467,12 @@ mod watchdog {
     fn creation_time(handle: windows::Win32::Foundation::HANDLE) -> Option<u64> {
         use windows::Win32::Foundation::FILETIME;
         use windows::Win32::System::Threading::GetProcessTimes;
-        let (mut created, mut exited, mut kernel, mut user) =
-            (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let (mut created, mut exited, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
         unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
         Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
     }
@@ -477,7 +508,11 @@ mod watchdog {
                 OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
             };
             let handle = unsafe {
-                OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, parent.pid)
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    parent.pid,
+                )
             }
             .ok()
             .and_then(|handle| {
@@ -1088,9 +1123,15 @@ mod tests {
 
     #[test]
     fn watchdog_never_mistakes_a_reused_pid_for_the_app() {
-        let parent = watchdog::Parent { pid: 4242, start: 1_000 };
+        let parent = watchdog::Parent {
+            pid: 4242,
+            start: 1_000,
+        };
         assert!(watchdog::is_same_process(Some(1_000), parent));
-        assert!(!watchdog::is_same_process(Some(1_001), parent), "PID reused by a later process");
+        assert!(
+            !watchdog::is_same_process(Some(1_001), parent),
+            "PID reused by a later process"
+        );
         assert!(!watchdog::is_same_process(None, parent), "no such process");
     }
 
@@ -1116,8 +1157,14 @@ mod tests {
     #[test]
     fn linux_proc_stat_start_time_survives_odd_command_names_and_skips_zombies() {
         let rest = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20 21";
-        assert_eq!(watchdog::parse_proc_stat(&format!("123 (taurscribe) {rest}")), Some(987654));
-        assert_eq!(watchdog::parse_proc_stat(&format!("123 (a) b (c) {rest}")), Some(987654));
+        assert_eq!(
+            watchdog::parse_proc_stat(&format!("123 (taurscribe) {rest}")),
+            Some(987654)
+        );
+        assert_eq!(
+            watchdog::parse_proc_stat(&format!("123 (a) b (c) {rest}")),
+            Some(987654)
+        );
         let zombie = rest.replacen('S', "Z", 1);
         assert_eq!(watchdog::parse_proc_stat(&format!("123 (taurscribe) {zombie}")), None);
         assert_eq!(watchdog::parse_proc_stat("123 (taurscribe) S 1 2"), None);

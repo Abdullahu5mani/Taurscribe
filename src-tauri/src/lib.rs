@@ -7,6 +7,7 @@ pub mod audio_decode;
 pub mod audio_dual_channel;
 pub mod audio_preprocess;
 pub mod backup;
+pub mod call_alert;
 pub mod cli;
 pub mod cli_server;
 pub mod commands;
@@ -40,9 +41,8 @@ pub mod mcp_server;
 pub mod meeting_audio;
 pub mod meeting_continuation;
 pub mod meeting_detector;
-pub mod meeting_ignore;
-pub mod call_alert;
 pub mod meeting_dictation;
+pub mod meeting_ignore;
 pub mod meeting_job;
 pub mod meeting_live;
 pub mod meeting_load;
@@ -107,8 +107,10 @@ fn saved_setting(key: &str) -> Option<bool> {
 /// (a 1920-wide remote-desktop screen) overflowed a MacBook Air's own screen
 /// once the remote session ended. A maximized or full-screen window is left
 /// alone: it is sized by the system, and its frame can overhang the work area.
-fn fit_window_to_screen(window: &tauri::WebviewWindow) {
-    if window.is_fullscreen().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
+/// `opening` also moves a window that fits but hangs over an edge (Windows
+/// places a first window at a cascading offset), never one being dragged.
+fn fit_window_to_screen(window: &tauri::WebviewWindow, opening: bool) {
+    if window.is_fullscreen().unwrap_or(false) || is_maximized(window) {
         return;
     }
     let (Ok(Some(monitor)), Ok(outer), Ok(inner), Ok(pos)) = (
@@ -121,19 +123,71 @@ fn fit_window_to_screen(window: &tauri::WebviewWindow) {
     };
     let area = monitor.work_area();
     let (width, height) = fitted_size((outer.width, outer.height), (area.size.width, area.size.height));
-    if (width, height) == (outer.width, outer.height) {
+    let resized = (width, height) != (outer.width, outer.height);
+    if !resized && !opening {
         return;
     }
-    let frame = (outer.width - inner.width, outer.height - inner.height);
-    let _ = window.set_size(tauri::PhysicalSize::new(width - frame.0, height - frame.1));
-    let max = (
-        area.position.x + (area.size.width - width) as i32,
-        area.position.y + (area.size.height - height) as i32,
+    // Saturating: a frame wider than the space left (a tiny screen) or an
+    // inner size briefly larger than the outer one must not underflow.
+    let frame = (
+        outer.width.saturating_sub(inner.width),
+        outer.height.saturating_sub(inner.height),
     );
-    let _ = window.set_position(tauri::PhysicalPosition::new(
-        pos.x.clamp(area.position.x, max.0),
-        pos.y.clamp(area.position.y, max.1),
-    ));
+    let (x, y) = fitted_position((pos.x, pos.y), (width, height), area);
+    // AppKit resizes from the bottom left and Tauri does it a moment later, so
+    // a separate move ends up too low, with the bottom behind the Dock.
+    #[cfg(target_os = "macos")]
+    if resized {
+        if let (Ok(scale), Ok(ns_window)) = (window.scale_factor(), window.ns_window()) {
+            // SAFETY: the window is alive, and this runs on the main thread
+            // (app setup and window events).
+            let ns_window = unsafe { &*ns_window.cast::<objc2_app_kit::NSWindow>() };
+            let mut rect = ns_window.frame();
+            let top = rect.origin.y + rect.size.height - f64::from(y - pos.y) / scale;
+            rect.origin.x += f64::from(x - pos.x) / scale;
+            rect.size = objc2_foundation::NSSize::new(f64::from(width) / scale, f64::from(height) / scale);
+            rect.origin.y = top - rect.size.height;
+            ns_window.setFrame_display(rect, true);
+        }
+        return;
+    }
+    if resized {
+        let _ = window.set_size(tauri::PhysicalSize::new(
+            width.saturating_sub(frame.0).max(1),
+            height.saturating_sub(frame.1).max(1),
+        ));
+    }
+    if (x, y) != (pos.x, pos.y) {
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+}
+
+/// Asks Windows itself: Tauri's own flag changes only after the move that
+/// maximizing sends, and shrinking the window during it froze the app.
+#[cfg(target_os = "windows")]
+fn is_maximized(window: &tauri::WebviewWindow) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsZoomed(window: *mut std::ffi::c_void) -> i32;
+    }
+    window.hwnd().is_ok_and(|hwnd| unsafe { IsZoomed(hwnd.0) } != 0)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_maximized(window: &tauri::WebviewWindow) -> bool {
+    window.is_maximized().unwrap_or(false)
+}
+
+/// `position` moved so a window of `size` (no bigger than `area`) is inside it.
+fn fitted_position(position: (i32, i32), size: (u32, u32), area: &tauri::PhysicalRect<i32, u32>) -> (i32, i32) {
+    let max = (
+        area.position.x + (area.size.width - size.0) as i32,
+        area.position.y + (area.size.height - size.1) as i32,
+    );
+    (
+        position.0.clamp(area.position.x, max.0),
+        position.1.clamp(area.position.y, max.1),
+    )
 }
 
 /// `window` shrunk on each side that doesn't fit in `area` (both physical px).
@@ -196,6 +250,83 @@ pub(crate) fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
     // Restore system audio if the app exits mid-recording (no-op otherwise)
     let _ = system_audio::unmute();
     log::info!("[EXIT] Cleanup complete");
+    #[cfg(unix)]
+    skip_static_destructors_on_exit();
+}
+
+/// Ends the process at the start of `exit()`'s own cleanup. An engine that was
+/// busy above still holds its model, and ggml's Metal static destructors abort
+/// then: macOS showed "Taurscribe quit unexpectedly" after an ordinary quit.
+/// The last hook registered runs first, so this comes before theirs. Not
+/// `_exit` right here: a restart starts the new process after this returns.
+#[cfg(unix)]
+fn skip_static_destructors_on_exit() {
+    extern "C" fn leave() {
+        // SAFETY: flushes C's own buffers, then ends the process.
+        unsafe {
+            libc::fflush(std::ptr::null_mut());
+            libc::_exit(0);
+        }
+    }
+    // SAFETY: `leave` is a plain C function that stays loaded.
+    unsafe { libc::atexit(leave) };
+}
+
+#[cfg(all(test, unix))]
+mod exit_tests {
+    /// Runs this test binary again for one test, as a process that quits.
+    fn quitting_child(test: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--include-ignored", "--nocapture"])
+            .env("TAURSCRIBE_QUIT_CHILD", "1")
+            .output()
+            .unwrap()
+    }
+    fn is_child() -> bool {
+        std::env::var_os("TAURSCRIBE_QUIT_CHILD").is_some()
+    }
+
+    #[test]
+    fn quitting_does_not_run_the_engines_static_destructors() {
+        if is_child() {
+            extern "C" fn as_ggml_does() {
+                std::process::abort();
+            }
+            // SAFETY: a plain C function, as above.
+            unsafe { libc::atexit(as_ggml_does) };
+            super::skip_static_destructors_on_exit();
+            std::process::exit(0);
+        }
+        let out = quitting_child("exit_tests::quitting_does_not_run_the_engines_static_destructors");
+        assert!(out.status.success(), "{:?}", out.status);
+    }
+
+    #[test]
+    #[ignore = "Requires TAURSCRIBE_TEST_MODELS, a models folder with Granite; loads it on the GPU."]
+    fn quitting_with_a_model_loaded_is_clean() {
+        if is_child() {
+            let models = std::env::var_os("TAURSCRIBE_TEST_MODELS").expect("TAURSCRIBE_TEST_MODELS is set");
+            let folder = crate::storage::default_dir(crate::storage::Area::Models).unwrap();
+            std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+            let _ = std::fs::remove_file(&folder);
+            std::os::unix::fs::symlink(models, &folder).unwrap();
+            let mut engine = crate::gguf_asr::GgufAsrManager::granite();
+            let loaded = engine.initialize(Some("granite-speech-5-nc"), false);
+            std::fs::remove_file(&folder).unwrap(); // the link, not the models
+            loaded.unwrap();
+            println!("model loaded");
+            // Still loaded at exit, as when it is busy transcribing.
+            std::mem::forget(engine);
+            // Without the hook this aborts: run it so to see the test fail.
+            if std::env::var_os("TAURSCRIBE_TEST_NO_EXIT_HOOK").is_none() {
+                super::skip_static_destructors_on_exit();
+            }
+            std::process::exit(0);
+        }
+        let out = quitting_child("exit_tests::quitting_with_a_model_loaded_is_clean");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("model loaded"), "{out:?}");
+        assert!(out.status.success(), "{:?}", out.status);
+    }
 }
 
 /// `lock` once it is free, waiting at most `wait`; None while another thread
@@ -254,6 +385,10 @@ pub fn run() {
     storage::recover_interrupted_move();
     startup_step("data folder checked");
 
+    // Launched by Task Scheduler (or anything else that starts it low), model
+    // loads crawled; put the process back at normal priority first.
+    platform_tuning::restore_normal_process_priority();
+
     match ort_session::initialize_low_ram_ort_environment() {
         Ok(true) => log::info!("[INFO] ONNX Runtime low-RAM environment configured"),
         Ok(false) => log::info!("[INFO] ONNX Runtime environment already configured"),
@@ -278,6 +413,10 @@ pub fn run() {
     // 4. Build the Tauri App
     #[allow(unused_mut)]
     let mut app = tauri::Builder::default()
+        // Windows: by default a focused window takes raw keyboard input, and
+        // Windows then skips this process's own keyboard hook. The dictation
+        // shortcut was dead whenever Taurscribe itself was in front.
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // This callback is called when a second instance tries to launch.
             // Instead of allowing it, we bring the existing window to the front.
@@ -467,15 +606,14 @@ pub fn run() {
             commands::permissions::open_system_audio_settings,
             commands::permissions::retry_meeting_audio_capture,
             commands::permissions::check_accessibility_permission,
-            commands::permissions::request_accessibility_permission,
             commands::permissions::check_input_monitoring_permission,
-            commands::permissions::request_input_monitoring_permission,
             commands::permissions::reset_macos_permission,
             commands::permissions::open_accessibility_settings,
             commands::permissions::open_input_monitoring_settings,
             commands::permissions::open_microphone_settings,
             commands::recording::start_recording,
             commands::recording::stop_recording,
+            commands::recording::clipboard_restore_pending,
             commands::recording::type_text,
             commands::recording::pause_recording,
             commands::recording::resume_recording,
@@ -582,7 +720,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     overlay::debug_demo(app.handle());
 
     if let Some(window) = app.get_webview_window("main") {
-        fit_window_to_screen(&window);
+        fit_window_to_screen(&window, true);
     }
 
     setup_tray_and_window(app)?;
@@ -601,6 +739,7 @@ fn start_meeting_maintenance() {
     // Older meetings kept their raw WAV; convert them to small playback
     // copies in the background (can take a while for long recordings).
     std::thread::spawn(|| {
+        commands::align::remove_stale_work();
         // Keeps a recordings folder move out until this is done.
         let _recordings = storage::hold_recordings_folder();
         match recording_recovery::recover_from_app_dirs() {
@@ -745,6 +884,7 @@ fn start_background_services(app: &mut tauri::App) {
     }
 
     mcp_server::strip_settings_bom();
+    mcp_server::protect_settings();
     gpu::load_preferred_device();
     // Detect GPUs once off the main thread, so the first model load doesn't
     // run the shell-out probes while it holds an engine lock.
@@ -760,12 +900,18 @@ fn start_background_services(app: &mut tauri::App) {
     // Start Automated Meeting Detection Watcher, unless the user turned it
     // off: started anyway, it would list (and announce) a call in progress
     // before the window gets to stop it.
-    let meeting_handle = app.handle().clone();
-    let state = app.state::<AudioState>();
-    if !meeting_detector::detection_enabled(mcp_server::read_settings().as_ref()) {
+    // On its own thread: it asks the system's audio service, and while that is
+    // frozen the window would never open.
+    if meeting_detector::detection_enabled(mcp_server::read_settings().as_ref()) {
+        let meeting_handle = app.handle().clone();
+        std::thread::spawn(move || {
+            let state = meeting_handle.state::<AudioState>();
+            if let Err(e) = state.meeting_detector.start_watching(meeting_handle.clone()) {
+                log::warn!("[WARN] Failed to start meeting detector: {}", e);
+            }
+        });
+    } else {
         log::info!("[INFO] Meeting detection is off in settings");
-    } else if let Err(e) = state.meeting_detector.start_watching(meeting_handle) {
-        log::warn!("[WARN] Failed to start meeting detector: {}", e);
     }
 
     // Start In-Process Test Control Server (Localhost simulation & test harness)
@@ -808,7 +954,8 @@ fn start_auto_unload_watchdog(auto_unload_handle: tauri::AppHandle) {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
-                    if crate::memory::should_release_hidden_heap(hidden_checks >= 3, busy, last, now, heap_released_at) {
+                    if crate::memory::should_release_hidden_heap(hidden_checks >= 3, busy, last, now, heap_released_at)
+                    {
                         crate::memory::release_free_heap();
                         #[cfg(target_os = "macos")]
                         commands::window::collect_hidden_page_garbage(&auto_unload_handle);
@@ -824,6 +971,9 @@ fn start_auto_unload_watchdog(auto_unload_handle: tauri::AppHandle) {
                 && !state.model_loaded.load(std::sync::atomic::Ordering::Relaxed)
                 && !state.engine_loading.load(std::sync::atomic::Ordering::Relaxed)
                 && state.recording_handle.lock_or_recover().is_none()
+                // A file job, import or enrollment would refuse the load as busy,
+                // and the refused load would then never be retried.
+                && state.manual_model_unload_available()
                 && crate::low_memory::take_deferred_load_if_room()
             {
                 use tauri::Emitter;
@@ -858,7 +1008,10 @@ fn start_auto_unload_watchdog(auto_unload_handle: tauri::AppHandle) {
                 .unwrap_or_default()
                 .as_secs();
 
-            if now.saturating_sub(last) >= timeout {
+            // A meeting being transcribed (or any model operation) holds the
+            // models: the unload would be refused, so don't announce one every
+            // 5 s for the length of the job (77 times on the MacBook Air).
+            if now.saturating_sub(last) >= timeout && state.manual_model_unload_available() {
                 log::info!(
                     "[AUTO-UNLOAD] Inactivity timeout reached ({}s). Unloading models to free VRAM...",
                     timeout
@@ -895,11 +1048,13 @@ fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     if window.label() == "main"
         && matches!(
             event,
-            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. } | tauri::WindowEvent::Focused(true)
+            tauri::WindowEvent::Moved(_)
+                | tauri::WindowEvent::ScaleFactorChanged { .. }
+                | tauri::WindowEvent::Focused(true)
         )
     {
         if let Some(main) = window.app_handle().get_webview_window("main") {
-            fit_window_to_screen(&main);
+            fit_window_to_screen(&main, false);
         }
     }
     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -976,7 +1131,7 @@ fn launches_hidden(start_hidden: Option<bool>, show_tray_icon: Option<bool>, has
 
 #[cfg(test)]
 mod window_fit_tests {
-    use super::fitted_size;
+    use super::{fitted_position, fitted_size};
 
     #[test]
     fn the_window_shrinks_only_where_the_screen_is_smaller() {
@@ -986,6 +1141,19 @@ mod window_fit_tests {
         assert_eq!(fitted_size((780, 730), (1920, 1040)), (780, 730));
         // A narrow and short one shrinks both ways.
         assert_eq!(fitted_size((780, 730), (700, 600)), (700, 600));
+    }
+
+    #[test]
+    fn a_window_that_fits_but_hangs_under_the_taskbar_moves_up() {
+        // Windows opened the first window here on a 1280×800 screen, with
+        // setup's Continue button under the 48 px taskbar.
+        let area = tauri::PhysicalRect {
+            position: (0, 0).into(),
+            size: (1280, 752).into(),
+        };
+        assert_eq!(fitted_position((112, 62), (780, 730), &area), (112, 22));
+        assert_eq!(fitted_position((112, 10), (780, 730), &area), (112, 10));
+        assert_eq!(fitted_position((-300, 900), (780, 730), &area), (0, 22));
     }
 }
 
@@ -1016,8 +1184,14 @@ mod window_close_tests {
     fn start_hidden_needs_a_way_back_to_the_window() {
         assert!(launches_hidden(Some(true), None, false));
         assert!(launches_hidden(Some(true), Some(true), false));
-        assert!(!launches_hidden(Some(true), Some(false), false), "no tray icon, no Dock");
-        assert!(launches_hidden(Some(true), Some(false), true), "macOS: the Dock icon stays");
+        assert!(
+            !launches_hidden(Some(true), Some(false), false),
+            "no tray icon, no Dock"
+        );
+        assert!(
+            launches_hidden(Some(true), Some(false), true),
+            "macOS: the Dock icon stays"
+        );
         assert!(!launches_hidden(None, None, true));
         assert!(!launches_hidden(Some(false), None, false));
     }
@@ -1052,3 +1226,6 @@ mod exit_lock_tests {
         assert!(lock_within(&engine, Duration::ZERO).is_some());
     }
 }
+
+#[cfg(test)]
+mod bughunt;

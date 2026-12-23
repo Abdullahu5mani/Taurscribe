@@ -21,11 +21,7 @@ fn a_recording_starts_while_its_model_is_still_loading() {
         crate::vad::VADManager::new(),
         crate::gguf_asr::GgufAsrManager::cohere(),
     );
-    for engine in [
-        ASREngine::Whisper,
-        ASREngine::Granite,
-        ASREngine::Cohere,
-    ] {
+    for engine in [ASREngine::Whisper, ASREngine::Granite, ASREngine::Cohere] {
         *state.active_engine.lock().unwrap() = engine;
         // What spawn_background_model_load does: hold the engine through initialize().
         state.engine_loading.store(true, Ordering::Release);
@@ -105,22 +101,20 @@ fn a_failed_meeting_start_removes_the_partial_file_and_waits_for_the_writer() {
 }
 
 #[test]
-fn only_a_dictation_naming_its_engine_and_model_may_share_a_load() {
-    use crate::audio::CaptureMode;
+fn only_a_recording_naming_its_engine_and_model_may_share_a_load() {
+    // Meetings too: a call that started while the launch model loaded was not recorded.
     assert_eq!(
-        joinable_load_request(CaptureMode::Dictation, Some("granite"), Some("granite-speech-5")),
+        joinable_load_request(Some("granite"), Some("granite-speech-5")),
         Some((ASREngine::Granite, "granite-speech-5".to_string()))
     );
     // Whisper catalog ids are matched as the list ids loads use.
     assert_eq!(
-        joinable_load_request(CaptureMode::Dictation, Some("whisper"), Some("whisper-tiny-en")),
+        joinable_load_request(Some("whisper"), Some("whisper-tiny-en")),
         Some((ASREngine::Whisper, "tiny.en".to_string()))
     );
-    assert_eq!(joinable_load_request(CaptureMode::Call, Some("granite"), Some("g")), None);
-    assert_eq!(joinable_load_request(CaptureMode::InPerson, Some("granite"), Some("g")), None);
-    assert_eq!(joinable_load_request(CaptureMode::Dictation, None, Some("g")), None);
-    assert_eq!(joinable_load_request(CaptureMode::Dictation, Some("granite"), None), None);
-    assert_eq!(joinable_load_request(CaptureMode::Dictation, Some("granite"), Some("  ")), None);
+    assert_eq!(joinable_load_request(None, Some("g")), None);
+    assert_eq!(joinable_load_request(Some("granite"), None), None);
+    assert_eq!(joinable_load_request(Some("granite"), Some("  ")), None);
 }
 
 /// A dictation that joined a load starts capture without loading anything:
@@ -173,4 +167,72 @@ fn a_joined_dictation_starts_while_the_loader_holds_the_engine() {
     assert!(loading.finish_load());
     drop(joined);
     assert!(state.begin_exclusive_model_operation().is_ok());
+}
+
+#[test]
+fn a_dictation_may_load_into_an_empty_engine_while_a_meeting_processes() {
+    // Audit F3: any unloaded dictation model was refused during processing.
+    let state = AudioState::new(
+        crate::whisper::WhisperManager::new(),
+        crate::gguf_asr::GgufAsrManager::granite(),
+        crate::vad::VADManager::new(),
+        crate::gguf_asr::GgufAsrManager::cohere(),
+    );
+    // Nothing in Granite: loading it takes no model from the meeting.
+    assert!(!load_would_replace_a_model(
+        &state,
+        ASREngine::Granite,
+        "granite-speech-5"
+    ));
+    // The meeting's Cohere model is in Cohere: a dictation asking for another
+    // Cohere model would replace it, so that is still refused.
+    *state.cohere_status.lock().unwrap() = crate::gguf_asr::GgufStatus {
+        loaded: true,
+        model_id: Some("cohere-transcribe-2.0".into()),
+        backend: "test".into(),
+    };
+    assert!(load_would_replace_a_model(
+        &state,
+        ASREngine::Cohere,
+        "cohere-transcribe-2.0-nano"
+    ));
+    assert!(!load_would_replace_a_model(
+        &state,
+        ASREngine::Cohere,
+        "cohere-transcribe-2.0"
+    ));
+}
+
+#[test]
+fn a_call_is_recorded_while_another_model_transcribes_the_last_one() {
+    assert!(may_start_beside_final_pass(true, true).is_ok());
+    assert!(may_start_beside_final_pass(true, false).is_err());
+    assert!(may_start_beside_final_pass(false, false).is_ok());
+}
+
+/// cpal reports a Mac microphone being unplugged only for a device from its
+/// list, which is never equal to what `default_input_device` returns.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_default_microphone_is_opened_as_one_that_reports_being_unplugged() {
+    let host = cpal::default_host();
+    let Some(default) = host.default_input_device() else {
+        return;
+    };
+    let inner = |device: &cpal::Device| match device.as_inner() {
+        cpal::platform::DeviceInner::CoreAudio(device) => device.clone(),
+    };
+    let listed = |device: &cpal::Device| host.devices().unwrap().any(|d| inner(&d) == inner(device));
+    let name = default.name().unwrap();
+    let same_name = host
+        .devices()
+        .unwrap()
+        .filter(|d| d.name().is_ok_and(|n| n == name) && d.default_input_config().is_ok())
+        .count();
+    assert!(!listed(&default));
+    let started = std::time::Instant::now();
+    let opened = noticing_unplug(&host, default);
+    println!("found in {} ms", started.elapsed().as_millis());
+    assert_eq!(opened.name().unwrap(), name);
+    assert_eq!(listed(&opened), same_name == 1);
 }

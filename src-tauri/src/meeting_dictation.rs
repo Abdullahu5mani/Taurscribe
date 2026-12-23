@@ -47,9 +47,18 @@ fn enable() {
     ON.store(true, Ordering::Release);
 }
 
-fn start() -> Result<(), String> {
+/// `is_call`: the meeting recording is a call, whose capture feeds your
+/// microphone's own channel here (`feed_stereo`). An in-person meeting has one
+/// microphone for the whole room and nothing feeds it here, so a dictation
+/// would silently come back empty: it is refused instead.
+fn start(is_call: bool) -> Result<(), String> {
     if !crate::meeting_live::snapshot().active {
         return Err("No meeting is recording.".into());
+    }
+    if !is_call {
+        return Err(
+            "Dictation isn't available during an in-person meeting: the room's microphone is recording it.".into(),
+        );
     }
     enable();
     Ok(())
@@ -64,17 +73,32 @@ fn take() -> Vec<f32> {
 
 #[tauri::command]
 pub fn start_meeting_dictation() -> Result<(), String> {
-    start()
+    start(crate::commands::recording::capture_plan::CapturePlan::session_is_call())
 }
 
-/// Transcribes the dictation and saves it to your dictations; returns the
-/// text to paste ("" when nothing was said).
+/// The words heard ("" when nothing was said) and the history row holding
+/// them, which the UI updates with the finished text.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct HeardText {
+    pub text: String,
+    pub history_id: Option<i64>,
+}
+
+/// Transcribes the dictation and saves it to your dictations. The UI then
+/// applies replacements, clean-up and snippets, and pastes the result.
+/// `vocabulary`: the words of the app profile it is dictated into.
 #[tauri::command]
-pub async fn stop_meeting_dictation(app: AppHandle) -> Result<String, String> {
+pub async fn stop_meeting_dictation(app: AppHandle, vocabulary: Option<Vec<String>>) -> Result<HeardText, String> {
     let audio = take();
-    tauri::async_runtime::spawn_blocking(move || transcribe_and_save(&app, audio))
+    let extra = vocabulary.unwrap_or_default();
+    let heard = tauri::async_runtime::spawn_blocking(move || transcribe_and_save(&app, audio, extra))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    // The UI pastes this text next: allow one `type_text` for it.
+    if !heard.text.trim().is_empty() {
+        crate::commands::recording::mint_paste_grant();
+    }
+    Ok(heard)
 }
 
 /// Drops a dictation without transcribing it (Escape, or the meeting ended).
@@ -83,45 +107,37 @@ pub fn cancel_meeting_dictation() {
     let _ = take();
 }
 
-fn transcribe_and_save(app: &AppHandle, audio: Vec<f32>) -> Result<String, String> {
+fn transcribe_and_save(app: &AppHandle, audio: Vec<f32>, profile_vocabulary: Vec<String>) -> Result<HeardText, String> {
     // Under half a second is a stray tap of the hotkey.
     if audio.len() < RATE as usize / 2 || !crate::dictation_speech::has_speech(&audio, RATE)? {
-        return Ok(String::new());
+        return Ok(HeardText::default());
     }
     let started = std::time::Instant::now();
     let state = app.state::<crate::state::AudioState>();
+    // Keeps the engine loaded while transcribing: the meeting may stop or be
+    // cancelled meanwhile, and an unload or model switch then must wait.
+    let _model_operation = state.begin_model_operation()?;
     let engine = *state.active_engine.lock_or_recover();
     let audio16 = crate::audio_preprocess::resample_mono_to_16k(&audio, RATE)?;
     // Counts as a dictation, so the meeting's catch-up and processing wait.
     let _first = crate::asr_priority::shared().foreground();
-    let mut text = String::new();
-    // Pieces the engine handles well, cut at pauses.
-    let mut offset = 0usize;
-    while offset < audio16.len() {
-        let rest = &audio16[offset..];
-        let len = crate::live_chunks::piece_end(rest, 16_000)
-            .unwrap_or(rest.len())
-            .clamp(1, rest.len());
-        let piece = &rest[..len];
-        let words = match state.gguf_manager(engine) {
-            Some(gguf) => gguf.lock_or_recover().transcribe_chunk(piece, 16_000, None)?,
-            None => state.whisper.lock_or_recover().transcribe_audio_data(piece, None)?,
-        };
-        let words = crate::utils::clean_transcript(&words);
-        if !words.trim().is_empty() {
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(words.trim());
-        }
-        offset += len;
-    }
+    let (mut vocabulary, _) = crate::context::load_custom_vocabulary_from_settings();
+    vocabulary.extend(profile_vocabulary);
+    let prompt = crate::context::build_dynamic_prompt(&vocabulary, None);
+    let text = hear(&audio16, |piece| match state.gguf_manager(engine) {
+        Some(gguf) => gguf.lock_or_recover().transcribe_chunk(piece, 16_000, None),
+        None => state
+            .whisper
+            .lock_or_recover()
+            .transcribe_audio_data(piece, prompt.as_deref()),
+    })?;
     if text.trim().is_empty() {
-        return Ok(String::new());
+        return Ok(HeardText::default());
     }
+    let text = crate::context::apply_custom_vocabulary_casing(&text, &vocabulary);
     let created_at = chrono::Utc::now().to_rfc3339();
-    if let Ok(conn) = crate::commands::history::ensure_history_db() {
-        let _ = crate::commands::history::insert_history(
+    let history_id = crate::commands::history::ensure_history_db().ok().and_then(|conn| {
+        crate::commands::history::insert_history(
             &conn,
             &crate::commands::history::NewHistoryRow {
                 created_at: &created_at,
@@ -136,18 +152,125 @@ fn transcribe_and_save(app: &AppHandle, audio: Vec<f32>) -> Result<String, Strin
                 import_method: None,
                 job_id: None,
             },
-        );
+        )
+        .ok()
+    });
+    Ok(HeardText { text, history_id })
+}
+
+/// What the speech engine hears in `audio` (16 kHz), asked a piece at a time,
+/// each a length it handles well, cut at a pause. A piece nobody speaks in (a
+/// pause to think) isn't sent: asked about silence, Whisper answers "Thank you".
+fn hear(audio: &[f32], mut engine: impl FnMut(&[f32]) -> Result<String, String>) -> Result<String, String> {
+    let mut text = String::new();
+    let mut offset = 0usize;
+    while offset < audio.len() {
+        let rest = &audio[offset..];
+        let len = crate::live_chunks::piece_end(rest, 16_000)
+            .unwrap_or(rest.len())
+            .clamp(1, rest.len());
+        let piece = &rest[..len];
+        offset += len;
+        // Speech was found in the whole recording, so a lone piece has it.
+        if len < audio.len() && !crate::dictation_speech::has_speech(piece, 16_000)? {
+            continue;
+        }
+        let words = crate::utils::clean_transcript(&engine(piece)?);
+        if !words.trim().is_empty() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(words.trim());
+        }
     }
     Ok(text)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Barrier};
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Every test that reads or flips the switch holds this, in any module.
+    pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn jfk() -> Vec<f32> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav");
+        crate::audio_decode::decode_audio_mono_f32(&path).unwrap().0
+    }
+
+    /// The noise of a quiet room: nobody speaking.
+    fn room(seconds: f32) -> Vec<f32> {
+        let mut seed = 12345_u32;
+        (0..(seconds * 16000.0) as usize)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 8) as f32 / 16777216.0 * 2.0 - 1.0) * 0.001
+            })
+            .collect()
+    }
+
+    /// Stands in for Whisper, which answers "Thank you." to a quiet room.
+    fn words_or_thank_you(piece: &[f32]) -> Result<String, String> {
+        let loud = piece.iter().any(|s| s.abs() > 0.01);
+        Ok(if loud { "words" } else { "Thank you." }.to_string())
+    }
+
+    #[test]
+    fn a_pause_to_think_types_no_words_nobody_said() {
+        for audio in [
+            [jfk(), room(12.0), jfk()].concat(),
+            [jfk(), vec![0.0; 16_000 * 12], jfk()].concat(),
+            [jfk(), room(3.0)].concat(),
+        ] {
+            let text = hear(&audio, words_or_thank_you).unwrap();
+            assert!(text.starts_with("Words") && !text.contains("Thank"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_short_quiet_word_after_a_long_pause_is_still_heard() {
+        let speech = jfk();
+        let word: Vec<f32> = speech[16_000 * 3 / 10..16_000 * 8 / 10]
+            .iter()
+            .map(|s| s * 0.1)
+            .collect();
+        let audio = [speech, room(12.0), word.clone(), room(1.0)].concat();
+        let mut heard_the_word = false;
+        hear(&audio, |piece| {
+            heard_the_word |= piece.windows(word.len()).any(|w| w == word);
+            Ok("words".to_string())
+        })
+        .unwrap();
+        assert!(heard_the_word);
+    }
+
+    /// The whole recording was checked for speech before it is cut: a short
+    /// one that is a single piece is not judged again on its 16 kHz copy.
+    #[test]
+    fn a_recording_of_one_piece_is_always_heard() {
+        assert_eq!(hear(&room(1.0), |_| Ok("Yes.".to_string())).unwrap(), "Yes.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "Requires the installed Whisper small.en model; runs native inference."]
+    fn whisper_types_no_words_nobody_said_in_a_pause() {
+        let models = std::env::var("TAURSCRIBE_TEST_MODELS").expect("--models");
+        let root = crate::storage::app_data_root().unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let _ = std::os::unix::fs::symlink(models, root.join("models"));
+        let mut whisper = crate::whisper::WhisperManager::new();
+        whisper.initialize(Some("small.en-q5_1"), false).unwrap();
+        for audio in [jfk(), [jfk(), room(12.0), jfk()].concat()] {
+            let text = hear(&audio, |piece| whisper.transcribe_audio_data(piece, None)).unwrap();
+            println!("{text}");
+            for made_up in ["thank you", "yeah", "you you"] {
+                assert!(!text.to_lowercase().contains(made_up), "{text}");
+            }
+        }
+    }
 
     #[test]
     fn only_the_mic_channel_is_kept_and_only_while_dictating() {
@@ -160,7 +283,7 @@ mod tests {
         assert_eq!(take(), [0.1, 0.2, 0.3]);
         assert!(!is_on());
         // No meeting recording: nothing to dictate into.
-        assert!(start().is_err());
+        assert!(start(true).is_err());
     }
 
     #[test]

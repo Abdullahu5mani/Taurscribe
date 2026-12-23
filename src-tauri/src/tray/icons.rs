@@ -64,8 +64,8 @@ pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&st
 
     // What went wrong, while an error-like state is showing; otherwise,
     // when not recording, whether the shortcut can be used yet.
-    let status_line = super::status::menu_status_line()
-        .or_else(|| (!is_recording).then(|| super::status::menu_ready_line(app)));
+    let status_line =
+        super::status::menu_status_line().or_else(|| (!is_recording).then(|| super::status::menu_ready_line(app)));
     if let Some(line) = status_line {
         if let Ok(item) = MenuItem::with_id(app, "status_line", line, false, None::<&str>) {
             let _ = menu.append(&item);
@@ -89,7 +89,7 @@ pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&st
 
     if let Some((plat, pid)) = meeting_info {
         let plat = super::status::platform_display_name(plat);
-        let status_label = if is_recording {
+        let status_label = if is_recording && super::status::records_call(app) {
             format!("🔴 Recording: {} (PID {})", plat, pid)
         } else {
             format!("🟢 Active Call: {} (PID {})", plat, pid)
@@ -156,6 +156,15 @@ pub fn reconcile_model_loaded_tray(app: &AppHandle, state: &AudioState) {
     update_tray_model_item(app, loaded);
 }
 
+/// Menu events arrive on the UI thread (AppKit's main thread on macOS):
+/// slow work goes to its own thread.
+fn off_menu_thread(work: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("tray-action".into())
+        .spawn(work)
+        .expect("create tray action thread")
+}
+
 fn do_unload(app: &AppHandle) {
     use tauri::Emitter;
     let state = app.state::<AudioState>();
@@ -188,19 +197,30 @@ fn copy_last_transcript(app: &tauri::AppHandle) {
             .and_then(|conn| crate::commands::history::latest_dictation_text(&conn));
         let (title, body) = match text {
             Ok(Some(text)) => {
-                let _guard = crate::text_injection::CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _guard = crate::text_injection::CLIPBOARD_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.clone())) {
                     Ok(()) => ("Last transcript copied".to_string(), copied_preview(&text)),
                     Err(e) => {
                         log::warn!("[TRAY] Couldn't copy the last transcript: {e}");
-                        ("Couldn't copy".to_string(), "The clipboard isn't available right now. Try again.".to_string())
+                        (
+                            "Couldn't copy".to_string(),
+                            "The clipboard isn't available right now. Try again.".to_string(),
+                        )
                     }
                 }
             }
-            Ok(None) => ("Nothing to copy yet".to_string(), "Your dictations will show up here once you've made one.".to_string()),
+            Ok(None) => (
+                "Nothing to copy yet".to_string(),
+                "Your dictations will show up here once you've made one.".to_string(),
+            ),
             Err(e) => {
                 log::warn!("[TRAY] Couldn't read the last transcript: {e}");
-                ("Couldn't copy".to_string(), "Couldn't read your history. Open Taurscribe to copy it.".to_string())
+                (
+                    "Couldn't copy".to_string(),
+                    "Couldn't read your history. Open Taurscribe to copy it.".to_string(),
+                )
             }
         };
         use tauri_plugin_notification::NotificationExt;
@@ -212,7 +232,11 @@ fn copy_last_transcript(app: &tauri::AppHandle) {
 fn copied_preview(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let short: String = flat.chars().take(80).collect();
-    let short = if flat.chars().count() > 80 { format!("{}…", short.trim_end()) } else { short };
+    let short = if flat.chars().count() > 80 {
+        format!("{}…", short.trim_end())
+    } else {
+        short
+    };
     let keys = if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" };
     format!("\u{201c}{short}\u{201d} Paste it with {keys}.")
 }
@@ -222,7 +246,13 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 
     super::status::warm_up();
-    let starting = MenuItem::with_id(app, "status_line", "Starting… the shortcut isn't ready yet", false, None::<&str>)?;
+    let starting = MenuItem::with_id(
+        app,
+        "status_line",
+        "Starting… the shortcut isn't ready yet",
+        false,
+        None::<&str>,
+    )?;
     let show_item = MenuItem::with_id(app, "show", "Show Taurscribe", true, None::<&str>)?;
     let copy_item = MenuItem::with_id(app, COPY_LAST_ID, COPY_LAST_LABEL, true, None::<&str>)?;
     let unload_item = MenuItem::with_id(app, "unload", "Unload Model", true, None::<&str>)?;
@@ -231,7 +261,15 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let top_separator = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(
         app,
-        &[&starting, &top_separator, &show_item, &copy_item, &unload_item, &separator, &quit_item],
+        &[
+            &starting,
+            &top_separator,
+            &show_item,
+            &copy_item,
+            &unload_item,
+            &separator,
+            &quit_item,
+        ],
     )?;
 
     let builder = TrayIconBuilder::with_id("main-tray")
@@ -252,7 +290,10 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 // the user can click the Load Model button in the UI.
                 let loaded = app.state::<AudioState>().model_loaded.load(Ordering::Relaxed);
                 if loaded {
-                    do_unload(app);
+                    // Dropping several GB of weights (and waiting for an engine
+                    // that's mid-transcription) froze the menu bar (audit F9).
+                    let app = app.clone();
+                    off_menu_thread(move || do_unload(&app));
                 } else if let Some(window) = crate::commands::window::reveal_main_window(app) {
                     // "Load Model" loads (the window runs the same load as its
                     // Load button); it used to only open the window.
@@ -301,6 +342,13 @@ pub fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod copy_last_tests {
+    #[test]
+    fn tray_actions_run_off_the_menu_thread() {
+        let caller = std::thread::current().id();
+        let ran_on = super::off_menu_thread(|| {}).thread().id();
+        assert_ne!(ran_on, caller);
+    }
+
     use super::copied_preview;
 
     #[test]
@@ -313,4 +361,3 @@ mod copy_last_tests {
         assert!(long.chars().count() < 120, "{long}");
     }
 }
-

@@ -22,7 +22,8 @@ static CACHE: Mutex<Option<HashMap<(PathBuf, Dot), Image<'static>>>> = Mutex::ne
 /// the icon decode run once per call app (failures too), not on every redraw.
 /// `warm` does the first lookup off the main thread when a call is detected.
 type BundleKey = (Option<u32>, Option<String>);
-static BUNDLES: Mutex<Option<HashMap<BundleKey, (Instant, Option<PathBuf>)>>> = Mutex::new(None);
+type Bundles = HashMap<BundleKey, (Instant, Option<PathBuf>)>;
+static BUNDLES: Mutex<Option<Bundles>> = Mutex::new(None);
 static PNGS: Mutex<Option<HashMap<PathBuf, Option<Vec<u8>>>>> = Mutex::new(None);
 /// A process id can be reused by another app; looked up again after this.
 const BUNDLE_TTL: Duration = Duration::from_secs(60);

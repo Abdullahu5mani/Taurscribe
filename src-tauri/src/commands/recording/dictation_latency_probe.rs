@@ -122,9 +122,7 @@ fn dictation_finish_latency() {
             assert!(!plan.finish().dictation_lacks_speech(&path).unwrap());
             let check_ms = finishing.elapsed().as_millis();
             let text = match &gguf {
-                Some(g) => {
-                    transcribe_final_pass(g, load_recording_for_final_pass(&path).unwrap(), None).unwrap()
-                }
+                Some(g) => transcribe_final_pass(g, load_recording_for_final_pass(&path).unwrap(), None).unwrap(),
                 None => whisper_final_pass(&whisper, &vad, &path, None, None, whisper_decoding).unwrap(),
             };
             if let Some(w) = warming {

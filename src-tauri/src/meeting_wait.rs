@@ -33,6 +33,10 @@ const REQUEST_TTL: Duration = Duration::from_secs(10);
 static WAITING: AtomicBool = AtomicBool::new(false);
 /// The current recording was armed (so a stop while waiting saves nothing).
 static ARMED: AtomicBool = AtomicBool::new(false);
+/// The call channel delivered sound and its capture has not failed, so silence
+/// from the others means they never talked.
+static HEARD_CHANNEL: AtomicBool = AtomicBool::new(false);
+static CAPTURE_FAILED: AtomicBool = AtomicBool::new(false);
 static ARMED_PLATFORM: Mutex<String> = Mutex::new(String::new());
 
 /// Auto-record asks for the next call recording to wait for others.
@@ -67,6 +71,8 @@ pub fn begin(platform: Option<&str>, is_call: bool) -> bool {
     let arm = requested && is_call && platform.is_some_and(waits_for_others);
     ARMED.store(arm, Ordering::Release);
     WAITING.store(arm, Ordering::Release);
+    HEARD_CHANNEL.store(false, Ordering::Release);
+    CAPTURE_FAILED.store(false, Ordering::Release);
     *ARMED_PLATFORM.lock_or_recover() = if arm {
         platform.unwrap_or_default().to_string()
     } else {
@@ -84,12 +90,19 @@ fn heard() {
     WAITING.store(false, Ordering::Release);
 }
 
+/// The call's capture gave up: whether anyone talked can't be known.
+pub fn capture_failed() {
+    CAPTURE_FAILED.store(true, Ordering::Release);
+}
+
 /// At stop: true when this recording waited and nobody else ever talked, so
-/// it must not be saved. Clears the state for the next recording.
+/// it must not be saved. A call channel that never had a sound, or a capture
+/// that failed, is kept. Clears the state for the next recording.
 pub fn finish() -> bool {
-    let nobody = ARMED.swap(false, Ordering::AcqRel) && WAITING.swap(false, Ordering::AcqRel);
+    let waited = ARMED.swap(false, Ordering::AcqRel) && WAITING.swap(false, Ordering::AcqRel);
     ARMED_PLATFORM.lock_or_recover().clear();
-    nobody
+    let channel_worked = HEARD_CHANNEL.load(Ordering::Acquire) && !CAPTURE_FAILED.load(Ordering::Acquire);
+    waited && channel_worked
 }
 
 /// Notifies the app that waiting changed.
@@ -114,6 +127,9 @@ impl Gate {
     /// is heard; from then on the recording is kept.
     pub fn listen(&mut self, interleaved: &[f32]) -> bool {
         let call: Vec<f32> = interleaved.iter().skip(1).step_by(2).copied().collect();
+        if crate::audio_dual_channel::has_sound(&call) {
+            HEARD_CHANNEL.store(true, Ordering::Release);
+        }
         let talking = self.detector.push(&call);
         if talking {
             heard();
@@ -205,6 +221,30 @@ mod tests {
             .collect()
     }
 
+    /// The call channel carries something: the join chime.
+    fn chime_on_the_call() {
+        let chime = tone(0.3, 880.0);
+        let mut gate = Gate::new();
+        for chunk in chunks(&vec![0.0; chime.len()], &chime) {
+            assert!(!gate.listen(&chunk));
+        }
+    }
+
+    #[test]
+    fn a_call_whose_capture_gave_up_is_not_thrown_away() {
+        let _turn = SHARED_STATE.lock_or_recover();
+        request_meeting_wait_for_others();
+        assert!(begin(Some("discord"), true));
+        chime_on_the_call();
+        capture_failed();
+        assert!(!finish());
+        // The next call starts clean.
+        request_meeting_wait_for_others();
+        assert!(begin(Some("discord"), true));
+        chime_on_the_call();
+        assert!(finish(), "nobody spoke: save nothing");
+    }
+
     #[test]
     fn only_the_platforms_that_need_it_wait_and_only_when_auto_record_asked() {
         let _turn = SHARED_STATE.lock_or_recover();
@@ -216,12 +256,28 @@ mod tests {
         assert!(!begin(Some("discord"), false), "in person");
         request_meeting_wait_for_others();
         assert!(begin(Some("slack"), true));
+        chime_on_the_call();
         assert!(finish());
         request_meeting_wait_for_others();
         assert!(begin(Some("discord"), true));
         assert!(is_waiting());
+        chime_on_the_call();
         assert!(finish(), "nobody spoke: save nothing");
         assert!(!finish());
+    }
+
+    #[test]
+    fn a_call_whose_audio_never_came_through_is_not_thrown_away() {
+        let _turn = SHARED_STATE.lock_or_recover();
+        request_meeting_wait_for_others();
+        assert!(begin(Some("discord"), true));
+        let mut gate = Gate::new();
+        let speech = jfk_48k();
+        // You talk; the call channel delivers only zeros.
+        for chunk in chunks(&speech, &vec![0.0; speech.len()]) {
+            gate.listen(&chunk);
+        }
+        assert!(!finish(), "a failed capture was taken for an empty call");
     }
 
     #[test]
@@ -277,6 +333,7 @@ mod tests {
         }
         request_meeting_wait_for_others();
         assert!(begin(Some("discord"), true), "a fresh request still arms");
+        chime_on_the_call();
         assert!(finish());
     }
 

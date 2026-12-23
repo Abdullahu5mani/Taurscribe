@@ -11,7 +11,17 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const MIN_RECOVERED_MS: u64 = 1_000;
-const RECOVERED_NOTE: &str = "Taurscribe quit while this meeting was still recording. The audio was saved. Use Clean audio and rerun pipeline to transcribe it.";
+const RECOVERED_NOTE: &str = "Taurscribe quit while this meeting was still recording. The audio was saved. Choose Re-transcribe to add a transcript.";
+
+/// The same for a recording whose processing was stopped or failed.
+const UNPROCESSED_NOTE: &str = "This meeting's processing didn't finish, so it has no transcript yet. The audio was saved. Choose Re-transcribe to add one.";
+
+/// What a recording without a transcript is saved with.
+struct Unfinished<'a> {
+    note: &'a str,
+    /// Its own title, when the app still knows it.
+    title: Option<&'a str>,
+}
 
 /// Sibling of `meeting_….wav` that exists only while that recording is open.
 pub fn open_marker(wav: &Path) -> PathBuf {
@@ -46,6 +56,40 @@ pub(crate) fn is_live(wav: &Path) -> bool {
 fn live_and_marked(wav: &Path) -> (bool, bool) {
     let live = live();
     (live.contains(wav), open_marker(wav).exists())
+}
+
+/// The call a recording is of, kept beside it so that a meeting recovered
+/// after a quit still has its app and title.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecordedCall {
+    pub platform: String,
+    pub app_name: String,
+    pub title: String,
+}
+
+/// What an open marker says: the recording's kind and, on the next line, its call.
+fn read_marker(wav: &Path) -> (String, Option<RecordedCall>) {
+    let marker = std::fs::read_to_string(open_marker(wav)).unwrap_or_default();
+    let (kind, call) = marker.split_once('\n').unwrap_or((&marker, ""));
+    (kind.trim().to_string(), serde_json::from_str(call).ok())
+}
+
+/// Adds the call to a recording's marker. Best effort: without it a recovered
+/// meeting only has a plainer name.
+pub fn note_recorded_call(wav: &Path, call: &RecordedCall) {
+    let marker = open_marker(wav);
+    let (kind, _) = read_marker(wav);
+    if kind.is_empty() {
+        return;
+    }
+    let Ok(call) = serde_json::to_string(call) else { return };
+    // Replaced in one step: a half-written marker would lose the kind too.
+    let draft = marker.with_extension("open-draft");
+    let written = std::fs::write(&draft, format!("{kind}\n{call}")).and_then(|()| std::fs::rename(&draft, &marker));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&draft);
+        log::warn!("[WARN] Could not note the call of {}: {e}", wav.display());
+    }
 }
 
 /// `kind` is `call`, `in_person`, or the older `open` marker that does not say which.
@@ -121,7 +165,8 @@ pub fn repair_wav_header(path: &Path) -> Result<bool, String> {
             let align = block_align.max(1);
             let available = len.saturating_sub(pos + 8);
             let mut aligned = available - (available % align);
-            aligned = aligned.min(u32::MAX as u64);
+            // The RIFF size (pos + aligned) must fit in a u32 too.
+            aligned = aligned.min((u32::MAX as u64).saturating_sub(pos));
             aligned -= aligned % align;
             // A finished file's declared length matches the bytes on disk
             // (apart from a single padding byte). A quit leaves 0, or the
@@ -167,13 +212,47 @@ pub fn recover_interrupted_meetings(
     }
     let mut recovered = 0;
     for path in paths {
-        match recover_one(&path, meetings_dir, conn) {
-            Ok(true) => recovered += 1,
-            Ok(false) => {}
+        let quit = Unfinished {
+            note: RECOVERED_NOTE,
+            title: None,
+        };
+        match recover_one(&path, meetings_dir, conn, &quit) {
+            Ok(Some(_)) => recovered += 1,
+            Ok(None) => {}
             Err(e) => log::warn!("Left interrupted recording {} in place: {e}", path.display()),
         }
     }
     Ok(recovered)
+}
+
+/// Saves a finished recording whose processing was stopped or failed as a
+/// meeting without a transcript; returns its id. On failure the recording stays
+/// where it is and the next start tries again.
+pub(crate) fn keep_unprocessed(wav: &Path, title: Option<&str>) -> Option<i64> {
+    let meetings = crate::commands::meetings::get_meetings_dir().ok()?;
+    let conn = crate::commands::meetings::open_connection().ok()?;
+    keep_unprocessed_in(wav, title, &meetings, &conn)
+}
+
+fn keep_unprocessed_in(
+    wav: &Path,
+    title: Option<&str>,
+    meetings_dir: &Path,
+    conn: &rusqlite::Connection,
+) -> Option<i64> {
+    // Its capture has ended; only being registered as live kept recovery off it.
+    live().remove(wav);
+    let why = Unfinished {
+        note: UNPROCESSED_NOTE,
+        title: title.map(str::trim).filter(|t| !t.is_empty()),
+    };
+    match recover_one(wav, meetings_dir, conn, &why) {
+        Ok(id) => id,
+        Err(e) => {
+            log::warn!("Left unprocessed recording {} in place: {e}", wav.display());
+            None
+        }
+    }
 }
 
 pub fn recover_from_app_dirs() -> Result<usize, String> {
@@ -183,9 +262,15 @@ pub fn recover_from_app_dirs() -> Result<usize, String> {
     recover_interrupted_meetings(&temp, &meetings, &conn)
 }
 
-fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) -> Result<bool, String> {
+/// Returns the id of the meeting made from it, if one was.
+fn recover_one(
+    path: &Path,
+    meetings_dir: &Path,
+    conn: &rusqlite::Connection,
+    why: &Unfinished,
+) -> Result<Option<i64>, String> {
     let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
-        return Ok(false);
+        return Ok(None);
     };
     if let Some(wav_name) = name.strip_suffix(".open") {
         if name.ends_with(".wav.open")
@@ -194,27 +279,27 @@ fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) ->
         {
             let _ = std::fs::remove_file(path);
         }
-        return Ok(false);
+        return Ok(None);
     }
     if !name.starts_with("meeting_") || !name.ends_with(".wav") {
-        return Ok(false);
+        return Ok(None);
     }
 
     let (live, marked) = live_and_marked(path);
     if live {
-        return Ok(false);
+        return Ok(None);
     }
     let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     let repaired = match repair_wav_header(path) {
         Ok(repaired) => repaired,
         Err(_) if marked && len < 44 => {
             discard_recording_files(path);
-            return Ok(false);
+            return Ok(None);
         }
         Err(e) => return Err(e),
     };
     if !marked && !repaired {
-        return Ok(false);
+        return Ok(None);
     }
 
     let duration_ms = match wav_duration_ms(path) {
@@ -227,7 +312,7 @@ fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) ->
             "Discarded a {duration_ms} ms interrupted meeting recording {}",
             path.display()
         );
-        return Ok(false);
+        return Ok(None);
     }
 
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name.as_str());
@@ -245,16 +330,30 @@ fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) ->
     if let Some(id) = already_saved {
         crate::commands::library::attach_recording_bookmarks(conn, &path.to_string_lossy(), id, duration_ms as i64)?;
         discard_recording_files(path);
-        return Ok(false);
+        return Ok(None);
     }
 
     let channels = hound::WavReader::open(path).map(|r| r.spec().channels).unwrap_or(1);
-    let kind = std::fs::read_to_string(open_marker(path)).unwrap_or_default();
-    let platform = recovered_platform(kind.trim(), channels);
+    let (kind, call) = read_marker(path);
+    let call = call.filter(|call| !call.platform.is_empty());
+    let platform = match &call {
+        Some(call) => call.platform.as_str(),
+        None => recovered_platform(&kind, channels),
+    };
     // Filed under when the recording began, not when it was recovered.
     let started_at = crate::commands::meetings::recording_started(path, duration_ms as i64);
     let local: chrono::DateTime<chrono::Local> = started_at.into();
-    let title = format!("Recovered meeting on {}", local.format("%b %-d, %Y"));
+    let title = why.title.map_or_else(
+        || match call.as_ref().map(|call| call.title.trim()) {
+            Some(title) if !title.is_empty() => format!("{title} (recovered)"),
+            _ => format!("Recovered meeting on {}", local.format("%b %-d, %Y")),
+        },
+        str::to_string,
+    );
+    let app_name = match &call {
+        Some(call) if !call.app_name.is_empty() => call.app_name.as_str(),
+        _ => "Taurscribe",
+    };
     std::fs::create_dir_all(&audio_dir).map_err(|e| e.to_string())?;
     std::fs::copy(path, &dest).map_err(|e| format!("Could not keep recovered audio: {e}"))?;
     let turns = vec![DiarizedTurn {
@@ -263,7 +362,7 @@ fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) ->
         start_ms: 0,
         end_ms: duration_ms,
         channel: 0,
-        text: RECOVERED_NOTE.into(),
+        text: why.note.into(),
         snippet_path: None,
         candidate_snippets: Vec::new(),
         current_snippet_idx: 0,
@@ -273,10 +372,10 @@ fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) ->
         &crate::commands::meetings::NewMeeting {
             title: &title,
             platform,
-            app_name: "Taurscribe",
+            app_name,
             duration_ms: duration_ms as i64,
             audio_path: Some(&dest.to_string_lossy()),
-            transcript_raw: RECOVERED_NOTE,
+            transcript_raw: why.note,
             turns: &turns,
             started_at: Some(started_at),
             session_id: Some(&session_id),
@@ -293,7 +392,7 @@ fn recover_one(path: &Path, meetings_dir: &Path, conn: &rusqlite::Connection) ->
     crate::commands::library::attach_recording_bookmarks(conn, &path.to_string_lossy(), id, duration_ms as i64)?;
     discard_recording_files(path);
     log::info!("Recovered interrupted meeting recording {name} as meeting #{id}");
-    Ok(true)
+    Ok(Some(id))
 }
 
 fn wav_duration_ms(path: &Path) -> Result<u64, String> {
@@ -459,6 +558,36 @@ mod tests {
     }
 
     #[test]
+    fn a_recovered_call_keeps_its_app_and_title() {
+        let root = std::env::temp_dir().join(format!("taurscribe-recover-call-{:x}", rand::random::<u64>()));
+        let (temp, meetings) = (root.join("temp"), root.join("meetings"));
+        std::fs::create_dir_all(&temp).unwrap();
+        let conn = crate::test_support::meetings_db();
+        let path = temp.join("meeting_named.wav");
+        write_meeting(&path, 48_000);
+        std::fs::write(open_marker(&path), b"call").unwrap(); // left by an earlier run
+        note_recorded_call(
+            &path,
+            &RecordedCall {
+                platform: "meet".into(),
+                app_name: "Google Chrome".into(),
+                title: "Weekly sync".into(),
+            },
+        );
+        assert_eq!(recover_interrupted_meetings(&temp, &meetings, &conn).unwrap(), 1);
+        let saved: (String, String, String) = conn
+            .query_row("SELECT title, platform, app_name FROM meetings", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(
+            saved,
+            ("Weekly sync (recovered)".into(), "meet".into(), "Google Chrome".into())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_stereo_room_recording_is_not_recovered_as_a_call() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -560,6 +689,25 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_recording_with_audio_behind_it_is_kept() {
+        let root = std::env::temp_dir().join(format!("taurscribe-recover-damaged-{:016x}", rand::random::<u64>()));
+        let (temp, meetings) = (root.join("temp"), root.join("meetings"));
+        std::fs::create_dir_all(&temp).unwrap();
+        // A power cut can leave the header unwritten with the audio there.
+        let path = temp.join("meeting_blank.wav");
+        std::fs::write(&path, vec![0u8; 48_000]).unwrap();
+        std::fs::write(open_marker(&path), b"open").unwrap();
+        // A marked file too short to hold any audio is the one that goes.
+        let stub = temp.join("meeting_stub.wav");
+        std::fs::write(&stub, b"RIFF").unwrap();
+        std::fs::write(open_marker(&stub), b"open").unwrap();
+        let _ = recover_interrupted_meetings(&temp, &meetings, &crate::test_support::meetings_db());
+        assert!(path.exists(), "a file with audio in it must stay on disk");
+        assert!(!stub.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_recording_that_is_still_capturing_is_never_recovered() {
         // Startup recovery runs on a background thread. A meeting recording that
         // starts meanwhile (auto-record, the CLI) must not be imported or deleted.
@@ -621,6 +769,35 @@ mod tests {
         clear_recording_open(&just_started);
         clear_recording_open(&capturing);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_meeting_whose_processing_was_stopped_is_in_the_library_at_once() {
+        use crate::lock::Recover as _;
+        let _guard = crate::test_profile::app_db_lock().lock_or_recover();
+        let root = std::env::temp_dir().join(format!("taurscribe-stopped-{}", rand::random::<u64>()));
+        let (temp, meetings) = (root.join("temp"), root.join("meetings"));
+        std::fs::create_dir_all(&temp).unwrap();
+        let conn = crate::test_support::meetings_db();
+        let path = temp.join("meeting_1.wav");
+        mark_recording_kind(&path, "call").unwrap();
+        write_meeting(&path, 48_000 * 5);
+        // Still registered by its capture, so recovery leaves it until a restart.
+        assert_eq!(recover_interrupted_meetings(&temp, &meetings, &conn).unwrap(), 0);
+        let id = keep_unprocessed_in(&path, Some("Weekly sync"), &meetings, &conn).unwrap();
+        let (title, audio, transcript): (String, String, String) = conn
+            .query_row(
+                "SELECT title, audio_path, transcript_raw FROM meetings WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Weekly sync");
+        assert!(Path::new(&audio).is_file() && !path.exists());
+        assert!(transcript.contains("Re-transcribe"));
+        // The next start finds nothing left to recover.
+        assert_eq!(recover_interrupted_meetings(&temp, &meetings, &conn).unwrap(), 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -736,7 +913,11 @@ mod tests {
         let path = temp.join("meeting_unchecked.wav");
         write_meeting(&path, 48_000);
         std::fs::write(open_marker(&path), b"call").unwrap();
-        let error = recover_one(&path, &meetings, &conn).unwrap_err();
+        let quit = Unfinished {
+            note: RECOVERED_NOTE,
+            title: None,
+        };
+        let error = recover_one(&path, &meetings, &conn, &quit).unwrap_err();
         assert!(error.contains("already recovered"), "{error}");
         assert!(path.exists() && open_marker(&path).exists());
         assert!(!meetings.join("audio").join("recovered_meeting_unchecked.wav").exists());

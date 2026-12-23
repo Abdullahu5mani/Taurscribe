@@ -102,6 +102,16 @@ fn check_enabled() -> AppResult<()> {
     }
     Ok(())
 }
+/// Removes the audio copies a quit left behind while word timing was being
+/// prepared. A running job is using its copy, so nothing is touched then.
+pub(crate) fn remove_stale_work() {
+    let Ok(active) = ACTIVE.lock() else { return };
+    if active.is_none() {
+        if let Ok(root) = root() {
+            let _ = std::fs::remove_dir_all(root.join("work"));
+        }
+    }
+}
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> AppResult<Self> {
@@ -543,8 +553,36 @@ mod tests {
         assert!(words.iter().all(|w| w.end_ms > w.start_ms && !w.refined));
         assert_eq!(words[0].end_ms, 2000);
     }
+    /// Only one job can be active in the process, so tests that start one take turns.
+    static JOB_TESTS: Mutex<()> = Mutex::new(());
+    #[test]
+    fn word_timing_audio_left_by_a_quit_is_removed_at_the_next_launch() {
+        let _turn = JOB_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav");
+        let scratch = Scratch::new().unwrap();
+        let copy = scratch.0.join("audio.f32");
+        drop(write_pcm_16k(&sample, &copy).unwrap());
+        // The app quit mid-job, so nothing cleaned up.
+        std::mem::forget(scratch);
+
+        let job = Job::begin("still-running").unwrap();
+        remove_stale_work();
+        assert!(copy.exists(), "the copy a running job reads was removed");
+        drop(job);
+
+        crate::start_meeting_maintenance();
+        let started = std::time::Instant::now();
+        while copy.exists() && started.elapsed() < std::time::Duration::from_secs(60) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            !copy.exists(),
+            "the recording's copy is still on disk after the next launch"
+        );
+    }
     #[test]
     fn cancellation_only_targets_the_current_job() {
+        let _turn = JOB_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let job = Job::begin("current-job").unwrap();
         cancel_align_word_timing("previous-job".into());
         assert!(!CANCEL.load(Ordering::SeqCst));
@@ -587,6 +625,8 @@ mod tests {
         "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.";
     #[test]
     fn bundled_model_refines_a_real_clip() {
+        // Converting the clip obeys the cancel switch the job tests press.
+        let _turn = JOB_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("align-jfk-{:032x}", rand::random::<u128>()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav");

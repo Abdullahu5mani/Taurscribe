@@ -6,8 +6,10 @@ pub use icons::{
     reconcile_model_loaded_tray, setup_tray, update_tray_icon, update_tray_icon_with_meeting, update_tray_menu,
     update_tray_model_item,
 };
+#[cfg(target_os = "macos")]
+pub use status::mark_shortcut_blocked;
+pub use status::mark_shortcut_ready;
 pub use status::refresh_app_badge;
-pub use status::{mark_shortcut_blocked, mark_shortcut_ready};
 pub use status::set as set_status;
 pub use status::{is_recording, set_meeting as set_status_meeting};
 

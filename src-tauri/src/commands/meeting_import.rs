@@ -40,6 +40,9 @@ fn forget_queued_recording(id: &str) {
 }
 pub(crate) fn finish_recorded_meeting_processing(id: &str, error: Option<&str>) {
     forget_queued_recording(id);
+    if error.is_none() {
+        crate::meeting_live::forget_draft(id);
+    }
     if let Ok(mut status) = IMPORT_STATUS.lock() {
         if status.as_ref().is_some_and(|s| s["job_id"].as_str() == Some(id)) {
             if let Some(error) = error {
@@ -188,10 +191,12 @@ pub async fn import_meeting_recordings(
         let mut working_wav: Option<std::path::PathBuf> = None;
         let result = (|| {
             crate::meeting_job::check(&cancel)?;
+            // No microphone here: a dictation may start while the model loads
+            // (audit F5). The model gate stays exclusive until it's loaded.
+            _final_pass = transition.take().map(|guard| guard.into_final_pass(&final_passes));
             progress("Loading the selected speech model");
             load_import_engine(engine, &whisper, gguf.as_ref(), model_id.as_deref(), !use_gpu.unwrap_or(true))?;
             _shared_models = models.take().map(crate::state::ModelOperationGuard::into_shared);
-            _final_pass = transition.take().map(|guard| guard.into_final_pass(&final_passes));
             let actual_model = import_model_id(engine, &whisper, gguf.as_ref());
             let dir = super::meetings::get_meetings_dir()?;
             let wav = recording_import::unique_audio_path(&dir.join("audio"));
@@ -200,11 +205,13 @@ pub async fn import_meeting_recordings(
             let sources = recording_import::join_cancellable(&paths, &wav, ||crate::meeting_job::check(&cancel))?;
             let retained = |error: String| format!("{error}. Your original files are unchanged.");
             let stamp = chrono::Utc::now().timestamp_millis();
+            let clips = UnsavedClips::new(&dir.join("snippets"), stamp);
             let mut transcribe = super::recording::meeting_turn_transcriber(engine, &whisper, gguf.as_ref()).ok_or_else(|| retained("Speech engine is unavailable".into()))?;
             let (samples, rate) = crate::diarization::read_room_audio(&wav).map_err(retained)?;
             // read_room_audio already returns 16 kHz: borrow it rather than copy it.
             let pcm = crate::audio_preprocess::mono_16k(&samples, rate).map_err(retained)?;
             let began = std::time::Instant::now();
+            let names_hint = crate::known_names::KnownNames::load().prompt();
             let (cached, neural) = std::thread::scope(|scope| -> Result<_, String> {
                 let mut cached = crate::meeting_transcript::TimedTranscript::default();
                 let mut paragraphs = Vec::new();
@@ -216,7 +223,7 @@ pub async fn import_meeting_recordings(
                     // Between chunks a dictation gets the speech model first.
                     let turn = crate::asr_priority::shared().meeting_chunk(|| crate::meeting_job::check(&cancel))?;
                     let part = match engine {
-                        ASREngine::Whisper => whisper.lock().map_err(|e| e.to_string())?.transcribe_audio_data_timed_cancellable(&pcm[start..end], None, Some(cancel.clone()))?,
+                        ASREngine::Whisper => whisper.lock().map_err(|e| e.to_string())?.transcribe_audio_data_timed_cancellable(&pcm[start..end], names_hint.as_deref(), Some(cancel.clone()))?,
                         _ => gguf.as_ref().ok_or("Speech engine unavailable")?.lock().map_err(|e| e.to_string())?.transcribe_timed_cancellable(&pcm[start..end], &cancel)?,
                     };
                     drop(turn);
@@ -251,6 +258,7 @@ pub async fn import_meeting_recordings(
             let conn = super::meetings::open_connection().map_err(|e| retained(e.into()))?;
             crate::meeting_job::finish(&cancel)?;
             let id = super::meetings::insert_meeting(&conn, &super::meetings::NewMeeting { title: &title, platform: "Imported recording", app_name: "Taurscribe", duration_ms: duration, audio_path: Some(&wav.to_string_lossy()), transcript_raw: &transcript, turns: &turns, sources: &sources, ..Default::default() }).map_err(|e| retained(e.into()))?;
+            clips.saved();
             super::meetings::save_transcription_model(&conn, id, actual_model.as_deref()).map_err(|e| retained(e.into()))?;
             if let Err(error) = super::meetings::convert_meeting_audio(&conn, id, &wav) { log::warn!("[IMPORT] Keeping playable WAV: {error}"); }
             Ok(id)
@@ -278,6 +286,41 @@ pub async fn import_meeting_recordings(
     });
     after_import_model_use(&completion_app, &state);
     outcome?
+}
+
+/// The speaker clips of a transcript that isn't saved yet. Dropping this
+/// removes them again, so a stopped or failed job leaves no voices behind.
+struct UnsavedClips {
+    dir: std::path::PathBuf,
+    prefix: String,
+    keep: bool,
+}
+impl UnsavedClips {
+    fn new(dir: &Path, stamp: i64) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            prefix: format!("snippet_{stamp}_"),
+            keep: false,
+        }
+    }
+    /// A meeting uses the clips now.
+    fn saved(mut self) {
+        self.keep = true;
+    }
+}
+impl Drop for UnsavedClips {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&self.prefix) {
+                if let Err(e) = std::fs::remove_file(entry.path()) {
+                    log::warn!("[IMPORT] Could not remove an unused speaker clip: {e}");
+                }
+            }
+        }
+    }
 }
 
 /// An import or re-separation may have loaded a speech model. Keep the
@@ -323,11 +366,18 @@ fn missing_import_model(
                 .collect(),
         ),
         _ => {
-            let manager = gguf
-                .ok_or("Speech engine unavailable")?
-                .lock()
-                .map_err(|e| e.to_string())?;
-            let models = manager.list_available_models()?;
+            // The files on disk, without the engine lock: a transcription
+            // holding it kept this command waiting on an async worker (audit F22).
+            // A poisoned engine is still an error; a busy one isn't waited for.
+            if let Err(std::sync::TryLockError::Poisoned(e)) = gguf.ok_or("Speech engine unavailable")?.try_lock() {
+                return Err(e.to_string());
+            }
+            let specs = if engine == ASREngine::Cohere {
+                crate::gguf_asr::COHERE_MODELS
+            } else {
+                crate::gguf_asr::GRANITE_MODELS
+            };
+            let models = crate::gguf_asr::list_available(specs)?;
             (engine.label(), models.into_iter().map(|m| m.id).collect())
         }
     };
@@ -432,6 +482,9 @@ pub async fn reseparate_meeting_speakers(
         let mut transition = Some(transition); let mut models = Some(models);
         let mut _shared_models = None; let mut _final_pass = None; let _job=job;
         let result = (|| {
+            // No microphone here: a dictation may start while the model loads
+            // (audit F5). The model gate stays exclusive until it's loaded.
+            _final_pass = transition.take().map(|guard| guard.into_final_pass(&final_passes));
             let conn = super::meetings::open_connection()?;
             crate::meeting_job::check(&cancel)?;
             let revision = super::meetings::turn_revision(&conn, meeting_id)?;
@@ -439,7 +492,6 @@ pub async fn reseparate_meeting_speakers(
             let audio = audio.filter(|p| Path::new(p).exists()).ok_or("Meeting recording is missing; existing transcript is unchanged")?;
             load_import_engine(engine, &whisper, gguf.as_ref(), model_id.as_deref(), !use_gpu.unwrap_or(true))?;
             _shared_models = models.take().map(crate::state::ModelOperationGuard::into_shared);
-            _final_pass = transition.take().map(|guard| guard.into_final_pass(&final_passes));
             let dir = super::meetings::get_meetings_dir()?;
             let wav = recording_import::unique_audio_path(&dir.join("audio"));
             struct TemporaryWav(std::path::PathBuf);
@@ -467,12 +519,14 @@ pub async fn reseparate_meeting_speakers(
             writer.finalize().map_err(|e| e.to_string())?;
             let mut transcribe = super::recording::meeting_turn_transcriber(engine, &whisper, gguf.as_ref()).ok_or("Speech engine unavailable")?;
             let stamp = chrono::Utc::now().timestamp_millis();
+            let clips = UnsavedClips::new(&dir.join("snippets"), stamp);
             let _ = app.emit(crate::events::MEETING_PROCESSING_PROGRESS, serde_json::json!({"stage":"Re-identifying speakers and transcribing speech"}));
             let turns = crate::diarization::diarize_meeting_recording_with_hint(&wav, "", &dir.join("snippets"), stamp, Some(transcribe.as_mut()), room, expected_speakers)?;
             if turns.is_empty() || turns.iter().all(|t| t.text.trim().is_empty()) { return Err("No speech was recovered; existing transcript is unchanged".into()); }
             let _ = app.emit(crate::events::MEETING_PROCESSING_PROGRESS, serde_json::json!({"stage":"Saving the rebuilt transcript"}));
             crate::meeting_job::finish(&cancel)?;
             super::meetings::replace_separated_turns(&conn, meeting_id, &turns, &revision)?;
+            clips.saved();
             Ok(super::meetings::save_transcription_model(&conn, meeting_id, import_model_id(engine, &whisper, gguf.as_ref()).as_deref())?)
         })();
         activity.store(chrono::Utc::now().timestamp() as u64, Ordering::Relaxed);
@@ -885,5 +939,67 @@ mod missing_model_tests {
         .join();
         let lock_err = missing_import_model(ASREngine::Granite, None, Some(&poisoned)).unwrap_err();
         assert!(!lock_err.contains("is downloaded"), "{lock_err}");
+    }
+}
+
+#[cfg(test)]
+mod unsaved_clip_tests {
+    use super::UnsavedClips;
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_stopped_import_leaves_no_speaker_voice_clips() {
+        let _db = crate::test_profile::app_db_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let snippets = std::env::temp_dir().join(format!("taurscribe-clips-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&snippets).unwrap();
+        std::fs::write(snippets.join("snippet_770011_remote_1.wav"), b"another meeting").unwrap();
+        // Three 4 s stretches of tone with silence between, as speech.
+        let mut samples = vec![0.0f32; 16_000 * 18];
+        for (n, start) in [0usize, 6, 12].into_iter().enumerate() {
+            let tone = samples.iter_mut().enumerate().skip(start * 16_000).take(4 * 16_000);
+            for (i, sample) in tone {
+                *sample = 0.3 * (i as f32 * (0.05 + 0.04 * n as f32)).sin();
+            }
+        }
+        let cached = crate::meeting_transcript::TimedTranscript::default();
+        let stamp = 77_001;
+        let clips = UnsavedClips::new(&snippets, stamp);
+        let mut transcribe =
+            |_: &[f32], _: u32| -> Result<String, String> { Err(crate::meeting_job::STOPPED.to_string()) };
+        let result = crate::diarization::finish_room_import(
+            &crate::diarization::RoomRecording {
+                samples: &samples,
+                sample_rate: 16_000,
+                snippets_dir: &snippets,
+                stamp,
+                cached: &cached,
+            },
+            &mut transcribe,
+            None,
+            None,
+        );
+        assert!(result.is_err(), "the stopped import must fail");
+        assert!(
+            names(&snippets).len() > 1,
+            "no clips were written, so this checks nothing"
+        );
+        drop(clips);
+        assert_eq!(names(&snippets), ["snippet_770011_remote_1.wav"]);
+
+        // A meeting that was saved keeps its clips.
+        std::fs::write(snippets.join("snippet_77001_remote_1.wav"), b"clip").unwrap();
+        UnsavedClips::new(&snippets, stamp).saved();
+        assert_eq!(names(&snippets).len(), 2);
+        std::fs::remove_dir_all(snippets).unwrap();
     }
 }

@@ -1,6 +1,5 @@
 use super::{
-    emit_progress, ensure_not_cancelled, record_chunk_timing, wait_for_background, FileEngines,
-    FileProgressStatus,
+    emit_progress, ensure_not_cancelled, record_chunk_timing, wait_for_background, FileEngines, FileProgressStatus,
 };
 use crate::audio_preprocess;
 use crate::types::ASREngine;
@@ -100,7 +99,13 @@ pub(crate) fn transcribe_file_window(
     let mono_samples = mono.len();
     let mut speech_audio = crate::vad::assemble_speech_audio(&mono, Some(cancel)).map_err(|e| {
         if e == "Transcription cancelled" {
-            emit_progress(app, path, 0, FileProgressStatus::Cancelled, Some("Cancelled by user".to_string()));
+            emit_progress(
+                app,
+                path,
+                0,
+                FileProgressStatus::Cancelled,
+                Some("Cancelled by user".to_string()),
+            );
         }
         e
     })?;
@@ -162,9 +167,7 @@ pub(crate) fn transcribe_file_window(
                     ],
                 );
                 let _priority = wait_for_background(app, path, cancel)?;
-                let mut w = whisper
-                    .try_lock()
-                    .map_err(|_| "Whisper engine is busy loading or processing another request".to_string())?;
+                let mut w = super::lock_engine(&whisper, "Whisper", cancel)?;
                 emit_progress(app, path, 53, FileProgressStatus::Transcribing, None);
                 let started = std::time::Instant::now();
                 let t = w.transcribe_audio_data(raw_chunk, dynamic_prompt.as_deref())?;
@@ -210,12 +213,7 @@ pub(crate) fn transcribe_file_window(
                 emit_progress(app, path, percent, FileProgressStatus::Transcribing, None);
                 let started = std::time::Instant::now();
                 let t = {
-                    let mut model = engines.gguf(active_engine)?.try_lock().map_err(|_| {
-                        format!(
-                            "{} engine is busy loading or processing another request",
-                            active_engine.label()
-                        )
-                    })?;
+                    let mut model = super::lock_engine(engines.gguf(active_engine)?, active_engine.label(), cancel)?;
                     model.transcribe_chunk_cancellable(raw_chunk, 16000, cancel)
                 };
                 let elapsed = started.elapsed();
