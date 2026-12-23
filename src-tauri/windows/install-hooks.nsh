@@ -3,6 +3,12 @@
 !include "${TAURSCRIBE_HOOK_DIR}\runtime-config.nsh"
 
 !macro NSIS_HOOK_PREINSTALL
+  ; v0.1.0 shipped 640 MB of files that later versions don't have.
+  ; Before copying, so a file this version does ship is never removed.
+  Delete "$INSTDIR\librispeech_eval.exe"
+  Delete "$INSTDIR\onnxruntime_providers_cuda.dll"
+  Delete "$INSTDIR\onnxruntime_providers_shared.dll"
+  Delete "$INSTDIR\onnxruntime_providers_tensorrt.dll"
   !ifdef TAURSCRIBE_REPAIR_LAUNCHER
     ; The public launcher waits for the app; closing it alone would leave the
     ; actual app's files locked during upgrades. The check matches a process's

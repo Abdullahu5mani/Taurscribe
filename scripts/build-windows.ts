@@ -37,6 +37,7 @@ import { join, resolve } from "path";
 import { createHash } from "crypto";
 import { spawnSync } from "child_process";
 import { ggmlStackEnv, hasWhisperGgml } from "./ggml-stack";
+import { findVcRuntime, VC_RUNTIME_DLLS, vcRedistVersionDirs } from "./vc-runtime";
 
 const root = join(import.meta.dir, "..");
 const srcTauri = join(root, "src-tauri");
@@ -112,6 +113,7 @@ const dllPatterns = [
   /^ggml.*\.dll$/,
   /^DirectML\.dll$/,
   /^onnxruntime.*\.dll$/,
+  /^(msvcp|vcruntime)140(_1)?\.dll$/,
   // NVIDIA flavor: the CUDA runtime and cuBLAS (redistributable per the CUDA EULA).
   // nvcuda.dll itself comes with the NVIDIA driver.
   /^cudart64_.*\.dll$/,
@@ -137,6 +139,17 @@ function stageGpuRuntimeDlls() {
   for (const dll of found) {
     copyFileSync(join(binDir, dll), join(releaseDir, dll));
     console.log(`   ✓ ${dll} (CUDA runtime)`);
+  }
+}
+
+/** A clean Windows has no C++ runtime; without it the installed app does not start. */
+function stageVcRuntimeDlls() {
+  const arch = targetTriple?.startsWith("aarch64") ? "arm64" : "x64";
+  const dir = findVcRuntime(vcRedistVersionDirs(), arch);
+  if (!dir) failAndExit(`❌ Microsoft's C++ runtime (${VC_RUNTIME_DLLS.join(", ")}, ${arch}) was not found in Visual Studio's VC\\Redist folder`);
+  for (const dll of VC_RUNTIME_DLLS) {
+    copyFileSync(join(dir, dll), join(releaseDir, dll));
+    console.log(`   ✓ ${dll} (from ${dir})`);
   }
 }
 
@@ -294,6 +307,7 @@ if (!existsSync(releaseDir)) {
 stageLlamaDlls();
 
 stageGpuRuntimeDlls();
+stageVcRuntimeDlls();
 
 // Upgrades leave an older CUDA version's libraries in the install folder: the
 // installer never removes files it no longer ships (one laptop carried 568 MB
