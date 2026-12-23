@@ -70,10 +70,10 @@ export function StepPermissions({ meetings, arrivedForward, onRestartNeeded, onN
     else setMicStatus(await requestMicrophoneAccess());
   });
   const requestAudio = () => run('audio', () => invoke(audioStatus === 'denied' ? 'open_system_audio_settings' : 'request_system_audio_permission'));
-  const requestAccessibility = () => run('acc', async () => { if (!(await invoke<boolean>('request_accessibility_permission'))) await invoke('open_accessibility_settings'); });
-  // A refused request clears Taurscribe's stale entry (an earlier build), asks
-  // again and opens Input Monitoring with this copy listed, as the banner does.
-  const requestInput = () => run('input', async () => { if (!(await invoke<boolean>('request_input_monitoring_permission'))) await invoke('reset_macos_permission', { kind: 'input_monitoring' }); });
+  // Clears an earlier refusal or an earlier build's entry, then asks, as the banner does.
+  const reset = (id: string, kind: 'accessibility' | 'input_monitoring') => run(id, () => invoke('reset_macos_permission', { kind }));
+  const requestAccessibility = () => reset('acc', 'accessibility');
+  const requestInput = () => reset('input', 'input_monitoring');
 
   if (!checked) return null;
 

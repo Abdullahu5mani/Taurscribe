@@ -1,12 +1,15 @@
 import { useState, useEffect } from 'react';
 import { DEFAULT_BINDING, loadHotkeyBinding, type HotkeyBinding } from '../../utils/hotkey';
 import type { SetupUse } from './setupShared';
+import type { SessionNotice } from '../../types/session';
+import { SessionNoticeCard } from '../SessionNoticeCard';
 import { Check, Head, comboOf } from './chrome';
 import './StepTry.css';
 
-export function StepTry({ ready, modelLabel, modelSize, uses, progress, restartNeeded, downloading, onRestart, onDownload, onCancel, onLaunch, onSkip, onBack }: {
+export function StepTry({ ready, modelLabel, modelSize, uses, progress, restartNeeded, notice, downloading, onRestart, onDownload, onCancel, onLaunch, onSkip, onBack }: {
   ready: boolean; modelLabel: string; modelSize?: string; uses: SetupUse[];
   progress: { pct: number; label: string } | null;
+  notice?: SessionNotice | null;
   restartNeeded: boolean; downloading: boolean; onRestart: () => void;
   onDownload: () => void; onCancel: () => void; onLaunch: () => void; onSkip: () => void; onBack: () => void;
 }) {
@@ -44,13 +47,14 @@ export function StepTry({ ready, modelLabel, modelSize, uses, progress, restartN
       </div>
 
       {restartNeeded && (
-        <div className="wz-note wz-note--warn" data-testid="wizard-try-restart" role="status">
+        <div id="wizard-try-restart" className="wz-note wz-note--warn" data-testid="wizard-try-restart" role="status">
           <strong>Restart first.</strong> macOS turns on the hotkey and typing after Taurscribe reopens.
           {downloading ? ' Wait for the downloads to finish, then restart.' : ''}
           <button type="button" id="wizard-try-restart-btn" data-testid="wizard-try-restart-btn" className="wz-btn wz-btn--small"
             disabled={downloading} onClick={onRestart}>Finish and restart</button>
         </div>
       )}
+      {notice && <SessionNoticeCard notice={notice} />}
       <textarea id="wizard-try-box" data-testid="wizard-try-box" className="wz-try" value={text} onChange={e => setText(e.target.value)}
         disabled={!ready} placeholder={ready ? 'Your words appear here.' : 'Waiting for the model…'} aria-label="Try dictation here" rows={4} />
 
