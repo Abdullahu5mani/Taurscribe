@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { TitleBar } from './TitleBar';
 import { Logo } from './Logo';
@@ -8,6 +8,7 @@ import {
   type GpuReport,
 } from '../modelRecommendations';
 import { DIARIZATION_MODEL_ID, SPEAKER_MODEL_ID, type DownloadableModel, type DownloadProgress } from './settings/types';
+import type { SessionNotice } from '../types/session';
 import './SetupWizard.css';
 import { Check } from './setup/chrome';
 import {
@@ -20,6 +21,7 @@ import { StepSetup } from './setup/StepSetup';
 import { StepPermissions } from './setup/StepPermissions';
 import { StepDictation } from './setup/StepDictation';
 import { StepMeetings } from './setup/StepMeetings';
+import { StepText } from './setup/StepText';
 import { StepTry } from './setup/StepTry';
 import { StepBenchmark } from './setup/StepBenchmark';
 
@@ -49,15 +51,20 @@ interface Props {
   /** The downloaded speech model in use, when setup is opened again from
    *  Settings: it can be kept instead of downloading the recommended one. */
   currentModel?: { id: string; name: string };
+  /** Why the last dictation went wrong; shown where dictation is tried. */
+  notice?: SessionNotice | null;
+  /** Switches dictation to this model: the last page tries it before setup is finished. */
+  onTryModel?: (modelId: string) => void;
 }
 
-type StepId = 'uses' | 'setup' | 'permissions' | 'dictation' | 'meetings' | 'benchmark' | 'try';
+type StepId = 'uses' | 'setup' | 'permissions' | 'dictation' | 'meetings' | 'text' | 'benchmark' | 'try';
 const STEP_TITLES: Record<StepId, { title: string; hint: string }> = {
   uses: { title: 'What it’s for', hint: 'Shapes the rest of setup' },
   setup: { title: 'Models & storage', hint: 'Downloads start here' },
   permissions: { title: 'Permissions', hint: 'Microphone, hotkey, typing' },
-  dictation: { title: 'Dictation', hint: 'Hotkey and writing style' },
+  dictation: { title: 'Dictation', hint: 'Hotkey and recording' },
   meetings: { title: 'Meetings', hint: 'Detection and speakers' },
+  text: { title: 'Clean-up & action items', hint: 'What happens to the text' },
   benchmark: { title: 'Test the models', hint: 'Speed on this computer' },
   try: { title: 'Try it', hint: 'Dictate your first words' },
 };
@@ -78,6 +85,8 @@ export function SetupWizard({
   setTranscriptionStyle = () => {},
   flowScribeOn = false,
   currentModel,
+  notice,
+  onTryModel,
 }: Props) {
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null);
   const [gpuReport, setGpuReport] = useState<GpuReport | null>(null);
@@ -113,7 +122,7 @@ export function SetupWizard({
   const speechOffered = SPEECH_MODEL_IDS.filter(id => model(id) && !model(id)?.retired);
   const testable = [...new Set([modelId, ...speechPicks.filter(id => speechOffered.includes(id))])]
     .filter(id => model(id) && ['Whisper', 'Granite', 'Cohere'].includes(model(id)!.type));
-  const steps: StepId[] = ['uses', 'setup', ...(isMac ? ['permissions' as const] : []), 'dictation', ...(meetings ? ['meetings' as const] : []),
+  const steps: StepId[] = ['uses', 'setup', ...(isMac ? ['permissions' as const] : []), 'dictation', ...(meetings ? ['meetings' as const] : []), 'text',
     ...(testable.some(id => speechOffered.includes(id)) ? ['benchmark' as const] : []), 'try'];
   const step = steps[Math.min(index, steps.length - 1)];
 
@@ -141,6 +150,12 @@ export function SetupWizard({
     handleDownload(id, model(id)?.name ?? id);
   };
   const ready = downloaded(modelId);
+  const triedModel = useRef<string | null>(null);
+  useEffect(() => {
+    if (step !== 'try' || !ready || modelId === currentModel?.id || triedModel.current === modelId) return;
+    triedModel.current = modelId;
+    onTryModel?.(modelId);
+  }, [step, ready, modelId, currentModel?.id, onTryModel]);
   const finish = (openSettings: boolean) => onComplete({
     openSettings,
     useCase,
@@ -182,23 +197,28 @@ export function SetupWizard({
       );
       case 'permissions': return <StepPermissions meetings={meetings} arrivedForward={forward} onRestartNeeded={() => setRestartNeeded(true)} onNext={next} onBack={back} />;
       case 'dictation': return (
-        <StepDictation transcriptionStyle={transcriptionStyle} setTranscriptionStyle={setTranscriptionStyle}
-          flowScribe={flowScribe} setFlowScribe={(on) => { setFlowScribe(on); if (on) download(FLOWSCRIBE_MODEL_ID); }}
-          flowScribeModel={model(FLOWSCRIBE_MODEL_ID)}
-          enableDenoise={enableDenoise} setEnableDenoise={setEnableDenoise}
+        <StepDictation enableDenoise={enableDenoise} setEnableDenoise={setEnableDenoise}
           enableOverlay={enableOverlay} setEnableOverlay={setEnableOverlay}
           muteBackgroundAudio={muteBackgroundAudio} setMuteBackgroundAudio={setMuteBackgroundAudio}
           onNext={next} onBack={back} />
       );
       case 'meetings': return (
-        <StepMeetings speakerModel={downloaded(SPEAKER_MODEL_ID) ? undefined : { progress: downloadState(downloadProgress[SPEAKER_MODEL_ID]), onDownload: () => { download(DIARIZATION_MODEL_ID); download(SPEAKER_MODEL_ID); } }} actionItems={downloaded(ACTION_ITEMS_MODEL_ID) || !!downloadState(downloadProgress[ACTION_ITEMS_MODEL_ID])}
-          actionModel={model(ACTION_ITEMS_MODEL_ID)} onActionItems={() => download(ACTION_ITEMS_MODEL_ID)}
-          onCancelActionItems={() => handleCancelDownload(ACTION_ITEMS_MODEL_ID)}
+        <StepMeetings speakerModel={downloaded(SPEAKER_MODEL_ID) ? undefined : { progress: downloadState(downloadProgress[SPEAKER_MODEL_ID]), onDownload: () => { download(DIARIZATION_MODEL_ID); download(SPEAKER_MODEL_ID); } }}
           liveModel={{ id: modelId, label: modelLabel }}
+          liveModels={settingsModels.filter(m => downloaded(m.id) || downloadState(downloadProgress[m.id]))}
           granite={graniteFits && modelId !== LIVE_MODEL_ID && model(LIVE_MODEL_ID) ? model(LIVE_MODEL_ID) : undefined}
           onUseGranite={() => { setLiveOverride({ id: LIVE_MODEL_ID, label: model(LIVE_MODEL_ID)?.name ?? 'Granite Speech 5' }); download(LIVE_MODEL_ID); }}
           finalModels={finalPassModels(settingsModels, platform, isAppleSilicon)}
           finalModel={finalModel} setFinalModel={(id) => { setFinalModel(id); if (id) download(id); }}
+          onNext={next} onBack={back} />
+      );
+      case 'text': return (
+        <StepText meetings={meetings} transcriptionStyle={transcriptionStyle} setTranscriptionStyle={setTranscriptionStyle}
+          flowScribe={flowScribe} setFlowScribe={(on) => { setFlowScribe(on); if (on) download(FLOWSCRIBE_MODEL_ID); }}
+          flowScribeModel={model(FLOWSCRIBE_MODEL_ID)}
+          actionItems={downloaded(ACTION_ITEMS_MODEL_ID) || !!downloadState(downloadProgress[ACTION_ITEMS_MODEL_ID])}
+          actionModel={model(ACTION_ITEMS_MODEL_ID)} onActionItems={() => download(ACTION_ITEMS_MODEL_ID)}
+          onCancelActionItems={() => handleCancelDownload(ACTION_ITEMS_MODEL_ID)}
           onNext={next} onBack={back} />
       );
       case 'benchmark': {
@@ -216,7 +236,7 @@ export function SetupWizard({
         <StepTry ready={ready} modelLabel={modelLabel} uses={uses}
           progress={downloadState(downloadProgress[modelId])} modelSize={model(modelId)?.size}
           onDownload={() => download(modelId)} onCancel={() => handleCancelDownload(modelId)}
-          restartNeeded={restartNeeded} downloading={active.length > 0} onRestart={finishAndRestart}
+          notice={notice} restartNeeded={restartNeeded} downloading={active.length > 0} onRestart={finishAndRestart}
           onLaunch={() => finish(false)} onSkip={() => finish(true)} onBack={back} />
       );
     }
@@ -241,7 +261,7 @@ export function SetupWizard({
                     onClick={() => goTo(i)}>
                     <span className="wz-step-mark">{state === 'done' ? <Check /> : i + 1}</span>
                     <span className="wz-step-text">
-                      <span className="wz-step-title">{STEP_TITLES[id].title}</span>
+                      <span className="wz-step-title">{id === 'text' && !meetings ? 'Text clean-up' : STEP_TITLES[id].title}</span>
                       <span className="wz-step-hint">{STEP_TITLES[id].hint}</span>
                     </span>
                   </button>
@@ -257,7 +277,7 @@ export function SetupWizard({
             {renderStep()}
           </div>
           {active.length > 0 && step !== 'try' && (
-            <div className="wz-downloads" data-testid="wizard-downloads" role="status">
+            <div id="wizard-downloads" className="wz-downloads" data-testid="wizard-downloads" role="status">
               {active.map(d => (
                 <div className="wz-download" key={d.id}>
                   <span className="wz-download-name">{d.name}</span>

@@ -27,8 +27,8 @@ mock.module("@tauri-apps/api/core", () => ({
             case "check_meeting_permissions": return { microphone: perms.mic, system_audio: systemAudio };
             case "check_accessibility_permission": return perms.acc;
             case "check_input_monitoring_permission": return perms.input;
-            case "request_accessibility_permission": return false;
-            case "get_meeting_detection_status": return { is_watching: true, active_meetings_count: 0 };
+            case "reset_macos_permission": return false;
+            case "get_meeting_detection_status": return { is_watching: true, supported: true, active_meetings: [] };
             case "get_auto_record_meetings": return false;
             case "get_my_voice": return { enrolled: false };
             default: return null;
@@ -129,11 +129,11 @@ const walk = async (view: any, count: number, forward = true) => {
     return names;
 };
 
-test("Windows dictation: four steps, and Back returns through them", async () => {
+test("Windows dictation: five steps, and Back returns through them", async () => {
     const view = await openWizard();
-    expect(railSteps(view.handle.current)).toEqual(["uses", "setup", "dictation", "try"]);
-    expect(await walk(view, 3)).toEqual(["StepUses", "StepSetup", "StepDictation", "StepTry"]);
-    expect(await walk(view, 3, false)).toEqual(["StepTry", "StepDictation", "StepSetup", "StepUses"]);
+    expect(railSteps(view.handle.current)).toEqual(["uses", "setup", "dictation", "text", "try"]);
+    expect(await walk(view, 4)).toEqual(["StepUses", "StepSetup", "StepDictation", "StepText", "StepTry"]);
+    expect(await walk(view, 4, false)).toEqual(["StepTry", "StepText", "StepDictation", "StepSetup", "StepUses"]);
 });
 
 test("macOS with meetings adds permissions and a meetings step", async () => {
@@ -143,8 +143,8 @@ test("macOS with meetings adds permissions and a meetings step", async () => {
     // Choices live in the wizard: toggle Meetings through the step's own setter.
     currentStep(view.handle.current).props.setUses(["dictation", "meetings"]);
     await view.settle();
-    expect(railSteps(view.handle.current)).toEqual(["uses", "setup", "permissions", "dictation", "meetings", "try"]);
-    expect(await walk(view, 5)).toEqual(["StepUses", "StepSetup", "StepPermissions", "StepDictation", "StepMeetings", "StepTry"]);
+    expect(railSteps(view.handle.current)).toEqual(["uses", "setup", "permissions", "dictation", "meetings", "text", "try"]);
+    expect(await walk(view, 6)).toEqual(["StepUses", "StepSetup", "StepPermissions", "StepDictation", "StepMeetings", "StepText", "StepTry"]);
 });
 
 test("the uses pick the recommendation's use case", () => {
@@ -189,7 +189,7 @@ test("Download and continue fetches the speech model, plus speaker models for me
 
 test("the last step downloads the model, can cancel, and starts only once it is ready", async () => {
     const view = await openWizard();
-    await walk(view, 3);
+    await walk(view, 4);
     let ready = await renderStep(currentStep(view.handle.current));
     expect(byTest(ready.handle.current, "wizard-ready-launch-btn").props.disabled).toBe(true);
     byTest(ready.handle.current, "wizard-ready-download-model-btn").props.onClick();
@@ -223,13 +223,13 @@ test("downloads in progress show on the earlier steps", async () => {
 
 test("Skip finishes setup and opens the Models tab without a model", async () => {
     const view = await openWizard();
-    await walk(view, 3);
+    await walk(view, 4);
     const ready = await renderStep(currentStep(view.handle.current));
     byTest(ready.handle.current, "wizard-ready-skip-btn").props.onClick();
     expect(results).toEqual([{ openSettings: true, useCase: "quick_notes", modelId: undefined, uses: ["dictation"], enableFlowScribe: false }]);
 });
 
-test("dictation: the hotkey mode is saved, and FlowScribe downloads and shows the styles", async () => {
+test("dictation: the hotkey mode is saved", async () => {
     const view = await openWizard();
     await walk(view, 2);
     let step = await renderStep(currentStep(view.handle.current));
@@ -237,13 +237,33 @@ test("dictation: the hotkey mode is saved, and FlowScribe downloads and shows th
     await step.settle();
     expect(calls.find((c) => c.cmd === "set_hotkey")?.args.binding.mode).toBe("toggle");
     expect((saved.get("hotkey_binding") as any).mode).toBe("toggle");
+});
+
+test("clean-up: shows what it does and which model does it; switched on, it downloads and the styles change the example", async () => {
+    props.settingsModels = [{ id: FLOWSCRIBE_MODEL_ID, name: "FlowScribe", type: "LLM", size: "366 MB", downloaded: false }];
+    const view = await openWizard();
+    await walk(view, 3);
+    let step = await renderStep(currentStep(view.handle.current));
+    const model = nodes(step.handle.current).find((n) => n.props?.id === "wizard-cleanup-model");
+    expect(textOf(model.type(model.props))).toMatch(/FlowScribe\s+· 366 MB\s+· downloads when you turn it on/);
+    const struck = () => nodes(byTest(step.handle.current, "wizard-cleanup-said")).filter((n) => n.type === "del").map(textOf);
+    const typed = () => textOf(byTest(step.handle.current, "wizard-cleanup-typed"));
+    expect(struck()).toEqual(["um so", "uh", "thursday no wait", "and"]);
+    expect(typed()).toContain("move the launch to Friday");
     expect(byTest(step.handle.current, "wizard-style-clean")).toBeUndefined();
+    // Action items belong to meetings, which weren't picked.
+    expect(byTest(step.handle.current, "wizard-toggle-action-items")).toBeUndefined();
 
     currentStep(view.handle.current).props.setFlowScribe(true);
     await view.settle();
     expect(downloads).toEqual([FLOWSCRIBE_MODEL_ID]);
     step = await renderStep(currentStep(view.handle.current));
     expect(byTest(step.handle.current, "wizard-style-clean").props["aria-checked"]).toBe(true);
+    props = { ...props, transcriptionStyle: "Verbatim" };
+    view.rerender(); await view.settle();
+    step = await renderStep(currentStep(view.handle.current));
+    expect(struck()).toEqual([]);
+    expect(typed()).toContain("Thursday, no wait, Friday");
     await walk(view, 1);
     const ready = await renderStep(currentStep(view.handle.current));
     byTest(ready.handle.current, "wizard-ready-skip-btn").props.onClick();
@@ -253,7 +273,7 @@ test("dictation: the hotkey mode is saved, and FlowScribe downloads and shows th
 test("setup opened again from Settings shows FlowScribe as it is, and switching it off is reported", async () => {
     props.flowScribeOn = true;
     const view = await openWizard();
-    await walk(view, 2);
+    await walk(view, 3);
     expect(currentStep(view.handle.current).props.flowScribe).toBe(true);
     currentStep(view.handle.current).props.setFlowScribe(false);
     await view.settle();
@@ -277,7 +297,7 @@ test("setup opened again keeps the model in use without a download, or switches 
     next.props.onClick();
     expect(downloads).toEqual([]);
     await view.settle();
-    await walk(view, 1);
+    await walk(view, 2);
     let ready = await renderStep(currentStep(view.handle.current));
     expect(textOf(ready.handle.current).replace(/\s+/g, " ")).toContain("Whisper Tiny (Multilingual) is ready");
     byTest(ready.handle.current, "wizard-ready-launch-btn").props.onClick();
@@ -298,7 +318,7 @@ test("setup opened again keeps the model in use without a download, or switches 
     expect(recommended).not.toBe("whisper-tiny");
     props = { ...props, settingsModels: [...props.settingsModels, { id: recommended, downloaded: true }] };
     again.rerender(); await again.settle();
-    await walk(again, 1);
+    await walk(again, 2);
     ready = await renderStep(currentStep(again.handle.current));
     byTest(ready.handle.current, "wizard-ready-launch-btn").props.onClick();
     expect(results[0].modelId).toBe(recommended);
@@ -332,8 +352,17 @@ test("meetings: detection and auto-record are applied and saved; action items do
     expect(voice.props.idPrefix).toBe("wizard");
     expect(voice.props.speakerModel).toBeDefined();
     expect(downloads).toEqual([]);
-    byTest(step.handle.current, "wizard-toggle-action-items").props.onClick();
+    await walk(view, 1);
+    const text = await renderStep(currentStep(view.handle.current));
+    byTest(text.handle.current, "wizard-toggle-action-items").props.onClick();
     expect(downloads).toEqual([ACTION_ITEMS_MODEL_ID]);
+    // What it looks for is asked once the model is on.
+    expect(byTest(text.handle.current, "wizard-actions-own-events")).toBeUndefined();
+    const on = await renderStep({ ...currentStep(view.handle.current), props: { ...currentStep(view.handle.current).props, actionItems: true } });
+    expect(byTest(on.handle.current, "wizard-actions-maybes").props.on ?? byTest(on.handle.current, "wizard-actions-maybes").props["aria-checked"]).toBe(true);
+    byTest(on.handle.current, "wizard-actions-own-events").props.onClick();
+    await on.settle();
+    expect(saved.get("meeting_action_choices")).toEqual({ group_suggestions: false, own_events: true, maybes: true });
 });
 
 test("meetings: the live transcript can be turned off, Granite offered for it, and the end-of-call pass chosen", async () => {
@@ -481,7 +510,7 @@ test("permissions: Accessibility refused opens System Settings; granted later as
     const view = await renderStep({ ...step, props: { ...step.props, onRestartNeeded: () => restart++ } });
     byTest(view.handle.current, "wizard-perm-accessibility-grant-btn").props.onClick();
     await view.settle();
-    expect(calls.some((c) => c.cmd === "open_accessibility_settings")).toBe(true);
+    expect(calls.some((c) => c.cmd === "reset_macos_permission" && c.args?.kind === "accessibility")).toBe(true);
     perms.acc = true;
     jest.advanceTimersByTime(1600);
     await view.settle();
@@ -511,7 +540,7 @@ test("the model already in use is not switched, and the speech model you choose 
     let step = await renderStep(currentStep(kept.handle.current));
     expect(byTest(step.handle.current, "wizard-keep-current-model").props["aria-checked"]).toBe(true);
     expect(shownModel(step.handle.current)).toBe("whisper-tiny");
-    await walk(kept, 2);
+    await walk(kept, 3);
     let ready = await renderStep(currentStep(kept.handle.current));
     byTest(ready.handle.current, "wizard-ready-launch-btn").props.onClick();
     expect(results[0].modelId).toBeUndefined();
@@ -534,7 +563,7 @@ test("the model already in use is not switched, and the speech model you choose 
     byTest(step.handle.current, "wizard-setup-next-btn").props.onClick();
     expect(downloads).toEqual([]);
     await switched.settle();
-    await walk(switched, 1);
+    await walk(switched, 2);
     ready = await renderStep(currentStep(switched.handle.current));
     byTest(ready.handle.current, "wizard-ready-launch-btn").props.onClick();
     expect(results[0].modelId).toBe(chosen);
@@ -542,7 +571,7 @@ test("the model already in use is not switched, and the speech model you choose 
 
 test("the Try step offers Finish and restart once permissions need it, after downloads finish", async () => {
     const view = await openWizard();
-    await walk(view, 3);
+    await walk(view, 4);
     const step = currentStep(view.handle.current);
     let ready = await renderStep({ ...step, props: { ...step.props, restartNeeded: true, downloading: true } });
     expect(byTest(ready.handle.current, "wizard-try-restart-btn").props.disabled).toBe(true);
@@ -559,7 +588,7 @@ test("the three speech models download ticked, and the model test comes just bef
         { id: "cohere-transcribe-2.0", name: "Cohere Transcribe 2", type: "Cohere", size: "2.35 GB", downloaded: false },
     ];
     const view = await openWizard();
-    expect(railSteps(view.handle.current)).toEqual(["uses", "setup", "dictation", "benchmark", "try"]);
+    expect(railSteps(view.handle.current)).toEqual(["uses", "setup", "dictation", "text", "benchmark", "try"]);
     await walk(view, 1);
     let step = await renderStep(currentStep(view.handle.current));
     const primary = currentStep(view.handle.current).props.primary.id;
@@ -578,7 +607,7 @@ test("the three speech models download ticked, and the model test comes just bef
     props = { ...props, downloadProgress: { [others[1]]: { status: "downloading", bytes: 1, total: 4 } },
         settingsModels: props.settingsModels.map((m: any) => m.id === primary ? { ...m, downloaded: true } : m) };
     view.rerender(); await view.settle();
-    await walk(view, 1);
+    await walk(view, 2);
     const bench = currentStep(view.handle.current);
     expect(bench.type.name).toBe("StepBenchmark");
     expect(bench.props.models.map((m: any) => m.id).sort()).toEqual([primary, others[1]].sort());

@@ -5,16 +5,24 @@ import type { ActionItem } from "../types/meetings";
 import { QuickSpeakerNames, type UnnamedSpeaker } from "./QuickSpeakerNames";
 import { isPlaceholderName } from "./SpeakerNamingDialog";
 import { EVENTS } from "../events";
+import { loadActionChoices } from "../utils/actionChoices";
+import { useHoldViews } from "../hooks/useWindowParked";
 
 export function mergeActionDrafts(existing: ActionItem[], drafts: ActionItem[]): ActionItem[] {
-  const key = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
-  const result = [...existing], tasks = new Set(existing.map(a => key(a.task))), ids = new Set(existing.map(a => a.id));
+  // Marks count: in Hindi and many other scripts a vowel sign changes the word.
+  const key = (s: string) => s.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, "");
+  const owner = (a: ActionItem) => key(a.assignee) === "unassigned" ? "" : key(a.assignee);
+  const result = [...existing], ids = new Set(existing.map(a => a.id));
   for (const draft of drafts) {
-    if (!draft.task.trim() || tasks.has(key(draft.task))) continue;
+    // Two people can each have the same task. A saved one found again in the same
+    // words is the same task even if its owner has been changed since.
+    const same = (a: ActionItem) => key(a.task) === key(draft.task) && (!owner(a) || !owner(draft) || owner(a) === owner(draft)
+      || (existing.includes(a) && a.evidence?.quote === draft.evidence?.quote));
+    if (!draft.task.trim() || result.some(same)) continue;
     let id = draft.id;
     while (!id || ids.has(id)) id = crypto.randomUUID();
     result.push({ ...draft, id, evidence: draft.evidence ? { ...draft.evidence, needs_review: false } : undefined });
-    ids.add(id); tasks.add(key(draft.task));
+    ids.add(id);
   }
   return result;
 }
@@ -93,9 +101,10 @@ export function MeetingActionDrafts({ meetingId, heading, blocked, useGpu, onOpe
   useEffect(() => { saveDrafts(meetingId, drafts, excluded); }, [meetingId, drafts, excluded]);
   const [error, setError] = useState(""), [notice, setNotice] = useState(() => loadSavedDrafts(meetingId) ? "Drafts from your last run. Untick any you don't want, then add them." : "");
   const [editing, setEditing] = useState<string | null>(null);
-  // NuExtract downloading (from Models): its progress replaces the "Get NuExtract" link.
+  // Taurscribe Actions downloading (from Models): its progress replaces the "Get Taurscribe Actions" link.
   const [modelDownload, setModelDownload] = useState<{ status: string; percent: number | null } | null>(null);
   const alive = useRef(true), pending = useRef(false), accepting = useRef(false), request = useRef<string | null>(null);
+  useHoldViews(busy);
   useEffect(() => {
     alive.current = true;
     const refresh = () => { void invoke<{downloaded:boolean}>("get_meeting_action_model_status").then(s => {if (alive.current) setDownloaded(s.downloaded);}).catch(e => {if (alive.current) setError(String(e));}); };
@@ -104,7 +113,7 @@ export function MeetingActionDrafts({ meetingId, heading, blocked, useGpu, onOpe
       if (alive.current && e.payload.request_id === request.current) setProgress(`Reading part ${e.payload.passage} of ${e.payload.total} of the transcript…`);
     });
     const downloadOff = listen<{model_id:string;status:string;downloaded_bytes:number;total_bytes:number}>(EVENTS.downloadProgress, e => {
-      if (!alive.current || e.payload.model_id !== "nuextract3-4b-q4") return;
+      if (!alive.current || e.payload.model_id !== "taurscribe-actions-4b-q4") return;
       const { status, downloaded_bytes, total_bytes } = e.payload;
       if (["downloading", "copying", "verifying", "extracting"].includes(status)) {
         setModelDownload({ status, percent: total_bytes > 0 ? Math.min(100, Math.round(downloaded_bytes / total_bytes * 100)) : null });
@@ -122,10 +131,10 @@ export function MeetingActionDrafts({ meetingId, heading, blocked, useGpu, onOpe
   }, [meetingId]);
   const generate = async () => {
     if (pending.current || accepting.current || blocked || !downloaded || unnamed.length) return;
-    pending.current = true; setBusy(true); setError(""); setNotice(""); setProgress("Loading NuExtract…");
+    pending.current = true; setBusy(true); setError(""); setNotice(""); setProgress("Loading Taurscribe Actions…");
     const requestId = crypto.randomUUID(); request.current = requestId;
     try {
-      const result = await invoke<{items:ActionItem[];discarded:number;passages:number}>("generate_meeting_action_items", {meetingId,requestId,useGpu});
+      const result = await invoke<{items:ActionItem[];discarded:number;passages:number}>("generate_meeting_action_items", {meetingId,requestId,useGpu,include:await loadActionChoices()});
       if (!alive.current) return;
       setDrafts(result.items); setExcluded(new Set()); setEditing(null);
       setNotice(result.items.length ? `Found ${result.items.length}. Untick any you don't want, then add them.${result.discarded ? ` ${result.discarded} more didn't match the transcript and were left out.` : ""}` : "Nobody agreed to do anything specific in this meeting.");
@@ -148,16 +157,16 @@ export function MeetingActionDrafts({ meetingId, heading, blocked, useGpu, onOpe
   const trigger = downloaded === null ? null
     : !downloaded && modelDownload ? (
       <span id="actions-model-download" data-testid="actions-model-download" className="meeting-action-find meeting-action-download" role="progressbar"
-        aria-label="Downloading NuExtract" aria-valuemin={0} aria-valuemax={100} aria-valuenow={modelDownload.percent ?? undefined}>
-        {modelDownload.status === "verifying" || modelDownload.status === "extracting" ? "Checking NuExtract…"
-          : `Downloading NuExtract… ${modelDownload.percent != null ? `${modelDownload.percent}%` : ""}`}
+        aria-label="Downloading Taurscribe Actions" aria-valuemin={0} aria-valuemax={100} aria-valuenow={modelDownload.percent ?? undefined}>
+        {modelDownload.status === "verifying" || modelDownload.status === "extracting" ? "Checking Taurscribe Actions…"
+          : `Downloading Taurscribe Actions… ${modelDownload.percent != null ? `${modelDownload.percent}%` : ""}`}
         <span className="meeting-action-download-bar" aria-hidden="true"><span style={{ width: `${modelDownload.percent ?? 0}%` }} /></span>
       </span>
     )
-    : !downloaded ? <button id="actions-open-models" type="button" className="meeting-action-draft-link meeting-action-find" data-testid="actions-open-models" disabled={!onOpenModels} onClick={onOpenModels}>Get NuExtract (2.8 GB) to find action items</button>
+    : !downloaded ? <button id="actions-open-models" type="button" className="meeting-action-draft-link meeting-action-find" data-testid="actions-open-models" disabled={!onOpenModels} onClick={onOpenModels}>Get Taurscribe Actions (2.5 GB) to find action items</button>
     : busy ? <button id="actions-cancel" type="button" className="meeting-action-draft-link meeting-action-find" data-testid="actions-cancel" onClick={() => void invoke("cancel_meeting_action_generation", {requestId:request.current}).catch(e => setError(String(e)))}>Cancel</button>
     : naming ? null
-    : <button id="actions-generate" type="button" className="meeting-action-draft-link meeting-action-find" data-testid="actions-generate" disabled={busy||saving||blocked} title="Find who agreed to do what in the transcript. Runs on this computer." onClick={() => void generate()}>{drafts.length ? "Find again" : "Find with NuExtract"}</button>;
+    : <button id="actions-generate" type="button" className="meeting-action-draft-link meeting-action-find" data-testid="actions-generate" disabled={busy||saving||blocked} title="Find who agreed to do what in the transcript. Runs on this computer." onClick={() => void generate()}>{drafts.length ? "Find again" : "Find action items"}</button>;
   const showCard = busy || naming || !!error || !!notice || drafts.length > 0;
   return <div className="meeting-action-drafts-wrap" data-testid="meeting-action-drafts">
     <div className="meeting-summary-heading-row">
@@ -165,7 +174,7 @@ export function MeetingActionDrafts({ meetingId, heading, blocked, useGpu, onOpe
       {trigger}
     </div>
     {showCard && <div className="meeting-action-drafts">
-    {busy && <p className="meeting-action-drafts-status" role="status">{progress}</p>}
+    {busy && <p id="meeting-action-drafts-status" data-testid="meeting-action-drafts-status" className="meeting-action-drafts-status" role="status">{progress}</p>}
     {naming && <p className="meeting-action-drafts-status">First, who's who? Tasks need a person to go to.</p>}
     {naming && onOpenSpeakerNaming && <div className="meeting-action-name-prompt">
       <span>{unnamed.length === 1 ? `${unnamed[0].name} needs a name.` : `${unnamed.length} speakers need names.`}</span>

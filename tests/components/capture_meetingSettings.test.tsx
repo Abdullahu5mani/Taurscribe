@@ -21,7 +21,7 @@ beforeEach(() => {
     backend.handlers.set("get_auto_record_meetings", () => false);
     backend.handlers.set("get_speaker_match_threshold", () => 0.6);
     backend.handlers.set("get_meeting_continue_minutes", () => 10);
-    backend.handlers.set("get_meeting_detection_status", () => ({ is_watching: true, active_meetings_count: 0 }));
+    backend.handlers.set("get_meeting_detection_status", () => ({ is_watching: true, supported: true, active_meetings: [] }));
 });
 afterEach(() => cleanup());
 
@@ -127,4 +127,17 @@ test("off macOS the meeting audio card isn't shown", async () => {
     await waitFor(() => expect(backend.called("get_platform")).toHaveLength(1));
     expect(container.innerHTML).toBe("");
     expect(backend.called("check_meeting_permissions")).toHaveLength(0);
+});
+
+test("what counts as an action item is shown with the model's defaults and saved together", async () => {
+    meetingsTab(); await loaded();
+    const box = (id: string) => screen.getByTestId(`meeting-actions-${id}`) as HTMLInputElement;
+    expect([box("maybes").checked, box("group-suggestions").checked, box("own-events").checked]).toEqual([true, false, false]);
+    fireEvent.click(box("own-events"));
+    fireEvent.click(box("maybes"));
+    await waitFor(() => expect(backend.settings.meeting_action_choices).toEqual({ group_suggestions: false, own_events: true, maybes: false }));
+    cleanup();
+    meetingsTab();
+    await waitFor(() => expect(box("own-events").checked).toBe(true));
+    expect(box("maybes").checked).toBe(false);
 });

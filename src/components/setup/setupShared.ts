@@ -20,8 +20,8 @@ export interface SetupResult {
   enableFlowScribe?: boolean;
 }
 
-export const FLOWSCRIBE_MODEL_ID = 'flowscribe-qwen3.5-0.8b-v3';
-export const ACTION_ITEMS_MODEL_ID = 'nuextract3-4b-q4';
+export const FLOWSCRIBE_MODEL_ID = 'flowscribe-350m';
+export const ACTION_ITEMS_MODEL_ID = 'taurscribe-actions-4b-q4';
 /** The fastest model for live text; offered for the live transcript when it suits this computer. */
 export const LIVE_MODEL_ID = 'granite-speech-5';
 /** The recommended model for transcribing a meeting again when it ends:

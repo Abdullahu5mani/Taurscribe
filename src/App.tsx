@@ -1139,6 +1139,8 @@ function App() {
         setTranscriptionStyle={setTranscriptionStyle}
         flowScribeOn={enableGrammarLM}
         currentModel={setupRerun ? setupCurrentModel : undefined}
+        notice={sessionState.notice}
+        onTryModel={handleUseSpeechModel}
       />
     );
   }

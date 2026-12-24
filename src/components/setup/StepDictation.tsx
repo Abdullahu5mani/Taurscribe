@@ -1,23 +1,14 @@
 import { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-  DEFAULT_BINDING, HOTKEY_CHANGED_EVENT, KEY_LABELS, loadHotkeyBinding,
+  DEFAULT_BINDING, HOTKEY_CHANGED_EVENT, KEY_LABELS, isPageKey, loadHotkeyBinding,
   type HotkeyBinding, type RecordingMode,
 } from '../../utils/hotkey';
 import { onWindowLeft } from '../../utils/windowFocus';
-import type { DownloadableModel } from '../settings/types';
 import { persist } from './setupShared';
 import { Head, Nav, Switch, keyLabel } from './chrome';
 
-const STYLES: Array<{ id: string; title: string; body: string }> = [
-  { id: 'Verbatim', title: 'Verbatim', body: 'Every word kept. Only punctuation, casing and numbers.' },
-  { id: 'Clean', title: 'Clean', body: 'Fillers, repeats and corrections removed. Your wording kept.' },
-  { id: 'Formatted', title: 'Formatted', body: 'Clean, plus the layout of the app you type into.' },
-];
-
 export function StepDictation(props: {
-  transcriptionStyle: string; setTranscriptionStyle: (v: string) => void;
-  flowScribe: boolean; setFlowScribe: (v: boolean) => void; flowScribeModel?: DownloadableModel;
   enableDenoise: boolean; setEnableDenoise: (v: boolean) => void;
   enableOverlay: boolean; setEnableOverlay: (v: boolean) => void;
   muteBackgroundAudio: boolean; setMuteBackgroundAudio: (v: boolean) => void;
@@ -46,12 +37,19 @@ export function StepDictation(props: {
     if (!capturing || typeof window.addEventListener !== 'function') return;
     invoke('set_hotkey_suppressed', { suppressed: true }).catch(() => {});
     const down = (e: KeyboardEvent) => {
+      if (isPageKey(e, held.current)) {
+        if (e.code !== 'Escape') { held.current = []; setPending([]); return; }
+        e.preventDefault(); e.stopPropagation();
+        held.current = []; setPending([]); setCapturing(false);
+        return;
+      }
       e.preventDefault(); e.stopPropagation();
       if (!(e.code in KEY_LABELS) || held.current.includes(e.code) || held.current.length >= 2) return;
       held.current = [...held.current, e.code];
       setPending(held.current);
     };
     const up = (e: KeyboardEvent) => {
+      if (!held.current.includes(e.code)) return;
       e.preventDefault();
       if (held.current.length === 2) {
         const keys = held.current;
@@ -81,19 +79,17 @@ export function StepDictation(props: {
   }, [capturing, binding.mode]);
 
   const keys = capturing ? pending : binding.keys;
-  const fsSize = props.flowScribeModel?.size;
-  const fsReady = props.flowScribeModel?.downloaded === true;
 
   return (
     <>
-      <Head title="Your hotkey and writing style" sub="Dictate into any app without switching windows." />
+      <Head title="Your hotkey" sub="Dictate into any app without switching windows." />
 
       <div className="wz-card">
         <div className="wz-row">
           <div className="wz-row-copy">
             <span className="wz-row-title">Hotkey</span>
             <span className="wz-row-desc">{capturing ? 'Press two keys together…' : 'Two keys pressed together.'}</span>
-            {error && <span className="wz-row-error" role="alert">{error}</span>}
+            {error && <span id="wizard-hotkey-error" data-testid="wizard-hotkey-error" className="wz-row-error" role="alert">{error}</span>}
           </div>
           <div className="wz-keys" data-testid="wizard-hotkey-keys" aria-live="polite">
             {keys.length ? keys.map(k => <kbd key={k} className="wz-key">{keyLabel(k)}</kbd>) : <span className="wz-key wz-key--empty">…</span>}
@@ -108,7 +104,7 @@ export function StepDictation(props: {
             <span className="wz-row-title">How it records</span>
             <span className="wz-row-desc">{binding.mode === 'hold' ? 'Hold the keys while you speak, let go to finish.' : 'Press once to start, again to finish.'}</span>
           </div>
-          <div className="wz-seg" role="radiogroup" aria-label="How the hotkey records">
+          <div id="wizard-record-mode" data-testid="wizard-record-mode" className="wz-seg" role="radiogroup" aria-label="How the hotkey records">
             {(['hold', 'toggle'] as RecordingMode[]).map(mode => (
               <button key={mode} type="button" role="radio" id={`wizard-hotkey-mode-${mode}`} data-testid={`wizard-hotkey-mode-${mode}`}
                 aria-checked={binding.mode === mode} className={binding.mode === mode ? 'is-on' : ''}
@@ -119,33 +115,6 @@ export function StepDictation(props: {
           </div>
         </div>
       </div>
-
-      <h2 className="wz-section">Writing style</h2>
-      <div className="wz-card wz-card--flow">
-        <div className="wz-row">
-          <div className="wz-row-copy">
-            <span className="wz-row-title">Polish with FlowScribe <span className="wz-tag">Beta</span></span>
-            <span className="wz-row-desc">
-              A small on-device model that turns “um ship it thursday no wait friday” into “Ship it Friday.”
-              {fsReady ? ' Downloaded.' : fsSize ? ` ${fsSize} download.` : ''}
-              {!props.flowScribe && ' Off: text comes straight from the speech model.'}
-            </span>
-          </div>
-          <Switch id="wizard-toggle-flowscribe" label="Polish with FlowScribe" on={props.flowScribe} onChange={props.setFlowScribe} />
-        </div>
-      </div>
-      {props.flowScribe && (
-        <div className="wz-styles" role="radiogroup" aria-label="How much FlowScribe changes">
-          {STYLES.map(s => (
-            <button key={s.id} type="button" role="radio" id={`wizard-style-${s.id.toLowerCase()}`} data-testid={`wizard-style-${s.id.toLowerCase()}`}
-              aria-checked={props.transcriptionStyle === s.id} className={`wz-style${props.transcriptionStyle === s.id ? ' wz-style--on' : ''}`}
-              onClick={() => props.setTranscriptionStyle(s.id)}>
-              <span className="wz-style-title">{s.title}</span>
-              <span className="wz-style-body">{s.body}</span>
-            </button>
-          ))}
-        </div>
-      )}
 
       <button type="button" className="wz-more" id="wizard-dictation-more-btn" data-testid="wizard-dictation-more-btn" aria-expanded={more} onClick={() => setMore(m => !m)}>
         {more ? 'Fewer options' : 'More options'}

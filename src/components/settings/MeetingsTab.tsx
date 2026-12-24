@@ -1,9 +1,12 @@
 import { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { EVENTS } from '../../events';
 import { MeetingAudioPermissions } from './MeetingAudioPermissions';
 import { MeetingRecordingSection } from './MeetingRecordingSection';
 import { MeetingDetectionSection } from './MeetingDetectionSection';
 import { MeetingSpeakersSection } from './MeetingSpeakersSection';
+import { MeetingActionItemsSection } from './MeetingActionItemsSection';
 import { IgnoredSitesCard } from './IgnoredSitesCard';
 import { AlignSettings } from '../AlignSettings';
 import { announceMeetingModel, defaultFinalModel, defaultLiveModel, KEEP_LIVE_TRANSCRIPT, type SpeechModelChoice } from '../../utils/meetingModel';
@@ -18,6 +21,12 @@ interface MeetingsTabProps {
     onOpenModels: () => void;
     /** Downloaded speech models a meeting can be transcribed with. */
     speechModels?: SpeechModelChoice[];
+}
+
+/** What `get_meeting_detection_status` returns (meeting_detector.rs). */
+interface DetectionStatus {
+    is_watching: boolean;
+    active_meetings?: unknown[];
 }
 
 async function persist(key: string, value: unknown) {
@@ -59,15 +68,25 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
                 setCallAlerts((await store.get<boolean>(MEETING_KEYS.callAlerts)) ?? true);
                 setCopySpeakerLabel((await store.get<boolean>(MEETING_KEYS.copySpeakerLabel)) ?? true);
                 setSeparateOverlaps((await store.get<boolean>(MEETING_KEYS.separateOverlaps)) ?? true);
-                const status = await invoke<{ is_watching: boolean; active_meetings_count: number }>('get_meeting_detection_status').catch(() => null);
+                const status = await invoke<DetectionStatus>('get_meeting_detection_status').catch(() => null);
                 if (status) {
                     setDetectionEnabled(status.is_watching);
-                    setActiveMeetingCount(status.active_meetings_count);
+                    setActiveMeetingCount(status.active_meetings?.length ?? 0);
                 }
             } catch (e) {
                 log.error('Failed to load meeting settings:', e);
             }
         })();
+    }, []);
+
+    // Keeps "Active calls" current while the tab is open.
+    useEffect(() => {
+        let alive = true;
+        const read = () => void invoke<DetectionStatus>('get_meeting_detection_status')
+            .then(status => { if (alive) setActiveMeetingCount(status?.active_meetings?.length ?? 0); })
+            .catch(() => {});
+        const offs = [EVENTS.meetingDetected, EVENTS.meetingEnded].map(name => listen(name, read));
+        return () => { alive = false; offs.forEach(off => void off.then(stop => stop())); };
     }, []);
 
     const flashSaved = () => {
@@ -175,7 +194,7 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
 
             <MeetingDetectionSection
                 saved={saved} detectionEnabled={detectionEnabled} toggle={toggle} handleDetection={handleDetection}
-                activeMeetingCount={activeMeetingCount} showBanner={showBanner} handleShowBanner={handleShowBanner}
+                activeMeetingCount={detectionEnabled ? activeMeetingCount : 0} showBanner={showBanner} handleShowBanner={handleShowBanner}
                 callAlerts={callAlerts} setCallAlerts={setCallAlerts} save={save} autoRecord={autoRecord}
                 handleAutoRecord={handleAutoRecord} autoRecordDelay={autoRecordDelay} handleDelay={handleDelay}
                 continueMinutes={continueMinutes} handleContinue={handleContinue}
@@ -239,7 +258,7 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
                 </p>
                 {speechModels.length === 0 ? (
                     <p className="setting-card-desc">Download a speech model first.{' '}
-                        <button type="button" className="ghost-btn" onClick={onOpenModels}>Open Models</button></p>
+                        <button id="settings-meetings-open-models" data-testid="settings-meetings-open-models" type="button" className="ghost-btn" onClick={onOpenModels}>Open Models</button></p>
                 ) : (
                     <select id="settings-meeting-live-model-select" data-testid="settings-meeting-live-model-select" aria-label="Live transcript model"
                         className="select-input select-input--full" value={shownLive} onChange={e => handleLiveModel(e.target.value)}>
@@ -285,6 +304,8 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
                 handleSeparateOverlaps={handleSeparateOverlaps} matchThreshold={matchThreshold}
                 setMatchThreshold={setMatchThreshold} handleThreshold={handleThreshold}
             />
+
+            <MeetingActionItemsSection toggle={toggle} onSaved={flashSaved} />
 
             {/* ── Storage ─────────────────────────────────────────── */}
             <h3 className="settings-section-title" style={{ marginTop: '36px' }}>Storage</h3>
