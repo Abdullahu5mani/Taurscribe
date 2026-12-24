@@ -34,7 +34,7 @@ const realStore = { ...(await import("@tauri-apps/plugin-store")) };
 mock.module("@tauri-apps/plugin-store", () => ({ ...realStore, Store: { load: async () => ({
     get: async (key: string) => savedSettings[key],
 }) } }));
-const { useRecording } = await import("../../src/hooks/useRecording");
+const { useRecording, START_RETRY_ATTEMPTS } = await import("../../src/hooks/useRecording");
 const { resetMeetingLiveModel } = await import("../../src/utils/meetingLive");
 const { resetSettingsStore } = await import("../../src/settings");
 const stopped = () => ({ ok: true, data: {
@@ -46,7 +46,7 @@ function deferred<T>() {
     const promise = new Promise<T>((done) => { resolve = done; });
     return { promise, resolve };
 }
-function fixture(options: { grammar?: boolean; mute?: boolean; file?: boolean; profiles?: any[]; overlay?: boolean; settings?: (open: boolean) => void; cohere2?: string[]; granite?: string[]; whisper?: string[]; engine?: string } = {}) {
+function fixture(options: { grammar?: boolean; mute?: boolean; file?: boolean; profiles?: any[]; overlay?: boolean; settings?: (open: boolean) => void; cohere2?: string[]; granite?: string[]; whisper?: string[]; engine?: string; onPasteSound?: () => void } = {}) {
     const phases: string[] = [], notices: any[] = [], transcripts: string[] = [], headers: string[] = [], loadedEngines: any[] = [];
     const noop = () => {};
     const hook = renderHook(() => useRecording({
@@ -61,7 +61,7 @@ function fixture(options: { grammar?: boolean; mute?: boolean; file?: boolean; p
         setHeaderStatus: (s: string) => headers.push(s), setTrayState: async () => {}, setIsSettingsOpen: options.settings ?? noop,
         dictionaryRef: { current: [] }, snippetsRef: { current: [] },
         setSessionPhase: (s: string) => phases.push(s), setSessionNotice: (n: any) => notices.push(n),
-        setSessionTranscript: (s: string) => transcripts.push(s),
+        setSessionTranscript: (s: string) => transcripts.push(s), playPaste: options.onPasteSound,
     } as any));
     return { ...hook, phases, notices, transcripts, headers, loadedEngines };
 }
@@ -320,6 +320,31 @@ test("paste failure preserves history and restores muted audio", async () => {
     expect(h.transcripts.at(-1)).toBe("final text"); expect(h.handle.current.isProcessingTranscript).toBe(false);
 });
 
+test("the paste sound waits until the speakers are unmuted, however long that takes", async () => {
+    for (const mute of [true, false]) {
+        const events: string[] = [];
+        const unmute = deferred<null>();
+        responses.set("unmute_system_audio", () => unmute.promise.then(() => { events.push("unmuted"); return null; }));
+        const h = fixture({ mute, onPasteSound: () => events.push("sound") });
+        await h.handle.current.handleStartRecording();
+        const stop = h.handle.current.handleStopRecording(); await h.settle();
+        // The text itself doesn't wait for the speakers.
+        expect(calls).toContain("type_text");
+        expect(events).toEqual(mute ? [] : ["sound"]);
+        unmute.resolve(null); await stop; await h.settle();
+        expect(events).toEqual(mute ? ["unmuted", "sound"] : ["sound"]);
+    }
+});
+
+test("the paste sound still plays when unmuting fails", async () => {
+    responses.set("unmute_system_audio", () => { throw new Error("no output"); });
+    let sounds = 0;
+    const h = fixture({ mute: true, onPasteSound: () => { sounds += 1; } });
+    await h.handle.current.handleStartRecording();
+    await h.handle.current.handleStopRecording(); await h.settle();
+    expect(sounds).toBe(1);
+});
+
 test("grammar failure keeps the original transcript and its warning after paste succeeds", async () => {
     responses.set("correct_text", () => { throw new Error("model unavailable"); });
     const h = fixture({ grammar: true }); await h.handle.current.handleStartRecording();
@@ -464,15 +489,48 @@ test("an unloaded model does not delay Start: recording begins at once and the b
     expect(calls).not.toContain("cancel_recording");
 });
 
-test("a model that fails to load during a recording discards it and says why", async () => {
+test("a model that fails to load during a dictation keeps what was said and says why", async () => {
     responses.set("get_granite_status", () => ({ loaded: false, model_id: null }));
     const h = fixture();
     await h.handle.current.handleStartRecording();
     await h.settle();
     fire("recording-model-loading", { loading: false, model_id: "granite-test", error: "model file is corrupt" });
     await h.settle();
-    expect(calls).toContain("cancel_recording");
-    expect(h.headers.some(m => m.includes("model file is corrupt"))).toBe(true);
+    expect(calls).not.toContain("cancel_recording");
+    expect(h.handle.current.isRecording).toBe(true);
+    expect(h.notices.at(-1)).toMatchObject({ title: "Model failed to load", sticky: true });
+    expect(h.notices.at(-1).message).toContain("model file is corrupt");
+    // Stopping finds no model: the backend saves the audio in History.
+    responses.set("stop_recording", () => ({ ok: true, data: { ...stopped().data, transcript: "", warnings: ["Final transcription failed: no model"] } }));
+    await h.handle.current.handleStopRecording();
+    await h.settle();
+    expect(h.notices.at(-1)).toMatchObject({ code: "transcription_failed" });
+    expect(h.notices.at(-1).message).toContain("saved in History");
+});
+
+test("a call recording waits for a model that is still loading instead of failing", async () => {
+    // Loading at launch, then another model that this meeting can't share.
+    const refusals: (() => unknown)[] = [
+        () => { throw "A model switch is in progress"; },
+        () => ({ ok: false, error: { code: "engine_loading", message: "Whisper (base.en) is still loading. Wait for it to finish before recording with Granite (granite-test)." } }),
+    ];
+    responses.set("start_recording", () => refusals.length ? refusals.shift()!() : { ok: true, data: "started" });
+    const h = fixture();
+    await h.handle.current.handleStartRecording(false, "dual_channel");
+    await h.settle();
+    expect(calls.filter(c => c === "start_recording")).toHaveLength(3);
+    expect(h.handle.current.isRecording).toBe(true);
+    expect(h.headers.some(m => m.includes("once the speech model has loaded"))).toBe(true);
+    expect(h.notices.filter(Boolean)).toHaveLength(0);
+});
+
+test("a dictation is told at once that another model is loading", async () => {
+    responses.set("start_recording", () => { throw "A model switch is in progress"; });
+    const h = fixture();
+    await h.handle.current.handleStartRecording(true);
+    await h.settle();
+    expect(calls.filter(c => c === "start_recording")).toHaveLength(1);
+    expect(h.handle.current.isRecording).toBe(false);
 });
 
 test("a model that loads before start_recording replies doesn't leave the loading status up", async () => {
@@ -489,7 +547,7 @@ test("a model that loads before start_recording replies doesn't leave the loadin
     expect(h.headers.some(m => m.includes("keep talking"))).toBe(false);
 });
 
-test("a model that fails before start_recording replies still discards the dictation", async () => {
+test("a model that fails before start_recording replies still keeps the dictation", async () => {
     responses.set("get_granite_status", () => ({ loaded: false, model_id: null }));
     responses.set("start_recording", () => {
         fire("recording-model-loading", { loading: false, model_id: "granite-test", error: "model file is corrupt" });
@@ -498,8 +556,10 @@ test("a model that fails before start_recording replies still discards the dicta
     const h = fixture();
     await h.handle.current.handleStartRecording();
     await h.settle();
-    expect(calls).toContain("cancel_recording");
-    expect(h.headers.some(m => m.includes("model file is corrupt"))).toBe(true);
+    expect(calls).not.toContain("cancel_recording");
+    expect(h.handle.current.isRecording).toBe(true);
+    expect(h.notices.at(-1)).toMatchObject({ title: "Model failed to load" });
+    expect(h.notices.at(-1).message).toContain("model file is corrupt");
 });
 
 test("a model that loads while a start fails still shows as loaded", async () => {
@@ -521,6 +581,8 @@ test("a model that loads while an externally stopped start is in flight still sh
     const h = fixture();
     const start = h.handle.current.handleStartRecording();
     await h.settle();
+    // A stop from outside only ever follows the backend's "recording" event.
+    fire("recording-state", { is_recording: true, is_dual_channel: false });
     fire("recording-state", { is_recording: false, is_dual_channel: false });
     fire("recording-model-loading", { loading: false, model_id: "granite-test" });
     pending.resolve({ ok: true, data: "ok" });
@@ -561,7 +623,7 @@ test("start retries only while a recording is still starting or finishing", asyn
     other.unmount();
 });
 
-test("a start gives up after 30 busy replies from the microphone", async () => {
+test("a start gives up after START_RETRY_ATTEMPTS busy replies from the microphone", async () => {
     try {
         jest.useFakeTimers();
         let tries = 0;
@@ -571,14 +633,14 @@ test("a start gives up after 30 busy replies from the microphone", async () => {
         });
         const h = fixture();
         const start = h.handle.current.handleStartRecording();
-        for (let n = 0; n < 30; n++) {
+        for (let n = 0; n < START_RETRY_ATTEMPTS; n++) {
             await h.settle();
             jest.advanceTimersByTime(50);
         }
         await start;
         await h.settle();
-        // attempt 0 through attempt 30, then the same error is rethrown.
-        expect(tries).toBe(31);
+        // attempt 0 through the last attempt, then the same error is rethrown.
+        expect(tries).toBe(START_RETRY_ATTEMPTS + 1);
         expect(h.handle.current.isRecording).toBe(false);
         h.unmount();
     } finally {

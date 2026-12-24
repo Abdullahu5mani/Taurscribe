@@ -13,6 +13,12 @@ const REC_START: &[u8] = include_bytes!("../../src/assets/sounds/recStart.wav");
 const PASTE: &[u8] = include_bytes!("../../src/assets/sounds/paste.wav");
 const ERROR: &[u8] = include_bytes!("../../src/assets/sounds/error.wav");
 
+/// How long an output may take to start: a busy computer, or Bluetooth
+/// headphones waking up, can need more than a second.
+const START_WAIT: Duration = Duration::from_millis(1500);
+/// How long `play_ui_sound` waits for a cue, which is longer than any cue takes.
+const GIVE_UP: Duration = Duration::from_secs(4);
+
 struct Cue {
     samples: &'static [f32],
     channels: usize,
@@ -102,7 +108,9 @@ fn play(cue: Cue) -> Result<(), String> {
     })?;
     stream.play().map_err(|e| e.to_string())?;
     let length = Duration::from_millis(frames as u64 * 1000 / out_rate.max(1) as u64);
-    let _ = wait.recv_timeout(length + Duration::from_millis(300));
+    if wait.recv_timeout(START_WAIT + length).is_err() {
+        return Err("the sound output didn't start in time".into());
+    }
     // Let the device drain its last buffer.
     std::thread::sleep(Duration::from_millis(60));
     Ok(())
@@ -192,7 +200,7 @@ fn queue() -> &'static Mutex<SyncSender<Cue>> {
 }
 
 /// Plays a cue ("start", "paste" or "error") and returns once it has played,
-/// or after two seconds at most, so a stuck audio system never holds anyone up.
+/// or after `GIVE_UP` at most, so a stuck audio system never holds anyone up.
 #[tauri::command]
 pub async fn play_ui_sound(name: String, volume: f32) -> Result<(), String> {
     let Some((samples, channels, rate)) = cue(&name) else {
@@ -212,11 +220,12 @@ pub async fn play_ui_sound(name: String, volume: f32) -> Result<(), String> {
         done,
     });
     if sent.is_err() {
-        return Ok(()); // The sound thread is busy or stuck: skip this cue.
+        log::warn!("[SOUND] Skipped the {name} cue: the sound output is still busy with earlier ones");
+        return Ok(());
     }
-    let played = tauri::async_runtime::spawn_blocking(move || finished.recv_timeout(Duration::from_secs(2))).await;
+    let played = tauri::async_runtime::spawn_blocking(move || finished.recv_timeout(GIVE_UP)).await;
     if !matches!(played, Ok(Ok(()))) {
-        log::warn!("[SOUND] The audio system didn't respond within 2 s; the window carries on without the cue");
+        log::warn!("[SOUND] The audio system didn't respond within {GIVE_UP:?}; the window carries on without the cue");
     }
     Ok(())
 }
@@ -244,6 +253,35 @@ mod tests {
         assert_eq!(sample_at(&samples, 2, 48_000, 48_000, 3, 5), Some(0.2));
         // Past the end: silence.
         assert_eq!(sample_at(&samples, 2, 48_000, 48_000, 48, 0), None);
+    }
+
+    #[test]
+    fn the_wait_for_a_cue_outlasts_a_slow_start() {
+        for name in ["start", "paste", "error"] {
+            let (samples, channels, rate) = cue(name).unwrap();
+            let length = Duration::from_secs_f64((samples.len() / channels) as f64 / *rate as f64);
+            assert!(START_WAIT + length < GIVE_UP, "{name}");
+        }
+    }
+
+    /// Plays the paste cue silently on this computer's output.
+    #[test]
+    #[ignore = "Requires a sound output"]
+    fn cues_play_on_the_real_output() {
+        for _ in 0..20 {
+            let (samples, channels, rate) = cue("paste").unwrap();
+            let (done, _wait) = sync_channel(1);
+            let began = std::time::Instant::now();
+            let played = play(Cue {
+                samples,
+                channels: *channels,
+                rate: *rate,
+                volume: 0.0,
+                done,
+            });
+            println!("CUE {:?} {played:?}", began.elapsed());
+            assert!(played.is_ok());
+        }
     }
 
     #[test]

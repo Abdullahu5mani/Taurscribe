@@ -1044,10 +1044,16 @@ export function useRecording({
             );
             clip.finish();
 
+            // Speakers first: the paste sound is half a second long, and on a busy
+            // computer it was over before they were unmuted.
+            const speakersBack = systemAudioMutedRef.current && live()
+                ? unmuteSystemAudio().catch(e => log.warn("unmute_system_audio failed:", e))
+                : null;
             // The text is in the target app: say so now. Saving to history
             // below takes a moment and is not something to wait on.
             if (!pasteError) {
-                playPaste?.();
+                if (speakersBack) void speakersBack.then(() => playPaste?.());
+                else playPaste?.();
                 if (showOverlay) {
                     overlay.armTerminal();
                     // Names the replacements and vocabulary terms this dictation used.
@@ -1059,9 +1065,7 @@ export function useRecording({
                     scheduleOverlayHide(usedWords.length ? 2600 : 1500);
                 }
             }
-            if (muteBackgroundAudioRef.current && live()) {
-                await invoke("unmute_system_audio").catch(e => log.warn("unmute_system_audio failed:", e));
-            }
+            await speakersBack;
 
             const activeModelId =
                 currentEngine === "whisper" ? currentModel :
