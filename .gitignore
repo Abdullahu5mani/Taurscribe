@@ -144,3 +144,9 @@ scripts/harness/bin/
 
 # Swift helper build output (dependencies are pinned by Package.resolved).
 
+
+# Local feature map (kept on this computer, not in the repo)
+feature-map/
+
+# The marketing site, kept local
+website/
