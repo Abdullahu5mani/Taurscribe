@@ -16,7 +16,7 @@ export function StepUses({ uses, setUses, onNext }: { uses: SetupUse[]; setUses:
     <>
       <Head title="What will you use it for?"
         sub="Pick any that apply. This decides which models to download; you can change it later." />
-      <div className="wz-uses" role="group" aria-label="What you will use Taurscribe for">
+      <div id="wizard-uses" data-testid="wizard-uses" className="wz-uses" role="group" aria-label="What you will use Taurscribe for">
         {USES.map(u => {
           const on = uses.includes(u.id);
           return (

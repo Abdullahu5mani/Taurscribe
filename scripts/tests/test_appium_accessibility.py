@@ -21,10 +21,49 @@ from typing import List, Tuple
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC_DIR = os.path.join(REPO_ROOT, "src")
 
-TAG_PATTERN = re.compile(
-    r"<(?P<tag>[a-zA-Z0-9_-]+)\b(?P<attrs>[^>]*)>",
-    re.DOTALL
-)
+class Tag:
+    """One opening tag, with the parts of a regex match the tests use."""
+
+    def __init__(self, code: str, start: int, end: int, tag: str, attrs: str):
+        self._code, self._start, self._end = code, start, end
+        self._groups = {"tag": tag, "attrs": attrs}
+
+    def start(self) -> int:
+        return self._start
+
+    def end(self) -> int:
+        return self._end
+
+    def group(self, name) -> str:
+        return self._code[self._start:self._end] if name == 0 else self._groups[name]
+
+
+class TAG_PATTERN:
+    """Finds JSX opening tags. A `>` inside a string or `{...}` (an arrow
+    function, a comparison) doesn't end the tag."""
+
+    OPEN = re.compile(r"<(?P<tag>[a-zA-Z0-9_-]+)\b")
+
+    @classmethod
+    def finditer(cls, code: str):
+        for m in cls.OPEN.finditer(code):
+            depth, quote, i = 0, "", m.end()
+            while i < len(code):
+                c = code[i]
+                if quote:
+                    if c == quote:
+                        quote = ""
+                elif c in "\"'`" and (depth or c != "`"):
+                    quote = c
+                elif c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                elif c == ">" and depth <= 0:
+                    yield Tag(code, m.start(), i + 1, m.group("tag"), code[m.end():i])
+                    break
+                i += 1
+
 
 def strip_jsx_comments(code: str) -> str:
     code = re.sub(r"\{\s*/\*.*?\*/\s*\}", "", code, flags=re.DOTALL)
@@ -93,7 +132,8 @@ class TestAppiumAccessibility(unittest.TestCase):
             for match in TAG_PATTERN.finditer(cleaned):
                 attrs = match.group("attrs")
                 role_val = extract_attribute(attrs, "role")
-                if not role_val:
+                # A divider has nothing to press or read.
+                if not role_val or role_val == "separator":
                     continue
 
                 tag = match.group("tag")
@@ -288,6 +328,9 @@ class TestAppiumAccessibility(unittest.TestCase):
                     or bool(extract_attribute(attrs, "aria-labelledby"))
                     or bool(extract_attribute(attrs, "title"))
                     or bool(extract_attribute(attrs, "placeholder"))
+                    # <label htmlFor="..."> naming this very element.
+                    or f'htmlFor="{extract_attribute(attrs, "id")}"' in cleaned
+                    or f'htmlFor={{{extract_attribute(attrs, "id")}}}' in cleaned
                 )
                 if not has_label:
                     line_no = get_line_number(cleaned, match.start())

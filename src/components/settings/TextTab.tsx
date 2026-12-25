@@ -74,7 +74,7 @@ export function TextTab({
                                 <span className="vocab-count-badge" title={new Date(entry.learned!.at).toLocaleString()}>
                                     {entry.learned!.vocabulary ? "Replacement + vocabulary" : "Replacement"}
                                 </span>
-                                <button
+                                <button id={`learned-forget-${entry.id}`}
                                     type="button"
                                     data-testid={`learned-forget-${entry.id}`}
                                     className="dict-delete"

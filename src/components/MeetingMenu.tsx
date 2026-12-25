@@ -109,15 +109,17 @@ export function MeetingMenu({ variant, page, onPage, disabled, isOpen, hasAudio,
     label={siteIgnored ? `Record meetings from ${site} again` : `Don't record meetings from ${site}`}
     title={siteIgnored ? `Detect calls on ${site} again` : `Not a call (like dictating into a chatbot): never detect or record ${site} again. This meeting is kept.`}
     disabled={disabled} onClick={run(on.ignoreSite)} />;
+  const row = variant === "row";
+  const rename = <Item id="meetings-menu-rename" icon={icon(IconEdit)} label={row ? "Rename…" : "Rename"} hint={row ? undefined : "E"} disabled={disabled} onClick={run(on.rename)} />;
   const remove = <Item id="meetings-panel-button-17" icon={icon(IconTrash)} label="Delete meeting…" danger disabled={disabled} onClick={run(on.remove)} />;
   const pages = <>
     <Item id="meetings-menu-copy-page" icon={icon(IconCopy)} label="Copy" opens disabled={disabled} onClick={() => onPage("copy")} />
     <Item id="meetings-menu-export-page" icon={icon(IconDownloadFile)} label="Export" opens disabled={disabled} onClick={() => onPage("export")} />
   </>;
 
-  if (variant === "row") return <>
+  if (row) return <>
     {!isOpen && on.open && <><Item id="meetings-menu-open" icon={icon(IconFileText)} label="Open" onClick={run(on.open)} /><Separator /></>}
-    <Item id="meetings-menu-rename" icon={icon(IconEdit)} label="Rename…" disabled={disabled} onClick={run(on.rename)} />
+    {rename}
     {pages}
     {reveal}
     <Separator />
@@ -129,7 +131,7 @@ export function MeetingMenu({ variant, page, onPage, disabled, isOpen, hasAudio,
   return <>
     {pages}
     <Separator />
-    <Item id="meetings-menu-rename" icon={icon(IconEdit)} label="Rename" hint="E" disabled={disabled} onClick={run(on.rename)} />
+    {rename}
     {on.editDetails && <Item id="meetings-menu-edit-details" label="Edit details…" disabled={disabled} onClick={run(on.editDetails)} />}
     {on.search && <Item id="meetings-panel-button-14" icon={icon(IconSearch)} label="Search this transcript" disabled={disabled} onClick={run(on.search)} />}
     {reveal}

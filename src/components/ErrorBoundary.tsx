@@ -22,13 +22,13 @@ export class ErrorBoundary extends Component<{ children: ReactNode; fallback?: R
         if (!error) return this.props.children;
         if (this.props.fallback !== undefined) return this.props.fallback;
         return (
-            <div role="alert" data-testid="error-boundary" style={{ padding: 32, maxWidth: 560, margin: "64px auto", color: "var(--text-primary, #ededef)", fontFamily: "inherit" }}>
+            <div id="error-boundary" role="alert" data-testid="error-boundary" style={{ padding: 32, maxWidth: 560, margin: "64px auto", color: "var(--text-primary, #ededef)", fontFamily: "inherit" }}>
                 <h1 style={{ fontSize: 18, fontWeight: 600, margin: "0 0 8px" }}>Something went wrong</h1>
                 <p style={{ margin: "0 0 16px", opacity: 0.8 }}>
                     This screen hit an error. Your recordings and settings are safe. Reload to continue.
                 </p>
                 <pre data-testid="error-boundary-message" style={{ whiteSpace: "pre-wrap", fontSize: 12, opacity: 0.6, margin: "0 0 16px" }}>{error.message}</pre>
-                <button type="button" data-testid="error-boundary-reload" className="ghost-btn" onClick={() => window.location.reload()}>
+                <button id="error-boundary-reload" type="button" data-testid="error-boundary-reload" className="ghost-btn" onClick={() => window.location.reload()}>
                     Reload
                 </button>
             </div>

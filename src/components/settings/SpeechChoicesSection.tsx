@@ -75,7 +75,7 @@ export function SpeechChoicesSection({
                     <span className="model-group-sub">turns your voice into text · pick one, switch any time</span>
                 </div>
                 {!machine ? (
-                    <p className="model-group-desc" data-testid="models-speech-loading" role="status">Checking this computer…</p>
+                    <p id="models-speech-loading" className="model-group-desc" data-testid="models-speech-loading" role="status">Checking this computer…</p>
                 ) : (
                     <div className="model-list" id="models-speech-choices" data-testid="models-speech-choices">
                         {choices.map(c => speechRow(c.model, { title: c.title, recommended: c.recommended }))}

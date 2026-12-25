@@ -79,7 +79,7 @@ export function StorageUsageCard() {
             {failed && <p className="setting-card-desc">Couldn't measure the space Taurscribe uses.</p>}
             {usage && total > 0 && (
                 <>
-                    <div className="storage-usage-bar" role="img" aria-label={PARTS.map(p => `${p.label} ${formatUsageBytes(usage[p.key])}`).join(', ')}>
+                    <div id="storage-usage-bar" data-testid="storage-usage-bar" className="storage-usage-bar" role="img" aria-label={PARTS.map(p => `${p.label} ${formatUsageBytes(usage[p.key])}`).join(', ')}>
                         {PARTS.map((p, i) => usage[p.key] > 0 && (
                             <span key={p.key} className={`storage-usage-seg storage-usage-seg--${i}`} style={{ flexGrow: usage[p.key] }} />
                         ))}

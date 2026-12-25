@@ -62,7 +62,7 @@ export function QuickSpeakerNames({ meetingId, speakers, onSave, onPlay, disable
     <div className="quick-speaker-footer">
       <button type="button" className="meeting-action-drafts-btn meeting-action-drafts-btn--primary" id="quick-speaker-save" data-testid="quick-speaker-save"
         disabled={disabled || saving || !filled.length} onClick={() => void save()}>{saving ? "Saving…" : filled.length === speakers.length ? "Save names" : `Save ${filled.length} of ${speakers.length}`}</button>
-      {error && <span className="detail-toolbar-error" role="alert">{error}</span>}
+      {error && <span id="quick-speaker-names-error" data-testid="quick-speaker-names-error" className="detail-toolbar-error" role="alert">{error}</span>}
     </div>
   </div>;
 }

@@ -215,7 +215,7 @@ export function InPersonPanel({
                 </div>
 
                 {!recording && (
-                    <div className="inperson-people" role="radiogroup" aria-label="Who's talking">
+                    <div id="inperson-people" data-testid="inperson-people" className="inperson-people" role="radiogroup" aria-label="Who's talking">
                         <span className="inperson-people-label">Who's talking</span>
                         <button type="button" role="radio" aria-checked={!onePerson} id="inperson-people-several" data-testid="inperson-people-several"
                             className={`inperson-people-opt${!onePerson ? " is-on" : ""}`} onClick={() => chooseOnePerson(false)}>

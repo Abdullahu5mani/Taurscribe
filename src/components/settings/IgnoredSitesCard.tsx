@@ -79,7 +79,7 @@ export function IgnoredSitesCard() {
                     onChange={e => { setDraft(e.target.value); setError(null); }}
                 />
             </form>
-            {error && <p className="setting-card-desc" role="alert" data-testid="ignored-site-error" style={{ color: 'var(--error)' }}>{error}</p>}
+            {error && <p id="ignored-site-error" className="setting-card-desc" role="alert" data-testid="ignored-site-error" style={{ color: 'var(--error)' }}>{error}</p>}
         </div>
     );
 }

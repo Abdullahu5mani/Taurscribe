@@ -151,7 +151,7 @@ export function SpeechBenchmark({ idPrefix, wizard = false, models, pending = []
       )}
 
       {phase === 'waiting' && (
-        <div className="bench-list" data-testid={id('waiting')} role="status">
+        <div id={id('waiting')} className="bench-list" data-testid={id('waiting')} role="status">
           <p className="bench-copy">The test starts when these downloads finish.</p>
           {pending.map(d => (
             <div className="bench-line" key={d.id}>
@@ -164,7 +164,7 @@ export function SpeechBenchmark({ idPrefix, wizard = false, models, pending = []
       )}
 
       {phase === 'running' && (
-        <div className="bench-list" data-testid={id('progress')} role="status">
+        <div id={id('progress')} className="bench-list" data-testid={id('progress')} role="status">
           {models.map(m => (
             <div className="bench-line" key={m.id} data-testid={id(`progress-${m.id}`)}>
               <span className="bench-name">{m.name}</span>
@@ -207,11 +207,11 @@ export function SpeechBenchmark({ idPrefix, wizard = false, models, pending = []
               ))}
             </ul>
           ) : <p className="bench-copy">No model passed the test, so nothing is suggested.</p>}
-          {phase === 'applied' && <p className="bench-copy" role="status">Saved.</p>}
+          {phase === 'applied' && <p id={id('saved')} data-testid={id('saved')} className="bench-copy" role="status">Saved.</p>}
         </>
       )}
 
-      {error && <p className="bench-error" role="alert">{error}</p>}
+      {error && <p id={id('error')} data-testid={id('error')} className="bench-error" role="alert">{error}</p>}
 
       <div className={wizard ? 'wz-nav' : 'bench-actions'}>
         {phase === 'idle' || phase === 'waiting' ? (
@@ -231,7 +231,7 @@ export function SpeechBenchmark({ idPrefix, wizard = false, models, pending = []
             {!wizard && <button type="button" id={id('rerun')} data-testid={id('rerun')} className={btn('plain')} onClick={run}>Test again</button>}
           </>
         ) : phase === 'applied' && !wizard ? (
-          <button type="button" id={id('rerun')} data-testid={id('rerun')} className={btn('plain')} onClick={run}>Test again</button>
+          <button type="button" id={id('retry')} data-testid={id('rerun')} className={btn('plain')} onClick={run}>Test again</button>
         ) : <span />}
       </div>
     </div>
