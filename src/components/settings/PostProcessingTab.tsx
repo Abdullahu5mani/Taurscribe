@@ -53,7 +53,7 @@ export function PostProcessingTab({
                     <div className="setting-card-label">
                         <span className="status-dot" style={{ background: statusColor(llmStatus, enableGrammarLM) }} />
                         <span>Grammar LLM</span>
-                        <span className="setting-card-meta">FlowScribe V3 (beta) · Qwen3.5 0.8B</span>
+                        <span className="setting-card-meta">FlowScribe (beta)</span>
                     </div>
                     <label className={`switch ${llmLoading || llmNotDownloaded ? 'switch--disabled' : ''}`} htmlFor="grammar-llm-toggle">
                         <input
@@ -73,7 +73,7 @@ export function PostProcessingTab({
 
                 {llmNotDownloaded && (
                     <p className="setting-card-desc" style={{ color: 'var(--error)', marginTop: '8px' }}>
-                        Model not downloaded. Download FlowScribe V3 from the <strong>Models</strong> tab.
+                        Model not downloaded. Download FlowScribe from the <strong>Models</strong> tab.
                     </p>
                 )}
 

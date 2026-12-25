@@ -199,15 +199,15 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
                         {gpus.map((d) => <option key={d.id} value={d.id}>{deviceLabel(d)}{d.kind === 'igpu' ? ' · integrated' : ''}</option>)}
                         <option value="cpu">CPU</option>
                     </select>
-                    <span className="storage-hint">FlowScribe V3 can use the same GPU, another GPU, or the CPU.</span>
+                    <span className="storage-hint">FlowScribe can use the same GPU, another GPU, or the CPU.</span>
                 </label>
             )}
             <div className="storage-speed-block">
                 <label className="device-benchmark-toggle">
-                    <input id="benchmark-include-flowscribe" data-testid="benchmark-include-flowscribe" aria-label="Include FlowScribe V3 cleanup" type="checkbox" checked={includeFlowScribe} onChange={(e) => { setIncludeFlowScribe(e.target.checked); setSpeeds(null); }} disabled={blocked || measuring !== null || (!flowAvailable && !includeFlowScribe)} />
-                    Include FlowScribe V3 cleanup
+                    <input id="benchmark-include-flowscribe" data-testid="benchmark-include-flowscribe" aria-label="Include FlowScribe cleanup" type="checkbox" checked={includeFlowScribe} onChange={(e) => { setIncludeFlowScribe(e.target.checked); setSpeeds(null); }} disabled={blocked || measuring !== null || (!flowAvailable && !includeFlowScribe)} />
+                    Include FlowScribe cleanup
                 </label>
-                {!flowAvailable && <span className="storage-hint">Download FlowScribe V3 in Models to include cleanup.</span>}
+                {!flowAvailable && <span className="storage-hint">Download FlowScribe in Models to include cleanup.</span>}
                 <button id="device-measure-speed" data-testid="device-measure-speed" type="button" className="ghost-btn" onClick={measure} disabled={blocked || measuring !== null}>
                     {measuring !== null ? <><span className="storage-spinner" /> {measuring}</> : 'Measure speed'}
                 </button>

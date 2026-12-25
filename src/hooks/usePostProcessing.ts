@@ -247,7 +247,7 @@ export function usePostProcessing(
                 if (!available) {
                     setLlmStatus("Not Downloaded");
                     setEnableGrammarLM(false);
-                    setHeaderStatus("FlowScribe is not downloaded. Open Settings > Models to download FlowScribe V3.", 8000);
+                    setHeaderStatus("FlowScribe is not downloaded. Open Settings > Models to download FlowScribe.", 8000);
                     onOpenSettings?.();
                     return;
                 }
