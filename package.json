@@ -26,7 +26,7 @@
     "build:windows:vulkan": "bun scripts/build-windows.ts --bundles nsis --features gpu-vulkan",
     "check": "bun scripts/cargo-native.ts check",
     "test:accessibility": "python3 scripts/tests/test_appium_accessibility.py",
-    "check:e2e": "npx tsc --noEmit --target ES2020 --module ESNext --moduleResolution bundler --skipLibCheck --esModuleInterop scripts/tests/test_appium_models_e2e.ts",
+    "check:e2e": "tsc --noEmit --ignoreConfig --target ES2020 --module ESNext --moduleResolution bundler --skipLibCheck --esModuleInterop scripts/tests/test_appium_models_e2e.ts",
     "test:appium": "bun scripts/tests/test_appium_models_e2e.ts",
     "reset": "rm -rf ~/Library/Application\\ Support/taurscribe/settings.json ~/Library/Application\\ Support/Taurscribe/transcripts.db && echo 'Settings and history reset.'"
   },

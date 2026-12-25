@@ -5,6 +5,7 @@ sys.argv = ['x', '/dev/null']
 ROOT = pathlib.Path(os.environ.get('SEPARATION_ROOT', '/Volumes/ExternalSSD/TaurscribeData/separation'))
 src = open(pathlib.Path(__file__).with_name('export_seal.py')).read().split("core = Core(m).eval()")[0]
 exec(src)
+m = globals()["m"]  # the PyTorch model export_seal.py builds
 s = ort.InferenceSession(str(ROOT / 'onnx/seal_small_compact.onnx'))
 def agree(a, b): a = a.ravel(); b = b.ravel(); return 10 * np.log10((b @ b) / ((a - b) @ (a - b) + 1e-20))
 scores = []

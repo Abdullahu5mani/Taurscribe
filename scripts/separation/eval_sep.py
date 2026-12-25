@@ -22,7 +22,7 @@ def load(name):
         from seal.models.seal import SEAL
         net = OmegaConf.to_container(OmegaConf.load(ROOT / 'dl/seal/checkpoints/e266_config_historical.yaml').network_config)
         net['paired_initialization'] = net.pop('paired_m0_initialization'); net['architecture_version'] = 'seal_v1'
-        m = SEAL(**net); r = m.load_state_dict(load_file(ROOT / 'dl/seal_small_state.safetensors'), strict=True); m.eval()
+        m = SEAL(**net); m.load_state_dict(load_file(ROOT / 'dl/seal_small_state.safetensors'), strict=True); m.eval()
         def run(x):
             out = m(torch.from_numpy(x)[None])
             if isinstance(out, dict): out = out.get('estimates', out.get('sources', next(iter(out.values()))))

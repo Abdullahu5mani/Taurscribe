@@ -15,7 +15,6 @@ meeting is checked against the script:
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import time

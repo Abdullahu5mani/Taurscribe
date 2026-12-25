@@ -1,4 +1,4 @@
-import sys, torch, numpy as np, collections
+import sys, torch
 from safetensors.torch import save_file
 p = sys.argv[1]
 for _ in range(20):
