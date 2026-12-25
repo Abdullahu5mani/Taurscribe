@@ -11,7 +11,7 @@ on:
 jobs:
   smoke-macos:
     name: Smoke (macOS Apple Silicon)
-    runs-on: macos-14
+    runs-on: macos-latest
     # A debug Tauri build with Homebrew installs; stop a hung run early.
     timeout-minutes: 90
     steps:
