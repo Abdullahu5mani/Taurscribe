@@ -46,6 +46,24 @@ impl PasteTiming {
         restore_ms: 600,
         ..Self::REMOTE
     };
+    /// Jump Desktop's Windows viewer also sends the whole clipboard ahead of
+    /// the keystroke, so only the keystroke's trip needs covering here too. A
+    /// little longer than on the Mac: restoring too early pastes the old text.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))] // used on Windows and in tests
+    pub(super) const JUMP_WINDOWS: Self = Self {
+        restore_ms: 1000,
+        ..Self::REMOTE
+    };
+}
+
+/// Whether the restored clipboard must be sent to the remote computer as well.
+/// Jump's Windows viewer sends the clipboard only when its window gains focus,
+/// so after the paste the remote computer kept the transcript, and every later
+/// paste there gave it again. With another window in front there is nothing to
+/// do: going back to the viewer gives it focus.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // used on Windows and in tests
+pub(super) fn sends_restored_clipboard(nudge_clipboard: bool, restored: bool, viewer_in_front: bool) -> bool {
+    nudge_clipboard && restored && viewer_in_front
 }
 
 /// Whether a paste is waiting to put the user's clipboard back, and whether
@@ -235,6 +253,18 @@ pub(super) fn paste_clipboard(
     }
     // Jump clipboard sync or a user's new Copy takes precedence over restoring stale data.
     clipboard.finish();
+    #[cfg(target_os = "windows")]
+    if sends_restored_clipboard(
+        nudge_clipboard,
+        RESTORED.load(std::sync::atomic::Ordering::SeqCst),
+        PasteTarget::in_front().0 == target.0,
+    ) {
+        // Taking focus away releases held keys on the remote computer, so let
+        // a shortcut being typed there finish first.
+        let _ = wait_for_windows_modifiers();
+        nudge_viewer_clipboard_sync();
+        log::info!("[INSERT] Sent the previous clipboard to the remote computer too");
+    }
     Ok(())
 }
 

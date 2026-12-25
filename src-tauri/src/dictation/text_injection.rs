@@ -594,7 +594,9 @@ fn insert_with_accessibility(app: &AppHandle, text: &str, on_pasted: &dyn Fn()) 
 fn insert_windows(text: &str, on_pasted: &dyn Fn()) -> Result<(), String> {
     let front = foreground_executable().unwrap_or_default();
     let row = windows_row(&front);
-    let timing = if row.plan == PastePlan::PasteAndWait {
+    let timing = if row.nudge_clipboard {
+        clipboard::PasteTiming::JUMP_WINDOWS
+    } else if row.plan == PastePlan::PasteAndWait {
         clipboard::PasteTiming::REMOTE
     } else {
         clipboard::PasteTiming {
@@ -825,6 +827,21 @@ mod paste_plan_tests {
         ] {
             assert!(!super::is_jump_viewer(other), "{other}");
         }
+    }
+
+    #[test]
+    fn the_restored_clipboard_is_sent_to_the_remote_computer_only_through_jump_in_front() {
+        use super::clipboard::{sends_restored_clipboard, PasteTiming};
+        assert!(sends_restored_clipboard(true, true, true));
+        assert!(!sends_restored_clipboard(false, true, true), "not Jump");
+        assert!(!sends_restored_clipboard(true, false, true), "newer content was copied");
+        assert!(
+            !sends_restored_clipboard(true, true, false),
+            "the user switched windows"
+        );
+        let jump = PasteTiming::JUMP_WINDOWS;
+        assert_eq!((jump.settle_ms, jump.restore_ms), (800, 1_000));
+        assert!(jump.remote_client);
     }
 
     #[test]
