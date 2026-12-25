@@ -16,15 +16,15 @@ use std::path::PathBuf;
 use std::sync::{atomic::Ordering, Mutex};
 use std::time::Duration;
 
-use crate::audio::CaptureMode;
-use crate::commands::recording::capture_plan::{final_model_choice, CapturePlan, KEEP_LIVE_TRANSCRIPT};
-use crate::gguf_asr::GgufAsrManager;
-use crate::meeting_detector::MeetingDetectorManager;
-use crate::meeting_job::{self, MeetingJob, QueuedMeetingJob, STOPPED};
-use crate::state::AudioState;
-use crate::types::ASREngine;
-use crate::vad::VADManager;
-use crate::whisper::WhisperManager;
+use crate::app::state::AudioState;
+use crate::app::types::ASREngine;
+use crate::audio::mic_stream::CaptureMode;
+use crate::dictation::commands::recording::capture_plan::{final_model_choice, CapturePlan, KEEP_LIVE_TRANSCRIPT};
+use crate::meetings::meeting_detector::MeetingDetectorManager;
+use crate::meetings::meeting_job::{self, MeetingJob, QueuedMeetingJob, STOPPED};
+use crate::speech::gguf_asr::GgufAsrManager;
+use crate::speech::vad::VADManager;
+use crate::speech::whisper::WhisperManager;
 
 /// Serializes any tests in Track E that touch process-global statics.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -54,7 +54,7 @@ struct DeferredResetGuard;
 
 impl Drop for DeferredResetGuard {
     fn drop(&mut self) {
-        crate::low_memory::clear_deferred_load();
+        crate::app::low_memory::clear_deferred_load();
     }
 }
 
@@ -62,7 +62,7 @@ struct DictationResetGuard;
 
 impl Drop for DictationResetGuard {
     fn drop(&mut self) {
-        crate::meeting_dictation::cancel_meeting_dictation();
+        crate::meetings::meeting_dictation::cancel_meeting_dictation();
     }
 }
 
@@ -92,7 +92,7 @@ fn e01_background_model_load_preserves_other_engines_during_active_jobs_and_guar
     state.engine_loading.store(false, Ordering::Release);
     assert!(state.manual_model_unload_available());
 
-    let src = include_str!("../commands/recording.rs");
+    let src = super::RECORDING_SOURCE;
     let body = slice_between(src, "fn spawn_background_model_load(", "const START_CHUNK_WAIT");
 
     // 1. Unloading competing engines inside spawn_background_model_load MUST be
@@ -121,45 +121,33 @@ fn e01_behaviour_background_load_guards_other_engines_and_resets_loading_on_unwi
     let state = new_audio_state();
 
     // Idle or holding only the loader's own single shared ModelOperationGuard: allowed.
-    assert!(crate::commands::recording::background_load_may_unload_other_engines(
-        &state
-    ));
+    assert!(crate::dictation::commands::recording::background_load_may_unload_other_engines(&state));
     let own_op = state.begin_model_operation().unwrap();
-    assert!(crate::commands::recording::background_load_may_unload_other_engines(
-        &state
-    ));
+    assert!(crate::dictation::commands::recording::background_load_may_unload_other_engines(&state));
 
     // A second concurrent shared model operation (e.g. file job / meeting import) blocks unloading others.
     let second_op = state.begin_model_operation().unwrap();
-    assert!(!crate::commands::recording::background_load_may_unload_other_engines(
-        &state
-    ));
+    assert!(!crate::dictation::commands::recording::background_load_may_unload_other_engines(&state));
     drop(second_op);
-    assert!(crate::commands::recording::background_load_may_unload_other_engines(
-        &state
-    ));
+    assert!(crate::dictation::commands::recording::background_load_may_unload_other_engines(&state));
 
     // Active final pass blocks unloading others.
     let trans = state.begin_recording_session_transition().unwrap();
     let final_pass = trans.into_final_pass(&state.final_passes);
-    assert!(!crate::commands::recording::background_load_may_unload_other_engines(
-        &state
-    ));
+    assert!(!crate::dictation::commands::recording::background_load_may_unload_other_engines(&state));
     drop(final_pass);
 
     // Queued meeting job blocks unloading others.
     let queued = QueuedMeetingJob::enqueue();
-    assert!(!crate::commands::recording::background_load_may_unload_other_engines(
-        &state
-    ));
+    assert!(!crate::dictation::commands::recording::background_load_may_unload_other_engines(&state));
     drop(queued);
     drop(own_op);
 
     // EngineLoadingGuard clears engine_loading even if the thread unwinds with a panic.
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _guard = crate::state::EngineLoadingGuard::acquire(&state).unwrap();
+        let _guard = crate::app::state::EngineLoadingGuard::acquire(&state).unwrap();
         assert!(state.engine_loading.load(Ordering::Acquire));
-        assert!(crate::state::EngineLoadingGuard::acquire(&state).is_err());
+        assert!(crate::app::state::EngineLoadingGuard::acquire(&state).is_err());
         panic!("simulated loader panic");
     }));
     assert!(res.is_err());
@@ -189,7 +177,7 @@ fn e02_same_engine_meeting_upgrade_ordering_fallback_and_chained_restore() {
     // 1. GgufAsrManager::load_family must validate model resolution and free memory
     //    BEFORE calling self.unload(), otherwise a refused/failed load leaves the
     //    preview model destroyed.
-    let gguf_src = include_str!("../gguf_asr.rs");
+    let gguf_src = include_str!("../speech/gguf_asr.rs");
     let load_family = slice_between(gguf_src, "fn load_family(", "pub fn transcribe_audio_data(");
     let unload_pos = load_family
         .find("self.unload()")
@@ -207,7 +195,7 @@ fn e02_same_engine_meeting_upgrade_ordering_fallback_and_chained_restore() {
 
     // 2. stop_recording_blocking must acquire MeetingJob (processing.start) BEFORE
     //    swapping/loading the meeting model via prepare_engine.
-    let rec_src = include_str!("../commands/recording.rs");
+    let rec_src = super::RECORDING_SOURCE;
     let stop_blocking = slice_between(rec_src, "fn stop_recording_blocking(", "fn meeting_finished_payload(");
     let prepare_pos = stop_blocking
         .find("let prepared = prepare();")
@@ -248,7 +236,7 @@ fn e03_meeting_live_add_piece_and_catch_up_lifecycle_safety() {
         drop(earlier);
     }
 
-    let src = include_str!("../meeting_live.rs");
+    let src = include_str!("../meetings/meeting_live.rs");
 
     // 1. add_piece must NOT emit MEETING_LIVE_PIECE unconditionally when !active.
     let add_piece = slice_between(src, "pub fn add_piece(", "fn set_progress(");
@@ -286,18 +274,18 @@ fn e03_meeting_live_add_piece_and_catch_up_lifecycle_safety() {
 #[test]
 fn e04_meeting_dictation_in_person_handling_and_model_operation_guard() {
     let _serial = lock_serial();
-    let _switch = crate::meeting_dictation::tests::TEST_LOCK
+    let _switch = crate::meetings::meeting_dictation::tests::TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _reset = DictationResetGuard;
 
     // Runtime check: with no meeting active, start_meeting_dictation returns Err
     // and feed_stereo only taps channel 0 when enabled.
-    assert!(crate::meeting_dictation::start_meeting_dictation().is_err());
-    assert!(!crate::meeting_dictation::is_on());
+    assert!(crate::meetings::meeting_dictation::start_meeting_dictation().is_err());
+    assert!(!crate::meetings::meeting_dictation::is_on());
 
-    let dict_src = include_str!("../meeting_dictation.rs");
-    let rec_src = include_str!("../commands/recording.rs");
+    let dict_src = include_str!("../meetings/meeting_dictation.rs");
+    let rec_src = super::RECORDING_SOURCE;
 
     // 1. Either start_mic_stream feeds mono audio to meeting_dictation during
     //    in-person meetings OR meeting_dictation::start rejects non-Call meetings.
@@ -426,7 +414,7 @@ fn e07_recorded_meetings_skip_redundant_whole_file_pass() {
 // ============================================================================
 #[test]
 fn e05_model_loaders_move_operation_guard_and_engine_loading_drop_guard_into_spawn_blocking() {
-    let src = include_str!("../commands/models.rs");
+    let src = include_str!("../speech/commands/models.rs");
 
     for (name, body) in [
         (
@@ -454,21 +442,21 @@ fn e05_model_loaders_move_operation_guard_and_engine_loading_drop_guard_into_spa
 // ============================================================================
 #[test]
 fn e09_dynamic_prompts_and_meeting_titles_are_redacted_with_log_file_spoken() {
-    let rec_src = include_str!("../commands/recording.rs");
+    let rec_src = super::RECORDING_SOURCE;
     let prompt_line = slice_between(rec_src, "Dynamic decoder prompt", ";");
     assert!(
         prompt_line.contains("log_file::spoken("),
-        "E-09: commands/recording.rs logs dynamic decoder prompt verbatim without log_file::spoken(): {prompt_line}"
+        "E-09: dictation/commands/recording.rs logs dynamic decoder prompt verbatim without log_file::spoken(): {prompt_line}"
     );
 
-    let det_src = include_str!("../meeting_detector.rs");
+    let det_src = include_str!("../meetings/meeting_detector.rs");
     let keep_id = slice_between(det_src, "fn keep_call_identity(", "fn is_idle_chat_audio(");
     assert!(
         keep_id.contains("log_file::spoken("),
         "E-09: meeting_detector.rs::keep_call_identity logs meeting titles verbatim without log_file::spoken()"
     );
 
-    let scan_src = include_str!("../meeting_scan.rs");
+    let scan_src = include_str!("../meetings/meeting_detector/scan.rs");
     let started_arm = slice_between(scan_src, "MeetingEvent::Started =>", "MeetingEvent::Updated =>");
     assert!(
         started_arm.contains("log_file::spoken("),
@@ -482,7 +470,7 @@ fn e09_dynamic_prompts_and_meeting_titles_are_redacted_with_log_file_spoken() {
 // ============================================================================
 #[test]
 fn e10_meeting_updated_lobby_transition_records_note_ended_via_take_pid() {
-    let scan_src = include_str!("../meeting_scan.rs");
+    let scan_src = include_str!("../meetings/meeting_detector/scan.rs");
     let updated_arm = slice_between(scan_src, "MeetingEvent::Updated =>", "MeetingEvent::Ended =>");
     let lobby_branch = slice_between(updated_arm, "if lobby || ignored {", "} else if let Some(existing)");
     assert!(
@@ -497,7 +485,7 @@ fn e10_meeting_updated_lobby_transition_records_note_ended_via_take_pid() {
 // ============================================================================
 #[test]
 fn e11_meeting_browser_restore_and_escalate_races() {
-    let src = include_str!("../meeting_browser.rs");
+    let src = include_str!("../meetings/meeting_detector/browser_activity.rs");
 
     // 1. escalate_with must refresh entry.last_used so spawn_restore_thread cannot
     //    evict the entry mid-escalation, and escalate must re-check CLOSED after
@@ -533,7 +521,7 @@ fn e11_meeting_browser_restore_and_escalate_races() {
 // ============================================================================
 #[test]
 fn e12_macos_tab_listing_has_no_shared_global_last_timed_out_race() {
-    let scan_src = include_str!("../meeting_scan.rs");
+    let scan_src = include_str!("../meetings/meeting_detector/scan.rs");
     assert!(
         !scan_src.contains("static LAST_TIMED_OUT"),
         "E-12: meeting_scan.rs still uses a shared global static LAST_TIMED_OUT across concurrent tab_listing calls"
@@ -546,7 +534,7 @@ fn e12_macos_tab_listing_has_no_shared_global_last_timed_out_race() {
 // ============================================================================
 #[test]
 fn e14_pause_and_resume_recording_are_async_commands() {
-    let rec_src = include_str!("../commands/recording.rs");
+    let rec_src = super::RECORDING_SOURCE;
     assert!(
         rec_src.contains("pub async fn pause_recording("),
         "E-14: pause_recording is a synchronous #[tauri::command] that blocks the macOS AppKit main thread on CoreAudio IPC"
@@ -563,7 +551,7 @@ fn e14_pause_and_resume_recording_are_async_commands() {
 // ============================================================================
 #[test]
 fn e08_linux_unsupported_detector_short_circuits_and_never_sets_should_record() {
-    let scan_src = include_str!("../meeting_scan.rs");
+    let scan_src = include_str!("../meetings/meeting_detector/scan.rs");
     let linux_impl = scan_src
         .split("#[cfg(not(any(target_os = \"macos\", target_os = \"windows\")))]")
         .nth(1)
@@ -577,7 +565,7 @@ fn e08_linux_unsupported_detector_short_circuits_and_never_sets_should_record() 
         "E-08: Linux process-name fallback fabricates is_using_mic: true"
     );
 
-    let det_src = include_str!("../meeting_detector.rs");
+    let det_src = include_str!("../meetings/meeting_detector.rs");
     let start_watching = slice_between(det_src, "pub fn start_watching(", "pub fn end_ignored_calls(");
     assert!(
         start_watching.contains("target_os = \"macos\"") || start_watching.contains("supported"),
@@ -700,7 +688,7 @@ fn en2_meeting_job_begin_must_not_preempt_queued_recorded_meetings() {
 }
 
 // ============================================================================
-// NEW BUG E-N3 (P2, capture_plan.rs + commands/recording.rs): Selecting
+// NEW BUG E-N3 (P2, capture_plan.rs + dictation/commands/recording.rs): Selecting
 // KEEP_LIVE_TRANSCRIPT ("live") collapses to None in final_model_choice(),
 // causing CapturePlan::meeting_model_for() to fall through into
 // meeting_model_upgrade() and still swap to Granite for small Whisper previews.
@@ -717,7 +705,7 @@ fn en3_keep_live_transcript_setting_must_not_trigger_granite_upgrade() {
         &granite,
     );
 
-    let rec_src = include_str!("../commands/recording.rs");
+    let rec_src = super::RECORDING_SOURCE;
     let stop_cmd = slice_between(rec_src, "pub async fn stop_recording(", "fn release_models_after_stop(");
     let short_circuits_live = stop_cmd.contains("KEEP_LIVE_TRANSCRIPT");
 
@@ -772,7 +760,7 @@ fn en4_repair_wav_header_salvages_oversized_4gib_recording() {
         f.set_len(u32::MAX as u64 + 1024).unwrap();
     }
 
-    let repaired = crate::recording_recovery::repair_wav_header(&path);
+    let repaired = crate::library::recording_recovery::repair_wav_header(&path);
     assert_eq!(
         repaired,
         Ok(true),
@@ -788,7 +776,7 @@ fn en4_repair_wav_header_salvages_oversized_4gib_recording() {
 /// once no other stopped meeting waits, to the last job out, once.
 #[test]
 fn e02_behaviour_chained_meetings_restore_the_original_dictation_model_once() {
-    use crate::commands::recording::{remember_dictation_model, take_dictation_model_to_restore};
+    use crate::dictation::commands::recording::{remember_dictation_model, take_dictation_model_to_restore};
     let _serial = lock_serial();
     // Start clean: another run of this test may have left nothing, or a value.
     while take_dictation_model_to_restore().is_some() {}
@@ -857,8 +845,8 @@ fn e09_no_meeting_title_or_prompt_reaches_a_log_call_unredacted() {
         calls
     }
     for (file, src) in [
-        ("meeting_scan.rs", include_str!("../meeting_scan.rs")),
-        ("meeting_detector.rs", include_str!("../meeting_detector.rs")),
+        ("meeting_scan.rs", include_str!("../meetings/meeting_detector/scan.rs")),
+        ("meeting_detector.rs", include_str!("../meetings/meeting_detector.rs")),
     ] {
         for call in log_calls(src) {
             let args = call.split_once("\",").map_or("", |(_, args)| args);
@@ -869,7 +857,7 @@ fn e09_no_meeting_title_or_prompt_reaches_a_log_call_unredacted() {
             }
         }
     }
-    let rec_src = include_str!("../commands/recording.rs");
+    let rec_src = super::RECORDING_SOURCE;
     for call in log_calls(rec_src).into_iter().filter(|c| c.contains("prompt")) {
         let args = call.split_once("\",").map_or("", |(_, args)| args);
         let raw_prompt = args
@@ -877,7 +865,7 @@ fn e09_no_meeting_title_or_prompt_reaches_a_log_call_unredacted() {
             .any(|a| matches!(a.trim().trim_end_matches(')').trim(), "p" | "prompt"));
         assert!(
             !raw_prompt,
-            "E-09: commands/recording.rs logs a decoder prompt verbatim: {call}"
+            "E-09: dictation/commands/recording.rs logs a decoder prompt verbatim: {call}"
         );
     }
 }
@@ -890,7 +878,7 @@ fn e09_no_meeting_title_or_prompt_reaches_a_log_call_unredacted() {
 fn e14_behaviour_pause_and_resume_without_a_recording_refuse_and_change_nothing() {
     let state = new_audio_state();
     for paused in [true, false] {
-        let result = crate::commands::recording::set_recording_paused(&state, paused).unwrap();
+        let result = crate::dictation::commands::recording::set_recording_paused(&state, paused).unwrap();
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["error"]["code"], "not_recording", "{json}");
         assert!(!state.recording_paused.load(Ordering::Relaxed));

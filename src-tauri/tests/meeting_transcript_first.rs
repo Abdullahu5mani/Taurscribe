@@ -1,22 +1,21 @@
 //! Installed-model regression for timestamp extraction and bounded import chunks.
 //! This public single-speaker fixture is not a multi-speaker accuracy benchmark.
-use taurscribe_lib::{
-    gguf_asr::GgufAsrManager,
-    meeting_transcript::{chunk_ranges, TimedTranscript},
-    whisper::WhisperManager,
-};
+use taurscribe_lib::meetings::meeting_transcript::{chunk_ranges, TimedTranscript};
+use taurscribe_lib::speech::gguf_asr::GgufAsrManager;
+use taurscribe_lib::speech::whisper::WhisperManager;
 #[path = "support/asr_reference.rs"]
 mod asr_reference;
 #[test]
 #[ignore = "Requires installed Whisper and Granite models"]
 fn installed_models_preserve_public_reference_with_import_chunks() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav");
-    let (audio, rate, channels) = taurscribe_lib::audio_decode::decode_audio_interleaved_strict(&fixture).unwrap();
+    let (audio, rate, channels) =
+        taurscribe_lib::audio::audio_decode::decode_audio_interleaved_strict(&fixture).unwrap();
     let mono: Vec<_> = audio
         .chunks_exact(channels as usize)
         .map(|f| f.iter().sum::<f32>() / channels as f32)
         .collect();
-    let pcm = taurscribe_lib::audio_preprocess::resample_mono_to_16k(&mono, rate).unwrap();
+    let pcm = taurscribe_lib::audio::audio_preprocess::resample_mono_to_16k(&mono, rate).unwrap();
     let repeated: Vec<_> = (0..4)
         .flat_map(|_| pcm.iter().copied().chain(std::iter::repeat_n(0.0, 16000)))
         .collect();
@@ -79,23 +78,25 @@ fn two_public_speakers_preserve_words_and_attribution() {
     }
     let truth: Vec<Truth> = serde_json::from_slice(&std::fs::read(truth_path).unwrap()).unwrap();
     let reference = truth.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
-    let (samples, rate) = taurscribe_lib::diarization::read_room_audio(std::path::Path::new(&path)).unwrap();
-    let pcm = taurscribe_lib::audio_preprocess::resample_mono_to_16k(&samples, rate).unwrap();
+    let (samples, rate) = taurscribe_lib::meetings::diarization::read_room_audio(std::path::Path::new(&path)).unwrap();
+    let pcm = taurscribe_lib::audio::audio_preprocess::resample_mono_to_16k(&samples, rate).unwrap();
     let mut model = GgufAsrManager::granite();
     model.initialize(Some("granite-speech-5-nc"), false).unwrap();
     let mut cached = TimedTranscript::default();
     for (start, end) in chunk_ranges(&pcm) {
         cached.append(model.transcribe_timed(&pcm[start..end]).unwrap(), start as u64 / 16);
     }
-    let neural = taurscribe_lib::neural_diarizer::diarize_16k_with_raw(&pcm).unwrap().0;
+    let neural = taurscribe_lib::meetings::neural_diarizer::diarize_16k_with_raw(&pcm)
+        .unwrap()
+        .0;
     let snippets = std::env::temp_dir().join(format!("meeting-import-quality-{}", std::process::id()));
     let mut calls = 0;
     let mut transcribe = |audio: &[f32], rate| {
         calls += 1;
         model.transcribe_chunk(audio, rate, None)
     };
-    let baseline = taurscribe_lib::diarization::finish_room_import(
-        &taurscribe_lib::diarization::RoomRecording {
+    let baseline = taurscribe_lib::meetings::diarization::finish_room_import(
+        &taurscribe_lib::meetings::diarization::RoomRecording {
             samples: &samples,
             sample_rate: rate,
             snippets_dir: &snippets,
@@ -113,8 +114,8 @@ fn two_public_speakers_preserve_words_and_attribution() {
         calls += 1;
         model.transcribe_chunk(audio, rate, None)
     };
-    let result = taurscribe_lib::diarization::finish_room_import(
-        &taurscribe_lib::diarization::RoomRecording {
+    let result = taurscribe_lib::meetings::diarization::finish_room_import(
+        &taurscribe_lib::meetings::diarization::RoomRecording {
             samples: &samples,
             sample_rate: rate,
             snippets_dir: &snippets,
@@ -126,7 +127,7 @@ fn two_public_speakers_preserve_words_and_attribution() {
         Some(Ok((neural, Vec::new()))),
     )
     .unwrap();
-    let joined = |turns: &[taurscribe_lib::diarization::DiarizedTurn]| {
+    let joined = |turns: &[taurscribe_lib::meetings::diarization::DiarizedTurn]| {
         turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ")
     };
     let before = asr_reference::word_error_rate(&reference, &joined(&baseline));
@@ -137,7 +138,7 @@ fn two_public_speakers_preserve_words_and_attribution() {
         "speaker cache degraded transcription: {}",
         joined(&result)
     );
-    let labels = |turns: &[taurscribe_lib::diarization::DiarizedTurn]| {
+    let labels = |turns: &[taurscribe_lib::meetings::diarization::DiarizedTurn]| {
         truth
             .iter()
             .map(|t| {
@@ -159,12 +160,12 @@ fn two_public_speakers_preserve_words_and_attribution() {
 #[ignore = "Requires Windows GPU with enough free VRAM and public-room fixture"]
 fn gpu_overlap_preserves_transcription_and_diarization() {
     let path = std::env::var("MEETING_ROOM_FIXTURE").expect("MEETING_ROOM_FIXTURE");
-    let (samples, rate) = taurscribe_lib::diarization::read_room_audio(std::path::Path::new(&path)).unwrap();
-    let pcm = taurscribe_lib::audio_preprocess::resample_mono_to_16k(&samples, rate).unwrap();
+    let (samples, rate) = taurscribe_lib::meetings::diarization::read_room_audio(std::path::Path::new(&path)).unwrap();
+    let pcm = taurscribe_lib::audio::audio_preprocess::resample_mono_to_16k(&samples, rate).unwrap();
     let mut model = GgufAsrManager::granite();
     model.initialize(Some("granite-speech-5-nc"), false).unwrap();
     assert!(
-        taurscribe_lib::meeting_transcript::can_overlap_diarization(),
+        taurscribe_lib::meetings::meeting_transcript::can_overlap_diarization(),
         "GPU headroom insufficient or unreported; parallel path cannot be validated"
     );
     let start = std::time::Instant::now();
@@ -172,7 +173,9 @@ fn gpu_overlap_preserves_transcription_and_diarization() {
     for (a, b) in chunk_ranges(&pcm) {
         sequential.append(model.transcribe_timed(&pcm[a..b]).unwrap(), a as u64 / 16);
     }
-    let serial_turns = taurscribe_lib::neural_diarizer::diarize_16k_with_raw(&pcm).unwrap().0;
+    let serial_turns = taurscribe_lib::meetings::neural_diarizer::diarize_16k_with_raw(&pcm)
+        .unwrap()
+        .0;
     let serial_time = start.elapsed();
     let start = std::time::Instant::now();
     let (parallel, parallel_turns) = std::thread::scope(|scope| {
@@ -183,7 +186,7 @@ fn gpu_overlap_preserves_transcription_and_diarization() {
             if index == 0 {
                 let audio = &pcm;
                 worker = Some(scope.spawn(move || {
-                    taurscribe_lib::neural_diarizer::diarize_16k_with_raw(audio).map(|(turns, _)| turns)
+                    taurscribe_lib::meetings::neural_diarizer::diarize_16k_with_raw(audio).map(|(turns, _)| turns)
                 }));
             }
         }
@@ -212,12 +215,13 @@ fn native_cancellation_aborts_and_the_same_models_can_retry() {
         Arc,
     };
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../taurscribe-runtime/samples/jfk.wav");
-    let (audio, rate, channels) = taurscribe_lib::audio_decode::decode_audio_interleaved_strict(&fixture).unwrap();
+    let (audio, rate, channels) =
+        taurscribe_lib::audio::audio_decode::decode_audio_interleaved_strict(&fixture).unwrap();
     let mono: Vec<_> = audio
         .chunks_exact(channels as usize)
         .map(|f| f.iter().sum::<f32>() / channels as f32)
         .collect();
-    let pcm = taurscribe_lib::audio_preprocess::resample_mono_to_16k(&mono, rate).unwrap();
+    let pcm = taurscribe_lib::audio::audio_preprocess::resample_mono_to_16k(&mono, rate).unwrap();
     let long: Vec<_> = (0..40).flat_map(|_| pcm.iter().copied()).collect();
     let mut whisper = WhisperManager::new();
     whisper.initialize(Some("base.en-q5_1"), true).unwrap();

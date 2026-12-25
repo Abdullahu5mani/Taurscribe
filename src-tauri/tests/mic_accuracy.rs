@@ -1,6 +1,6 @@
 //! Accuracy test: live microphone recording path.
 //!
-//! Simulates the recording thread from `commands/recording.rs` without cpal or Tauri.
+//! Simulates the recording thread from `dictation/commands/recording.rs` without cpal or Tauri.
 //! Each audio file is decoded at its native sample rate and fed through the exact same
 //! chunk-accumulation and preprocessing loop the app uses during a live recording:
 //!
@@ -27,13 +27,13 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use taurscribe_lib::audio_decode;
-use taurscribe_lib::audio_preprocess;
-use taurscribe_lib::gguf_asr::GgufAsrManager;
-use taurscribe_lib::librispeech_wer;
-use taurscribe_lib::live_chunks;
-use taurscribe_lib::vad::VADManager;
-use taurscribe_lib::whisper::WhisperManager;
+use taurscribe_lib::audio::audio_decode;
+use taurscribe_lib::audio::audio_preprocess;
+use taurscribe_lib::speech::gguf_asr::GgufAsrManager;
+use taurscribe_lib::speech::librispeech_wer;
+use taurscribe_lib::speech::live_chunks;
+use taurscribe_lib::speech::vad::VADManager;
+use taurscribe_lib::speech::whisper::WhisperManager;
 
 #[path = "support/eval_common.rs"]
 mod eval_common;
@@ -55,7 +55,7 @@ const VAD_THRESHOLD: f32 = 0.25;
 const SHORT_TAIL_SAMPLES_16K: usize = 16_000 * 3;
 
 /// Shared preprocessing + energy VAD gate mirroring `vad_gated_transcribe` in
-/// `commands/recording.rs` (the crate-private RNNoise speech-admission pre-check
+/// `dictation/commands/recording.rs` (the crate-private RNNoise speech-admission pre-check
 /// is omitted here).
 fn vad_gated_transcribe<F>(
     chunk: &[f32],
@@ -130,7 +130,7 @@ where
 /// routed through `vad_gated_transcribe`.
 ///
 /// Mirrors `LiveTranscriber::run` + `LiveTranscriber::flush_tail` in
-/// `commands/recording.rs`. Returns `(transcript, piece_lengths_secs)`.
+/// `dictation/commands/recording.rs`. Returns `(transcript, piece_lengths_secs)`.
 fn mic_sim_pause_chunked<F>(
     samples: &[f32],
     sample_rate: u32,

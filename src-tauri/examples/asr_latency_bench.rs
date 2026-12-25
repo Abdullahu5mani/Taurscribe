@@ -9,7 +9,7 @@
 fn main() {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
-    use taurscribe_lib::librispeech_wer::{normalize_for_wer, word_error_rate};
+    use taurscribe_lib::speech::librispeech_wer::{normalize_for_wer, word_error_rate};
 
     const STOP_SILENCE: usize = 6400; // 400 ms appended on release, as the app does
 
@@ -43,7 +43,7 @@ fn main() {
     let picks: Vec<_> = all.iter().step_by(step).take(n).cloned().collect();
 
     let mem = || {
-        taurscribe_lib::memory::process_memory_stats()
+        taurscribe_lib::app::memory::process_memory_stats()
             .private_bytes
             .unwrap_or(0) as f64
             / 1e6
@@ -51,7 +51,7 @@ fn main() {
     let base_mb = mem();
 
     let t = Instant::now();
-    let mut eng = taurscribe_lib::gguf_asr::GgufAsr::load(model_dir).unwrap();
+    let mut eng = taurscribe_lib::speech::gguf_asr::GgufAsr::load(model_dir).unwrap();
     let load_s = t.elapsed().as_secs_f64();
     // Warm-up, as the app does after loading.
     let t = Instant::now();
@@ -65,7 +65,7 @@ fn main() {
     let mut peak_mb = loaded_mb;
     let mut rows = Vec::new();
     for (path, reference) in &picks {
-        let (mut x, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(path).unwrap();
+        let (mut x, rate) = taurscribe_lib::audio::audio_decode::decode_audio_mono_f32(path).unwrap();
         assert_eq!(rate, 16_000);
         let secs = x.len() as f64 / 16_000.0;
         x.extend(std::iter::repeat_n(0.0, STOP_SILENCE));

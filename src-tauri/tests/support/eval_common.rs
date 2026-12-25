@@ -4,10 +4,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use taurscribe_lib::gguf_asr::GgufAsrManager;
-use taurscribe_lib::librispeech_wer;
-use taurscribe_lib::utils::clean_transcript;
-use taurscribe_lib::whisper::WhisperManager;
+use taurscribe_lib::app::utils::clean_transcript;
+use taurscribe_lib::speech::gguf_asr::GgufAsrManager;
+use taurscribe_lib::speech::librispeech_wer;
+use taurscribe_lib::speech::whisper::WhisperManager;
 
 #[derive(Debug, serde::Deserialize)]
 pub struct ManifestRow {

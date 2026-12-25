@@ -1,7 +1,7 @@
 # duet.onnx (Duet, the overlapping-voice separator)
 
 SEAL-small separator core (epoch-266 release checkpoint), exported to ONNX
-(fp32, 2.8 MB) by `scripts/separation/export_seal.py` + `compact_onnx.py`.
+(fp32, 2.8 MB) by `training/separation/export_seal.py` + `compact_onnx.py`.
 
 - Model: SEAL, "Mixture-Closed Reconstruction and Refinement-Aware Routing for
   Speech Separation", S.-C. Hu, Z.-X. Lin, J.-W. Hung, H.-S. Lee,

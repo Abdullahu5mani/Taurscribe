@@ -4,7 +4,8 @@ fn main() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     let a: Vec<String> = std::env::args().collect();
-    let (audio, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(std::path::Path::new(&a[2])).unwrap();
+    let (audio, rate) =
+        taurscribe_lib::audio::audio_decode::decode_audio_mono_f32(std::path::Path::new(&a[2])).unwrap();
     assert_eq!(rate, 16_000);
     let model = transcribe_cpp::Model::load(&a[1]).unwrap();
     println!(
@@ -12,7 +13,7 @@ fn main() {
         model.supports(transcribe_cpp::Feature::Cancellation)
     );
     drop(model);
-    let mut asr = taurscribe_lib::gguf_asr::GgufAsr::load(std::path::Path::new(&a[1])).unwrap();
+    let mut asr = taurscribe_lib::speech::gguf_asr::GgufAsr::load(std::path::Path::new(&a[1])).unwrap();
     let after: u64 = a[3].parse().unwrap();
 
     let t = std::time::Instant::now();

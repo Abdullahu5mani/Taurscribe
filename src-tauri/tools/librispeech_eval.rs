@@ -17,11 +17,11 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use taurscribe_lib::audio_decode;
-use taurscribe_lib::audio_preprocess;
-use taurscribe_lib::gguf_asr::GgufAsrManager;
-use taurscribe_lib::librispeech_wer;
-use taurscribe_lib::whisper::WhisperManager;
+use taurscribe_lib::audio::audio_decode;
+use taurscribe_lib::audio::audio_preprocess;
+use taurscribe_lib::speech::gguf_asr::GgufAsrManager;
+use taurscribe_lib::speech::librispeech_wer;
+use taurscribe_lib::speech::whisper::WhisperManager;
 
 #[path = "../tests/support/eval_common.rs"]
 mod eval_common;

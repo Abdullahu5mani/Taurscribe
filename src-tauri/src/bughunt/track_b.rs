@@ -38,7 +38,7 @@ fn extract_fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
 #[cfg(target_os = "macos")]
 #[test]
 fn b02_focused_window_bounds_guards_null_timeouts_and_axvalue_type_id() {
-    let src = include_str!("../context.rs");
+    let src = include_str!("../dictation/context.rs");
     let body = extract_fn_body(src, "pub(crate) fn focused_window_bounds()");
 
     let passes_unchecked_system_wide = body.contains("wrap_under_create_rule(AXUIElementCreateSystemWide()");
@@ -85,20 +85,20 @@ fn b02_behaviour_ax_value_rejects_non_axvalue_types() {
     use core_graphics::geometry::{CGPoint, CGSize};
 
     let string = CFString::new("not an AXValue").as_CFType();
-    assert!(crate::context::ax_value::<CGPoint>(&string, kAXValueTypeCGPoint).is_none());
+    assert!(crate::dictation::context::ax_value::<CGPoint>(&string, kAXValueTypeCGPoint).is_none());
 
     let null =
         unsafe { CFType::wrap_under_get_rule(core_foundation::base::kCFNull as core_foundation::base::CFTypeRef) };
-    assert!(crate::context::ax_value::<CGSize>(&null, kAXValueTypeCGSize).is_none());
+    assert!(crate::dictation::context::ax_value::<CGSize>(&null, kAXValueTypeCGSize).is_none());
 
     let p = CGPoint::new(12.5, -3.0);
     let raw = unsafe { AXValueCreate(kAXValueTypeCGPoint, &p as *const CGPoint as *const _) };
     assert!(!raw.is_null());
     let ax = unsafe { CFType::wrap_under_create_rule(raw as _) };
-    let got = crate::context::ax_value::<CGPoint>(&ax, kAXValueTypeCGPoint).expect("CGPoint AXValue");
+    let got = crate::dictation::context::ax_value::<CGPoint>(&ax, kAXValueTypeCGPoint).expect("CGPoint AXValue");
     assert_eq!((got.x, got.y), (12.5, -3.0));
     // Same AXValue read as the wrong kind is refused.
-    assert!(crate::context::ax_value::<CGSize>(&ax, kAXValueTypeCGSize).is_none());
+    assert!(crate::dictation::context::ax_value::<CGSize>(&ax, kAXValueTypeCGSize).is_none());
 }
 
 // ============================================================================
@@ -146,7 +146,7 @@ fn b03_subprocess_helper() {
     }
 
     // Pre-initialize temp test data_dir before touching fds; verify it never touches real app data.
-    let data_dir = crate::storage::app_data_root().expect("test data_dir");
+    let data_dir = crate::library::storage::app_data_root().expect("test data_dir");
     let tmp = std::env::temp_dir();
     assert!(
         data_dir.starts_with(&tmp),
@@ -164,7 +164,7 @@ fn b03_subprocess_helper() {
     assert_eq!(unsafe { libc::close(libc::STDOUT_FILENO) }, 0);
 
     // Production entry point: open_fresh() receives fd 1, then redirect() runs dup2 + close(fd).
-    crate::log_file::start();
+    crate::app::log_file::start();
 
     let stdout_flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFD) };
     let stdout_errno = std::io::Error::last_os_error().raw_os_error();
@@ -180,7 +180,7 @@ fn b03_subprocess_helper() {
         libc::close(saved_stdout);
         libc::close(saved_stderr);
     }
-    let log_text = crate::log_file::dir()
+    let log_text = crate::app::log_file::dir()
         .ok()
         .and_then(|d| std::fs::read_to_string(d.join("taurscribe.log")).ok())
         .unwrap_or_default();
@@ -222,7 +222,7 @@ fn b04_cargo_toml_enables_arboard_wayland_data_control() {
 
 #[test]
 fn b04_linux_clipboard_does_not_drop_ephemeral_arboard_handle_per_write() {
-    let snapshot_src = include_str!("../text_injection_clipboard_snapshot.rs");
+    let snapshot_src = include_str!("../dictation/text_injection/clipboard/snapshot.rs");
     // Locate the non-macOS/non-Windows (Linux) platform module's write_text and restore.
     let linux_marker = "#[cfg(not(any(target_os = \"macos\", target_os = \"windows\")))]";
     let linux_start = snapshot_src
@@ -248,7 +248,7 @@ fn b04_linux_clipboard_does_not_drop_ephemeral_arboard_handle_per_write() {
         !linux_mod[..linux_mod_end].contains("Clipboard::new()"),
         "B-04: the Linux snapshot module still opens a throwaway arboard::Clipboard somewhere"
     );
-    let ti_src = include_str!("../text_injection.rs");
+    let ti_src = include_str!("../dictation/text_injection.rs");
     let copy_body = extract_fn_body(ti_src, "pub async fn copy_text_to_clipboard(");
     assert!(
         copy_body.contains("with_persistent_clipboard"),
@@ -260,7 +260,7 @@ fn b04_linux_clipboard_does_not_drop_ephemeral_arboard_handle_per_write() {
 /// and a failed creation is not cached (the next call tries again).
 #[test]
 fn b04_behaviour_persistent_clipboard_slot_inits_once_and_retries_after_failure() {
-    use crate::text_injection::reuse_or_init;
+    use crate::dictation::text_injection::reuse_or_init;
     let mut inits = 0;
     let mut slot: Option<u32> = None;
     let failed: Result<&mut u32, &str> = reuse_or_init(&mut slot, || {
@@ -288,7 +288,7 @@ fn b04_linux_x11_clipboard_handle_persists_for_external_reader() {
     // On X11 without a clipboard manager, copy_text_to_clipboard must keep the
     // selection owner alive so an independent X11 client can read it.
     let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(crate::text_injection::copy_text_to_clipboard(
+    rt.block_on(crate::dictation::text_injection::copy_text_to_clipboard(
         "taurscribe-b04-x11-check".into(),
     ))
     .expect("copy_text_to_clipboard");
@@ -343,7 +343,7 @@ fn b05_cfarray_get_can_yield_null_and_meeting_browser_must_null_check() {
     // 2. Assert both AXWindows/AXChildren loops in meeting_browser.rs null-check
     //    the element pointer before calling CFType::wrap_under_get_rule: inline,
     //    or by taking every child through `ax_child`, which checks before it retains.
-    let src = include_str!("../meeting_browser.rs");
+    let src = include_str!("../meetings/meeting_detector/browser_activity.rs");
     let probe_body = extract_fn_body(src, "fn probe_web_area(");
     let observe_body = extract_fn_body(src, "fn observe(");
     let helper = src.find("fn ax_child(").map(|_| extract_fn_body(src, "fn ax_child("));
@@ -404,7 +404,7 @@ fn b06_uinput_user_dev_matches_linux_1116_byte_abi() {
     assert_eq!(std::mem::size_of::<BuggyUinputUserDev>(), 348);
     assert_eq!(std::mem::size_of::<CorrectLinuxUinputUserDev>(), 1116);
 
-    let src = include_str!("../text_injection_linux.rs");
+    let src = include_str!("../dictation/text_injection/linux.rs");
     let struct_body = extract_fn_body(src, "struct UinputUserDev");
     let has_all_four_abs_arrays = struct_body.contains("absmax")
         && struct_body.contains("absmin")
@@ -421,7 +421,7 @@ fn b06_uinput_user_dev_matches_linux_1116_byte_abi() {
 /// exact sizes (repr(C), same on every target).
 #[test]
 fn b06_behaviour_production_uinput_structs_match_kernel_abi() {
-    let (setup, user_dev) = crate::text_injection::uinput_abi_sizes();
+    let (setup, user_dev) = crate::dictation::text_injection::uinput_abi_sizes();
     assert_eq!(setup, 92, "struct uinput_setup");
     assert_eq!(user_dev, 1116, "struct uinput_user_dev");
 }
@@ -444,7 +444,7 @@ fn b06_linux_uinput_setup_and_user_dev_sizes() {
     }
     assert_eq!(std::mem::size_of::<UinputSetup>(), 92);
 
-    let src = include_str!("../text_injection_linux.rs");
+    let src = include_str!("../dictation/text_injection/linux.rs");
     let struct_body = extract_fn_body(src, "struct UinputUserDev");
     assert!(
         !struct_body.contains("effects_max: [i32; 64]"),
@@ -533,7 +533,7 @@ fn b07_miri_model_context_box_self_ref_stacked_borrows() {
 /// dropped after the model and context).
 #[test]
 fn b07_llm_model_context_owns_model_by_raw_pointer_and_drops_in_order() {
-    let src = include_str!("../llm.rs");
+    let src = include_str!("../dictation/llm.rs");
     let prod = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
     let st = extract_fn_body(prod, "struct ModelContext");
     assert!(st.contains("NonNull<LlamaModel>") && !st.contains("Box<LlamaModel>"));
@@ -560,7 +560,7 @@ fn b07_llm_model_context_owns_model_by_raw_pointer_and_drops_in_order() {
 #[cfg(target_os = "macos")]
 #[test]
 fn b08_frontmost_bundle_id_uses_autoreleasepool_and_safe_msg_send() {
-    let src = include_str!("../text_injection.rs");
+    let src = include_str!("../dictation/text_injection.rs");
     let body = extract_fn_body(src, "fn frontmost_bundle_id()");
 
     assert!(
@@ -583,7 +583,7 @@ fn b08_frontmost_bundle_id_uses_autoreleasepool_and_safe_msg_send() {
 fn b08_behaviour_frontmost_bundle_id_on_poolless_worker_thread() {
     let answers = std::thread::spawn(|| {
         (0..200)
-            .map(|_| crate::text_injection::frontmost_bundle_id())
+            .map(|_| crate::dictation::text_injection::frontmost_bundle_id())
             .collect::<Vec<_>>()
     })
     .join()
@@ -635,7 +635,7 @@ fn b09_overlay_windows_serializes_hide_with_show_on_main_thread() {
 
     // 2. Assert overlay_windows.rs::hide serializes hide_window on the UI thread
     //    via run_on_main_thread (re-checking SHOW_GEN inside the UI closure).
-    let src = include_str!("../overlay_windows.rs");
+    let src = include_str!("../app/overlay/windows.rs");
     let hide_body = extract_fn_body(src, "pub fn hide(");
     assert!(
         hide_body.contains("run_on_main_thread"),
@@ -647,7 +647,7 @@ fn b09_overlay_windows_serializes_hide_with_show_on_main_thread() {
 #[cfg(target_os = "windows")]
 #[test]
 fn b09_windows_show_and_hide_both_dispatch_to_main_thread() {
-    let src = include_str!("../overlay_windows.rs");
+    let src = include_str!("../app/overlay/windows.rs");
     let show_body = extract_fn_body(src, "pub fn show(");
     let hide_body = extract_fn_body(src, "pub fn hide(");
     assert!(
@@ -663,7 +663,7 @@ fn b09_windows_show_and_hide_both_dispatch_to_main_thread() {
 
 #[test]
 fn b10_platform_tuning_checks_core_record_size_and_processor_groups() {
-    let src = include_str!("../platform_tuning.rs");
+    let src = include_str!("../app/platform_tuning.rs");
     let query_body = extract_fn_body(src, "pub fn query_logical_processor_cores()");
     let apply_body = extract_fn_body(src, "pub fn apply_thread_performance_affinity()");
 
@@ -702,7 +702,7 @@ fn b10_platform_tuning_checks_core_record_size_and_processor_groups() {
 /// GroupMask[0] (header-sized) is skipped, never read past.
 #[test]
 fn b10_behaviour_multi_group_and_truncated_core_records_are_not_pinned() {
-    use crate::platform_tuning::{
+    use crate::app::platform_tuning::{
         build_synthetic_core_record_in_group, compute_hybrid_p_core_mask, parse_processor_info_bytes, MIN_CORE_RECORD,
     };
 
@@ -739,7 +739,7 @@ fn b10_windows_processor_record_requires_more_than_header_bytes() {
     // Prove on Windows that a RelationProcessorCore record needs far more than 8 bytes.
     assert!(std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() >= 48);
 
-    let src = include_str!("../platform_tuning.rs");
+    let src = include_str!("../app/platform_tuning.rs");
     let query_body = extract_fn_body(src, "pub fn query_logical_processor_cores()");
     assert!(
         query_body.contains("GroupMask[0].Group") || query_body.contains(".Group)"),
@@ -754,7 +754,7 @@ fn b10_windows_processor_record_requires_more_than_header_bytes() {
 
 #[test]
 fn b11_select_text_injection_backend_must_not_return_unimplemented_portal_stub() {
-    use crate::text_injection::{select_text_injection_backend, TextInjectionBackend};
+    use crate::dictation::text_injection::{select_text_injection_backend, TextInjectionBackend};
 
     // Live runtime check (cross-platform!): when only xdg-desktop-portal is present
     // on Wayland, select_text_injection_backend MUST NOT claim Ok(RemoteDesktopPortal)
@@ -770,7 +770,7 @@ fn b11_select_text_injection_backend_must_not_return_unimplemented_portal_stub()
 
 #[test]
 fn b11_uinput_virtual_keyboard_must_be_reused_not_destroyed_per_paste() {
-    let src = include_str!("../text_injection_linux.rs");
+    let src = include_str!("../dictation/text_injection/linux.rs");
     let uinput_body = extract_fn_body(src, "fn try_uinput_ctrl_v()");
     assert!(
         !uinput_body.contains("UI_DEV_DESTROY"),
@@ -782,7 +782,8 @@ fn b11_uinput_virtual_keyboard_must_be_reused_not_destroyed_per_paste() {
 #[cfg(target_os = "linux")]
 #[test]
 fn b11_linux_wayland_portal_only_is_not_reported_ready() {
-    let res = crate::text_injection::select_text_injection_backend(Some("wayland"), false, false, false, true);
+    let res =
+        crate::dictation::text_injection::select_text_injection_backend(Some("wayland"), false, false, false, true);
     assert!(
         res.is_err(),
         "B-11: Wayland with only portal available must return Err until portal injection is implemented, got {res:?}"
@@ -797,7 +798,7 @@ fn b11_linux_wayland_portal_only_is_not_reported_ready() {
 
 #[test]
 fn bn1_parse_processor_info_bytes_must_not_read_past_record_boundary_or_slide_sub_header() {
-    use crate::platform_tuning::{build_synthetic_core_record, parse_processor_info_bytes};
+    use crate::app::platform_tuning::{build_synthetic_core_record, parse_processor_info_bytes};
 
     // Case 1 (64-bit cross-record read):
     // Build a truncated 36-byte RelationProcessorCore record (size=36, eff=1, group_count=1,
@@ -885,7 +886,7 @@ fn bn2_overlay_macos_show_captures_generation_atomically() {
 
     // 2. Assert overlay_macos::show captures `fetch_add(1, ...) + 1` atomically
     //    (matching overlay_macos::hide) instead of doing a separate SHOW_GEN.load().
-    let src = include_str!("../overlay_macos.rs");
+    let src = include_str!("../app/overlay/mac.rs");
     let show_body = extract_fn_body(src, "pub fn show(");
     let first_closure = show_body.find("std::thread::spawn").unwrap_or(show_body.len());
     let preamble = &show_body[..first_closure];
@@ -912,7 +913,7 @@ fn bn2_behaviour_next_generation_is_unique_under_contention() {
             std::thread::spawn(move || {
                 start.wait();
                 (0..2000)
-                    .map(|_| crate::overlay::next_generation(&counter))
+                    .map(|_| crate::app::overlay::next_generation(&counter))
                     .collect::<Vec<_>>()
             })
         })
@@ -936,7 +937,7 @@ fn bn2_behaviour_next_generation_is_unique_under_contention() {
 fn bn3_ax_insert_checks_cftype_and_clipboard_snapshot_drains_autoreleasepool() {
     // 1. text_injection::ax_insert casts AXFocusedUIElement directly to AXUIElementRef
     //    without checking CFGetTypeID(focused) == AXUIElementGetTypeID().
-    let ti_src = include_str!("../text_injection.rs");
+    let ti_src = include_str!("../dictation/text_injection.rs");
     let ax_insert_body = extract_fn_body(ti_src, "fn ax_insert(");
     // The check may be inline or in `is_ax_element`, but it must run on
     // `focused` before the cast to AXUIElementRef.
@@ -957,7 +958,7 @@ fn bn3_ax_insert_checks_cftype_and_clipboard_snapshot_drains_autoreleasepool() {
     // 2. text_injection_clipboard_snapshot.rs macOS platform::{token, unchanged_since, clear}
     //    call NSPasteboard::generalPasteboard() without autoreleasepool, leaking ObjC objects
     //    on Tokio blocking workers and up to 100x on the raw `clipboard-echo` OS thread.
-    let snap_src = include_str!("../text_injection_clipboard_snapshot.rs");
+    let snap_src = include_str!("../dictation/text_injection/clipboard/snapshot.rs");
     let mac_marker = "#[cfg(target_os = \"macos\")]\nmod platform";
     let mac_start = snap_src
         .find(mac_marker)
@@ -982,7 +983,7 @@ fn bn3_ax_insert_checks_cftype_and_clipboard_snapshot_drains_autoreleasepool() {
 #[cfg(target_os = "macos")]
 #[test]
 fn bn3_behaviour_is_ax_element_rejects_non_elements() {
-    use crate::text_injection::is_ax_element;
+    use crate::dictation::text_injection::is_ax_element;
     use core_foundation::base::{CFType, TCFType};
     use core_foundation::string::CFString;
 
@@ -1005,7 +1006,7 @@ fn bn3_behaviour_is_ax_element_rejects_non_elements() {
 
 #[test]
 fn bn4_system_audio_save_marker_writes_atomically() {
-    let src = include_str!("../system_audio.rs");
+    let src = include_str!("../audio/system_audio.rs");
     let body = extract_fn_body(src, "fn save_marker(");
     assert!(
         !body.contains("std::fs::write(&path"),
@@ -1020,8 +1021,8 @@ fn bn4_system_audio_save_marker_writes_atomically() {
 #[cfg(unix)]
 #[test]
 fn bn4_behaviour_save_marker_replaces_the_file_instead_of_truncating_it() {
-    let outcome = crate::system_audio::with_marker_for_test(|path, save| {
-        let data_root = crate::storage::app_data_root().expect("test data root");
+    let outcome = crate::audio::system_audio::with_marker_for_test(|path, save| {
+        let data_root = crate::library::storage::app_data_root().expect("test data root");
         assert!(
             data_root.starts_with(std::env::temp_dir()),
             "must run on the test data dir"
@@ -1035,7 +1036,7 @@ fn bn4_behaviour_save_marker_replaces_the_file_instead_of_truncating_it() {
 
         save();
         let linked = std::fs::read(&link).unwrap();
-        let reads_back = crate::system_audio::marker_names_test_device();
+        let reads_back = crate::audio::system_audio::marker_names_test_device();
 
         let _ = std::fs::remove_file(&link);
         match previous {

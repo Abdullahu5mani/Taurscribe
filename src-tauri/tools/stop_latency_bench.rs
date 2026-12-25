@@ -12,13 +12,13 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use taurscribe_lib::audio_decode;
-use taurscribe_lib::audio_preprocess;
-use taurscribe_lib::gguf_asr::GgufAsrManager;
-use taurscribe_lib::librispeech_wer::{normalize_for_wer, word_error_rate};
-use taurscribe_lib::utils::clean_transcript;
-use taurscribe_lib::vad::VADManager;
-use taurscribe_lib::whisper::WhisperManager;
+use taurscribe_lib::app::utils::clean_transcript;
+use taurscribe_lib::audio::audio_decode;
+use taurscribe_lib::audio::audio_preprocess;
+use taurscribe_lib::speech::gguf_asr::GgufAsrManager;
+use taurscribe_lib::speech::librispeech_wer::{normalize_for_wer, word_error_rate};
+use taurscribe_lib::speech::vad::VADManager;
+use taurscribe_lib::speech::whisper::WhisperManager;
 
 const SR: usize = 16_000;
 const GAP_SAMPLES: usize = SR * 3 / 10;

@@ -1,7 +1,7 @@
 # Tick, the word-timing model (bundled model and its training data)
 
 `src-tauri/models/tick.onnx` is Taurscribe's own model, trained
-from scratch with `scripts/aligner/` (no pretrained weights, no third-party code
+from scratch with `training/aligner/` (no pretrained weights, no third-party code
 in the app; it runs on the ONNX Runtime the app already ships).
 
 Training and evaluation data, both licensed for commercial use with attribution:

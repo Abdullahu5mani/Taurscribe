@@ -12,8 +12,8 @@
 //!   cargo test --test in_person_meeting -- --ignored --nocapture
 
 use std::collections::HashMap;
-use taurscribe_lib::diarization::{diarize_in_person_recording_hint, DiarizedTurn};
-use taurscribe_lib::gguf_asr::GgufAsrManager;
+use taurscribe_lib::meetings::diarization::{diarize_in_person_recording_hint, DiarizedTurn};
+use taurscribe_lib::speech::gguf_asr::GgufAsrManager;
 
 #[derive(serde::Deserialize)]
 struct Truth {
@@ -37,7 +37,7 @@ fn overlap_ms(t: &DiarizedTurn, truth: &Truth) -> u64 {
 fn a_room_meeting_is_split_into_its_speakers_and_finds_you() {
     let truth: Vec<Truth> = serde_json::from_str(&std::fs::read_to_string(env("IN_PERSON_TRUTH")).unwrap()).unwrap();
     let you = env("IN_PERSON_YOU");
-    let me = taurscribe_lib::speaker_embedding::embedding_from_wav(&env("IN_PERSON_ME"))
+    let me = taurscribe_lib::meetings::speaker_embedding::embedding_from_wav(&env("IN_PERSON_ME"))
         .expect("voiceprint of IN_PERSON_ME");
 
     let mut granite = GgufAsrManager::granite();
@@ -98,7 +98,7 @@ fn covered_ms(turns: &[DiarizedTurn], truth: &Truth, label: Option<&str>) -> u64
 }
 
 fn check_meeting<'a>(turns: &'a [DiarizedTurn], truth: &'a [Truth]) -> Result<HashMap<&'a str, &'a str>, String> {
-    use taurscribe_lib::librispeech_wer::{normalize_for_wer, word_error_rate};
+    use taurscribe_lib::speech::librispeech_wer::{normalize_for_wer, word_error_rate};
     if truth.is_empty()
         || truth.iter().any(|r| {
             !r.start_s.is_finite()
@@ -213,7 +213,7 @@ fn voiceprint_similarity_of_the_truth_turns() {
     let mut reader = hound::WavReader::open(env("IN_PERSON_WAV")).unwrap();
     let rate = reader.spec().sample_rate;
     let pcm: Vec<f32> = reader.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
-    let engine = taurscribe_lib::speaker_embedding::get_speaker_engine();
+    let engine = taurscribe_lib::meetings::speaker_embedding::get_speaker_engine();
     let embs: Vec<Vec<f32>> = truth
         .iter()
         .map(|r| {
@@ -230,7 +230,7 @@ fn voiceprint_similarity_of_the_truth_turns() {
             .map(|e| {
                 format!(
                     "{:.2}",
-                    taurscribe_lib::speaker_embedding::cosine_similarity(&embs[i], e)
+                    taurscribe_lib::meetings::speaker_embedding::cosine_similarity(&embs[i], e)
                 )
             })
             .collect();

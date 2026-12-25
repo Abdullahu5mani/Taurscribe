@@ -7,10 +7,10 @@
 import { lazy, Suspense, useState } from "react";
 // The colour, radius and stacking tokens every component stylesheet uses.
 import "../App.css";
-import "../components/TitleBar.css";
-import { SettingsModal, type Tab } from "../components/SettingsModal";
-import { SetupWizard } from "../components/SetupWizard";
-import { MODELS } from "../components/settings/types";
+import "../shared/TitleBar.css";
+import { SettingsModal, type Tab } from "../settings/SettingsModal";
+import { SetupWizard } from "../setup/SetupWizard";
+import { MODELS } from "../settings/types";
 import { DEMO_DEVICES, DEMO_SPEEDS } from "./deviceFixtures";
 // Last, as in App.tsx: the paper-and-ink layer sits over every component style.
 import "../identity.css";
@@ -89,7 +89,7 @@ function installFakeTauri() {
 
 
 const OverlayGallery = lazy(() => import("./OverlayGallery"));
-const SpeakerNamingPreview = lazy(() => import("../components/SpeakerNamingDialog").then(({ SpeakerNamingDialog }) => ({
+const SpeakerNamingPreview = lazy(() => import("../meetings/SpeakerNamingDialog").then(({ SpeakerNamingDialog }) => ({
   default: () => <SpeakerNamingDialog meetingId={1} audioUrl={null} knownNames={["Priya", "Sam"]}
     speakers={[{ speaker_id: "s2", name: "Speaker 2" }, { speaker_id: "s3", name: "Speaker 3" }]}
     turns={[

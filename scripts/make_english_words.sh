@@ -1,6 +1,6 @@
 #!/bin/sh
 # Rebuilds src-tauri/resources/english_words.txt.gz, the English word list the
-# meeting name correction (src-tauri/src/known_names.rs) uses so it never turns
+# meeting name correction (src-tauri/src/meetings/known_names.rs) uses so it never turns
 # an ordinary word into a name. Source: Webster's Second International
 # (/usr/share/dict/words on macOS; its copyright has lapsed), plus words of
 # casual speech it lacks. Run on a Mac.

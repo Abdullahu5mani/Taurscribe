@@ -37,7 +37,7 @@ export const overlayScrollbarsLeanCss = (): Plugin => ({
     if (!/overlayscrollbars[\\/]styles[\\/]overlayscrollbars\.css$/.test(id.split("?")[0])) return null;
     const result = dropSubtreeRestyleSelector(code);
     // A newer OverlayScrollbars may have reworded the rule: look again
-    // (tests/frontend/overlayscrollbarsCss.test.ts fails too).
+    // (tests/frontend/app/overlayscrollbarsCss.test.ts fails too).
     if (result.removed === 0) this.warn("overlayscrollbars.css: the noContent child selector was not found");
     return { code: result.code, map: null };
   },

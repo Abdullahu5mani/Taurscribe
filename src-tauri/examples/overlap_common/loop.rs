@@ -8,11 +8,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
-use taurscribe_lib::neural_diarizer::SpeakerTurn;
-use taurscribe_lib::overlap_separation::{
+use taurscribe_lib::meetings::neural_diarizer::SpeakerTurn;
+use taurscribe_lib::meetings::overlap_separation::{
     clean_speech, find_overlaps, find_overlaps_min, transcribe_overlap, OverlapRegion, MIN_OVERLAP_MS,
 };
-use taurscribe_lib::speaker_embedding::SpeakerEmbeddingEngine;
+use taurscribe_lib::meetings::speaker_embedding::SpeakerEmbeddingEngine;
 
 /// Same span the AMI path transcribes the mixture over (overlap ± 250 ms).
 const ASR_PAD_MS: u64 = 250;
@@ -58,27 +58,27 @@ fn mixture_span(region: &OverlapRegion, len: usize, padded: bool) -> (usize, usi
     }
 }
 
-pub fn load_separator() -> taurscribe_lib::voice_separation::Separator {
+pub fn load_separator() -> taurscribe_lib::meetings::voice_separation::Separator {
     match std::env::var("SEPARATOR_ONNX") {
         // Another export of the separator (SEPARATOR_DYNAMIC=1: any length), for comparisons.
-        Ok(path) => taurscribe_lib::voice_separation::Separator::from_file(
+        Ok(path) => taurscribe_lib::meetings::voice_separation::Separator::from_file(
             Path::new(&path),
             std::env::var("SEPARATOR_DYNAMIC").as_deref() == Ok("1"),
         )
         .unwrap(),
-        Err(_) => taurscribe_lib::voice_separation::Separator::new().unwrap(),
+        Err(_) => taurscribe_lib::meetings::voice_separation::Separator::new().unwrap(),
     }
 }
 
 fn run(audio: &Path, granite: &Path, campplus: &Path, mode: Mode) {
     let jsonl = matches!(mode, Mode::Jsonl { .. });
-    let (pcm, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(audio).unwrap();
-    let mut pcm = taurscribe_lib::audio_preprocess::resample_mono_to_16k(&pcm, rate).unwrap();
+    let (pcm, rate) = taurscribe_lib::audio::audio_decode::decode_audio_mono_f32(audio).unwrap();
+    let mut pcm = taurscribe_lib::audio::audio_preprocess::resample_mono_to_16k(&pcm, rate).unwrap();
     if let Mode::Stdout { max_minutes } = &mode {
         pcm.truncate((max_minutes * 60.0 * 16_000.0) as usize);
     }
     let started = std::time::Instant::now();
-    let (turns, raw) = taurscribe_lib::neural_diarizer::diarize_16k_with_raw(&pcm).unwrap();
+    let (turns, raw) = taurscribe_lib::meetings::neural_diarizer::diarize_16k_with_raw(&pcm).unwrap();
     let diarize_s = started.elapsed().as_secs_f64();
     let min_ms = if jsonl {
         std::env::var("OVERLAP_MIN_MS")
@@ -117,13 +117,13 @@ fn run(audio: &Path, granite: &Path, campplus: &Path, mode: Mode) {
             overlap_ms as f64 / 1000.0
         );
     }
-    let mut asr = taurscribe_lib::gguf_asr::GgufAsr::load(granite).unwrap();
+    let mut asr = taurscribe_lib::speech::gguf_asr::GgufAsr::load(granite).unwrap();
     let mut engine = SpeakerEmbeddingEngine::new();
     engine.set_model_path(PathBuf::from(campplus));
     let mut separator = if jsonl {
         load_separator()
     } else {
-        taurscribe_lib::voice_separation::Separator::new().unwrap()
+        taurscribe_lib::meetings::voice_separation::Separator::new().unwrap()
     };
     let mut prints = std::collections::HashMap::new();
     let (mut mixture_s, mut path_s) = (0.0f64, 0.0f64);

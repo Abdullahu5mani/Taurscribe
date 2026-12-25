@@ -1,0 +1,570 @@
+//! GGUF speech models through transcribe.cpp (ggml): Granite Speech 5 and
+//! Cohere Transcribe 2, the same files on every platform.
+//!
+//! transcribe.cpp picks the best compiled-in device (Metal on Apple Silicon,
+//! CUDA / Vulkan / ROCm where built in) and falls back to its CPU path.
+
+use crate::app::utils::strip_whitelisted_sound_captions;
+use crate::speech::whisper::speech_engine::SpeechEngine;
+
+mod decode;
+
+pub use decode::GgufAsr;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+/// A downloadable model of a GGUF family. `id` is also its folder under the
+/// models directory, which holds exactly one `.gguf` file.
+pub struct GgufModelSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub size_mb: f32,
+}
+
+/// The Apache-2.0 build first; the non-commercial build stays for those who
+/// downloaded it before.
+pub const GRANITE_MODELS: &[GgufModelSpec] = &[
+    GgufModelSpec {
+        id: "granite-speech-5",
+        display_name: "Granite Speech 5 (470M)",
+        size_mb: 948.0,
+    },
+    GgufModelSpec {
+        id: "granite-speech-5-nc",
+        display_name: "Granite Speech 5 (470M, non-commercial)",
+        size_mb: 949.0,
+    },
+];
+
+/// Cohere Transcribe 2, Q8_0. Nano first: the default, and a third of the
+/// 2B's time for about the same English accuracy.
+pub const COHERE_MODELS: &[GgufModelSpec] = &[
+    GgufModelSpec {
+        id: "cohere-transcribe-2.0-nano",
+        display_name: "Cohere Transcribe 2 Nano",
+        size_mb: 528.0,
+    },
+    GgufModelSpec {
+        id: "cohere-transcribe-2.0",
+        display_name: "Cohere Transcribe 2",
+        size_mb: 2_352.0,
+    },
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GgufStatus {
+    pub loaded: bool,
+    pub model_id: Option<String>,
+    pub backend: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GgufModelInfo {
+    pub id: String,
+    pub display_name: String,
+    pub size_mb: f32,
+}
+
+/// Loads and runs one model of a GGUF family (Granite or Cohere).
+pub struct GgufAsrManager {
+    family: &'static str,
+    models: &'static [GgufModelSpec],
+    /// Granite emits lowercase, unpunctuated text; give it sentence casing.
+    sentence_case: bool,
+    engine: Option<GgufAsr>,
+    model_id: Option<String>,
+    /// `gpu::Target` key the loaded model was loaded for.
+    device_key: String,
+    /// Copy of `get_status()` kept up to date by `initialize` / `unload`, so the
+    /// UI can read it without waiting on this manager's lock (held for a whole
+    /// transcription).
+    snapshot: Arc<std::sync::Mutex<GgufStatus>>,
+}
+
+pub type GraniteManager = GgufAsrManager;
+pub type CohereManager = GgufAsrManager;
+
+impl GgufAsrManager {
+    pub fn granite() -> Self {
+        Self::new("Granite", GRANITE_MODELS, true)
+    }
+
+    /// Cohere writes cased, punctuated text itself.
+    pub fn cohere() -> Self {
+        Self::new("Cohere", COHERE_MODELS, false)
+    }
+
+    fn new(family: &'static str, models: &'static [GgufModelSpec], sentence_case: bool) -> Self {
+        Self {
+            family,
+            models,
+            sentence_case,
+            engine: None,
+            model_id: None,
+            device_key: String::new(),
+            snapshot: Arc::new(std::sync::Mutex::new(GgufStatus {
+                loaded: false,
+                model_id: None,
+                backend: "none".to_string(),
+            })),
+        }
+    }
+
+    /// Shared, always-current status; readable while the manager is locked.
+    pub fn status_handle(&self) -> Arc<std::sync::Mutex<GgufStatus>> {
+        self.snapshot.clone()
+    }
+
+    fn publish_status(&self) {
+        let status = self.get_status();
+        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    }
+
+    pub fn get_status(&self) -> GgufStatus {
+        GgufStatus {
+            loaded: self.engine.is_some(),
+            model_id: self.model_id.clone(),
+            backend: self
+                .engine
+                .as_ref()
+                .map(|e| e.backend().to_string())
+                .unwrap_or_else(|| "none".to_string()),
+        }
+    }
+
+    pub fn unload(&mut self) {
+        SpeechEngine::unload(self)
+    }
+
+    fn release_model(&mut self) {
+        crate::app::memory::with_platform_pool(|| {
+            if self.engine.take().is_some() {
+                log::info!("[{}] Unloaded", self.family.to_uppercase());
+            }
+            self.model_id = None;
+            self.publish_status();
+            crate::app::memory::trim_process_memory();
+        })
+    }
+
+    /// The `gpu::Target` key the loaded model was loaded for.
+    pub fn device_key(&self) -> &str {
+        SpeechEngine::device_key(self)
+    }
+
+    /// Stateless per-chunk engine: nothing to reset between recordings.
+    pub fn clear_context(&mut self) {
+        SpeechEngine::clear_context(self)
+    }
+
+    /// Models of this family that are downloaded.
+    pub fn list_available_models(&self) -> Result<Vec<GgufModelInfo>, String> {
+        list_available(self.models)
+    }
+
+    /// Load `model_id`, or the first downloaded model of the family.
+    /// transcribe.cpp chooses the device; `force_cpu` pins it to the CPU.
+    pub fn initialize(&mut self, model_id: Option<&str>, force_cpu: bool) -> Result<String, String> {
+        SpeechEngine::initialize(self, model_id, force_cpu)
+    }
+
+    /// The model `initialize` would load and its weights file, or why it
+    /// can't (unknown id, nothing downloaded). Touches only the disk, so a
+    /// switch can check it before unloading the engine that works.
+    pub fn resolve_model(&self, model_id: Option<&str>) -> Result<(&'static GgufModelSpec, PathBuf), String> {
+        self.resolve_model_in(&crate::app::utils::get_models_dir()?, model_id)
+    }
+
+    fn resolve_model_in(
+        &self,
+        models_dir: &Path,
+        model_id: Option<&str>,
+    ) -> Result<(&'static GgufModelSpec, PathBuf), String> {
+        let spec = match model_id {
+            Some(id) => self
+                .models
+                .iter()
+                .find(|m| m.id == id)
+                .ok_or_else(|| format!("Unknown {} model: {id}", self.family))?,
+            None => self
+                .models
+                .iter()
+                .find(|m| gguf_in(&models_dir.join(m.id)).is_some())
+                .ok_or_else(|| format!("No {} model downloaded", self.family))?,
+        };
+        let path = gguf_in(&models_dir.join(spec.id)).ok_or_else(|| {
+            format!(
+                "{} is not downloaded. Download it from Settings > Models.",
+                spec.display_name
+            )
+        })?;
+        Ok((spec, path))
+    }
+
+    fn load_family(&mut self, model_id: Option<&str>, force_cpu: bool) -> Result<String, String> {
+        let (spec, path) = self.resolve_model(model_id)?;
+
+        let started = std::time::Instant::now();
+        let trace = crate::speech::load_trace::LoadTrace::begin(
+            spec.display_name,
+            std::fs::metadata(&path).ok().map(|m| m.len()),
+        );
+        let target = crate::speech::gpu::Target::resolve(force_cpu);
+        let options = transcribe_cpp::ModelOptions {
+            backend: if target == crate::speech::gpu::Target::Cpu {
+                transcribe_cpp::Backend::Cpu
+            } else {
+                transcribe_cpp::Backend::Auto
+            },
+            device: target.transcribe_device(),
+            ..Default::default()
+        };
+        // Checked before the loaded model goes (its size counts as freed): a
+        // load refused for memory keeps the model that works.
+        let freed = self
+            .engine
+            .as_ref()
+            .and(self.model_id.as_deref())
+            .and_then(|id| self.resolve_model(Some(id)).ok())
+            .and_then(|(_, loaded)| std::fs::metadata(loaded).ok())
+            .map_or(0, |m| m.len());
+        crate::app::low_memory::ensure_room_for_model_freeing(
+            spec.display_name,
+            &path,
+            target != crate::speech::gpu::Target::Cpu,
+            freed,
+        )?;
+        self.unload();
+        crate::speech::load_trace::warm_file_cache(&path);
+        let resolved = started.elapsed();
+        let mut engine = GgufAsr::load_with(&path, &options)?;
+        let loaded = started.elapsed();
+        // Compile GPU kernels now rather than on the first dictation.
+        engine
+            .transcribe(&vec![0.0; 16_000])
+            .map_err(|error| format!("Model warm-up failed; the model is not ready: {error}"))?;
+        log::info!(
+            "[{}] {} ready on {} in {:.2}s (device {:.2}s, weights {:.2}s, warm-up {:.2}s)",
+            self.family.to_uppercase(),
+            spec.display_name,
+            engine.backend(),
+            started.elapsed().as_secs_f32(),
+            resolved.as_secs_f32(),
+            (loaded - resolved).as_secs_f32(),
+            (started.elapsed() - loaded).as_secs_f32(),
+        );
+        trace.finish(true);
+        let message = format!("{} loaded ({})", spec.display_name, engine.backend());
+        self.engine = Some(engine);
+        self.model_id = Some(spec.id.to_string());
+        self.device_key = target.key();
+        self.publish_status();
+        Ok(message)
+    }
+
+    pub fn transcribe_audio_data(&mut self, samples: &[f32], prompt: Option<&str>) -> Result<String, String> {
+        self.transcribe_chunk(samples, 16_000, prompt)
+    }
+
+    /// Transcribe mono PCM at `sample_rate`. `prompt` is not used by these models.
+    pub fn transcribe_chunk(
+        &mut self,
+        samples: &[f32],
+        sample_rate: u32,
+        prompt: Option<&str>,
+    ) -> Result<String, String> {
+        SpeechEngine::transcribe(self, samples, sample_rate, prompt, None)
+    }
+
+    pub fn transcribe_timed(
+        &mut self,
+        pcm: &[f32],
+    ) -> Result<crate::meetings::meeting_transcript::TimedTranscript, String> {
+        SpeechEngine::transcribe_timed(self, pcm, None, None)
+    }
+
+    pub fn transcribe_timed_cancellable(
+        &mut self,
+        pcm: &[f32],
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<crate::meetings::meeting_transcript::TimedTranscript, String> {
+        SpeechEngine::transcribe_timed(self, pcm, None, Some(cancel))
+    }
+
+    /// True when the loaded model runs on a GPU.
+    pub fn on_gpu(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|e| !e.backend().eq_ignore_ascii_case("cpu"))
+    }
+
+    /// Runs the model over `seconds` of silence and discards the result, so a
+    /// GPU that would otherwise idle while someone talks stays at full speed.
+    /// Setting `cancel` (Stop) ends the run early.
+    pub fn keep_ready(&mut self, seconds: f32, cancel: &Arc<AtomicBool>) -> Result<(), String> {
+        SpeechEngine::keep_ready(self, seconds, cancel)
+    }
+
+    /// Like `transcribe_chunk`, but setting `cancel` aborts the run mid-inference
+    /// (a single long chunk can take seconds). Returns "Transcription cancelled".
+    pub fn transcribe_chunk_cancellable(
+        &mut self,
+        samples: &[f32],
+        sample_rate: u32,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<String, String> {
+        SpeechEngine::transcribe(self, samples, sample_rate, None, Some(cancel))
+    }
+
+    fn transcribe_inner(
+        &mut self,
+        samples: &[f32],
+        sample_rate: u32,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<String, String> {
+        if samples.is_empty() {
+            return Ok(String::new());
+        }
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or_else(|| format!("{} model not loaded", self.family))?;
+        let resampled;
+        let audio = if sample_rate == 16_000 {
+            samples
+        } else {
+            resampled = crate::audio::audio_preprocess::resample_mono_to_16k(samples, sample_rate)?;
+            &resampled
+        };
+        let text = match cancel {
+            None => engine.transcribe(audio)?,
+            Some(cancel) => engine.transcribe_cancellable(audio, cancel)?,
+        };
+        let text = strip_whitelisted_sound_captions(&text).trim().to_string();
+        Ok(if self.sentence_case { sentence_case(&text) } else { text })
+    }
+}
+
+impl SpeechEngine for GgufAsrManager {
+    fn initialize(&mut self, model_id: Option<&str>, force_cpu: bool) -> Result<String, String> {
+        self.load_family(model_id, force_cpu)
+    }
+
+    fn unload(&mut self) {
+        self.release_model()
+    }
+
+    fn device_key(&self) -> &str {
+        &self.device_key
+    }
+
+    fn clear_context(&mut self) {}
+
+    fn keep_ready(&mut self, seconds: f32, cancel: &Arc<AtomicBool>) -> Result<(), String> {
+        let engine = self.engine.as_mut().ok_or("Speech model not loaded")?;
+        engine
+            .transcribe_cancellable(&vec![0.0_f32; (16_000.0 * seconds.clamp(1.0, 30.0)) as usize], cancel)
+            .map(|_| ())
+    }
+
+    fn transcribe(
+        &mut self,
+        pcm: &[f32],
+        rate: u32,
+        prompt: Option<&str>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<String, String> {
+        let _ = prompt;
+        self.transcribe_inner(pcm, rate, cancel)
+    }
+
+    fn transcribe_timed(
+        &mut self,
+        pcm: &[f32],
+        prompt: Option<&str>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<crate::meetings::meeting_transcript::TimedTranscript, String> {
+        let _ = prompt;
+        let mut result = match cancel {
+            Some(cancel) => self
+                .engine
+                .as_mut()
+                .ok_or("Speech model not loaded")?
+                .transcribe_timed_cancellable(pcm, cancel)?,
+            None => self
+                .engine
+                .as_mut()
+                .ok_or("Speech model not loaded")?
+                .transcribe_timed(pcm)?,
+        };
+        result.text = strip_whitelisted_sound_captions(&result.text).trim().to_string();
+        if self.sentence_case {
+            result.text = sentence_case(&result.text);
+        }
+        fill_word_times(&mut result, pcm);
+        Ok(result)
+    }
+}
+
+/// Downloaded models among `models`.
+pub fn list_available(models: &[GgufModelSpec]) -> Result<Vec<GgufModelInfo>, String> {
+    let models_dir = crate::app::utils::get_models_dir()?;
+    Ok(models
+        .iter()
+        .filter(|m| gguf_in(&models_dir.join(m.id)).is_some())
+        .map(|m| GgufModelInfo {
+            id: m.id.to_string(),
+            display_name: m.display_name.to_string(),
+            size_mb: m.size_mb,
+        })
+        .collect())
+}
+
+/// Capitalise the first letter and the pronoun "i" of lowercase CTC output.
+pub fn sentence_case(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, word) in text.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if i == 0 || word == "i" || word.starts_with("i'") {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+                out.push_str(chars.as_str());
+            }
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+/// The single `.gguf` file in a model folder, if there is exactly one.
+/// Dotfiles (macOS writes an AppleDouble `._<model>.gguf` beside each file on
+/// exFAT, FAT32 and SMB drives) and folders don't count.
+pub fn gguf_in(dir: &Path) -> Option<PathBuf> {
+    let mut found = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
+        .filter(|p| p.is_file());
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+/// These decoders return one span for a whole clip, not word times. Tick (the
+/// bundled word-timing model) places the transcript's words on the audio so
+/// speakers can be assigned word by word; when it can't place enough of them
+/// (the audio and text don't line up) the units stay empty and the caller
+/// keeps its per-speaker decode path.
+fn fill_word_times(result: &mut crate::meetings::meeting_transcript::TimedTranscript, pcm: &[f32]) {
+    if result.covers_text() {
+        return;
+    }
+    result.units.clear();
+    // Opt-in: re-decoding a speaker's turn is already cheap on Granite, so word
+    // times are only worked out for decoders that are slow per turn. (Measured
+    // with the wav2vec2 aligner Tick replaced: ~1.4 s per 30 s chunk, several
+    // times the decoder, with no better transcript.)
+    if result.text.trim().is_empty() || std::env::var("TAURSCRIBE_WORD_ALIGN").as_deref() != Ok("1") {
+        return;
+    }
+    if let Some(units) = crate::speech::tick::time_clip(pcm, &result.text) {
+        result.units = units;
+        if !result.covers_text() {
+            result.units.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gguf_in_requires_exactly_one_file() {
+        let dir = std::env::temp_dir().join(format!("taurscribe_gguf_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(gguf_in(&dir).is_none());
+        std::fs::write(dir.join("a.gguf"), b"x").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        assert_eq!(gguf_in(&dir).unwrap().file_name().unwrap(), "a.gguf");
+        std::fs::write(dir.join("b.gguf"), b"x").unwrap();
+        assert!(gguf_in(&dir).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_gguf_is_chosen_and_zero_or_two_are_not() {
+        let dir = std::env::temp_dir().join(format!("taurscribe_gguf_lone_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(gguf_in(&dir).is_none(), "zero files");
+        std::fs::write(dir.join("model.gguf"), b"x").unwrap();
+        assert_eq!(gguf_in(&dir).unwrap().file_name().unwrap(), "model.gguf");
+        std::fs::write(dir.join("extra.gguf"), b"y").unwrap();
+        assert!(gguf_in(&dir).is_none(), "two files");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sentence_case_capitalises_start_and_pronoun() {
+        assert_eq!(sentence_case("i think i am here"), "I think I am here");
+        assert_eq!(
+            sentence_case("and so my fellow americans"),
+            "And so my fellow americans"
+        );
+        assert_eq!(sentence_case(""), "");
+    }
+
+    #[test]
+    fn managers_start_unloaded() {
+        for mut m in [GgufAsrManager::granite(), GgufAsrManager::cohere()] {
+            assert!(!m.get_status().loaded);
+            assert_eq!(m.transcribe_chunk(&[], 16_000, None).unwrap(), "");
+            assert!(m.transcribe_chunk(&[0.0; 10], 16_000, None).is_err());
+            m.unload();
+        }
+    }
+
+    #[test]
+    fn a_model_is_resolved_on_disk_without_loading_anything() {
+        let dir = std::env::temp_dir().join(format!("taurscribe-gguf-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = GgufAsrManager::cohere();
+        let id = COHERE_MODELS[0].id;
+        assert!(manager
+            .resolve_model_in(&dir, Some(id))
+            .err()
+            .unwrap()
+            .contains("not downloaded"));
+        assert!(manager
+            .resolve_model_in(&dir, None)
+            .err()
+            .unwrap()
+            .contains("No Cohere model"));
+        assert!(manager
+            .resolve_model_in(&dir, Some("nope"))
+            .err()
+            .unwrap()
+            .contains("Unknown"));
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        std::fs::write(dir.join(id).join("model.gguf"), b"").unwrap();
+        let (spec, path) = manager.resolve_model_in(&dir, None).unwrap();
+        assert_eq!((spec.id, path), (id, dir.join(id).join("model.gguf")));
+        assert!(!manager.get_status().loaded);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn model_ids_are_unique_folders() {
+        let ids: std::collections::HashSet<_> = GRANITE_MODELS.iter().chain(COHERE_MODELS).map(|m| m.id).collect();
+        assert_eq!(ids.len(), GRANITE_MODELS.len() + COHERE_MODELS.len());
+    }
+}

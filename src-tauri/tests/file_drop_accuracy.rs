@@ -2,7 +2,7 @@
 //!
 //! Exercises file preprocessing and installed engines over a JSONL manifest.
 //! This diagnostic calls engine managers directly; the native UI harness covers
-//! `commands/file_transcription.rs` scheduling, progress and persistence.
+//! `files/commands/file_transcription.rs` scheduling, progress and persistence.
 //!
 //!   decode → mono mix → resample 16kHz → trim edges
 //!     → assemble_speech_audio (energy VAD) → preprocess_assembled_speech_16k
@@ -21,12 +21,12 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use taurscribe_lib::audio_decode;
-use taurscribe_lib::audio_preprocess;
-use taurscribe_lib::gguf_asr::GgufAsrManager;
-use taurscribe_lib::librispeech_wer;
-use taurscribe_lib::vad::assemble_speech_audio;
-use taurscribe_lib::whisper::WhisperManager;
+use taurscribe_lib::audio::audio_decode;
+use taurscribe_lib::audio::audio_preprocess;
+use taurscribe_lib::speech::gguf_asr::GgufAsrManager;
+use taurscribe_lib::speech::librispeech_wer;
+use taurscribe_lib::speech::vad::assemble_speech_audio;
+use taurscribe_lib::speech::whisper::WhisperManager;
 
 #[path = "support/eval_common.rs"]
 mod eval_common;

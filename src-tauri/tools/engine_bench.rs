@@ -10,8 +10,8 @@
 //! real-time factor (audio seconds / processing second) for ASR.
 
 use std::time::Instant;
-use taurscribe_lib::llm::{FlowRequest, LLMEngine};
-use taurscribe_lib::whisper::WhisperManager;
+use taurscribe_lib::dictation::llm::{FlowRequest, LLMEngine};
+use taurscribe_lib::speech::whisper::WhisperManager;
 
 const LLM_TEXT: &str = "so um basically what I wanted to say is that the the quarterly numbers look \
     pretty good but we need to uh double check the marketing budget before friday because \
@@ -84,13 +84,15 @@ fn main() {
         Some("models-dir") => {
             println!(
                 "{}",
-                taurscribe_lib::utils::get_models_dir().expect("models dir").display()
+                taurscribe_lib::app::utils::get_models_dir()
+                    .expect("models dir")
+                    .display()
             );
         }
         Some("gpu") => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&taurscribe_lib::gpu::report()).unwrap()
+                serde_json::to_string_pretty(&taurscribe_lib::speech::gpu::report()).unwrap()
             );
         }
         _ => {

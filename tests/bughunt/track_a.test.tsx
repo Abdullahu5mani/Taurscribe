@@ -11,11 +11,11 @@ mock.module("@tauri-apps/plugin-dialog", () => ({
     save: async () => null,
 }));
 
-const { useTraySync } = await import("../../src/hooks/useTraySync");
-const { useSyncArrivals } = await import("../../src/hooks/useSyncArrivals");
-const { noteArrival, resetSyncDevices, updateSyncDevices } = await import("../../src/utils/syncDevices");
-const { SyncSetupPanel } = await import("../../src/components/settings/SyncSetupPanel");
-const { SyncFolderCard } = await import("../../src/components/settings/SyncFolderCard");
+const { useTraySync } = await import("../../src/shared/useTraySync");
+const { useSyncArrivals } = await import("../../src/settings/useSyncArrivals");
+const { noteArrival, resetSyncDevices, updateSyncDevices } = await import("../../src/settings/syncDevices");
+const { SyncSetupPanel } = await import("../../src/settings/SyncSetupPanel");
+const { SyncFolderCard } = await import("../../src/settings/SyncFolderCard");
 
 beforeEach(() => {
     backend.reset();

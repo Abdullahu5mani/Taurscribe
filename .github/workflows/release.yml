@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # flavor = the GPU build (see src-tauri/src/gpu.rs); features = its Cargo feature.
+        # flavor = the GPU build (see src-tauri/src/speech/gpu.rs); features = its Cargo feature.
         # Each GPU vendor gets its own installer built on that vendor's native stack.
         include:
           - platform: 'macos-latest'
@@ -665,7 +665,7 @@ jobs:
         shell: bash
         env:
           CI: "true"                    # Tauri expects CI=true (not CI=1) for non-interactive DMG on macOS
-          # Signs the update packages (see src-tauri/src/updater.rs). The public
+          # Signs the update packages (see src-tauri/src/app/updater.rs). The public
           # half is plugins.updater.pubkey in tauri.conf.json.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

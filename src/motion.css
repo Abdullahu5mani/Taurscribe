@@ -4,7 +4,7 @@
    each component's own older keyframes.
 
    Timing: things arrive in about 160 ms (--motion-in) and leave faster
-   (--motion-out, 110 ms; EXIT_MS in hooks/usePresence.ts must match).
+   (--motion-out, 110 ms; EXIT_MS in shared/usePresence.ts must match).
    Everything new animates only under `prefers-reduced-motion: no-preference`;
    with Reduce Motion on, the last block also stops transitions and keyframe
    animations everywhere (loops play once and rest on their solid state).

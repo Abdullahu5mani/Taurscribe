@@ -40,7 +40,7 @@ ENGINES.md
 TAURSCRIBE_AUDIT_REPORT.md
 # Documentation is kept locally, not on GitHub.
 docs/
-scripts/harness/TESTING.md
+tools/harness/TESTING.md
 src-tauri/windows/README.md
 src-tauri/tests/fixtures/*.md
 tests/bughunt/README.md
@@ -111,20 +111,20 @@ __pycache__/
 
 # FlowScribe training: model weights, checkpoints, adapters, eval outputs and
 # datasets (large; the model is published on Hugging Face instead)
-scripts/flowscribe_train/hf/
-scripts/flowscribe_train/fused/
-scripts/flowscribe_train/adapters/
-scripts/flowscribe_train/data/
-scripts/flowscribe_train/eval/
-scripts/flowscribe_train/*.gguf
-scripts/flowscribe_train/*.safetensors
-scripts/flowscribe_data/out/
-scripts/flowscribe_data/.env
+training/flowscribe_train/hf/
+training/flowscribe_train/fused/
+training/flowscribe_train/adapters/
+training/flowscribe_train/data/
+training/flowscribe_train/eval/
+training/flowscribe_train/*.gguf
+training/flowscribe_train/*.safetensors
+training/flowscribe_data/out/
+training/flowscribe_data/.env
 
 # Local test harness environments and generated reports
 .venv/
-scripts/harness/.venv/
-scripts/harness/reports/
+tools/harness/.venv/
+tools/harness/reports/
 
 # Logo design explorations (the app only ships public/logos/taurscribe-logo.svg)
 public/logo-concepts/
@@ -133,14 +133,14 @@ public/logos/candidates/
 public/logos/concepts/
 
 # Harness screenshots and TypeScript build caches
-scripts/harness/screenshots/
+tools/harness/screenshots/
 *.tsbuildinfo
 
 # Retired code, scripts and notes (kept locally, not in the repo)
 archive/
 
 # Harness helper binaries (built from the .swift sources next to them)
-scripts/harness/bin/
+tools/harness/bin/
 
 # Swift helper build output (dependencies are pinned by Package.resolved).
 
@@ -150,3 +150,8 @@ feature-map/
 
 # The marketing site, kept local
 website/
+
+# Design drafts, reviews and working notes, kept local
+design/
+reviews/
+deslop-notes.md

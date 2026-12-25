@@ -1336,7 +1336,7 @@ button.auto-unload-timer-btn--active {
 }
 
 /* Edge fades: content dissolves into the top and bottom edges while there is
-   more to scroll that way (state from utils/scrollState.ts). */
+   more to scroll that way (state from shared/scrollState.ts). */
 .output-area--feed::before,
 .output-area--feed::after {
   content: "";
@@ -2583,7 +2583,7 @@ button#top-settings-btn:hover {
   }
 }
 
-/* ── Window resizing & view motion (see hooks/useWindowLayout.ts) ─────── */
+/* ── Window resizing & view motion (see shared/useWindowLayout.ts) ─────── */
 
 /* While the window is being resized, sizes follow the edge immediately:
    eased width/gap/padding transitions would trail behind and read as lag. */

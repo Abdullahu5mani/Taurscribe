@@ -12,7 +12,7 @@ fn load(path: &str) -> (Vec<f32>, u32) {
 }
 fn main() {
     let files: Vec<String> = std::env::args().skip(1).collect();
-    let engine = taurscribe_lib::speaker_embedding::get_speaker_engine();
+    let engine = taurscribe_lib::meetings::speaker_embedding::get_speaker_engine();
     let embs: Vec<Vec<f32>> = files
         .iter()
         .map(|f| {
@@ -22,7 +22,7 @@ fn main() {
         .collect();
     for i in 0..files.len() {
         for j in (i + 1)..files.len() {
-            let sim = taurscribe_lib::speaker_embedding::cosine_similarity(&embs[i], &embs[j]);
+            let sim = taurscribe_lib::meetings::speaker_embedding::cosine_similarity(&embs[i], &embs[j]);
             println!(
                 "{:>28} vs {:<28} {:.3}",
                 files[i].rsplit('/').next().unwrap(),

@@ -147,7 +147,7 @@ fn d01_overlay_capability_is_minimal_and_covers_the_overlay_page() {
     // app command.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src");
     let mut uses_tauri = Vec::new();
-    for file in ["OverlayApp.tsx", "hooks/useAudioWaveform.ts"] {
+    for file in ["OverlayApp.tsx", "dictation/useAudioWaveform.ts"] {
         let text = std::fs::read_to_string(root.join(file)).expect("overlay source");
         for line in text.lines().filter(|l| l.contains("@tauri-apps/")) {
             uses_tauri.push(line.trim().to_string());
@@ -175,7 +175,7 @@ fn d01_overlay_capability_is_minimal_and_covers_the_overlay_page() {
 
 #[test]
 fn d02_type_text_requires_main_window_token_and_size_cap() {
-    let src = prod_source(include_str!("../commands/recording.rs"));
+    let src = prod_source(super::RECORDING_SOURCE);
     let body = section(src, "pub async fn type_text(", "\n#[tauri::command]");
     let has_window_guard = body.contains("WebviewWindow") && body.contains("\"main\"");
     let has_token_gate = body.contains("token") || body.contains("paste_token") || body.contains("dictation_token");
@@ -191,7 +191,7 @@ fn d02_type_text_requires_main_window_token_and_size_cap() {
 /// dictation; grants are one-time, expire, and a wrong token gets nothing.
 #[test]
 fn d02_behaviour_type_text_guard_and_one_time_paste_grants() {
-    use crate::commands::recording::{
+    use crate::dictation::commands::recording::{
         mint_paste_grant_in, redeem_paste_grant_in, type_text_refusal, MAX_PASTE_GRANTS, PASTE_GRANT_TTL,
     };
     use std::collections::VecDeque;
@@ -241,14 +241,14 @@ fn d02_behaviour_type_text_guard_and_one_time_paste_grants() {
 /// and the outcome serializes it (absent otherwise, so older UIs see no change).
 #[test]
 fn d02_recording_outcome_carries_paste_token_only_when_set() {
-    use crate::commands::recording::MAX_TYPE_TEXT_BYTES;
-    let src = prod_source(include_str!("../commands/recording.rs"));
+    use crate::dictation::commands::recording::MAX_TYPE_TEXT_BYTES;
+    let src = prod_source(super::RECORDING_SOURCE);
     let body = section(src, "pub async fn type_text(", "\n#[tauri::command]");
     assert!(body.contains("window.label() == \"main\"") && body.contains("text.len() > MAX_TYPE_TEXT_BYTES"));
     const { assert!(MAX_TYPE_TEXT_BYTES >= 64 * 1024, "a long dictation must still fit") };
     let stop = section(src, "pub async fn stop_recording(", "fn release_models_after_stop(");
     assert!(stop.contains("outcome.paste_token = Some(mint_paste_grant())"));
-    let dictation_src = prod_source(include_str!("../meeting_dictation.rs"));
+    let dictation_src = prod_source(include_str!("../meetings/meeting_dictation.rs"));
     assert!(
         section(
             dictation_src,
@@ -264,13 +264,13 @@ fn d02_recording_outcome_carries_paste_token_only_when_set() {
 
 #[test]
 fn d03_save_meeting_notes_rejects_disallowed_and_mismatched_extensions() {
-    let _lock = crate::test_profile::app_db_lock()
+    let _lock = crate::app::test_profile::app_db_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let conn = crate::commands::meetings::open_connection().expect("open test meetings db");
-    let meeting_id = crate::commands::meetings::insert_meeting(
+    let conn = crate::meetings::commands::meetings::open_connection().expect("open test meetings db");
+    let meeting_id = crate::meetings::commands::meetings::insert_meeting(
         &conn,
-        &crate::commands::meetings::NewMeeting {
+        &crate::meetings::commands::meetings::NewMeeting {
             title: "D03 Extension Audit",
             platform: "meet",
             app_name: "Chrome",
@@ -282,16 +282,19 @@ fn d03_save_meeting_notes_rejects_disallowed_and_mismatched_extensions() {
 
     let tmp = TempDirGuard::new("d03");
     let cases = [
-        ("evil.sh", crate::commands::meetings::NotesFormat::Markdown),
-        ("evil.plist", crate::commands::meetings::NotesFormat::Markdown),
-        ("no_extension", crate::commands::meetings::NotesFormat::Text),
-        ("mismatched.json", crate::commands::meetings::NotesFormat::Markdown),
+        ("evil.sh", crate::meetings::commands::meetings::NotesFormat::Markdown),
+        ("evil.plist", crate::meetings::commands::meetings::NotesFormat::Markdown),
+        ("no_extension", crate::meetings::commands::meetings::NotesFormat::Text),
+        (
+            "mismatched.json",
+            crate::meetings::commands::meetings::NotesFormat::Markdown,
+        ),
     ];
 
     let mut violations = Vec::new();
     for (filename, format) in cases {
         let target = tmp.path().join(filename);
-        let res = tauri::async_runtime::block_on(crate::commands::meetings::save_meeting_notes(
+        let res = tauri::async_runtime::block_on(crate::meetings::commands::meetings::save_meeting_notes(
             meeting_id,
             format,
             target.to_string_lossy().into_owned(),
@@ -301,9 +304,9 @@ fn d03_save_meeting_notes_rejects_disallowed_and_mismatched_extensions() {
         }
     }
 
-    let _ = crate::commands::meetings::delete_meeting_internal(&conn, meeting_id);
+    let _ = crate::meetings::commands::meetings::delete_meeting_internal(&conn, meeting_id);
 
-    let notes_src = prod_source(include_str!("../commands/meetings/notes.rs"));
+    let notes_src = prod_source(include_str!("../meetings/commands/meetings/notes.rs"));
     let save_body = section(
         notes_src,
         "pub async fn save_meeting_notes(",
@@ -321,8 +324,8 @@ fn d03_save_meeting_notes_rejects_disallowed_and_mismatched_extensions() {
 /// case) and nothing else; a matching path still saves the notes.
 #[test]
 fn d03_behaviour_notes_path_check_allows_only_the_formats_extension() {
-    use crate::commands::meetings::check_notes_path;
-    use crate::commands::meetings::NotesFormat::{Json, Markdown, Text};
+    use crate::meetings::commands::meetings::check_notes_path;
+    use crate::meetings::commands::meetings::NotesFormat::{Json, Markdown, Text};
     let ok = |p: &str, f| check_notes_path(Path::new(p), f).is_ok();
     assert!(ok("/tmp/a.md", Markdown) && ok("/tmp/a.MARKDOWN", Markdown) && ok("/tmp/a.txt", Text));
     assert!(ok("/tmp/a.Json", Json));
@@ -338,13 +341,13 @@ fn d03_behaviour_notes_path_check_allows_only_the_formats_extension() {
         assert!(!ok(p, f), "{p} must be refused");
     }
 
-    let _lock = crate::test_profile::app_db_lock()
+    let _lock = crate::app::test_profile::app_db_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let conn = crate::commands::meetings::open_connection().expect("open test meetings db");
-    let meeting_id = crate::commands::meetings::insert_meeting(
+    let conn = crate::meetings::commands::meetings::open_connection().expect("open test meetings db");
+    let meeting_id = crate::meetings::commands::meetings::insert_meeting(
         &conn,
-        &crate::commands::meetings::NewMeeting {
+        &crate::meetings::commands::meetings::NewMeeting {
             title: "D03 Allowed Save",
             platform: "meet",
             app_name: "Chrome",
@@ -355,12 +358,12 @@ fn d03_behaviour_notes_path_check_allows_only_the_formats_extension() {
     .expect("insert test meeting");
     let tmp = TempDirGuard::new("d03ok");
     let target = tmp.path().join("notes.md");
-    let res = tauri::async_runtime::block_on(crate::commands::meetings::save_meeting_notes(
+    let res = tauri::async_runtime::block_on(crate::meetings::commands::meetings::save_meeting_notes(
         meeting_id,
         Markdown,
         target.to_string_lossy().into_owned(),
     ));
-    let _ = crate::commands::meetings::delete_meeting_internal(&conn, meeting_id);
+    let _ = crate::meetings::commands::meetings::delete_meeting_internal(&conn, meeting_id);
     assert!(res.is_ok(), "{res:?}");
     assert!(std::fs::read_to_string(&target)
         .unwrap()
@@ -371,7 +374,7 @@ fn d03_behaviour_notes_path_check_allows_only_the_formats_extension() {
 
 #[test]
 fn d04_updater_exit_cleanup_request_restart_and_spawn_blocking() {
-    let updater_src = prod_source(include_str!("../updater.rs"));
+    let updater_src = prod_source(include_str!("../app/updater.rs"));
     let lib_src = include_str!("../lib.rs");
 
     let install_cmd_async = updater_src.contains("pub async fn install_update(");
@@ -399,7 +402,7 @@ fn d04_updater_exit_cleanup_request_restart_and_spawn_blocking() {
 /// every `install(` call in async code is inside `spawn_blocking`.
 #[test]
 fn d04_updater_install_hook_runs_app_exit_cleanup_and_never_blocks_async_workers() {
-    let updater_src = prod_source(include_str!("../updater.rs"));
+    let updater_src = prod_source(include_str!("../app/updater.rs"));
     let builder = section(updater_src, "fn updater(", "pub async fn check_and_fetch(");
     let hook = &builder[builder.find("on_before_exit(").expect("pre-exit hook set")..];
     assert!(hook.contains("crate::release_outside_resources()") && hook.contains("crate::cleanup_before_exit("));
@@ -429,7 +432,7 @@ fn d04_updater_install_hook_runs_app_exit_cleanup_and_never_blocks_async_workers
 
 #[test]
 fn d05_updater_claims_pending_exclusively_before_install() {
-    let updater_src = prod_source(include_str!("../updater.rs"));
+    let updater_src = prod_source(include_str!("../app/updater.rs"));
     let restart_body = section(updater_src, "pub fn install_and_restart(", "pub fn start(");
     let idle_body = section(updater_src, "async fn install_when_idle(", "#[tauri::command]");
 
@@ -447,7 +450,7 @@ fn d05_updater_claims_pending_exclusively_before_install() {
 /// one gets it), and dropping it, also by a panic, frees it.
 #[test]
 fn d05_behaviour_install_claim_is_exclusive_and_released_on_drop_or_panic() {
-    use crate::updater::InstallClaim;
+    use crate::app::updater::InstallClaim;
     use std::sync::{Arc, Barrier};
 
     let start = Arc::new(Barrier::new(8));
@@ -487,12 +490,12 @@ fn d05_behaviour_install_claim_is_exclusive_and_released_on_drop_or_panic() {
 fn d06_updater_busy_reason_guards_file_jobs_meeting_queue_and_storage_moves() {
     // Live verification of the queue blind spot: enqueuing a recorded meeting makes
     // meeting_job::idle() false while IMPORT_STATUS does not report running == true.
-    let queued = crate::meeting_job::QueuedMeetingJob::enqueue();
-    let queue_not_idle = !crate::meeting_job::idle();
+    let queued = crate::meetings::meeting_job::QueuedMeetingJob::enqueue();
+    let queue_not_idle = !crate::meetings::meeting_job::idle();
     drop(queued);
     assert!(queue_not_idle, "QueuedMeetingJob should mark meeting_job non-idle");
 
-    let updater_src = prod_source(include_str!("../updater.rs"));
+    let updater_src = prod_source(include_str!("../app/updater.rs"));
     let busy_body = section(updater_src, "pub fn busy_reason(", "fn auto_install_enabled(");
 
     let checks_file_job = busy_body.contains("file_job_active()");
@@ -511,7 +514,7 @@ fn d06_updater_busy_reason_guards_file_jobs_meeting_queue_and_storage_moves() {
 /// nothing running means no reason.
 #[test]
 fn d06_behaviour_busy_message_covers_every_kind_of_work() {
-    use crate::updater::{busy_message, BusyWork};
+    use crate::app::updater::{busy_message, BusyWork};
     assert_eq!(busy_message(BusyWork::default()), None);
     let only = |f: fn(&mut BusyWork)| {
         let mut w = BusyWork::default();
@@ -541,7 +544,7 @@ fn d06_behaviour_busy_message_covers_every_kind_of_work() {
 
 #[test]
 fn d07_windows_cli_install_uses_isolated_bin_shim_and_guards_path_chars() {
-    let src = prod_source(include_str!("../cli_install.rs"));
+    let src = prod_source(include_str!("../access/cli/cli_install.rs"));
     let install_body = section(src, "pub fn install()", "pub fn uninstall()");
     let win_body = section(install_body, "#[cfg(windows)]", "#[cfg(not(any(");
 
@@ -569,7 +572,9 @@ fn d07_windows_cli_install_uses_isolated_bin_shim_and_guards_path_chars() {
 /// ';' '%' '"' are refused.
 #[test]
 fn d07_behaviour_windows_path_update_uses_shim_folder_and_guards_special_chars() {
-    use crate::cli::cli_install::{check_path_entry, same_dir, updated_path, windows_shim_text, SHIM_DIR, SHIM_NAME};
+    use crate::access::cli::cli_install::{
+        check_path_entry, same_dir, updated_path, windows_shim_text, SHIM_DIR, SHIM_NAME,
+    };
     let app = r"C:\Users\a\AppData\Local\Taurscribe";
     let bin = format!(r"{app}\{SHIM_DIR}");
     assert_eq!(SHIM_NAME, "taurscribe.cmd");
@@ -605,8 +610,8 @@ fn d07_behaviour_windows_path_update_uses_shim_folder_and_guards_special_chars()
 
 #[test]
 fn d08_cli_install_and_launch_use_absolute_paths_sfn_and_symlink_guard() {
-    let install_src = prod_source(include_str!("../cli_install.rs"));
-    let cli_src = prod_source(include_str!("../cli.rs"));
+    let install_src = prod_source(include_str!("../access/cli/cli_install.rs"));
+    let cli_src = prod_source(include_str!("../access/cli.rs"));
 
     let abs_osascript = !install_src.contains("Command::new(\"osascript\")");
     let abs_open = !cli_src.contains("Command::new(\"open\")");
@@ -627,7 +632,7 @@ fn d08_cli_install_and_launch_use_absolute_paths_sfn_and_symlink_guard() {
 #[cfg(unix)]
 #[test]
 fn d08_behaviour_link_slot_control_chars_and_shell_quoting() {
-    use crate::cli::cli_install::{check_link_slot, refuse_control_chars, sh_quote};
+    use crate::access::cli::cli_install::{check_link_slot, refuse_control_chars, sh_quote};
     let tmp = TempDirGuard::new("d08");
     let dir = tmp.path();
     assert!(check_link_slot(&dir.join("absent")).is_ok());
@@ -678,7 +683,7 @@ fn d08_behaviour_link_slot_control_chars_and_shell_quoting() {
 
 #[test]
 fn d09_updater_endpoint_env_override_requires_debug_assertions() {
-    let updater_src = prod_source(include_str!("../updater.rs"));
+    let updater_src = prod_source(include_str!("../app/updater.rs"));
     let fn_body = section(updater_src, "fn updater(", "pub async fn check_and_fetch(");
 
     assert!(
@@ -691,7 +696,7 @@ fn d09_updater_endpoint_env_override_requires_debug_assertions() {
 /// debug ones.
 #[test]
 fn d09_behaviour_endpoint_override_only_in_debug_builds() {
-    use crate::updater::endpoint_override;
+    use crate::app::updater::endpoint_override;
     let url = Some("http://127.0.0.1:9/latest.json".to_string());
     assert_eq!(
         endpoint_override(false, url.clone()),
@@ -707,7 +712,7 @@ fn d09_behaviour_endpoint_override_only_in_debug_builds() {
 
 #[test]
 fn d10_updater_handles_target_not_found_and_gates_linux_and_portable() {
-    let updater_src = prod_source(include_str!("../updater.rs"));
+    let updater_src = prod_source(include_str!("../app/updater.rs"));
     let check_body = section(updater_src, "async fn check_inner(", "pub fn install_and_restart(");
     let start_body = section(updater_src, "pub fn start(", "async fn install_when_idle(");
 
@@ -727,7 +732,7 @@ fn d10_updater_handles_target_not_found_and_gates_linux_and_portable() {
 /// Windows folder without `uninstall.exe` (portable zip) is not updated.
 #[test]
 fn d10_behaviour_updates_supported_only_where_an_update_can_install() {
-    use crate::updater::{is_portable_windows_install, updates_supported_for};
+    use crate::app::updater::{is_portable_windows_install, updates_supported_for};
     let installed = TempDirGuard::new("d10-installed");
     std::fs::write(installed.path().join("uninstall.exe"), b"MZ").unwrap();
     let portable = TempDirGuard::new("d10-portable");
@@ -750,7 +755,7 @@ fn d10_behaviour_updates_supported_only_where_an_update_can_install() {
 
 #[test]
 fn d11_updater_releases_pending_guards_running_and_uses_indeterminate_progress() {
-    let updater_src = prod_source(include_str!("../updater.rs"));
+    let updater_src = prod_source(include_str!("../app/updater.rs"));
     let check_body = section(updater_src, "async fn check_inner(", "pub fn install_and_restart(");
     let idle_body = section(updater_src, "async fn install_when_idle(", "#[tauri::command]");
 
@@ -773,7 +778,7 @@ fn d11_updater_releases_pending_guards_running_and_uses_indeterminate_progress()
 /// checks still run; a second check while one runs is refused.
 #[test]
 fn d11_behaviour_check_running_flag_is_released_on_panic() {
-    use crate::updater::CheckRunning;
+    use crate::app::updater::CheckRunning;
     let unwound = std::panic::catch_unwind(|| {
         let _running = CheckRunning::try_start().expect("no check running");
         assert!(CheckRunning::try_start().is_none(), "one check at a time");
@@ -790,7 +795,7 @@ fn d11_behaviour_check_running_flag_is_released_on_panic() {
 
 #[test]
 fn d12_cli_server_offloads_abandon_unload_and_allows_stop_when_ui_busy() {
-    let src = prod_source(include_str!("../cli_server.rs"));
+    let src = prod_source(include_str!("../access/cli_server.rs"));
     let abandon_body = section(src, "async fn abandon(", "fn engine_name(");
     let dictate_body = section(src, "\"dictate\" => {", "\"transcribe\" => {");
 
@@ -816,7 +821,7 @@ fn d12_cli_server_offloads_abandon_unload_and_allows_stop_when_ui_busy() {
 /// nothing goes through before the UI listens or mid start/stop.
 #[test]
 fn d12_behaviour_dictate_stop_allowed_while_ui_busy() {
-    use crate::cli_server::dictate_allowed;
+    use crate::access::cli_server::dictate_allowed;
     assert!(
         dictate_allowed(true, true, true, false),
         "stop while the UI finishes dictation #1"
@@ -836,10 +841,10 @@ fn d12_behaviour_dictate_stop_allowed_while_ui_busy() {
 
 #[test]
 fn d13_mcp_get_live_meeting_works_without_database() {
-    let _lock = crate::test_profile::app_db_lock()
+    let _lock = crate::app::test_profile::app_db_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let root = crate::storage::app_data_root().expect("test app_data_root");
+    let root = crate::library::storage::app_data_root().expect("test app_data_root");
     let mut stash = FileStashGuard::new("d13");
     for name in [
         "transcript_history.db",
@@ -848,11 +853,11 @@ fn d13_mcp_get_live_meeting_works_without_database() {
     ] {
         stash.hide(&root.join(name));
     }
-    if let Some(ep) = crate::cli_server::endpoint_path() {
+    if let Some(ep) = crate::access::cli_server::endpoint_path() {
         stash.hide(&ep);
     }
 
-    let res = crate::mcp_server::run_tool("get_live_meeting", &serde_json::json!({}));
+    let res = crate::access::mcp_server::run_tool("get_live_meeting", &serde_json::json!({}));
     assert!(
         res.is_ok(),
         "D-13: get_live_meeting should not fail when transcript_history.db does not exist yet; got {res:?}"
@@ -861,7 +866,7 @@ fn d13_mcp_get_live_meeting_works_without_database() {
 
 #[test]
 fn d13_mcp_bounded_stdin_and_snippet_empty_fast_path() {
-    let src = prod_source(include_str!("../mcp_server.rs"));
+    let src = prod_source(include_str!("../access/mcp_server.rs"));
     let run_body = section(src, "pub fn run()", "fn handle(");
     let handle_body = section(src, "fn handle(", "fn ok(");
     let snippet_body = section(src, "fn snippet(", "fn search(");
@@ -881,7 +886,7 @@ fn d13_mcp_bounded_stdin_and_snippet_empty_fast_path() {
 /// (including a last line with no newline).
 #[test]
 fn d13_behaviour_bounded_stdin_lines_and_snippet_fast_path() {
-    use crate::mcp_server::{read_bounded_line, snippet, LineRead};
+    use crate::access::mcp_server::{read_bounded_line, snippet, LineRead};
     let huge = "x".repeat(5000);
     let input = format!("{{\"a\":1}}\n{huge}\n\nlast");
     let mut reader = std::io::BufReader::with_capacity(64, input.as_bytes());
@@ -920,7 +925,7 @@ fn d13_behaviour_bounded_stdin_lines_and_snippet_fast_path() {
 
 #[test]
 fn d14_control_server_offloads_blocking_scan_and_feed_meeting() {
-    let src = prod_source(include_str!("../control_server.rs"));
+    let src = prod_source(include_str!("../access/control_server.rs"));
     let scan_body = section(src, "async fn scan_handler(", "async fn meetings_handler(");
     let feed_body = section(
         src,
@@ -961,17 +966,17 @@ fn d15_macos_release_entitlements_omits_disable_library_validation() {
 
 #[test]
 fn dn3_mcp_server_does_not_panic_on_non_ascii_timestamps() {
-    let _lock = crate::test_profile::app_db_lock()
+    let _lock = crate::app::test_profile::app_db_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let conn = crate::commands::meetings::open_connection().expect("open test meetings db");
+    let conn = crate::meetings::commands::meetings::open_connection().expect("open test meetings db");
 
     // "2026年09月22日 10:00":
     //   bytes 0..4="2026", 4..7="年", 7..9="09", 9..12="月" (byte 10 mid-char!),
     //   12..14="22", 14..17="日" (byte 16 mid-char!), 17..23=" 10:00".
-    let meeting_id = crate::commands::meetings::insert_meeting(
+    let meeting_id = crate::meetings::commands::meetings::insert_meeting(
         &conn,
-        &crate::commands::meetings::NewMeeting {
+        &crate::meetings::commands::meetings::NewMeeting {
             title: "DN3 Non-ASCII Timestamp",
             platform: "meet",
             app_name: "Chrome",
@@ -994,13 +999,13 @@ fn dn3_mcp_server_does_not_panic_on_non_ascii_timestamps() {
     .expect("insert non-ascii last_seen speaker");
 
     let meetings_outcome =
-        std::panic::catch_unwind(|| crate::mcp_server::run_tool("list_meetings", &serde_json::json!({})));
+        std::panic::catch_unwind(|| crate::access::mcp_server::run_tool("list_meetings", &serde_json::json!({})));
     let people_outcome =
-        std::panic::catch_unwind(|| crate::mcp_server::run_tool("list_people", &serde_json::json!({})));
+        std::panic::catch_unwind(|| crate::access::mcp_server::run_tool("list_people", &serde_json::json!({})));
 
     // Always clean up rows before asserting so the shared test DB stays pristine.
     let _ = conn.execute("DELETE FROM speaker_vault WHERE id = ?1", rusqlite::params![&person_id]);
-    let _ = crate::commands::meetings::delete_meeting_internal(&conn, meeting_id);
+    let _ = crate::meetings::commands::meetings::delete_meeting_internal(&conn, meeting_id);
 
     assert!(
         matches!(meetings_outcome, Ok(Ok(_))) && matches!(people_outcome, Ok(Ok(_))),
@@ -1013,7 +1018,7 @@ fn dn3_mcp_server_does_not_panic_on_non_ascii_timestamps() {
 /// Behaviour: the char-safe prefix every timestamp now goes through.
 #[test]
 fn dn3_behaviour_prefix_chars_cuts_on_character_boundaries() {
-    use crate::mcp_server::prefix_chars;
+    use crate::access::mcp_server::prefix_chars;
     assert_eq!(prefix_chars("2026-09-22 10:00:00", 16), "2026-09-22 10:00");
     // 17 characters; byte 16 falls inside 日 and byte 10 inside 月.
     assert_eq!(prefix_chars("2026年09月22日 10:00", 16), "2026年09月22日 10:0");
@@ -1027,7 +1032,7 @@ fn dn3_behaviour_prefix_chars_cuts_on_character_boundaries() {
 
 #[test]
 fn dn4_cli_meeting_files_preserves_explicit_combine_argument_order() {
-    let src = prod_source(include_str!("../cli.rs"));
+    let src = prod_source(include_str!("../access/cli.rs"));
     let body = section(src, "fn meeting_files(", "struct ImportProgress");
 
     assert!(
@@ -1052,7 +1057,7 @@ fn dn4_behaviour_meeting_files_keeps_argument_order_and_dedups() {
         std::fs::write(folder.join(name), b"").unwrap();
     }
     let arg = |p: &Path| p.to_string_lossy().into_owned();
-    let got = crate::cli::meeting_files(&[
+    let got = crate::access::cli::meeting_files(&[
         arg(&dir.join("part_9.wav")),
         arg(&dir.join("part_10.wav")),
         arg(&folder),

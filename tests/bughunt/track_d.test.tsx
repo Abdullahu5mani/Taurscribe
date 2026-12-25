@@ -9,8 +9,8 @@ import { backend, installBackend } from "../components/backend";
 
 await installBackend();
 const { render, fireEvent, screen, cleanup, act } = await import("@testing-library/react");
-const { UpdateBanner } = await import("../../src/components/UpdateBanner");
-const { UpdatesCard } = await import("../../src/components/settings/UpdatesCard");
+const { UpdateBanner } = await import("../../src/settings/UpdateBanner");
+const { UpdatesCard } = await import("../../src/settings/UpdatesCard");
 const { EVENTS } = await import("../../src/events");
 
 const ROOT = join(import.meta.dir, "../..");

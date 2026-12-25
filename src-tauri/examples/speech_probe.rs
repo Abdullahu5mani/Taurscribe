@@ -7,7 +7,12 @@
 //! One JSON line for the load, then one per file.
 use std::path::Path;
 use std::time::Instant;
-use taurscribe_lib::{audio_decode, audio_preprocess, gguf_asr, gpu, neural_diarizer, whisper};
+use taurscribe_lib::audio::audio_decode;
+use taurscribe_lib::audio::audio_preprocess;
+use taurscribe_lib::meetings::neural_diarizer;
+use taurscribe_lib::speech::gguf_asr;
+use taurscribe_lib::speech::gpu;
+use taurscribe_lib::speech::whisper;
 
 fn memory_mb() -> u64 {
     let pid = sysinfo::get_current_pid().unwrap();

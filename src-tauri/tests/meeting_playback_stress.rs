@@ -1,7 +1,7 @@
 //! Explicit playback acceptance check. Requires ffmpeg and ffprobe on PATH.
 //! Run: cargo test --test meeting_playback_stress -- --ignored --nocapture
 use std::{path::Path, process::Command};
-use taurscribe_lib::meeting_audio::compress_for_playback;
+use taurscribe_lib::meetings::meeting_audio::compress_for_playback;
 
 fn decode(path: &Path) -> Vec<f32> {
     let decoded = Command::new("ffmpeg")

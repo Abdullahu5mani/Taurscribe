@@ -1,9 +1,9 @@
-# Lints the Python test harness and build scripts: `ruff check scripts`.
+# Lints the Python test harness and build scripts: `ruff check scripts tools training`.
 # Correctness rules only (pyflakes, syntax, invalid escapes); the scripts keep
 # their own formatting.
 target-version = "py311"
 line-length = 160
-extend-exclude = ["scripts/harness/.venv", "scripts/harness/reports", "scripts/flowscribe_train"]
+extend-exclude = ["tools/harness/.venv", "tools/harness/reports", "training/flowscribe_train"]
 
 [lint]
 select = ["E9", "F", "W605"]

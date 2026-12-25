@@ -12,7 +12,7 @@ bun run test                      # frontend and build-script tests
 cd src-tauri && cargo fmt --check # Rust formatting
 cd src-tauri && cargo clippy --all-targets -- -D warnings
 cd src-tauri && cargo test --lib --tests
-cd scripts/harness && python3 run_unit_tests.py
+cd tools/harness && python3 run_unit_tests.py
 ```
 
 All of these run without models, a microphone or a GPU.
@@ -26,9 +26,9 @@ All of these run without models, a microphone or a GPU.
 | App smoke | `tests/app/appSmoke.test.tsx` | The whole app against the dev preview's demo backend | `bun run test` | yes |
 | Rust unit | `#[cfg(test)]` modules in `src-tauri/src` | Audio pipeline, final pass, meeting processing, diarization, database writes and migrations, model registry, text injection, detector | `cargo test --lib` | yes, every platform |
 | Rust integration | `src-tauri/tests/*.rs` | Audio invariants, speaker boundaries, in-person meetings, meeting playback | `cargo test --tests` | yes |
-| Harness unit | `scripts/harness/test_*.py` listed in `run_unit_tests.py` | Meeting decider, guest decisions, recording checks, ASR and audio quality scoring | `python3 run_unit_tests.py` | yes |
-| Accessibility contract | `scripts/tests/test_appium_accessibility.py` | Stable ids and ARIA state in the TSX source | `bun run test:accessibility` | yes |
-| Release matrix | `scripts/tests/test_ci_release_matrix.py` | The release workflow's flavors | `python3 -m unittest scripts/tests/test_ci_release_matrix.py` | yes |
+| Harness unit | `tools/harness/test_*.py` listed in `run_unit_tests.py` | Meeting decider, guest decisions, recording checks, ASR and audio quality scoring | `python3 run_unit_tests.py` | yes |
+| Accessibility contract | `tools/checks/test_appium_accessibility.py` | Stable ids and ARIA state in the TSX source | `bun run test:accessibility` | yes |
+| Release matrix | `tools/checks/test_ci_release_matrix.py` | The release workflow's flavors | `python3 -m unittest tools/checks/test_ci_release_matrix.py` | yes |
 
 ### Frontend tests
 
@@ -71,7 +71,7 @@ the clip from fixed paths on the external SSD:
 
 ## Running the real app in a test profile
 
-`scripts/tests/cli_smoke.py --app <debug .app> --model <ggml-tiny.bin>` does this
+`tools/checks/cli_smoke.py --app <debug .app> --model <ggml-tiny.bin>` does this
 end to end (start, wait for the interface, transcribe the JFK sample); the
 `App smoke test` workflow runs it nightly on macOS.
 
@@ -85,21 +85,21 @@ settings, history or meetings.
 
 ## Meeting and UI harness
 
-`scripts/harness/` drives the real app against real or local meetings:
+`tools/harness/` drives the real app against real or local meetings:
 
 ```sh
-./scripts/harness/run.sh smoke
-./scripts/harness/run.sh full --models-from "<models folder>"
+./tools/harness/run.sh smoke
+./tools/harness/run.sh full --models-from "<models folder>"
 ```
 
-See `scripts/harness/TESTING.md` for providers, guests and reports.
+See `tools/harness/TESTING.md` for providers, guests and reports.
 `test_ui_full.py` reads its file fixtures from `TAURSCRIBE_FILE_FIXTURES`, and
 screenshot scripts write to `TAURSCRIBE_ARTIFACTS_DIR`.
 
 ## Windows and Linux
 
 - The Windows installer hooks and repair launcher have PowerShell tests in
-  `scripts/tests/` (`test_windows_installer_hooks.ps1`,
+  `tools/checks/` (`test_windows_installer_hooks.ps1`,
   `test_windows_repair_launcher.ps1`).
-- `scripts/tests/Dockerfile.win32` and `Dockerfile.local-linux-features` build
+- `tools/checks/Dockerfile.win32` and `Dockerfile.local-linux-features` build
   in containers; `run_local_ci_runners.sh` runs them.

@@ -35,12 +35,12 @@ jobs:
       - name: Frontend and build-script tests
         run: bun run test
       - name: Harness unit tests
-        working-directory: scripts/harness
+        working-directory: tools/harness
         run: python3 run_unit_tests.py
       - name: Release workflow matrix tests
-        run: python3 -m unittest scripts/tests/test_ci_release_matrix.py
+        run: python3 -m unittest tools/checks/test_ci_release_matrix.py
       - name: Python lint
-        run: pipx run ruff==0.8.6 check scripts
+        run: pipx run ruff==0.8.6 check scripts tools training
       # Clippy needs the native build, so it runs in the Apple Silicon build job.
       - name: Setup Rust (rustfmt)
         uses: dtolnay/rust-toolchain@stable
@@ -417,11 +417,11 @@ jobs:
       # contract and compile the driver harness before expensive native builds.
       - name: Validate E2E accessibility contract
         if: runner.os == 'Windows'
-        run: python -m unittest scripts/tests/test_appium_accessibility.py
+        run: python -m unittest tools/checks/test_appium_accessibility.py
 
       - name: Validate E2E accessibility contract (Unix)
         if: runner.os != 'Windows'
-        run: python3 -m unittest scripts/tests/test_appium_accessibility.py
+        run: python3 -m unittest tools/checks/test_appium_accessibility.py
 
       - name: Type-check E2E harness
         run: bun run check:e2e
@@ -431,7 +431,7 @@ jobs:
 
       - name: Verify native builder failure propagation
         if: matrix.target == 'aarch64-apple-darwin'
-        run: python3 scripts/tests/test_ggml_workflow_failure.py
+        run: python3 tools/checks/test_ggml_workflow_failure.py
       
       # Enable Long File Paths in Registry: 
       # Even with git config, Windows OS limits paths to 260 chars unless this Registry key is set.

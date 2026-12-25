@@ -1,6 +1,6 @@
 //! Runs the overlap-aware meeting path on one meeting recording and writes
 //! everything needed to score it against per-speaker references (for example
-//! AMI's word-level transcripts) with `scripts/separation/score_ami_overlap.py`:
+//! AMI's word-level transcripts) with `training/separation/score_ami_overlap.py`:
 //! the diarizer's raw segments and tidy turns, and for each detected two-speaker
 //! overlap, what today's pipeline gets (ASR on the mixture, given to the speaker
 //! who owns that moment after tidying) and what each separated, voiceprint-

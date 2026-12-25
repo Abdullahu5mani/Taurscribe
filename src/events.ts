@@ -1,5 +1,5 @@
-// Names of the events the backend sends (src-tauri/src/events.rs lists the
-// same names; tests/frontend/ipcContract.test.ts checks they match).
+// Names of the events the backend sends (src-tauri/src/app/events.rs lists the
+// same names; tests/frontend/app/ipcContract.test.ts checks they match).
 export const EVENTS = {
   accessibilityMissing: "accessibility-missing",
   alignStatusChanged: "align-status-changed",

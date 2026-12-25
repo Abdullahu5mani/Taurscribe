@@ -9,9 +9,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use taurscribe_lib::audio_decode;
-use taurscribe_lib::audio_preprocess;
-use taurscribe_lib::memory::{process_memory_stats, trim_process_memory};
+use taurscribe_lib::app::memory::{process_memory_stats, trim_process_memory};
+use taurscribe_lib::audio::audio_decode;
+use taurscribe_lib::audio::audio_preprocess;
 
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;

@@ -12,12 +12,12 @@
 //! `taurscribe-runtime/librispeech/LibriSpeech/test-clean` (or `../...`).
 
 use std::path::{Path, PathBuf};
-use taurscribe_lib::audio_decode;
-use taurscribe_lib::audio_preprocess;
-use taurscribe_lib::context::{apply_custom_vocabulary_casing, build_dynamic_prompt};
-use taurscribe_lib::librispeech_wer;
-use taurscribe_lib::utils::clean_transcript;
-use taurscribe_lib::whisper::WhisperManager;
+use taurscribe_lib::app::utils::clean_transcript;
+use taurscribe_lib::audio::audio_decode;
+use taurscribe_lib::audio::audio_preprocess;
+use taurscribe_lib::dictation::context::{apply_custom_vocabulary_casing, build_dynamic_prompt};
+use taurscribe_lib::speech::librispeech_wer;
+use taurscribe_lib::speech::whisper::WhisperManager;
 
 struct TestCase {
     utt_id: &'static str,

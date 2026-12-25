@@ -1,16 +1,23 @@
 //! Interactive Windows-only regression probe. Uses its own temporary editor,
 //! restores the clipboard if no other app changed it, and never types into a foreign window.
-// The app's event names; this probe sends only the overlay's.
+// The app's own modules, at the paths they have in the app.
 #[cfg(target_os = "windows")]
-#[allow(dead_code)]
-#[path = "../src/events.rs"]
-mod events;
+#[path = "../src/app"]
+mod app {
+    // The app's event names; this probe sends only the overlay's.
+    #[allow(dead_code)]
+    pub mod events;
+    pub mod overlay;
+}
 #[cfg(target_os = "windows")]
-#[path = "../src/overlay.rs"]
-mod overlay;
+#[path = "../src/dictation"]
+mod dictation {
+    pub mod text_injection;
+}
 #[cfg(target_os = "windows")]
-#[path = "../src/text_injection.rs"]
-mod text_injection;
+use app::overlay;
+#[cfg(target_os = "windows")]
+use dictation::text_injection;
 #[cfg(not(target_os = "windows"))]
 fn main() {
     eprintln!("This probe requires an interactive Windows desktop.");

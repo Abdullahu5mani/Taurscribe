@@ -7,7 +7,7 @@
 //! Output adds "output" and "ms". FLOWSCRIBE_V3_GGUF can point at another GGUF.
 
 use std::io::{BufRead, Write};
-use taurscribe_lib::llm::{FlowRequest, LLMEngine};
+use taurscribe_lib::dictation::llm::{FlowRequest, LLMEngine};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();

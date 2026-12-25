@@ -1,16 +1,18 @@
 #![allow(unused_imports, dead_code)]
 
-use crate::audio_decode::{decode_audio_interleaved_strict, decode_audio_mono_stream_strict, write_audio_excerpt};
-use crate::backup::{apply_pending_restore, inspect as backup_inspect, restore as backup_restore, Manifest};
-use crate::commands::meeting_transcript_import::{preview_meeting_transcript, read_transcript_file};
-use crate::commands::meetings::{merge_speakers_internal, open_connection, undo_merge_internal};
-use crate::db::open_app_db;
-use crate::gguf_asr::gguf_in;
-use crate::lock::Recover as _;
-use crate::recording_import::inspect as recording_inspect;
-use crate::storage::{app_data_root, resolve_dir, Area};
-use crate::test_profile::app_db_lock;
-use crate::transcript_import::parse_transcript;
+use crate::app::lock::Recover as _;
+use crate::app::test_profile::app_db_lock;
+use crate::audio::audio_decode::{
+    decode_audio_interleaved_strict, decode_audio_mono_stream_strict, write_audio_excerpt,
+};
+use crate::library::backup::{apply_pending_restore, inspect as backup_inspect, restore as backup_restore, Manifest};
+use crate::library::db::open_app_db;
+use crate::library::storage::{app_data_root, resolve_dir, Area};
+use crate::meetings::commands::meeting_transcript_import::{preview_meeting_transcript, read_transcript_file};
+use crate::meetings::commands::meetings::{merge_speakers_internal, open_connection, undo_merge_internal};
+use crate::meetings::recording_import::inspect as recording_inspect;
+use crate::meetings::transcript_import::parse_transcript;
+use crate::speech::gguf_asr::gguf_in;
 use rusqlite::Connection;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -568,7 +570,7 @@ fn c04_backup_merge_remaps_speaker_merge_turn_ids_for_undo() {
 /// (Structural check because `verify` is private to `downloader.rs`.)
 #[test]
 fn c05_verified_store_uses_atomic_write() {
-    let src = include_str!("../commands/downloader/verify.rs");
+    let src = include_str!("../speech/commands/downloader/verify.rs");
     let start = src
         .find("fn update_store_at(")
         .expect("update_store_at function must exist");
@@ -900,7 +902,7 @@ fn c11_backup_rehome_rejects_drive_prefix_segment() {
 /// restore error. (Structural check because `publish_staged_files` is `pub(super)`.)
 #[test]
 fn c12_publish_staged_files_rollback_continues_past_restore_error() {
-    let src = include_str!("../commands/downloader/staging.rs");
+    let src = include_str!("../speech/commands/downloader/staging.rs");
     let start = src
         .find("for (target, previous) in installed.into_iter().rev()")
         .expect("rollback loop must exist");
@@ -917,7 +919,7 @@ fn c12_publish_staged_files_rollback_continues_past_restore_error() {
 /// cleanup and `delete-done` always run. (Structural check because `delete_model` needs `AppHandle`.)
 #[test]
 fn c13_delete_model_tolerates_os_metadata_in_subdirectory() {
-    let src = include_str!("../commands/downloader.rs");
+    let src = include_str!("../speech/commands/downloader.rs");
     let start = src
         .find("if config.subdirectory.is_some() && base_dir.exists()")
         .expect("subdirectory cleanup in delete_model");

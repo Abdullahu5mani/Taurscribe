@@ -5,10 +5,10 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let (x, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(std::path::Path::new(&a[2])).unwrap();
+    let (x, rate) = taurscribe_lib::audio::audio_decode::decode_audio_mono_f32(std::path::Path::new(&a[2])).unwrap();
     assert_eq!(rate, 16_000);
     let t = std::time::Instant::now();
-    let m = taurscribe_lib::nemotron_diar_mlx::NemotronDiarMlx::load(std::path::Path::new(&a[1])).unwrap();
+    let m = taurscribe_lib::meetings::nemotron_diar_mlx::NemotronDiarMlx::load(std::path::Path::new(&a[1])).unwrap();
     let load = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
     let probs = m.speaker_probs(&x).unwrap();

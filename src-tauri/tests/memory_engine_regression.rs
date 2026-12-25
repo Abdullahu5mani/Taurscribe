@@ -33,9 +33,9 @@ use jfk_fixture::jfk_pcm16_preprocessed_for_asr;
 use std::time::Instant;
 
 use serde::Serialize;
-use taurscribe_lib::gguf_asr::GraniteManager;
-use taurscribe_lib::memory::{process_memory_stats, ProcessMemoryStats};
-use taurscribe_lib::whisper::WhisperManager;
+use taurscribe_lib::app::memory::{process_memory_stats, ProcessMemoryStats};
+use taurscribe_lib::speech::gguf_asr::GraniteManager;
+use taurscribe_lib::speech::whisper::WhisperManager;
 
 #[derive(Clone, Copy, PartialEq)]
 enum GraniteLoadPath {

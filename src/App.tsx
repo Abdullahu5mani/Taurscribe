@@ -1,7 +1,7 @@
-import { LibrarySearch, type MeetingFocus } from "./components/LibrarySearch";
-import type { MeetingImportRequest } from "./components/MeetingRecordingImport";
-import { TranscriptReview } from "./components/TranscriptReview";
-import { SpeechModelUnloadButton } from "./components/SpeechModelUnloadButton";
+import { LibrarySearch, type MeetingFocus } from "./shared/LibrarySearch";
+import type { MeetingImportRequest } from "./meetings/MeetingRecordingImport";
+import { TranscriptReview } from "./dictation/TranscriptReview";
+import { SpeechModelUnloadButton } from "./models/SpeechModelUnloadButton";
 import { lazy, Suspense, useEffect, useRef, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -9,83 +9,83 @@ import { Store } from "@tauri-apps/plugin-store";
 import { EVENTS } from "./events";
 // Loaded the first time Settings opens: its tabs and their CSS are a large
 // part of the app and nothing in them runs while it is closed.
-const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
-import { FLOWSCRIBE_MODEL_ID, SetupWizard, type SetupResult } from "./components/SetupWizard";
-import { TitleBar } from "./components/TitleBar";
+const SettingsModal = lazy(() => import("./settings/SettingsModal").then((m) => ({ default: m.SettingsModal })));
+import { FLOWSCRIBE_MODEL_ID, SetupWizard, type SetupResult } from "./setup/SetupWizard";
+import { TitleBar } from "./shared/TitleBar";
 import { useState } from "react";
-import { useHeaderStatus } from "./hooks/useHeaderStatus";
-import { useModels } from "./hooks/useModels";
-import { usePostProcessing } from "./hooks/usePostProcessing";
-import { useEngineSwitch } from "./hooks/useEngineSwitch";
-import type { ASREngine } from "./hooks/useEngineSwitch";
-import { useSessionState } from "./hooks/useSessionState";
-import { useRecording } from "./hooks/useRecording";
-import { useMacPermissions } from "./hooks/useMacPermissions";
-import { SetupChecklist, setupProgress } from "./components/SetupChecklist";
-import { useMicrophonePermission } from "./hooks/useMicrophonePermission";
-import { useRecordingMeeting } from "./hooks/useRecordingMeeting";
-import { useActiveMeeting } from "./hooks/useActiveMeeting";
-import { useSounds } from "./hooks/useSounds";
-import { useAppProfiles } from "./hooks/useAppProfiles";
-import { usePersonalization } from "./hooks/usePersonalization";
-import { DictationStatus } from "./components/DictationStatus";
-import { TranscriptFeed } from "./components/TranscriptFeed";
-import { FileTranscriptionPanel } from "./components/FileTranscriptionPanel";
-import { QuickSettings } from "./components/QuickSettings";
-import { SyncButton } from "./components/SyncButton";
-import { EnginePicker } from "./components/EnginePicker";
-import { useSpeechMachine } from "./hooks/useSpeechMachine";
-import { speechChoices } from "./utils/speechChoices";
-import { MeetingBanner } from "./components/MeetingBanner";
-import { UpdateBanner } from "./components/UpdateBanner";
-import { MeetingsPanel } from "./components/MeetingsPanel";
-import { speechModelChoices } from "./utils/meetingModel";
-import { ignoreSite } from "./utils/ignoredSites";
-import { useWindowLayout } from "./hooks/useWindowLayout";
-import { levelToPercent } from "./utils/audioLevel";
-import { useDualLevels } from "./hooks/useDualLevels";
-import { SessionNoticeCard } from "./components/SessionNoticeCard";
-import { SyncPairRequestCard } from "./components/SyncPairRequestCard";
-import { useDownloads } from "./hooks/useDownloads";
-import { useInitialLoad } from "./hooks/useInitialLoad";
-import { useHotkeyListeners } from "./hooks/useHotkeyListeners";
-import { useMeetingDictation } from "./hooks/meetingDictation";
-import { useModelsWatcher } from "./hooks/useModelsWatcher";
-import { useSyncedRef } from "./utils/useSyncedRef";
-import { DIARIZATION_MODEL_ID, MODELS } from "./components/settings/types";
-import type { DownloadableModel } from "./components/settings/types";
-import { beautifyModelName } from "./utils/modelDisplay";
-import "./components/TitleBar.css";
+import { useHeaderStatus } from "./shared/useHeaderStatus";
+import { useModels } from "./models/useModels";
+import { usePostProcessing } from "./dictation/usePostProcessing";
+import { useEngineSwitch } from "./models/useEngineSwitch";
+import type { ASREngine } from "./models/useEngineSwitch";
+import { useSessionState } from "./shared/useSessionState";
+import { useRecording } from "./dictation/useRecording";
+import { useMacPermissions } from "./settings/useMacPermissions";
+import { SetupChecklist, setupProgress } from "./setup/SetupChecklist";
+import { useMicrophonePermission } from "./dictation/useMicrophonePermission";
+import { useRecordingMeeting } from "./meetings/useRecordingMeeting";
+import { useActiveMeeting } from "./meetings/useActiveMeeting";
+import { useSounds } from "./dictation/useSounds";
+import { useAppProfiles } from "./dictation/useAppProfiles";
+import { usePersonalization } from "./dictation/usePersonalization";
+import { DictationStatus } from "./dictation/DictationStatus";
+import { TranscriptFeed } from "./dictation/TranscriptFeed";
+import { FileTranscriptionPanel } from "./files/FileTranscriptionPanel";
+import { QuickSettings } from "./dictation/QuickSettings";
+import { SyncButton } from "./settings/SyncButton";
+import { EnginePicker } from "./models/EnginePicker";
+import { useSpeechMachine } from "./models/useSpeechMachine";
+import { speechChoices } from "./models/speechChoices";
+import { MeetingBanner } from "./meetings/MeetingBanner";
+import { UpdateBanner } from "./settings/UpdateBanner";
+import { MeetingsPanel } from "./meetings/MeetingsPanel";
+import { speechModelChoices } from "./meetings/meetingModel";
+import { ignoreSite } from "./meetings/ignoredSites";
+import { useWindowLayout } from "./shared/useWindowLayout";
+import { levelToPercent } from "./shared/audioLevel";
+import { useDualLevels } from "./meetings/useDualLevels";
+import { SessionNoticeCard } from "./shared/SessionNoticeCard";
+import { SyncPairRequestCard } from "./settings/SyncPairRequestCard";
+import { useDownloads } from "./models/useDownloads";
+import { useInitialLoad } from "./shared/useInitialLoad";
+import { useHotkeyListeners } from "./dictation/useHotkeyListeners";
+import { useMeetingDictation } from "./dictation/meetingDictation";
+import { useModelsWatcher } from "./models/useModelsWatcher";
+import { useSyncedRef } from "./shared/useSyncedRef";
+import { DIARIZATION_MODEL_ID, MODELS } from "./settings/types";
+import type { DownloadableModel } from "./settings/types";
+import { beautifyModelName } from "./models/modelDisplay";
+import "./shared/TitleBar.css";
 import "./App.css";
-import { IconFileText, IconBolt, IconClock, IconEject, IconDownload, IconMic, IconVideo, IconLightbulb, IconSettings, IconSearch } from "./components/Icons";
-import { InPersonPanel } from "./components/InPersonPanel";
-import { getEngineForModelId, whisperCatalogId, whisperListId } from "./utils/engineUtils";
-import { useAutoUnload, AUTO_UNLOAD_OPTIONS, formatTimeoutLabel } from "./hooks/useAutoUnload";
-import { autoUnloadPillLabel, computeLabel, modelStateLabel } from "./utils/statusLabels";
-import { useSlidingIndicator } from "./hooks/useSlidingIndicator";
-import { useWindowParked } from "./hooks/useWindowParked";
-import { Menu } from "./components/Menu";
+import { IconFileText, IconBolt, IconClock, IconEject, IconDownload, IconMic, IconVideo, IconLightbulb, IconSettings, IconSearch } from "./shared/Icons";
+import { InPersonPanel } from "./meetings/InPersonPanel";
+import { getEngineForModelId, whisperCatalogId, whisperListId } from "./models/engineUtils";
+import { useAutoUnload, AUTO_UNLOAD_OPTIONS, formatTimeoutLabel } from "./models/useAutoUnload";
+import { autoUnloadPillLabel, computeLabel, modelStateLabel } from "./shared/statusLabels";
+import { useSlidingIndicator } from "./shared/useSlidingIndicator";
+import { useWindowParked } from "./shared/useWindowParked";
+import { Menu } from "./shared/Menu";
 import { OverlayScrollbarsComponent } from "overlayscrollbars-react";
 import type { EventListeners } from "overlayscrollbars";
-import { installAudioPlaybackLifecycle, setAudioPlaybackVisible } from "./utils/audioPlayback";
-import { trackScrollState } from "./utils/scrollState";
-import type { CommandResult, EngineSelectionState } from "./types/session";
+import { installAudioPlaybackLifecycle, setAudioPlaybackVisible } from "./shared/audioPlayback";
+import { trackScrollState } from "./shared/scrollState";
+import type { CommandResult, EngineSelectionState } from "./shared/types/session";
 
 
 
 
-import { settingsStore } from "./settings";
-import { setTrayState } from "./utils/tray";
-import { useTraySync } from "./hooks/useTraySync";
-import { log } from "./utils/log";
-import { mayStartDuringLoad, useInFlightLoad } from "./utils/inFlightLoad";
+import { settingsStore } from "./settings/store";
+import { setTrayState } from "./shared/tray";
+import { useTraySync } from "./shared/useTraySync";
+import { log } from "./shared/log";
+import { mayStartDuringLoad, useInFlightLoad } from "./models/inFlightLoad";
 // Last, so the identity rules (src/identity.css) sit above every component sheet.
 import "./identity.css";
 // Motion for things that open, close and change (after identity.css).
 import "./motion.css";
-import { Presence } from "./components/Presence";
-import { EXIT_MS, usePresence } from "./hooks/usePresence";
-import { leavingClass } from "./components/Presence";
+import { Presence } from "./shared/Presence";
+import { EXIT_MS, usePresence } from "./shared/usePresence";
+import { leavingClass } from "./shared/Presence";
 
 /** The badge's live levels; re-renders on its own at the 20 Hz level rate. */
 function DualChannelLevels() {
@@ -163,7 +163,7 @@ function App() {
   const [inPersonOpen, setInPersonOpen] = useState(false);
   const modeIndicator = useSlidingIndicator(modeToggleRef, ".mode-toggle-btn--active", navMode);
   // Scroll state of the main area as data attributes on it (edge fades,
-  // hover pause while scrolling); see utils/scrollState.ts.
+  // hover pause while scrolling); see shared/scrollState.ts.
   const feedScrollEvents = useMemo<EventListeners>(() => {
     let stop: (() => void) | undefined;
     return {

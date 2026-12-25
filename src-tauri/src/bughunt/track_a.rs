@@ -1,6 +1,6 @@
 #![allow(unused_imports, dead_code)]
 
-use crate::meeting_sync::{
+use crate::library::meeting_sync::{
     clear_sync_cursors, set_meeting_sync, sync_pass, this_device, AudioRef, BookmarkDoc, Bundle, MeetingDoc,
     PassReport, TurnDoc,
 };
@@ -37,7 +37,7 @@ impl Peer {
         let recordings = root.join(format!("rec-{name}"));
         std::fs::create_dir_all(recordings.join("audio")).unwrap();
         Self {
-            conn: crate::test_support::app_db(),
+            conn: crate::app::test_support::app_db(),
             recordings,
             include_audio: true,
         }
@@ -383,14 +383,14 @@ fn a04_remove_unchanged_must_check_fingerprint_inside_delete_transaction() {
     let b_db_path = root.0.join("b.db");
     let b_rec = root.0.join("rec-b");
     std::fs::create_dir_all(b_rec.join("audio")).unwrap();
-    let mut b_conn = crate::db::open_app_db(&b_db_path).unwrap();
+    let mut b_conn = crate::library::db::open_app_db(&b_db_path).unwrap();
 
     a.add_meeting("m1", "Review", None);
     a.sync(&shared);
     assert_eq!(sync_pass(&b_conn, &shared, true, &b_rec).unwrap().imported, 1);
 
     // A deletes m1 and syncs its tombstone.
-    crate::commands::meetings::delete_meeting_internal(&a.conn, a.meeting_id("m1")).unwrap();
+    crate::meetings::commands::meetings::delete_meeting_internal(&a.conn, a.meeting_id("m1")).unwrap();
     a.sync(&shared);
     assert!(shared.join("meetings/m1/deleted.json").is_file());
 
@@ -406,7 +406,7 @@ fn a04_remove_unchanged_must_check_fingerprint_inside_delete_transaction() {
 
     let db_path_writer = b_db_path.clone();
     let writer = std::thread::spawn(move || {
-        let conn2 = crate::db::open_app_db(&db_path_writer).unwrap();
+        let conn2 = crate::library::db::open_app_db(&db_path_writer).unwrap();
         conn2.execute_batch("BEGIN IMMEDIATE;").unwrap();
         conn2
             .execute(
@@ -522,16 +522,16 @@ fn a05b_non_atomic_dictation_tombstone_must_not_resurrect_deleted_dictation() {
 
 #[test]
 fn a06a_sync_setup_ignore_must_reject_path_traversal_device_id() {
-    let _guard = crate::test_profile::app_db_lock()
+    let _guard = crate::app::test_profile::app_db_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let cfg_path = crate::storage::app_data_root()
+    let cfg_path = crate::library::storage::app_data_root()
         .unwrap()
         .join("syncthing/taurscribe.json");
     let _ = std::fs::remove_file(&cfg_path);
 
     let traversal_id = format!("../options?{}", "A".repeat(45));
-    let res = tauri::async_runtime::block_on(crate::sync_setup::sync_setup_ignore(traversal_id));
+    let res = tauri::async_runtime::block_on(crate::library::sync_setup::sync_setup_ignore(traversal_id));
     let _ = std::fs::remove_file(&cfg_path);
 
     assert!(
@@ -544,7 +544,7 @@ fn a06a_sync_setup_ignore_must_reject_path_traversal_device_id() {
 fn a06b_beacon_and_add_peer_must_validate_device_ids_and_cap_seen() {
     // beacon::parse, beacon::note, add_peer, and redial are private to sync_setup.rs,
     // so we verify their validation and SEEN-cap invariants structurally.
-    let src = include_str!("../sync_setup.rs");
+    let src = include_str!("../library/sync_setup.rs");
 
     let parse_fn = src
         .split("pub fn parse(bytes: &[u8])")
@@ -579,7 +579,7 @@ fn a06b_beacon_and_add_peer_must_validate_device_ids_and_cap_seen() {
 
 #[test]
 fn a06c_behaviour_beacon_parse_and_seen_cap_enforce_device_id_rules() {
-    use crate::sync_setup::{beacon, is_valid_device_id};
+    use crate::library::sync_setup::{beacon, is_valid_device_id};
 
     // Reject path-traversal / query / fragment / lowercase / malformed IDs.
     for bad in [
@@ -639,18 +639,18 @@ fn a06c_behaviour_beacon_parse_and_seen_cap_enforce_device_id_rules() {
 #[test]
 fn a07a_taurscribe_json_must_have_private_0600_permissions_on_unix() {
     use std::os::unix::fs::PermissionsExt;
-    let _guard = crate::test_profile::app_db_lock()
+    let _guard = crate::app::test_profile::app_db_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let _helper = crate::sync_setup::HELPER_TEST_SERIAL
+    let _helper = crate::library::sync_setup::HELPER_TEST_SERIAL
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let cfg_path = crate::storage::app_data_root()
+    let cfg_path = crate::library::storage::app_data_root()
         .unwrap()
         .join("syncthing/taurscribe.json");
     let _ = std::fs::remove_file(&cfg_path);
 
-    tauri::async_runtime::block_on(crate::sync_setup::sync_setup_disable()).unwrap();
+    tauri::async_runtime::block_on(crate::library::sync_setup::sync_setup_disable()).unwrap();
     let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
     let _ = std::fs::remove_file(&cfg_path);
 
@@ -669,7 +669,7 @@ fn a07c_behaviour_private_atomic_write_is_owner_only_even_over_a_world_readable_
     let path = root.0.join("config.xml");
     std::fs::write(&path, b"<old/>").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    crate::storage::write_atomic_private(&path, b"<configuration apikey=\"k\"/>").unwrap();
+    crate::library::storage::write_atomic_private(&path, b"<configuration apikey=\"k\"/>").unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode & 0o077, 0, "A-07: a rewritten key file kept mode {mode:04o}");
     assert_eq!(std::fs::read(&path).unwrap(), b"<configuration apikey=\"k\"/>");
@@ -678,7 +678,7 @@ fn a07c_behaviour_private_atomic_write_is_owner_only_even_over_a_world_readable_
 #[test]
 fn a07b_syncthing_helper_must_not_pass_apikey_in_argv_and_must_disable_proxy() {
     // start_locked, http_client, and write_network_settings are private to syncthing_helper.rs.
-    let src = include_str!("../syncthing_helper.rs");
+    let src = include_str!("../library/sync_setup/helper.rs");
     assert!(
         !src.contains("--gui-apikey="),
         "A-07: syncthing_helper passes --gui-apikey=<key> on the command line (exposed via ps/WMI) instead of STGUIAPIKEY env var"
@@ -879,7 +879,7 @@ fn a08c_dictation_sync_must_reject_path_traversal_sync_id() {
 #[test]
 fn a09_syncthing_helper_running_must_call_try_wait() {
     // HELPER and running() are private to sync_setup::helper, so we verify structurally.
-    let src = include_str!("../syncthing_helper.rs");
+    let src = include_str!("../library/sync_setup/helper.rs");
     let running_fn = src
         .split("pub(super) fn running()")
         .nth(1)
@@ -894,11 +894,11 @@ fn a09_syncthing_helper_running_must_call_try_wait() {
 #[cfg(unix)]
 #[test]
 fn a09b_behaviour_running_reaps_a_helper_that_exited_on_its_own() {
-    use crate::sync_setup::test_helper;
-    let _helper = crate::sync_setup::HELPER_TEST_SERIAL
+    use crate::library::sync_setup::test_helper;
+    let _helper = crate::library::sync_setup::HELPER_TEST_SERIAL
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    crate::sync_setup::stop();
+    crate::library::sync_setup::stop();
     // A stand-in helper that exits at once, as a crashed Syncthing would.
     let child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
     test_helper::set_running(child);
@@ -909,7 +909,7 @@ fn a09b_behaviour_running_reaps_a_helper_that_exited_on_its_own() {
         seen = test_helper::running_port();
     }
     let recorded = test_helper::is_recorded();
-    crate::sync_setup::stop();
+    crate::library::sync_setup::stop();
     assert_eq!(
         seen, None,
         "A-09: running() still reports a helper whose process has exited"
@@ -924,7 +924,7 @@ fn a09b_behaviour_running_reaps_a_helper_that_exited_on_its_own() {
 #[test]
 fn a10_stop_must_bump_generation_checked_by_inflight_start_and_enable() {
     // start_locked, stop_with, and enable_with_folder are private to sync_setup / syncthing_helper.
-    let helper_src = include_str!("../syncthing_helper.rs");
+    let helper_src = include_str!("../library/sync_setup/helper.rs");
     let stop_with_fn = helper_src
         .split("pub(super) fn stop_with(")
         .nth(1)
@@ -939,11 +939,11 @@ fn a10_stop_must_bump_generation_checked_by_inflight_start_and_enable() {
 #[cfg(unix)]
 #[test]
 fn a10b_behaviour_stop_during_start_leaves_syncing_off() {
-    use crate::sync_setup::test_helper;
-    let _helper = crate::sync_setup::HELPER_TEST_SERIAL
+    use crate::library::sync_setup::test_helper;
+    let _helper = crate::library::sync_setup::HELPER_TEST_SERIAL
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    crate::sync_setup::stop();
+    crate::library::sync_setup::stop();
     let root = CleanupDir(temp_root("a10b"));
     let marker = root.0.join("enabled");
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -956,13 +956,13 @@ fn a10b_behaviour_stop_during_start_leaves_syncing_off() {
             // The helper comes up, then "Stop syncing" (or quit) lands while
             // the start is still under way.
             test_helper::set_running(std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap());
-            crate::sync_setup::stop();
+            crate::library::sync_setup::stop();
             Ok(())
         },
         || std::fs::write(&marker, b"on").map_err(Into::into),
     ));
     let recorded = test_helper::is_recorded();
-    crate::sync_setup::stop();
+    crate::library::sync_setup::stop();
     assert!(res.is_err(), "A-10: enable finished as if nothing had stopped it");
     assert!(
         !marker.exists(),
@@ -977,17 +977,17 @@ fn a10b_behaviour_stop_during_start_leaves_syncing_off() {
 
 #[test]
 fn a12_set_meeting_sync_away_from_default_folder_must_disable_one_click_syncthing() {
-    let _guard = crate::test_profile::app_db_lock()
+    let _guard = crate::app::test_profile::app_db_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let _helper = crate::sync_setup::HELPER_TEST_SERIAL
+    let _helper = crate::library::sync_setup::HELPER_TEST_SERIAL
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let root = CleanupDir(temp_root("a12"));
     let custom_folder = root.0.join("dropbox-sync");
     std::fs::create_dir_all(&custom_folder).unwrap();
 
-    let st_dir = crate::storage::app_data_root().unwrap().join("syncthing");
+    let st_dir = crate::library::storage::app_data_root().unwrap().join("syncthing");
     std::fs::create_dir_all(&st_dir).unwrap();
     let cfg_path = st_dir.join("taurscribe.json");
     std::fs::write(
@@ -1021,7 +1021,7 @@ fn a12_set_meeting_sync_away_from_default_folder_must_disable_one_click_syncthin
 fn a13_beacon_must_not_subtract_from_instant_now_and_must_clear_running_via_drop() {
     // Runtime underflow requires OS boot uptime < 5s on Windows/Linux and beacon is private.
     // Structurally verifiable on every platform.
-    let src = include_str!("../sync_setup.rs");
+    let src = include_str!("../library/sync_setup.rs");
     let start_on_fn = src
         .split("pub(super) fn start_on(")
         .nth(1)
@@ -1087,11 +1087,11 @@ fn a_n1_adopt_matching_must_not_silently_overwrite_and_destroy_remote_audio() {
 
 #[test]
 fn a_n2_set_meeting_sync_must_canonicalize_before_app_data_containment_check() {
-    let _guard = crate::test_profile::app_db_lock()
+    let _guard = crate::app::test_profile::app_db_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let root = CleanupDir(temp_root("an2"));
-    let data_root = crate::storage::app_data_root().unwrap();
+    let data_root = crate::library::storage::app_data_root().unwrap();
     let inside_data = data_root.join(format!("bughunt-an2-sub-{:016x}", rand::random::<u64>()));
     std::fs::create_dir_all(&inside_data).unwrap();
 
@@ -1131,7 +1131,7 @@ fn a_n2_set_meeting_sync_must_canonicalize_before_app_data_containment_check() {
 
 #[test]
 fn f02_rust_sync_import_and_new_meetings_keep_only_web_links() {
-    use crate::commands::meetings::web_link_or_empty;
+    use crate::meetings::commands::meetings::web_link_or_empty;
     for bad in [
         "javascript:alert(1)",
         "JavaScript:alert(1)",

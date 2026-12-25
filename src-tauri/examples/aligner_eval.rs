@@ -1,5 +1,5 @@
 //! Word-boundary accuracy of the bundled refiner (Tick) on simulated turns
-//! (written by `scripts/aligner/evaluate.py --manifest`).
+//! (written by `training/aligner/evaluate.py --manifest`).
 //! usage: aligner_eval <turns.jsonl> [--no-rescue] [--seeds-only] [--dump words.jsonl]
 //! Prints a JSON summary: mean / median absolute error and the share within
 //! 20/50/100 ms of the MFA reference, for the proportional estimates and the
@@ -45,13 +45,13 @@ impl Errors {
 
 /// Millisecond spans from the app's `seeds()`. The proportional formula stays there.
 fn seed_spans(words: &[String], start_ms: u64, end_ms: u64) -> Vec<(u64, u64)> {
-    let turn = taurscribe_lib::commands::align::InputTurn {
+    let turn = taurscribe_lib::meetings::commands::align::InputTurn {
         id: 0,
         text: words.join(" "),
         start: start_ms,
         end: end_ms,
     };
-    taurscribe_lib::commands::align::seeds(&turn)
+    taurscribe_lib::meetings::commands::align::seeds(&turn)
         .words
         .iter()
         .map(|word| ((word.start * 1000.0).round() as u64, (word.end * 1000.0).round() as u64))
@@ -77,7 +77,7 @@ fn main() {
     let mut refiner = if seeds_only {
         None
     } else {
-        let mut loaded = taurscribe_lib::tick::Refiner::load().unwrap();
+        let mut loaded = taurscribe_lib::speech::tick::Refiner::load().unwrap();
         if args.iter().any(|a| a == "--no-rescue") {
             loaded = loaded.without_rescue();
         }
@@ -159,7 +159,7 @@ fn main() {
         "refiner": summary(&mut e_ref),
         "refiner_seconds": (t_ref * 10.0).round() / 10.0,
         "refined_word_share": (refined_words as f64 / words_total.max(1) as f64 * 1000.0).round() / 1000.0,
-        "model_bytes": taurscribe_lib::tick::MODEL_BYTES,
+        "model_bytes": taurscribe_lib::speech::tick::MODEL_BYTES,
     });
     if groups.len() > 1 || !groups.contains_key("") {
         let by_group: serde_json::Map<String, serde_json::Value> =

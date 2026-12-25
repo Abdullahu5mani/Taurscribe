@@ -8,15 +8,15 @@
 //! usage: cargo run --release --example separation_overlap_eval -- \
 //!          <mix_set_dir> <librispeech_test_clean_dir> <campplus.onnx> <out_dir>
 use std::path::{Path, PathBuf};
-use taurscribe_lib::overlap_separation::assign_streams;
-use taurscribe_lib::speaker_embedding::{cosine_similarity, SpeakerEmbeddingEngine};
+use taurscribe_lib::meetings::overlap_separation::assign_streams;
+use taurscribe_lib::meetings::speaker_embedding::{cosine_similarity, SpeakerEmbeddingEngine};
 
 #[path = "overlap_common/loop.rs"]
 mod overlap_common;
 
 fn read(path: &Path) -> Vec<f32> {
-    let (pcm, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(path).unwrap();
-    taurscribe_lib::audio_preprocess::resample_mono_to_16k(&pcm, rate).unwrap()
+    let (pcm, rate) = taurscribe_lib::audio::audio_decode::decode_audio_mono_f32(path).unwrap();
+    taurscribe_lib::audio::audio_preprocess::resample_mono_to_16k(&pcm, rate).unwrap()
 }
 
 /// Scale-invariant SDR with no mean removal. Python `si_sdri_mean_centered`
@@ -139,7 +139,7 @@ fn main() {
             Some(_) => wrong += 1,
             None => skipped += 1,
         }
-        taurscribe_lib::voice_separation::match_preview_gain(&mut est, &mix);
+        taurscribe_lib::meetings::voice_separation::match_preview_gain(&mut est, &mix);
         let target = out.join(dir.file_name().unwrap());
         std::fs::create_dir_all(&target).unwrap();
         write(&target.join("est1.wav"), &est[0]);

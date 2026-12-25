@@ -7,7 +7,8 @@
 //! One JSON line per case: the output, how long it took and memory in use.
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
-use taurscribe_lib::{action_extraction as actions, llm};
+use taurscribe_lib::dictation::llm;
+use taurscribe_lib::meetings::action_extraction as actions;
 
 fn memory_mb() -> u64 {
     let pid = sysinfo::get_current_pid().unwrap();
@@ -68,7 +69,7 @@ fn main() {
                 let cancel = AtomicBool::new(false);
                 let started = Instant::now();
                 let date = case["meeting_date"].as_str().unwrap();
-                let items = actions::extract(1, date, &turns, use_gpu, &cancel, |_, _| {});
+                let items = actions::extract(1, date, &turns, Default::default(), use_gpu, &cancel, |_, _| {});
                 let actions_ms = started.elapsed().as_millis();
                 let title = actions::suggest_title(&turns, use_gpu, &cancel);
                 println!(

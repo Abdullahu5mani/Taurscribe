@@ -1,6 +1,6 @@
 name: App smoke test
 # A debug build of the app, started in a disposable test profile, transcribes
-# the JFK sample through its command-line interface (scripts/tests/cli_smoke.py).
+# the JFK sample through its command-line interface (tools/checks/cli_smoke.py).
 # Nightly and on demand: it needs a debug build and a 75 MB model.
 
 on:
@@ -44,4 +44,4 @@ jobs:
           while IFS='=' read -r key value; do export "$key=$value"; done <<< "$ggml_stack_env"
           bun run tauri build --debug --bundles app
       - name: Smoke test
-        run: python3 scripts/tests/cli_smoke.py --app src-tauri/target/debug/bundle/macos/Taurscribe.app --model ~/smoke-models/ggml-tiny.bin --timeout 240
+        run: python3 tools/checks/cli_smoke.py --app src-tauri/target/debug/bundle/macos/Taurscribe.app --model ~/smoke-models/ggml-tiny.bin --timeout 240

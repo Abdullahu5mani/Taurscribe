@@ -208,7 +208,7 @@ export async function createFilePanelHarness(options: FilePanelHarnessOptions = 
     (globalThis as any).requestAnimationFrame = (fn: any) => activeFilePanel!.raf(fn);
     (globalThis as any).cancelAnimationFrame = (id: number) => activeFilePanel!.cancelRaf(id);
 
-    const { FileTranscriptionPanel } = await import("../../src/components/FileTranscriptionPanel");
+    const { FileTranscriptionPanel } = await import("../../src/files/FileTranscriptionPanel");
 
     const harness = {
         calls, jobs, registrations, progressListeners, pausedListeners, dropListeners, frames,

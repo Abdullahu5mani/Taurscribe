@@ -6,11 +6,11 @@ fn main() {
     use std::path::Path;
     let a: Vec<String> = std::env::args().collect();
     let load = |p: &str| {
-        let (x, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(Path::new(p)).unwrap();
+        let (x, rate) = taurscribe_lib::audio::audio_decode::decode_audio_mono_f32(Path::new(p)).unwrap();
         if rate == 16_000 {
             x
         } else {
-            taurscribe_lib::audio_preprocess::resample_mono_to_16k(&x, rate).unwrap()
+            taurscribe_lib::audio::audio_preprocess::resample_mono_to_16k(&x, rate).unwrap()
         }
     };
 
@@ -44,7 +44,7 @@ fn main() {
         device,
         ..Default::default()
     };
-    let mut gguf = taurscribe_lib::gguf_asr::GgufAsr::load_with(Path::new(&a[1]), &options).expect("gguf load");
+    let mut gguf = taurscribe_lib::speech::gguf_asr::GgufAsr::load_with(Path::new(&a[1]), &options).expect("gguf load");
     println!("gguf loaded on {} in {:.2}s", gguf.backend(), t.elapsed().as_secs_f32());
 
     let ctx = whisper_rs::WhisperContext::new_with_params(&a[2], whisper_rs::WhisperContextParameters::default())

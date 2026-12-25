@@ -1,4 +1,4 @@
-import { useAudioWaveform } from "./hooks/useAudioWaveform";
+import { useAudioWaveform } from "./dictation/useAudioWaveform";
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";

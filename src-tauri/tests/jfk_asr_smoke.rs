@@ -11,8 +11,8 @@
 //!
 //! An explicitly requested run fails if a requested engine or the fixture is missing.
 
-use taurscribe_lib::gguf_asr::GgufAsrManager;
-use taurscribe_lib::whisper::WhisperManager;
+use taurscribe_lib::speech::gguf_asr::GgufAsrManager;
+use taurscribe_lib::speech::whisper::WhisperManager;
 
 #[path = "support/asr_reference.rs"]
 mod asr_reference;

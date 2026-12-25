@@ -3,10 +3,8 @@
 //! [{"speaker_id":"...", "chapter":"...", "path":"/absolute/clip.wav"}, ...]
 //! Rows 1 and 2 are the same reader, different chapters; row 3 a different reader.
 use std::path::PathBuf;
-use taurscribe_lib::{
-    audio_decode,
-    speaker_embedding::{self, SpeakerEmbeddingEngine, VaultSpeakerEmbedding},
-};
+use taurscribe_lib::audio::audio_decode;
+use taurscribe_lib::meetings::speaker_embedding::{self, SpeakerEmbeddingEngine, VaultSpeakerEmbedding};
 
 #[derive(serde::Deserialize)]
 struct Fixture {

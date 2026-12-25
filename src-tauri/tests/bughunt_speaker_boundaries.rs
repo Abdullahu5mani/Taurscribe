@@ -1,5 +1,5 @@
 //! Tests of voice assignment without loading models or touching captured audio.
-use taurscribe_lib::neural_diarizer::{split_mixed_speakers, SpeakerTurn};
+use taurscribe_lib::meetings::neural_diarizer::{split_mixed_speakers, SpeakerTurn};
 
 fn talk(parts: &[(usize, f32)]) -> (Vec<f32>, Vec<(u64, u64, usize)>) {
     let mut pcm = Vec::new();

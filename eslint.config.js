@@ -5,7 +5,7 @@ import reactHooks from "eslint-plugin-react-hooks";
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
-    { ignores: ["dist", "dist-windows", "src-tauri", "node_modules", "archive", "target", "taurscribe-runtime", "scripts", "tests", "**/*.d.ts"] },
+    { ignores: ["dist", "dist-windows", "src-tauri", "node_modules", "archive", "target", "taurscribe-runtime", "scripts", "tools", "training", "tests", "**/*.d.ts"] },
     {
         files: ["src/**/*.{ts,tsx}"],
         extends: [js.configs.recommended, ...tseslint.configs.recommended],
@@ -20,7 +20,7 @@ export default tseslint.config(
             "react-hooks/exhaustive-deps": "warn",
             // Unused values are an error except deliberate `_`-prefixed ones.
             "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_", varsIgnorePattern: "^_", caughtErrors: "none" }],
-            // Logging goes through src/utils/log.ts.
+            // Logging goes through src/shared/log.ts.
             "no-console": "error",
         },
     },

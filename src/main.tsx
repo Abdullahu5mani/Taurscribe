@@ -12,9 +12,9 @@ import "@fontsource/ibm-plex-serif/500.css";
 import "@fontsource/ibm-plex-serif/600.css";
 import "@fontsource/ibm-plex-mono/400.css";
 import "@fontsource/ibm-plex-mono/500.css";
-import { ErrorBoundary } from "./components/ErrorBoundary";
+import { ErrorBoundary } from "./shared/ErrorBoundary";
 import { initTheme } from "./theme";
-import { loadMeetingLiveDefault } from "./utils/meetingLive";
+import { loadMeetingLiveDefault } from "./meetings/meetingLive";
 
 // Disable right-click context menu app-wide (native desktop app behaviour)
 document.addEventListener("contextmenu", (e) => e.preventDefault());

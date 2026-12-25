@@ -79,12 +79,12 @@ pub fn jfk_pcm16_preprocessed_for_asr() -> Result<(PathBuf, Vec<f32>), String> {
     if mono.is_empty() {
         return Err("jfk.wav has no samples".into());
     }
-    let mut pcm16 = taurscribe_lib::audio_preprocess::resample_mono_to_16k(&mono, rate)?;
-    taurscribe_lib::audio_preprocess::trim_file_buffer_edges_16k(&mut pcm16);
+    let mut pcm16 = taurscribe_lib::audio::audio_preprocess::resample_mono_to_16k(&mono, rate)?;
+    taurscribe_lib::audio::audio_preprocess::trim_file_buffer_edges_16k(&mut pcm16);
     if pcm16.is_empty() {
         return Err("edge trim emptied jfk buffer".into());
     }
-    taurscribe_lib::audio_preprocess::preprocess_assembled_speech_16k(&mut pcm16);
+    taurscribe_lib::audio::audio_preprocess::preprocess_assembled_speech_16k(&mut pcm16);
     if pcm16.is_empty() {
         return Err("preprocess emptied jfk buffer".into());
     }

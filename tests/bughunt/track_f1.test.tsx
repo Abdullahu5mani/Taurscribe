@@ -38,14 +38,14 @@ await installBackend();
 const { render, renderHook, fireEvent, screen, cleanup, act, waitFor } =
   await import("@testing-library/react");
 const { Store } = await import("@tauri-apps/plugin-store");
-const { resetSettingsStore } = await import("../../src/settings");
-const { MeetingDetailTranscriptTab } = await import("../../src/components/MeetingDetailTranscriptTab");
-const { MeetingDetail } = await import("../../src/components/MeetingDetail");
-const { MeetingsPanel } = await import("../../src/components/MeetingsPanel");
-const { useSpeechMachine } = await import("../../src/hooks/useSpeechMachine");
-const { useActiveMeeting } = await import("../../src/hooks/useActiveMeeting");
-const { PARK_AFTER_MS } = await import("../../src/hooks/useWindowParked");
-const { conversationBlocks } = await import("../../src/utils/meetingTimeline");
+const { resetSettingsStore } = await import("../../src/settings/store");
+const { MeetingDetailTranscriptTab } = await import("../../src/meetings/MeetingDetailTranscriptTab");
+const { MeetingDetail } = await import("../../src/meetings/MeetingDetail");
+const { MeetingsPanel } = await import("../../src/meetings/MeetingsPanel");
+const { useSpeechMachine } = await import("../../src/models/useSpeechMachine");
+const { useActiveMeeting } = await import("../../src/meetings/useActiveMeeting");
+const { PARK_AFTER_MS } = await import("../../src/shared/useWindowParked");
+const { conversationBlocks } = await import("../../src/meetings/meetingTimeline");
 const { default: App } = await import("../../src/App");
 
 function deferred<T = void>() {

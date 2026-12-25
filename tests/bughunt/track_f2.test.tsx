@@ -18,15 +18,15 @@ mock.module("@tauri-apps/plugin-dialog", () => ({
 }));
 
 const { render, renderHook, fireEvent, screen, cleanup, act, waitFor } = await import("@testing-library/react");
-const { useRecording } = await import("../../src/hooks/useRecording");
-const { OverlaySession } = await import("../../src/hooks/overlaySession");
-const { DictationQueue } = await import("../../src/hooks/dictationQueue");
-const { createMeetingDictation } = await import("../../src/hooks/meetingDictation");
-const { useEngineSwitch } = await import("../../src/hooks/useEngineSwitch");
-const { useFileTranscriptionQueue } = await import("../../src/components/files/useFileTranscriptionQueue");
-const { FileTranscriptionPanel } = await import("../../src/components/FileTranscriptionPanel");
+const { useRecording } = await import("../../src/dictation/useRecording");
+const { OverlaySession } = await import("../../src/dictation/overlaySession");
+const { DictationQueue } = await import("../../src/dictation/dictationQueue");
+const { createMeetingDictation } = await import("../../src/dictation/meetingDictation");
+const { useEngineSwitch } = await import("../../src/models/useEngineSwitch");
+const { useFileTranscriptionQueue } = await import("../../src/files/useFileTranscriptionQueue");
+const { FileTranscriptionPanel } = await import("../../src/files/FileTranscriptionPanel");
 const { OverlayApp } = await import("../../src/OverlayApp");
-const { resetMeetingLiveModel } = await import("../../src/utils/meetingLive");
+const { resetMeetingLiveModel } = await import("../../src/meetings/meetingLive");
 
 function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -628,7 +628,7 @@ test("f18_file_job_detail_rename_while_history_saving_must_defer_db_rename", asy
         throw new Error("row does not exist yet");
     });
 
-    const { FileJobDetail } = await import("../../src/components/files/FileJobDetail");
+    const { FileJobDetail } = await import("../../src/files/FileJobDetail");
     const remembered: Record<string, string> = {};
     const savingItem = {
         id: "job-saving-1",

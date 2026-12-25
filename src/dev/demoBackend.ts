@@ -10,11 +10,11 @@
  */
 
 // Served by the Vite dev server from the project folder (the preview is dev-only).
-const playbackSample = "/scripts/harness/audio/meeting_1_dual_channel.wav";
+const playbackSample = "/tools/harness/audio/meeting_1_dual_channel.wav";
 import { DEMO_DEVICES, DEMO_SPEEDS } from "./deviceFixtures";
-import type { RecordingSource } from "../utils/meetingImport";
-import type { FileHistoryRecord } from "../types/fileHistory";
-import demoCatalog from "../data/modelCatalog.json";
+import type { RecordingSource } from "../meetings/meetingImport";
+import type { FileHistoryRecord } from "../shared/types/fileHistory";
+import demoCatalog from "../models/modelCatalog.json";
 
 /** A downloaded demo model's size on disk, from its catalog size ("948 MB", "1.5 GB"). */
 const demoBytes = (id: string) => {
@@ -97,12 +97,12 @@ let demoMeetingModel: string | null = null;
 const demoFileCancels = new Set<string>();
 let cancelDemoImport: (() => void) | null = null;
 const history: (FileHistoryRecord & {original_transcript?:string;cleaned_transcript?:string;profile_name?:string;job_id?:string|null;origin_device?:string|null;archived?:boolean})[] = [
-    { text: "Can you move the design review to Thursday at 3? Friday is packed with the launch prep.", engine: "granite", model: "granite-speech-5-nc", ago: 0.2 * HOUR, dur: 5200, proc: 410, llm: true },
-    { text: "Remind me to send Priya the updated pricing sheet before the call tomorrow.", engine: "granite", model: "granite-speech-5-nc", ago: 1.1 * HOUR, dur: 3900, proc: 380, llm: true },
+    { text: "Can you move the design review to Thursday at 3? Friday is packed with the launch prep.", engine: "granite", model: "granite-speech-5", ago: 0.2 * HOUR, dur: 5200, proc: 410, llm: true },
+    { text: "Remind me to send Priya the updated pricing sheet before the call tomorrow.", engine: "granite", model: "granite-speech-5", ago: 1.1 * HOUR, dur: 3900, proc: 380, llm: true },
     { text: "The onboarding flow should skip the hardware step when the machine has already been checked. Let's cache that result and only rerun it if the user changes GPUs.", engine: "cohere2", model: "cohere-transcribe-2.0-nano", ago: 2.4 * HOUR, dur: 9800, proc: 920, llm: true },
-    { text: "Hey team, quick update: the Windows build is green again. I'll cut a release candidate after lunch.", engine: "granite", model: "granite-speech-5-nc", ago: 5 * HOUR, dur: 6100, proc: 450, llm: true },
+    { text: "Hey team, quick update: the Windows build is green again. I'll cut a release candidate after lunch.", engine: "granite", model: "granite-speech-5", ago: 5 * HOUR, dur: 6100, proc: 450, llm: true },
     { text: "git checkout -b fix/overlay-position", engine: "whisper", model: "whisper-base-en-q5_1", ago: 26 * HOUR, dur: 2600, proc: 310, llm: false },
-    { text: "Grocery list: oat milk, two avocados, coffee beans, and something for dinner on Saturday.", engine: "granite", model: "granite-speech-5-nc", ago: 30 * HOUR, dur: 5600, proc: 400, llm: true },
+    { text: "Grocery list: oat milk, two avocados, coffee beans, and something for dinner on Saturday.", engine: "granite", model: "granite-speech-5", ago: 30 * HOUR, dur: 5600, proc: 400, llm: true },
 ].map((h, i) => ({
     id: 90 - i,
     created_at: at(h.ago),
@@ -123,7 +123,7 @@ const history: (FileHistoryRecord & {original_transcript?:string;cleaned_transcr
     origin_device: i === 1 ? "d-win" : i === 3 ? "d-mini" : null,
 }));
 history.push(
-    { id: 84, created_at: at(2 * HOUR), transcript: "We agreed to review the draft on Thursday.\nThe updated schedule will be shared tomorrow.", engine: "granite", model_id: "granite-speech-5-nc", audio_source: "Product notes.m4a", source_path: "/Users/me/Documents/Project notes/Product notes.m4a", import_method: "drop", duration_ms: 84000, processing_time_ms: 4200, grammar_llm_used: false, kind: "file" },
+    { id: 84, created_at: at(2 * HOUR), transcript: "We agreed to review the draft on Thursday.\nThe updated schedule will be shared tomorrow.", engine: "granite", model_id: "granite-speech-5", audio_source: "Product notes.m4a", source_path: "/Users/me/Documents/Project notes/Product notes.m4a", import_method: "drop", duration_ms: 84000, processing_time_ms: 4200, grammar_llm_used: false, kind: "file" },
     { id: 83, created_at: at(24 * HOUR), transcript: "Remember to send the revised proposal before Friday.", engine: "whisper", model_id: "small.en-q5_1", audio_source: "Voice memo.wav", source_path: "/Users/me/Downloads/Voice memo.wav", import_method: "picker", duration_ms: 12000, processing_time_ms: 1300, grammar_llm_used: false, kind: "file" },
     { id: 82, created_at: at(48 * HOUR), transcript: "A transcript saved before source tracking was added.", engine: "cohere2", model_id: "cohere-transcribe-2.0-nano", audio_source: "Older recording.mp3", source_path: null, import_method: null, duration_ms: 9000, processing_time_ms: 1100, grammar_llm_used: false, kind: "file" },
 );
@@ -151,7 +151,7 @@ function demoTranscriptTurns(args: Record<string, unknown>) {
 const archivedMeetings = new Set<number>();
 const meetings = [
     {
-        id: 15, session_id: "demo-playback", title: "Audio playback check (sample)", platform: "in_person", app_name: "Taurscribe",
+        id: 15, session_id: "demo-playback", title: "Hallway chat", platform: "in_person", app_name: "Taurscribe",
         url: "", created_at: at(4 * HOUR), duration_ms: 41629, category: "work",
         summary: ["Local sample audio for checking playback, seeking, bookmarks and the docked player."],
         action_items: [],
@@ -161,7 +161,7 @@ const meetings = [
         id: 12, session_id: "demo-12", title: "Weekly product sync", platform: "meet", app_name: "Google Chrome",
         url: "https://meet.google.com/abc-defg-hij", created_at: at(3 * HOUR), duration_ms: 31 * 60_000, category: "work",
         summary: [
-            "Launch moves to October 14 so the Windows installer can ship with it.",
+            "Launch moves to January 14 so the Windows installer can ship with it.",
             "Meeting detection works in Meet, Zoom and Teams; Webex still needs testing.",
             "Speaker names carry over between meetings once someone is named once.",
         ],
@@ -213,7 +213,7 @@ const meetings = [
 
 // "#preview/app?long": a two-hour weekly sync (1,200 turns) and 80 older
 // meetings, for checking how long transcripts and lists lay out and resize
-// (scripts/perf/resize_bench.py).
+// (tools/perf/resize_bench.py).
 if (demoFlag("long")) {
     const sync = meetings.find(m => m.id === 12)!;
     const base = sync.turns.filter(t => t.speaker_id !== "background");
@@ -243,7 +243,7 @@ const vault = [
 const settings: Record<string, unknown> = {
     setup_complete: true,
     active_engine: "granite",
-    granite_model: "granite-speech-5-nc",
+    granite_model: "granite-speech-5",
     enable_grammar_lm: true,
     enable_overlay: true,
     transcription_style: "Clean",
@@ -251,7 +251,7 @@ const settings: Record<string, unknown> = {
 let demoSpeechLoaded = !DEMO_NO_MODEL;
 
 const INSTALLED = new Set([
-    ...(DEMO_NO_MODEL ? [] : ["granite-speech-5-nc", "cohere-transcribe-2.0-nano", "whisper-base-en-q5_1", "whisper-small-en-q5_1"]),
+    ...(DEMO_NO_MODEL ? [] : ["granite-speech-5", "cohere-transcribe-2.0-nano", "whisper-base-en-q5_1", "whisper-small-en-q5_1"]),
     "flowscribe-350m", "taurscribe-actions-4b-q4", "speaker-campplus-en", "diarization-nemotron3", "whisper-base-en-coreml",
 ]);
 
@@ -592,7 +592,7 @@ const demoMeetings: Record<string, DemoCommand> = {
             history.unshift({
                 id, created_at: new Date().toISOString(), transcript: DEMO_DICTATION,
                 engine: "granite", duration_ms: Date.now() - recStart, grammar_llm_used: false, processing_time_ms: 390,
-                model_id: "granite-speech-5-nc", audio_source: "microphone", kind: "dictation", source_path: null, import_method: null,
+                model_id: "granite-speech-5", audio_source: "microphone", kind: "dictation", source_path: null, import_method: null,
             });
             return ok({
                 transcript: DEMO_DICTATION, kind: "dictation", meeting_id: null,
@@ -705,7 +705,7 @@ const demoMeetings: Record<string, DemoCommand> = {
             emitDemo("meeting-processing-started", { title: args.title, platform: "Imported recording" });
             setTimeout(() => {
                 emitDemo("meeting-processing-progress", { stage: "Transcribing audio while GPU speaker labeling runs (demo)" });
-                const preview = { title: args.title, model_id: "granite-speech-5-nc", paragraphs: meetings[0].turns.map(t => ({start_ms:t.start_ms,end_ms:t.end_ms,text:t.text})), completed_ms:120000,total_ms:600000 };
+                const preview = { title: args.title, model_id: "granite-speech-5", paragraphs: meetings[0].turns.map(t => ({start_ms:t.start_ms,end_ms:t.end_ms,text:t.text})), completed_ms:120000,total_ms:600000 };
                 if (demoImportStatus) {demoImportStatus.preview=preview;demoImportStatus.stage="Transcribing audio while GPU speaker labeling runs (demo)";}
                 emitDemo("meeting-processing-preview", preview);
             }, 300);
@@ -799,7 +799,7 @@ const demoMeetings: Record<string, DemoCommand> = {
         {
             const m = meetings.find((x) => x.id === args.id || x.id === args.meetingId) ?? meetings[0];
             return {
-                ...m, turns: m.turns.map(t => ({ ...t })), turn_ids: m.turns.map((_, i) => m.id * 100000 + i), transcription_model: "granite-speech-5-nc", audio_path: m.id === 15 ? playbackSample : null, transcript_raw: m.turns.map((t) => `${t.speaker_name}: ${t.text}`).join("\n"),
+                ...m, turns: m.turns.map(t => ({ ...t })), turn_ids: m.turns.map((_, i) => m.id * 100000 + i), transcription_model: "granite-speech-5", audio_path: m.id === 15 ? playbackSample : null, transcript_raw: m.turns.map((t) => `${t.speaker_name}: ${t.text}`).join("\n"),
                 speaker_count: new Set(m.turns.map((t) => t.speaker_id)).size,
                 origin_device: demoMeetingOrigin(m.id),
             };
@@ -957,7 +957,7 @@ const demoSettings: Record<string, DemoCommand> = {
         return "MacBook Air Microphone";
     },
     "get_hotkey": (_input) => {
-        return { keys: ["ControlLeft", "MetaLeft"], mode: "hold" };
+        return { keys: ["ControlLeft", DEMO_WINDOWS ? "MetaLeft" : "AltLeft"], mode: "hold" };
     },
     "get_download_status": (input) => {
         const args = demoRecord(input);
@@ -970,16 +970,16 @@ const demoSettings: Record<string, DemoCommand> = {
         ];
     },
     "list_granite_models": (_input) => {
-        if (DEMO_NO_MODEL) return []; return [{ id: "granite-speech-5-nc", display_name: "Granite Speech 5", model_type: "gguf", size_mb: 948 }];
+        if (DEMO_NO_MODEL) return []; return [{ id: "granite-speech-5", display_name: "Granite Speech 5", model_type: "gguf", size_mb: 948 }];
     },
     "list_cohere2_models": (_input) => {
         if (DEMO_NO_MODEL) return []; return [{ id: "cohere-transcribe-2.0-nano", display_name: "Cohere Transcribe 2 Nano", size_mb: 528 }];
     },
     "get_engine_selection_state": (_input) => {
-            return { active_engine: "granite", selected_model_id: "granite-speech-5-nc", loaded_engine: demoSpeechLoaded ? "granite" : null, loaded_model_id: demoSpeechLoaded ? "granite-speech-5-nc" : null, backend: "Metal", engine_loading: false, can_unload_asr: !levelTimer, asr_models_loaded: demoSpeechLoaded };
+            return { active_engine: "granite", selected_model_id: "granite-speech-5", loaded_engine: demoSpeechLoaded ? "granite" : null, loaded_model_id: demoSpeechLoaded ? "granite-speech-5" : null, backend: "Metal", engine_loading: false, can_unload_asr: !levelTimer, asr_models_loaded: demoSpeechLoaded };
     },
     "get_granite_status": (_input) => {
-        return { loaded: demoSpeechLoaded, model_id: "granite-speech-5-nc", model_type: "gguf", backend: "Metal" };
+        return { loaded: demoSpeechLoaded, model_id: "granite-speech-5", model_type: "gguf", backend: "Metal" };
     },
     "get_cohere2_status": (_input) => {
         return { loaded: false, model_id: null, model_type: null, backend: "Metal" };

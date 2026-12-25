@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the updater's latest.json (see src-tauri/src/updater.rs).
+"""Build the updater's latest.json (see src-tauri/src/app/updater.rs).
 
 Each build job writes a fragment for the platform it built:
     update-manifest.py fragment <target> <file name> <signature file>

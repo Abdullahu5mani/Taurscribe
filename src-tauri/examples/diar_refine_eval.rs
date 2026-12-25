@@ -4,13 +4,15 @@
 //! Output: JSON {"raw":[[s,e,spk]..],"first_pass":[..],"refined":[..],"report":{..}}
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn main() {
-    use taurscribe_lib::{diar_refine, neural_diarizer};
+    use taurscribe_lib::meetings::diar_refine;
+    use taurscribe_lib::meetings::neural_diarizer;
     let a: Vec<String> = std::env::args().collect();
-    let (pcm, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(std::path::Path::new(&a[2])).unwrap();
+    let (pcm, rate) = taurscribe_lib::audio::audio_decode::decode_audio_mono_f32(std::path::Path::new(&a[2])).unwrap();
     assert_eq!(rate, 16_000);
-    let model = taurscribe_lib::nemotron_diar_mlx::NemotronDiarMlx::load(std::path::Path::new(&a[1])).unwrap();
+    let model =
+        taurscribe_lib::meetings::nemotron_diar_mlx::NemotronDiarMlx::load(std::path::Path::new(&a[1])).unwrap();
     let raw = neural_diarizer::tidy_turns_with_order(model.diarize(&pcm).unwrap()).0;
-    let engine = taurscribe_lib::speaker_embedding::get_speaker_engine();
+    let engine = taurscribe_lib::meetings::speaker_embedding::get_speaker_engine();
     let mut voiceprint = |audio: &[f32]| engine.lock().ok()?.compute_embedding(audio, 16_000).ok();
     let first = diar_refine::merge_voices_with_hint(raw.clone(), &pcm, &mut voiceprint, None);
     let (refined, report) = diar_refine::refine(

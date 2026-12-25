@@ -1,8 +1,10 @@
 //! Audio boundary and state invariants. No microphone, model downloads or app DB.
 use std::path::{Path, PathBuf};
-use taurscribe_lib::audio_decode::{decode_audio_interleaved_f32, decode_audio_mono_f32, decode_audio_mono_stream};
-use taurscribe_lib::audio_preprocess::{resample_mono_to_16k, StreamingResampler};
-use taurscribe_lib::neural_diarizer::{tidy_turns_with_order, SpeakerTurn};
+use taurscribe_lib::audio::audio_decode::{
+    decode_audio_interleaved_f32, decode_audio_mono_f32, decode_audio_mono_stream,
+};
+use taurscribe_lib::audio::audio_preprocess::{resample_mono_to_16k, StreamingResampler};
+use taurscribe_lib::meetings::neural_diarizer::{tidy_turns_with_order, SpeakerTurn};
 
 struct Fixture(PathBuf);
 impl Fixture {

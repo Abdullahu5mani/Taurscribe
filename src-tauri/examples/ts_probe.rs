@@ -2,7 +2,7 @@
 //! usage: ts_probe <model.gguf> <audio.wav>
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let (pcm, rate) = taurscribe_lib::audio_decode::decode_audio_mono_f32(std::path::Path::new(&a[2])).unwrap();
+    let (pcm, rate) = taurscribe_lib::audio::audio_decode::decode_audio_mono_f32(std::path::Path::new(&a[2])).unwrap();
     assert_eq!(rate, 16_000);
     let model = transcribe_cpp::Model::load_with(std::path::Path::new(&a[1]), &transcribe_cpp::ModelOptions::default())
         .unwrap();
