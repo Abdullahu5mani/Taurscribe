@@ -93,6 +93,10 @@ pub static MAIN_WINDOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::ato
 
 #[tauri::command]
 pub fn show_main_window(app: tauri::AppHandle) {
+    #[cfg(target_os = "windows")]
+    if crate::app::webview_recovery::take_keep_hidden() {
+        return;
+    }
     if !MAIN_WINDOW_REQUESTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         crate::startup_step("window shown");
     }
@@ -112,6 +116,8 @@ pub static TRAY_ICON_SHOWN: AtomicBool = AtomicBool::new(true);
 /// learns the window is visible again (it set itself hidden on close).
 pub fn reveal_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     use tauri::Emitter;
+    #[cfg(target_os = "windows")]
+    crate::app::webview_recovery::take_keep_hidden();
     let window = app.get_webview_window("main")?;
     let _ = window.show();
     let _ = window.unminimize();

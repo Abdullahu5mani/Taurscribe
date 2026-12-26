@@ -6632,6 +6632,7 @@ dependencies = [
  "tauri-plugin-window-state",
  "tokio",
  "transcribe-cpp",
+ "webview2-com",
  "whisper-rs",
  "windows 0.58.0",
  "zip",

@@ -20,3 +20,5 @@ pub mod types;
 pub mod updater;
 pub mod utils;
 pub(crate) mod watcher;
+#[cfg(target_os = "windows")]
+pub(crate) mod webview_recovery;

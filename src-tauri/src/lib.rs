@@ -604,6 +604,11 @@ pub fn run() {
                 // show the main window.
                 focus_main_window(app_handle);
             }
+            // No window is open for a moment while dead ones are replaced.
+            #[cfg(target_os = "windows")]
+            tauri::RunEvent::ExitRequested { code: None, api, .. } if app::webview_recovery::rebuilding() => {
+                api.prevent_exit();
+            }
             tauri::RunEvent::Exit => {
                 release_outside_resources();
                 cleanup_before_exit(app_handle)
@@ -647,6 +652,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(window) = app.get_webview_window("main") {
         fit_window_to_screen(&window, true);
+        #[cfg(target_os = "windows")]
+        app::webview_recovery::watch(&window);
     }
 
     setup_tray_and_window(app)?;

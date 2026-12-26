@@ -63,6 +63,16 @@ fn emit_recording_state(app: &AppHandle, state: &AudioState) {
     );
 }
 
+/// Tells a page that has just loaded about a recording that is already running.
+#[cfg(target_os = "windows")]
+pub(crate) fn announce_running_recording(app: &AppHandle) {
+    use tauri::Manager;
+    let state = app.state::<AudioState>();
+    if state.recording_handle.lock().is_ok_and(|h| h.is_some()) {
+        emit_recording_state(app, &state);
+    }
+}
+
 /// Async, with the stream call on a blocking worker: a sync command runs on
 /// the macOS main thread, and pausing or resuming a CoreAudio stream is an
 /// IPC to the audio server (slow on Bluetooth headsets) that froze the window.

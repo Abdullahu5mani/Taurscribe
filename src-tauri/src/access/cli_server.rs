@@ -66,6 +66,18 @@ pub fn cli_ui_ready(app: tauri::AppHandle) {
     crate::app::tray::mark_shortcut_ready(&app);
 }
 
+/// The page died and a new one is loading: hold events until it listens.
+#[cfg(target_os = "windows")]
+pub fn ui_gone() {
+    UI_BUSY.store(true, std::sync::atomic::Ordering::Relaxed);
+    UI_LISTENING.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "windows")]
+pub fn ui_listening() -> bool {
+    UI_LISTENING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[tauri::command]
 pub fn cli_ui_busy(busy: bool) {
     UI_BUSY.store(busy, std::sync::atomic::Ordering::Relaxed);

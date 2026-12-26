@@ -232,6 +232,8 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = [
     "api-20",
 ] }
 [target.'cfg(windows)'.dependencies]
+# The version wry uses: brings the windows back when WebView2 dies.
+webview2-com = "0.39"
 meeting-record = "0.1"
 windows = { version = "0.58", features = [
     "Win32_System_Console",
