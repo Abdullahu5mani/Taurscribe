@@ -224,7 +224,7 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
                             )}
                         </div>
                     ) : (loading || !loaded) && speakers.length === 0 ? (
-                        <div className="vault-skeleton" data-testid="speaker-vault-skeleton" role="status" aria-label="Loading people">
+                        <div className="vault-skeleton" id="speaker-vault-skeleton" data-testid="speaker-vault-skeleton" role="status" aria-label="Loading people">
                             {[0, 1, 2].map(row => (
                                 <div key={row} className="vault-skeleton-row">
                                     <span className="vault-skeleton-avatar" />

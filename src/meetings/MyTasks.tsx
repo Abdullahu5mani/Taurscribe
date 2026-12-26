@@ -60,7 +60,7 @@ export function MyTasks({ onOpen, onClose, onChanged }: { onOpen: (meetingId: nu
         <span className="meeting-processing-elapsed">{items && !unread ? `${open.length} open` : ""}</span>
         <button type="button" className="accessibility-banner-dismiss" id="my-tasks-close" data-testid="my-tasks-close" aria-label="Close" onClick={onClose}>✕</button>
       </div>
-      {items === null ? <div className="my-tasks-skeleton" data-testid="my-tasks-skeleton" role="status" aria-label="Loading your tasks">
+      {items === null ? <div className="my-tasks-skeleton" id="my-tasks-skeleton" data-testid="my-tasks-skeleton" role="status" aria-label="Loading your tasks">
           {[0, 1, 2].map(i => <div key={i} className="my-task-skeleton library-skeleton" aria-hidden="true"><span /><span /></div>)}
         </div>
         : unread ? <p className="bulk-names-muted">Couldn't read your action items. Close this and open it again to retry.</p>

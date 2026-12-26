@@ -11,7 +11,7 @@ const at = (seconds: number) => ({ '--at': `${seconds.toFixed(2)}s` }) as React.
 function Stage({ id, seconds, label, children }: { id: string; seconds: number; label: string; children: React.ReactNode }) {
   const [run, setRun] = useState(0);
   return (
-    <div className="wz-demo" role="img" aria-label={label} data-testid={id}>
+    <div className="wz-demo" role="img" aria-label={label} id={id} data-testid={id}>
       <div key={run} className={`wz-demo-run ${id}`} style={{ animationDuration: `${seconds}s` }}
         onAnimationEnd={e => { if (e.target === e.currentTarget) setRun(r => r + 1); }}>
         {children}

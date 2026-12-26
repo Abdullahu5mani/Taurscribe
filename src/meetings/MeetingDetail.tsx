@@ -582,7 +582,7 @@ export function MeetingDetail(props: MeetingDetailProps) {
           </div>
         ) : (
           // Until the meeting is read: one placeholder shaped like the page, never an empty message.
-          <div className="meeting-detail-skeleton" data-testid="meeting-detail-skeleton" role="status" aria-label="Loading meeting">
+          <div className="meeting-detail-skeleton" id="meeting-detail-skeleton" data-testid="meeting-detail-skeleton" role="status" aria-label="Loading meeting">
             <span className="meeting-skeleton-title" />
             <span className="meeting-skeleton-meta" />
             <span className="meeting-skeleton-tabs" />

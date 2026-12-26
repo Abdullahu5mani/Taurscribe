@@ -77,7 +77,7 @@ export function StorageUsageCard() {
                 {usage && <span className="storage-usage-total" data-testid="storage-usage-total">{formatUsageBytes(total)}</span>}
             </div>
             {!usage && !failed && (
-                <div role="status" aria-label="Measuring…" data-testid="storage-usage-loading">
+                <div role="status" aria-label="Measuring…" id="storage-usage-loading" data-testid="storage-usage-loading">
                     {PARTS.map(p => (
                         <div key={p.key} className="storage-skeleton-row" aria-hidden="true">
                             <span className="storage-skeleton-bar" /><span className="storage-skeleton-bar" />

@@ -266,7 +266,7 @@ export function StorageTab() {
     // A failed re-read keeps what is on screen.
     if (!areas && loadError) return <p className="storage-warning storage-warning--error">{loadError}</p>;
     if (!areas) return (
-        <div className="storage-tab" role="status" aria-label="Checking folders…" data-testid="storage-loading">
+        <div className="storage-tab" role="status" aria-label="Checking folders…" id="storage-loading" data-testid="storage-loading">
             <h3 className="settings-section-title">Where files are kept</h3>
             {[0, 1].map((i) => (
                 <div key={i} className="setting-card storage-card storage-skeleton" aria-hidden="true">

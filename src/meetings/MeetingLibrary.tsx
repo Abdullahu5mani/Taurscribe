@@ -363,7 +363,7 @@ export function MeetingLibrary({
             const isCollapsed = !!collapsedPlatforms[plat];
             return (
               <div key={plat} className="meeting-platform-group">
-                <button type="button" className="meeting-platform-group-header" aria-expanded={!isCollapsed}
+                <button type="button" id={`meeting-platform-${plat}`} data-testid={`meeting-platform-${plat}`} className="meeting-platform-group-header" aria-expanded={!isCollapsed}
                   onClick={() => setCollapsedPlatforms(prev => ({ ...prev, [plat]: !prev[plat] }))}>
                   <span className="platform-group-title-wrap">
                     <span className="platform-group-chevron">

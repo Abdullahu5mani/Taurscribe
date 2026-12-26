@@ -33,7 +33,7 @@ export function AlignSettings() {
     <div className="setting-card-header">
       <span className="setting-card-label">Refine word timing</span>
       <label className="switch"><input id="align-enable" type="checkbox" role="switch" aria-label="Offer Refine word timing in meetings" data-testid="align-enable"
-        checked={status?.enabled ?? false} disabled={busy || !status?.supported}
+        checked={status?.enabled ?? false} aria-checked={status?.enabled ?? false} disabled={busy || !status?.supported}
         onChange={event => { const enabled = event.target.checked; void run(() => invoke("set_align_enabled", { enabled })); }} /><span className="slider round" /></label>
     </div>
     <p className="setting-card-desc">Adds a button to meetings that lines playback up with each spoken word. English only, less exact in noisy audio. Runs on this computer and never changes the transcript.</p>
