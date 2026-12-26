@@ -181,7 +181,7 @@ test("the setup checklist names the shortcut in use, and follows a change", asyn
 const hardware = {
     platform: "linux", platform_label: "Linux", os_detail: "Linux", arch: "x86_64", is_apple_silicon: false, cpu_name: "Ryzen", cpu_cores: 16,
     ram_total_gb: 32, ram_used_gb: 8, gpu_name: "AMD Radeon RX 7800 XT", gpu_cores: null, metal_version: null, vram_gb: 16,
-    neural_accelerator: "CPU Vector SIMD Execution Engine", ane_available: false, cuda_available: false, directml_available: false, vulkan_available: false,
+    neural_accelerator: "Not used",
     sim_dsp: "AVX2", audio_driver: "PipeWire", whisper_framework: "whisper.cpp · CPU", whisper_coreml_models: [], granite_framework: "transcribe.cpp · CPU",
     grammar_framework: "llama.cpp · CPU", active_engine: "granite", active_model_id: null, active_backend: "",
 };
@@ -195,10 +195,10 @@ test("About shows the GPU a Vulkan or ROCm build uses instead of calling it the 
         view.unmount();
         return text;
     };
-    expect(await badge({ vulkan_available: true })).toBe("Vulkan");
-    expect(await badge({ platform: "windows", directml_available: true, vulkan_available: true })).toBe("Vulkan");
+    expect(await badge({ whisper_framework: "whisper.cpp · Vulkan GPU" })).toBe("Vulkan");
+    expect(await badge({ whisper_framework: "whisper.cpp · NVIDIA CUDA" })).toBe("NVIDIA CUDA");
     expect(await badge({ whisper_framework: "whisper.cpp · AMD ROCm (HIP)" })).toBe("AMD ROCm");
-    expect(await badge({})).toBe("CPU Accelerated");
+    expect(await badge({})).toBe("Processor");
 });
 
 test("a dictation that fails on setup's last page says why there", async () => {

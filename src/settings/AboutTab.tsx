@@ -28,6 +28,15 @@ function badgeFor(framework: string): string {
     return 'about-badge--gpu';
 }
 
+/** The chip beside the heading: what this build runs speech on, from the same description. */
+function chipFor(framework: string): { label: string; className: string } {
+    if (framework.includes('Metal')) return { label: 'Apple Metal', className: 'about-chip-badge--apple' };
+    if (framework.includes('CUDA')) return { label: 'NVIDIA CUDA', className: 'about-chip-badge--cuda' };
+    if (framework.includes('Vulkan')) return { label: 'Vulkan', className: 'about-chip-badge--directml' };
+    if (framework.includes('ROCm')) return { label: 'AMD ROCm', className: 'about-chip-badge--directml' };
+    return { label: 'Processor', className: 'about-chip-badge--cpu' };
+}
+
 /** The part after " · ", e.g. "Metal GPU". */
 function backendOf(framework: string): string {
     return framework.split(' · ').slice(1).join(' · ') || framework;
@@ -48,10 +57,6 @@ export interface HardwareDiagnostics {
     metal_version: string | null;
     vram_gb: number | null;
     neural_accelerator: string;
-    ane_available: boolean;
-    cuda_available: boolean;
-    directml_available: boolean;
-    vulkan_available: boolean;
     sim_dsp: string;
     audio_driver: string;
     whisper_framework: string;
@@ -211,29 +216,9 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <div className="about-section-header">
                     <h4 className="setting-card-label-plain" style={{ margin: 0 }}>Hardware & AI Acceleration</h4>
-                    {hw?.is_apple_silicon ? (
-                        <span className="about-chip-badge about-chip-badge--apple" title="Apple Neural Engine & Metal active">
-                            <span className="about-chip-dot" /> Apple Silicon ANE
-                        </span>
-                    ) : hw?.cuda_available ? (
-                        <span className="about-chip-badge about-chip-badge--cuda" title="NVIDIA CUDA & Tensor Cores active">
-                            <span className="about-chip-dot" /> NVIDIA CUDA
-                        </span>
-                    ) : hw?.vulkan_available ? (
-                        <span className="about-chip-badge about-chip-badge--directml" title="Vulkan GPU acceleration active">
-                            <span className="about-chip-dot" /> Vulkan
-                        </span>
-                    ) : hw?.whisper_framework?.includes('ROCm') ? (
-                        <span className="about-chip-badge about-chip-badge--directml" title="AMD ROCm GPU acceleration active">
-                            <span className="about-chip-dot" /> AMD ROCm
-                        </span>
-                    ) : hw?.directml_available ? (
-                        <span className="about-chip-badge about-chip-badge--directml" title="Microsoft DirectML active">
-                            <span className="about-chip-dot" /> DirectML
-                        </span>
-                    ) : (
-                        <span className="about-chip-badge about-chip-badge--cpu" title="CPU Vector SIMD active">
-                            <span className="about-chip-dot" /> CPU Accelerated
+                    {hw && (
+                        <span className={`about-chip-badge ${chipFor(hw.whisper_framework).className}`} title="What this build runs speech on">
+                            <span className="about-chip-dot" /> {chipFor(hw.whisper_framework).label}
                         </span>
                     )}
                 </div>
@@ -247,7 +232,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
 
                             <div className="about-row">
                                 <span className="about-row-label">Processor</span>
-                                <span className="about-row-value">{hw.cpu_name} · {hw.cpu_cores} Cores</span>
+                                <span className="about-row-value">{hw.cpu_name} · {hw.cpu_cores} {hw.is_apple_silicon ? 'cores' : 'threads'}</span>
                             </div>
 
                             <div className="about-row">
@@ -298,7 +283,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                             </div>
 
                             <div className="about-row">
-                                <span className="about-row-label">DSP Vector SIMD</span>
+                                <span className="about-row-label">Processor instructions</span>
                                 <span className="about-row-value">{hw.sim_dsp}</span>
                             </div>
 
@@ -321,7 +306,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                                 <div className="about-engine-desc">{hw.whisper_framework}</div>
                                 {hw.whisper_coreml_models.length > 0 && (
                                     <div className="about-engine-extra">
-                                        Neural Engine encoder: {hw.whisper_coreml_models.join(', ')} (up to 85× real time)
+                                        Neural Engine encoder: {hw.whisper_coreml_models.join(', ')}
                                     </div>
                                 )}
                             </div>

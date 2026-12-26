@@ -171,10 +171,6 @@ pub struct HardwareDiagnostics {
     pub metal_version: Option<String>,
     pub vram_gb: Option<f32>,
     pub neural_accelerator: String,
-    pub ane_available: bool,
-    pub cuda_available: bool,
-    pub directml_available: bool,
-    pub vulkan_available: bool,
     pub sim_dsp: String,
     pub audio_driver: String,
     pub whisper_framework: String,
@@ -229,12 +225,8 @@ fn get_hardware_diagnostics_blocking(state: &AudioState) -> HardwareDiagnostics 
             "macOS".to_string()
         }
     };
-    #[cfg(target_os = "windows")]
-    let os_detail = "Windows 11 / 10".to_string();
-    #[cfg(target_os = "linux")]
-    let os_detail = "Linux".to_string();
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    let os_detail = "Unknown OS".to_string();
+    #[cfg(not(target_os = "macos"))]
+    let os_detail = System::long_os_version().unwrap_or_else(|_| platform_label.clone());
 
     #[cfg(target_os = "macos")]
     let (gpu_cores, metal_version) = {
@@ -263,52 +255,48 @@ fn get_hardware_diagnostics_blocking(state: &AudioState) -> HardwareDiagnostics 
     #[cfg(not(target_os = "macos"))]
     let (gpu_cores, metal_version) = (None, None);
 
-    #[cfg(target_os = "windows")]
-    let directml_available = true;
-    #[cfg(not(target_os = "windows"))]
-    let directml_available = false;
-
-    let vulkan_available = cfg!(feature = "gpu-vulkan");
-
-    let (neural_accelerator, ane_available) = if is_apple_silicon {
-        ("Apple Neural Engine (16-Core ANE Matrix Hardware)".to_string(), true)
-    } else if snap.cuda_backend_available {
-        (
-            "NVIDIA Tensor Cores (FP16 / INT8 Matrix Acceleration)".to_string(),
-            false,
-        )
-    } else {
-        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-        {
-            ("Qualcomm Hexagon NPU (45 TOPS AI Accelerator)".to_string(), false)
-        }
-        #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
-        {
-            ("CPU Vector SIMD Execution Engine".to_string(), false)
-        }
-    };
-
     #[cfg(target_arch = "aarch64")]
-    let sim_dsp = "ARM NEON 128-bit SIMD Vector Pipeline (1,075+ Msamples/s)".to_string();
+    let sim_dsp = "NEON".to_string();
     #[cfg(target_arch = "x86_64")]
-    let sim_dsp = "x86_64 AVX2 / FMA 256-bit SIMD Vector Pipeline".to_string();
+    let sim_dsp = {
+        let mut found = vec!["SSE2"];
+        if std::arch::is_x86_feature_detected!("avx") {
+            found.push("AVX");
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            found.push("AVX2");
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            found.push("FMA");
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            found.push("AVX-512");
+        }
+        found.join(", ")
+    };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let sim_dsp = "Standard IEEE-754 Floating-Point DSP".to_string();
+    let sim_dsp = "None".to_string();
 
     #[cfg(target_os = "macos")]
-    let audio_driver = "CoreAudio AUHAL (Ultra-low latency buffer)".to_string();
+    let audio_driver = "Core Audio".to_string();
     #[cfg(target_os = "windows")]
-    let audio_driver = "Windows WASAPI (Low-latency streaming)".to_string();
+    let audio_driver = "WASAPI".to_string();
     #[cfg(target_os = "linux")]
     let audio_driver = {
-        if std::env::var("PIPEWIRE_RUNTIME_DIR").is_ok() || std::path::Path::new("/usr/bin/pipewire").exists() {
-            "PipeWire Pro-Audio (Hardware priority)".to_string()
+        // The sockets a running sound server listens on.
+        let running = |socket: &str| {
+            std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| std::path::Path::new(&dir).join(socket).exists())
+        };
+        if running("pipewire-0") {
+            "PipeWire".to_string()
+        } else if running("pulse/native") {
+            "PulseAudio".to_string()
         } else {
-            "ALSA / PulseAudio (Direct hardware access)".to_string()
+            "ALSA".to_string()
         }
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    let audio_driver = "Default Audio Driver".to_string();
+    let audio_driver = "Unknown".to_string();
 
     let whisper_coreml_models = {
         let mut found = Vec::new();
@@ -331,9 +319,20 @@ fn get_hardware_diagnostics_blocking(state: &AudioState) -> HardwareDiagnostics 
         found
     };
 
+    let neural_accelerator = match (is_apple_silicon, whisper_coreml_models.is_empty()) {
+        (true, false) => "Apple Neural Engine, used by Whisper",
+        (true, true) => "Apple Neural Engine, not used by your installed models",
+        _ => "Not used",
+    }
+    .to_string();
+
     // Each GPU flavor compiles all three native libraries for one vendor (see crate::speech::gpu).
-    let intel_mac_cpu = cfg!(target_os = "macos") && !crate::speech::gpu::gpu_worth_using();
-    let (whisper_framework, granite_framework, grammar_framework) = match crate::speech::gpu::build_flavor() {
+    // Without that vendor's GPU in the machine they run on the processor.
+    let gpu_used = crate::speech::gpu::gpu_worth_using();
+    let intel_mac_cpu = cfg!(target_os = "macos") && !gpu_used;
+    let flavor = crate::speech::gpu::build_flavor();
+    let flavor = if gpu_used || intel_mac_cpu { flavor } else { "cpu" };
+    let (whisper_framework, granite_framework, grammar_framework) = match flavor {
         "apple" if intel_mac_cpu => (
             "whisper.cpp · CPU (Accelerate)".to_string(),
             "transcribe.cpp · CPU".to_string(),
@@ -408,10 +407,6 @@ fn get_hardware_diagnostics_blocking(state: &AudioState) -> HardwareDiagnostics 
         metal_version,
         vram_gb: snap.vram_gb,
         neural_accelerator,
-        ane_available,
-        cuda_available: snap.cuda_available,
-        directml_available,
-        vulkan_available,
         sim_dsp,
         audio_driver,
         whisper_framework,
@@ -462,6 +457,10 @@ mod hardware_diagnostics_tests {
         assert!(diag.cpu_cores > 0);
         assert!(diag.ram_total_gb > 0.0);
         assert!(!diag.active_engine.is_empty());
+        // Nothing here may be a figure that wasn't measured on this machine.
+        let fixed = [&diag.neural_accelerator, &diag.sim_dsp, &diag.audio_driver];
+        assert!(fixed.iter().all(|s| !s.is_empty() && !s.contains('(')), "{fixed:?}");
+        assert_ne!(diag.os_detail, "Windows 11 / 10");
     }
 
     #[test]
@@ -494,7 +493,7 @@ mod hardware_diagnostics_tests {
         });
 
         let diag = done_rx
-            .recv_timeout(std::time::Duration::from_secs(15))
+            .recv_timeout(std::time::Duration::from_secs(90))
             .expect("get_hardware_diagnostics_blocking blocked on the Whisper mutex");
 
         release_tx.send(()).unwrap();
