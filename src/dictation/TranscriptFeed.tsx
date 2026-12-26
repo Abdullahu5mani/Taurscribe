@@ -53,6 +53,22 @@ const transcriptPreview = (text: string) => {
     return `${text.slice(0, TRANSCRIPT_PREVIEW_CHARS).trimEnd()}…`;
 };
 
+const engineName = (engine: string) => engine === "cohere2" ? "Cohere" : engine === "qwen3" ? "Qwen3" : engine === "granite" ? "Granite"
+    : engine === "parakeet" ? "Parakeet" : engine === "whisper" ? "Whisper" : engine;
+
+/** The engine most rows used. A row names its engine only when it differs from this one. */
+export function usualEngine(rows: { engine?: string | null }[]): string | null {
+    const counts = new Map<string, number>();
+    let best: string | null = null;
+    for (const row of rows) {
+        if (!row.engine) continue;
+        const n = (counts.get(row.engine) ?? 0) + 1;
+        counts.set(row.engine, n);
+        if (best === null || n > (counts.get(best) ?? 0)) best = row.engine;
+    }
+    return best;
+}
+
 /** Use readable prose, reserving monospace for command and code snippets. */
 function TranscriptText({ text }: { text: string }) {
     const preview = useMemo(() => transcriptPreview(text), [text]);
@@ -70,6 +86,8 @@ function TranscriptFeedComponent({
     const [reviewId, setReviewId] = useState<number | null>(null);
     const [items, setItems] = useState<TranscriptRecord[]>([]);
     const [loadError, setLoadError] = useState("");
+    // Until the first answer for the current view, a skeleton stands in: no empty state flashes.
+    const [loaded, setLoaded] = useState(false);
     const feedRef = useRef<HTMLDivElement>(null);
     const scrollAnchorRef = useRef<ReturnType<typeof captureFeedAnchor>>(null);
     useLayoutEffect(() => {
@@ -120,10 +138,11 @@ function TranscriptFeedComponent({
             scrollAnchorRef.current = captureFeedAnchor(feedRef.current);
             setLoadError("");
             setItems(rows);
+            setLoaded(true);
             setHasMore(response.length >= limit);
         } catch (e) {
             log.error("[TranscriptFeed] Failed to load history:", e);
-            if (mountedRef.current && request === historyGenerationRef.current) setLoadError(String(e));
+            if (mountedRef.current && request === historyGenerationRef.current) { setLoadError(String(e)); setLoaded(true); }
         }
     }, []);
 
@@ -163,6 +182,8 @@ function TranscriptFeedComponent({
         if (firstView.current) { firstView.current = false; return; }
         limitRef.current = FEED_PAGE_SIZE;
         seenIds.current = null;
+        setLoaded(false);
+        setItems([]);
         void loadHistory();
     }, [showArchived, loadHistory]);
 
@@ -270,6 +291,8 @@ function TranscriptFeedComponent({
         }
     };
 
+    const usual = useMemo(() => usualEngine(items), [items]);
+
     return (
         <div
             ref={feedRef}
@@ -282,21 +305,27 @@ function TranscriptFeedComponent({
         >
             <Presence show={reviewId !== null}>{reviewId !== null && <TranscriptReview key={reviewId} id={reviewId} onClose={() => setReviewId(null)} onRemember={onRemember} onChanged={() => void loadHistory()} />}</Presence>
             {actionError && <p id="feed-copy-error" data-testid="feed-copy-error" className="file-card-error" role="alert">{actionError}</p>}
-            {(items.length > 0 || showArchived) && (
+            {(!loaded || items.length > 0 || showArchived) && (
                 <div className="feed-section-head">
                     <h2 className="feed-section-title">{showArchived ? "Archived dictations" : "Recent dictations"}</h2>
                     <button type="button" className="feed-view-toggle" id="feed-archive-view" data-testid="feed-archive-view"
                         onClick={() => setShowArchived(v => !v)}>{showArchived ? "Back to dictations" : "Archived"}</button>
                 </div>
             )}
-            {items.length === 0 && (loadError
+            {!loaded && (
+                <div className="feed-skeleton" id="feed-skeleton" data-testid="feed-skeleton" aria-busy="true" aria-label="Loading dictations">
+                    {[0, 1, 2].map(i => <div key={i} className="feed-skeleton-row" aria-hidden="true"><span /><span /></div>)}
+                </div>
+            )}
+            {loaded && items.length === 0 && (loadError
                 ? <div className="feed-empty" id="feed-load-error" data-testid="feed-load-error" role="alert"><p className="feed-empty-title">Couldn't load your dictations</p><p className="feed-empty-hint">{loadError}</p><button type="button" className="feed-view-toggle" id="feed-load-retry" data-testid="feed-load-retry" onClick={() => void loadHistory()}>Try again</button></div>
                 : showArchived
-                ? <div className="feed-empty" id="feed-empty-state" data-testid="feed-empty-state"><p className="feed-empty-title">Nothing archived</p><p className="feed-empty-hint">Archive a dictation to keep it out of the feed without deleting it.</p></div>
-                : <div className="feed-empty" id="feed-first-use-state" data-testid="feed-empty-state"><p className="feed-empty-title">Your words, saved here</p><p className="feed-empty-hint">Dictate a thought to start your history.</p><button type="button" className="feed-view-toggle" id="feed-archive-view-empty" data-testid="feed-archive-view-empty" onClick={() => setShowArchived(true)}>View archived</button></div>)}
+                ? <div className="feed-empty" id="feed-empty-state" data-testid="feed-empty-state"><p className="feed-empty-title">Nothing archived</p><p className="feed-empty-hint">Archived dictations leave the feed but are not deleted.</p></div>
+                : <div className="feed-empty" id="feed-first-use-state" data-testid="feed-empty-state"><p className="feed-empty-title">No dictations yet</p><button type="button" className="feed-view-toggle" id="feed-archive-view-empty" data-testid="feed-archive-view-empty" onClick={() => setShowArchived(true)}>View archived</button></div>)}
 
             {items.map((item, index) => {
                 const isLatest = index === 0;
+                const showEngine = !!item.engine && item.engine !== usual;
                 const day = dictationDay(item.created_at);
                 const startsDay = index === 0 || day !== dictationDay(items[index - 1].created_at);
                 return (
@@ -313,11 +342,17 @@ function TranscriptFeedComponent({
                             role="article"
                             aria-label={`Transcript recorded at ${formatTimestamp(item.created_at)}`}
                             onContextMenu={e => { e.preventDefault(); setMenu({ id: item.id, x: e.clientX, y: e.clientY }); }}
+                            onClick={e => {
+                                // The whole row opens the review; its buttons and a text selection don't.
+                                if ((e.target as HTMLElement).closest("button, a, input, textarea, select")) return;
+                                if (window.getSelection?.()?.toString()) return;
+                                setReviewId(item.id);
+                            }}
                         >
-                            {/* The margin: when, with which engine, on which computer, in a ledger column. */}
+                            {/* The margin: when, on which computer, and the engine only when it isn't the usual one. */}
                             <div className="feed-margin">
                                 <time className="feed-timestamp" dateTime={item.created_at}>{formatTime(item.created_at)}</time>
-                                {item.engine && <span className="feed-meta" title="Recognition engine">{item.engine === "cohere2" ? "Cohere" : item.engine === "qwen3" ? "Qwen3" : item.engine === "granite" ? "Granite" : item.engine === "parakeet" ? "Parakeet" : item.engine === "whisper" ? "Whisper" : item.engine}</span>}
+                                {showEngine && <span className="feed-meta" title="Recognition engine">{engineName(item.engine)}</span>}
                                 {item.profile_name && <span className="feed-meta" title={`App profile: ${item.profile_name}`}>{item.profile_name}</span>}
                                 <DeviceChip origin={item.origin_device} className="feed-meta" plain />
                             </div>

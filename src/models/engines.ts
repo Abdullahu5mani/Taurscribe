@@ -35,7 +35,6 @@ export interface EngineRecord {
      */
     reloadWhen: "selected" | "selected-or-list" | "list";
     launchLoading: (modelId: string) => string;
-    launchLoaded: string;
     launchFailed: string;
 }
 
@@ -54,7 +53,6 @@ export const ENGINES: Record<EngineId, EngineRecord> = {
         clearsNoticeOnReload: true,
         reloadWhen: "selected",
         launchLoading: () => "Loading Whisper...",
-        launchLoaded: "Whisper model loaded",
         launchFailed: "Failed to auto-load Whisper",
     },
     granite: {
@@ -71,7 +69,6 @@ export const ENGINES: Record<EngineId, EngineRecord> = {
         skipLog: "[LOADING] Skipping handleSwitchToGranite — already loading",
         reloadWhen: "selected-or-list",
         launchLoading: (modelId) => `Loading Granite (${modelId})...`,
-        launchLoaded: "Granite model loaded",
         launchFailed: "Failed to auto-load Granite",
     },
     cohere2: {
@@ -87,7 +84,6 @@ export const ENGINES: Record<EngineId, EngineRecord> = {
         clearsNoticeOnReload: true,
         reloadWhen: "list",
         launchLoading: (modelId) => `Loading Cohere Transcribe (${modelId})...`,
-        launchLoaded: "Cohere Transcribe model loaded",
         launchFailed: "Failed to auto-load Cohere Transcribe",
     },
 };

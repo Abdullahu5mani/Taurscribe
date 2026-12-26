@@ -176,7 +176,6 @@
   color: var(--text-secondary);
 }
 
-.library-footer-note { margin-left: auto; }
 .library-footer-spacer { flex: 1; }
 .library-footer-question { font-size: 12px; color: var(--text-primary); }
 .library-footer--actions { gap: 8px; padding: 12px 20px; }
@@ -402,17 +401,22 @@
 
 @keyframes library-spin { to { transform: rotate(360deg); } }
 
-.library-skeleton { display: grid; gap: 10px; }
+/* The one loading placeholder. Each bar stands for a list row: a 14px bar on
+   a 36px pitch, inset like row text, so real rows replace it without a jump.
+   Composite rows (two bars per row) override gap and padding. */
+.library-skeleton { display: grid; gap: 22px; padding: 11px 12px; }
 .library-skeleton span {
+  display: block;
   height: 14px;
   border-radius: 6px;
   background: linear-gradient(90deg, var(--ink-05), var(--ink-08), var(--ink-05));
   background-size: 200% 100%;
   animation: library-shimmer 1.2s ease-in-out infinite;
 }
-.library-skeleton span:nth-child(2) { width: 85%; }
-.library-skeleton span:nth-child(3) { width: 60%; }
+.library-skeleton span:nth-child(3n + 2) { width: 70%; }
+.library-skeleton span:nth-child(3n) { width: 50%; }
 @keyframes library-shimmer { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .library-skeleton span { animation: none; } }
 
 /* ── Library search ────────────────────────────────────────────────────── */
 .library-search-bar {
@@ -555,19 +559,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Which kind of record a hit is: quiet text, since every hit has one. */
 .library-kind-badge {
   flex-shrink: 0;
-  padding: 1px 6px;
-  border-radius: 5px;
-  font-size: 10px;
-  font-weight: 500;
-  letter-spacing: 0.02em;
-  border: 1px solid var(--ink-15);
-  color: var(--text-secondary);
-  background: rgba(var(--ink-rgb), 0.06);
+  font-size: 11px;
+  color: var(--text-muted);
 }
-
-/* Meetings, dictations and files share one neutral ink badge; the label says which. */
 
 .library-hit-meta {
   display: flex;

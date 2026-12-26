@@ -699,7 +699,7 @@ function App() {
       setEngineSelectionState(current => current ? {
         ...current, loaded_engine: null, loaded_model_id: null, asr_models_loaded: false,
       } : current);
-      setHeaderStatus("Speech models unloaded — RAM freed. Models reload when needed.");
+      setHeaderStatus("Speech model unloaded. It loads again when needed.");
       try {
         const backend = await invoke<string>("get_backend_info");
         setBackendInfo(backend);
@@ -1221,16 +1221,20 @@ function App() {
                   title={`Runs on ${recordReadinessMeta.backend}`}>
                   · {computeLabel(recordReadinessMeta.backend)}
                 </span>}
-                <span className={`eng-chip-state eng-chip-state--${recordReadinessMeta.phase.toLowerCase().replace(/[^a-z]+/g, "-")}`}>
+                {/* Ready is the normal state, and the heading already says Listening:
+                    only the other states are named. */}
+                {recordReadinessMeta.phase !== "READY" && recordReadinessMeta.phase !== "RECORDING" && <span className={`eng-chip-state eng-chip-state--${recordReadinessMeta.phase.toLowerCase().replace(/[^a-z]+/g, "-")}`}>
                   · {modelStateLabel(recordReadinessMeta.phase, navMode === "files" ? "files" : "mic")}
-                </span>
+                </span>}
                 <span className="eng-chip-caret" aria-hidden="true">▾</span>
               </button>
-              <SpeechModelUnloadButton
+              {/* In Files the memory menu next to the chip has "Free memory now";
+                  the button stays only when another engine's model is loaded. */}
+              {(navMode === "mic" || (loadedEngine !== activeEngine && engineSelectionState?.asr_models_loaded === true)) && <SpeechModelUnloadButton
                 loaded={engineSelectionState?.asr_models_loaded === true}
                 available={engineSelectionState?.can_unload_asr === true}
                 busy={modelUnloadBusy} unloading={isUnloadingModel}
-                onUnload={() => { void handleEjectModel(); }} />
+                onUnload={() => { void handleEjectModel(); }} />}
               {navMode === "mic" && (
                 <button
                   type="button"
@@ -1442,7 +1446,7 @@ function App() {
                   <line x1="12" y1="19" x2="12" y2="23" />
                   <line x1="8" y1="23" x2="16" y2="23" />
                 </svg>
-                <span>No audio detected — is your mic muted or the wrong device selected?</span>
+                <span>No audio detected. Check that the mic is not muted and the right one is selected.</span>
                 <button
                   type="button"
                   id="dismiss-silence-banner-btn"
@@ -1580,8 +1584,7 @@ function App() {
           {recordingMeeting.needsDecision && (
             <section data-testid="call-ended-recording-notice" id="call-ended-recording-notice" className="session-notice-card session-notice-card--warning" role="alert">
               <div className="session-notice-card__body">
-                <div className="session-notice-card__title">Call ended — saving the recording{recordingMeeting.autoStopIn !== null ? ` in ${recordingMeeting.autoStopIn}s` : ""}</div>
-                <div className="session-notice-card__message">Keep recording if the call is still going.</div>
+                <div className="session-notice-card__title">Call ended. Saving the recording{recordingMeeting.autoStopIn !== null ? ` in ${recordingMeeting.autoStopIn}s` : ""}</div>
               </div>
               <div className="session-notice-card__actions">
                 <button data-testid="call-ended-stop" type="button" id="call-ended-stop" className="session-notice-card__action" onClick={() => { void handleStopRecording(); }}>Save now</button>
@@ -1706,21 +1709,17 @@ function App() {
                 </h2>
                 <p className="empty-state-body">
                   {noAnyAsrModel ? (
-                    <>Download a <strong>Cohere Transcribe</strong> or <strong>Whisper</strong> model to start transcribing. Cohere Transcribe 2 Nano is a good start on most computers.</>
-                  ) : activeEngine === "whisper" ? (
-                    <>You're on the <strong>Whisper</strong> engine but haven't downloaded it yet. Download Whisper from Settings, or switch to <strong>Cohere Transcribe</strong> for faster dictation in 14 languages.</>
-                  ) : activeEngine === "granite" ? (
-                    <>You're on the <strong>Granite</strong> engine but its model isn't on this computer. Download <strong>Cohere Transcribe</strong> from Settings, or switch to another model you have.</>
+                    <>Download one to start dictating. Cohere Transcribe 2 Nano suits most computers.</>
                   ) : (
-                    <>You're on the <strong>Cohere Transcribe</strong> engine but its model isn't downloaded yet. Download Cohere Transcribe from Settings or switch to another installed engine.</>
+                    <>Download it in Settings, or pick another model.</>
                   )}
                 </p>
                 {!noAnyAsrModel && (
                   <p className="empty-state-hint">
                     {activeEngine === "whisper" && !noGraniteModel
-                      ? <><IconLightbulb size={14} /> You already have a Granite model: choose it under Model above to switch.</>
+                      ? <><IconLightbulb size={14} /> A Granite model is on this computer: choose it under Model above.</>
                       : activeEngine === "granite" && !noWhisperModel
-                        ? <><IconLightbulb size={14} /> You already have a Whisper model: choose it under Model above to switch.</>
+                        ? <><IconLightbulb size={14} /> A Whisper model is on this computer: choose it under Model above.</>
                         : null}
                   </p>
                 )}
@@ -1735,13 +1734,8 @@ function App() {
                   }}
                   aria-label="Open Settings to download models"
                 >
-                  Open Settings → Download Models
+                  Download a model
                 </button>
-                {noLlm && (
-                  <p className="empty-state-llm-hint">
-                    <span className="empty-state-llm-dot" />FlowScribe grammar LLM also not downloaded — optional but improves quality.
-                  </p>
-                )}
               </div>
             ) : (
               <TranscriptFeed

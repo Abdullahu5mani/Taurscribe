@@ -10,7 +10,6 @@ import { safeFileName } from "./fileName";
 import { fileLibraryRows } from "./fileLibrary";
 import { FileLibraryList } from "./FileLibraryList";
 import { FileTranscriptDetail } from "./FileTranscriptDetail";
-import { formatDuration } from "./fileText";
 import type { FileTranscriptionPanelProps, Selection } from "./fileTypes";
 import { useFileTranscriptionQueue } from "./useFileTranscriptionQueue";
 
@@ -163,7 +162,6 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey = 0, onProcessAsMee
     const batchFinished = files.filter(f => f.status === "done" || f.status === "error" || f.status === "cancelled").length;
     const hasActive = left > 0;
     const isEmpty = files.length === 0 && history.records.length === 0 && !history.loading && !query;
-    const totalAudioMs = history.records.reduce((sum, r) => sum + (r.duration_ms ?? 0), 0);
 
     const shared = {
         titles, renaming, setRenaming, rememberTitle, query, menuAnchorRef, menuOpen, setMenuOpen, setMenuPoint, menuPoint,
@@ -177,7 +175,6 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey = 0, onProcessAsMee
             <div className="files-header">
                 <div className="files-header-title">
                     <h1>Files</h1>
-                    <p>{history.records.length > 0 ? `${history.records.length}${history.hasMore ? "+" : ""} saved ${history.records.length === 1 ? "transcript" : "transcripts"}${totalAudioMs > 0 ? ` · ${formatDuration(totalAudioMs)}${history.hasMore ? "+" : ""} of audio` : ""}` : "Transcribe recordings, lectures and voice memos"}</p>
                 </div>
                 {isVoiceEnrolling ? <p id="file-header-enrolling" data-testid="file-header-enrolling" className="files-header-busy" role="status">Voice setup in progress · finish it before adding files</p>
                     : isModelLoading ? <p id="file-header-model-loading" data-testid="file-header-model-loading" className="files-header-busy" role="status">Loading model… you can add files once it's ready</p> : null}
@@ -195,7 +192,7 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey = 0, onProcessAsMee
                         </svg>
                     </div>
                     <p className="file-drop-title">Drop audio files here</p>
-                    <p className="file-drop-hint">One or more files · WAV, MP3, M4A, FLAC, OGG, Opus, MP4, MOV, WebM, MKV. Transcripts are saved here; the audio stays where it is.</p>
+                    <p className="file-drop-hint">WAV, MP3, M4A, FLAC, OGG, Opus, MP4, MOV, WebM or MKV. The audio stays where it is; only the transcript is saved here.</p>
                 </div>
             ) : (
                 <div className="files-shell">
@@ -206,7 +203,7 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey = 0, onProcessAsMee
                         togglePause: () => void togglePause(), cancelAll, batchFinished, processingOnOtherModel,
                     })}
                     {FileTranscriptDetail({
-                        activeJob, activeRecord, setSelection, notice, actionError: actionError ?? openError ?? null,
+                        activeJob, activeRecord, listLoading: history.loading && history.records.length === 0, setSelection, notice, actionError: actionError ?? openError ?? null,
                         job: { ...shared, setHistoryRefreshKey, retranscribe: retranscribeKeepingSelection, cancelTranscription, paused, togglePause: () => void togglePause(), removeFile, retryHistorySave, stepsFor, setStepsFor },
                         history: {
                             ...shared, setFetched, refreshHistory: () => void history.refresh(), addPaths,

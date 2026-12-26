@@ -321,7 +321,7 @@ export function useHotkeyListeners({
             const unsub8 = await listen(EVENTS.modelUnloaded, () => {
                 setLoadedEngine(null);
                 setHeaderStatusRef.current?.(
-                    "Model unloaded — VRAM freed. Next dictation will load the model again.",
+                    "Model unloaded. The next dictation loads it again.",
                     5000
                 );
             });

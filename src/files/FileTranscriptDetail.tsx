@@ -8,6 +8,8 @@ import { FileJobDetail } from "./FileJobDetail";
 export function FileTranscriptDetail(props: {
     activeJob?: FileItem;
     activeRecord?: FileHistoryRecord;
+    /** The list is still loading its first page: nothing to pick yet, so say nothing. */
+    listLoading?: boolean;
     setSelection: (selection: Selection | null) => void;
     notice: string | null;
     actionError: string | null;
@@ -26,7 +28,7 @@ export function FileTranscriptDetail(props: {
                     ? FileJobDetail({ ...props.job, item: props.activeJob, setSelection: props.setSelection })
                     : props.activeRecord
                         ? FileHistoryDetail({ ...props.history, record: props.activeRecord })
-                        : <p className="files-detail-empty">Select a file to read its transcript.</p>}
+                        : props.listLoading ? null : <p className="files-detail-empty">Select a file to read its transcript.</p>}
             </Fragment>
         </section>
     );

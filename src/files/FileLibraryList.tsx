@@ -98,6 +98,8 @@ export function FileLibraryList({
         );
     };
 
+    // Typed, but the search across every transcript hasn't answered yet.
+    const searching = !!query.trim() && hits === null && !searchError;
     const groups: { label: string; rows: React.ReactNode[] }[] = [];
     const groupFor = (label: string) => {
         let group = groups.find(g => g.label === label);
@@ -140,8 +142,13 @@ export function FileLibraryList({
                         {group.rows}
                     </section>
                 ))}
-                {query && groups.length === 0 && <p id="file-search-empty" data-testid="file-search-empty" className="files-list-empty" role="status">No transcript mentions “{query.trim()}”.</p>}
-                {historyLoading && historyEmpty && <p id="file-history-loading" data-testid="file-history-loading" className="files-list-empty" role="status">Loading history…</p>}
+                {query && groups.length === 0 && !searching && <p id="file-search-empty" data-testid="file-search-empty" className="files-list-empty" role="status">No transcript mentions “{query.trim()}”.</p>}
+                {groups.length === 0 && (searching || (historyLoading && historyEmpty)) && (
+                    <div id={searching ? "file-search-loading" : "file-history-loading"} data-testid={searching ? "file-search-loading" : "file-history-loading"}
+                        className="library-skeleton" role="status" aria-label={searching ? "Searching" : "Loading history"}>
+                        <span /><span /><span /><span />
+                    </div>
+                )}
                 {!hits && historyHasMore && (
                     <button type="button" id="file-history-load-more-btn" data-testid="file-history-load-more-btn" className="files-load-more"
                         disabled={historyLoading} onClick={() => void loadMore()}>Load older transcripts</button>

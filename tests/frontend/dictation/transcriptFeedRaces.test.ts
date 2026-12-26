@@ -54,11 +54,17 @@ test("an in-flight history read cannot resurrect a successfully deleted transcri
     expect(ids(h.handle.current)).toEqual(["transcript-card-2"]);
 });
 
-test("Qwen3 history displays its actual recognition engine", async () => {
-    respond = () => [row(1, "qwen3")];
+test("a row names its engine only when it isn't the usual one, and names Qwen3 correctly", async () => {
+    respond = () => [row(3), row(2, "qwen3"), row(1)];
     const h = fixture(); await h.settle();
-    const badge = nodes(h.handle.current).find(n => n.props?.className === "feed-meta" && n.props?.title === "Recognition engine");
-    expect(text(badge)).toBe("Qwen3");
+    const badges = nodes(h.handle.current).filter(n => n.props?.className === "feed-meta" && n.props?.title === "Recognition engine");
+    expect(badges.map(text)).toEqual(["Qwen3"]);
+});
+
+test("when every row used the same engine, no row repeats it", async () => {
+    respond = () => [row(2), row(1)];
+    const h = fixture(); await h.settle();
+    expect(nodes(h.handle.current).some(n => n.props?.title === "Recognition engine")).toBe(false);
 });
 
 test("clipboard rejection must not display a successful Copied state", async () => {

@@ -543,7 +543,7 @@ test("a model that loads before start_recording replies doesn't leave the loadin
     await h.handle.current.handleStartRecording();
     await h.settle();
     expect(h.handle.current.isRecording).toBe(true);
-    expect(h.headers.at(-1)).toBe("Model loaded — transcribing");
+    expect(h.headers.at(-1)).toBe("Model loaded. Transcribing…");
     expect(h.headers.some(m => m.includes("keep talking"))).toBe(false);
 });
 

@@ -184,3 +184,17 @@ test("a download in progress can be cancelled from the picker", () => {
   byTest(view.handle.current,"ep-cancel-cohere2-btn").props.onClick();
   expect(cancelled).toEqual(["cohere-transcribe-2.0-nano"]);
 });
+
+test("normal states stay quiet: no Loaded or Selected tag, and a row never repeats its own name", () => {
+  const choices = [{ id:"accurate", title:"Accurate", engine:"cohere2", model:nano, recommended:true },
+    { id:"languages", title:"More languages", engine:"whisper", model:catalog("whisper-large-v3-turbo","Whisper","1.5 GB"), recommended:false }];
+  const view=renderHook(()=>EnginePicker({...props,choices,onDownload(){},loadedEngine:"cohere2",activeEngine:"cohere2",
+    cohere2Models:cohereOnDisk,currentCohere2Model:"cohere-transcribe-2.0-nano",models:[{id:"tiny.en",display_name:"Tiny English",size_mb:75}]}));
+  const row = byTest(view.handle.current,"ep-engine-row-cohere2");
+  expect(text(row)).not.toContain("Loaded");
+  expect(row.props["aria-label"]).toContain("loaded");
+  expect(text(row)).toContain("Cohere Transcribe · 14 languages · 528 MB");
+  const older = byTest(view.handle.current,"ep-installed-row-tiny.en");
+  expect(text(older)).not.toContain("On this computer");
+  expect(older.props["aria-label"]).toContain("on this computer");
+});

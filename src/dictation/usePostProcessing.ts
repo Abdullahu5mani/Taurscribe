@@ -252,18 +252,18 @@ export function usePostProcessing(
                     return;
                 }
                 const intent = llmIntentRef.current;
-                setHeaderStatus("Loading FlowScribe LLM...", 60_000);
-                const res = await invoke("init_llm", { useGpu: intent.backend === "gpu", deviceId: intent.device === "cpu" ? undefined : intent.device });
+                // The Cleanup control shows "loading…"; a finished load is the
+                // normal state, so the status line keeps its hint.
+                await invoke("init_llm", { useGpu: intent.backend === "gpu", deviceId: intent.device === "cpu" ? undefined : intent.device });
                 appliedLlmBackendRef.current = { backend: intent.backend, device: intent.device };
                 if (mountedRef.current) {
                     setLlmStatus("Loaded");
-                    setHeaderStatus(res as string);
                 }
             } catch (err) {
                 llmErrorRevisionRef.current = revision;
                 if (mountedRef.current) {
                     setLlmStatus("Error");
-                    setHeaderStatus(`LLM Load Failed (check logs): ${err}`, 5000);
+                    setHeaderStatus(`FlowScribe failed to load: ${err}`, 5000);
                 }
             } finally {
                 llmOperationRef.current = false;

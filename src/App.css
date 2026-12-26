@@ -1776,25 +1776,6 @@ button.auto-unload-timer-btn--active {
   }
 }
 
-.empty-state-llm-hint {
-  margin: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: var(--font-sm);
-  color: var(--text-muted);
-  font-style: italic;
-}
-
-.empty-state-llm-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-muted);
-  opacity: 0.5;
-  flex-shrink: 0;
-}
-
 /* ---- Focus-visible: amber ring for keyboard nav only ---- */
 :focus-visible {
   outline: none;
@@ -2028,7 +2009,6 @@ button.auto-unload-timer-btn--active {
   background: var(--text-primary);
   border-color: var(--text-primary);
 }
-.qs-toggle-track--on .qs-toggle-thumb { background: var(--bg-primary); }
 
 .qs-toggle-thumb {
   position: absolute;
@@ -2045,7 +2025,7 @@ button.auto-unload-timer-btn--active {
    mounts with a toggle already on. */
 .qs-toggle-track--on .qs-toggle-thumb {
   transform: translateX(14px);
-  background: var(--accent-primary);
+  background: var(--bg-primary);
 }
 
 /* ── Style pills ── */
@@ -2499,21 +2479,13 @@ button#top-settings-btn:hover {
   margin-top: 14px;
   padding: 14px 16px;
   border: 1px solid rgba(var(--ink-rgb), 0.09);
-  border-left-width: 3px;
   border-radius: 7px;
   background: var(--bg-elevated);
 }
 
-.session-notice-card--warning {
-  border-left-color: var(--warning);
-}
-
-.session-notice-card--error {
-  border-left-color: var(--error-light);
-}
-
-.session-notice-card--success {
-  border-left-color: var(--success);
+/* The title carries the state; only an error changes its colour. */
+.session-notice-card--error .session-notice-card__title {
+  color: var(--error-light);
 }
 
 .session-notice-card__body {
@@ -2675,10 +2647,13 @@ button.top-settings-btn:focus-visible {
 
 .bottom-left .mic-selector-bar,
 .bottom-left .engine-chip,
-.bottom-left button.load-eject-btn,
-.bottom-left button.auto-unload-timer-btn {
+.bottom-left button.load-eject-btn {
   background-color: rgba(var(--ink-rgb), 0.045);
 }
+/* The memory timer is a setting, not a state: quiet text until hovered. */
+.bottom-left button.auto-unload-timer-btn { background-color: transparent; }
+.bottom-left button.auto-unload-timer-btn:hover,
+.bottom-left button.auto-unload-timer-btn--active { background-color: rgba(var(--ink-rgb), 0.045); }
 
 .bottom-left .mic-selector-dropdown {
   background-color: transparent;
@@ -2762,7 +2737,6 @@ button.top-settings-btn:focus-visible {
 /* ── Engine chip: "Model Granite · GPU · Ready" ─────────── */
 .eng-chip-label { flex: none; color: var(--text-muted); }
 .eng-chip-state { flex: none; color: var(--text-muted); white-space: nowrap; }
-.eng-chip-state--ready { color: var(--success-text); }
 .eng-chip-state--loading, .eng-chip-state--processing { color: var(--warning, var(--text-secondary)); }
 /* Files bottom bar: chips sized to their content, never stretched across the bar. */
 .bottom-bar--files .bottom-left { gap: 8px; }

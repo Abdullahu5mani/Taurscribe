@@ -80,9 +80,6 @@ export function FileJobDetail({
                             <span>{new Date(item.completedAt ?? Date.now()).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</span>
                             {item.audioDurationMs != null && <span>{formatDuration(item.audioDurationMs)}</span>}
                             <span title={item.modelId ?? undefined}>{engineLabel(item.engine, item.modelId)}</span>
-                            {item.audioDurationMs != null && item.processingTimeMs != null && formatRealtime(item.audioDurationMs, item.processingTimeMs) && (
-                                <span title="Full file duration divided by total processing time, including model loading, decoding, and silence removal.">{speedPhrase(item.audioDurationMs, item.processingTimeMs)}</span>
-                            )}
                         </> : item.status === "queued" ? <span>Queued · will use {engineLabel(item.engine, item.modelId)}</span>
                         : item.status === "processing" ? <span>{engineLabel(item.engine, item.modelId)}</span>
                         : <span>{item.status === "cancelled" ? "Cancelled" : "Failed"}</span>}
@@ -128,8 +125,8 @@ export function FileJobDetail({
                     {fileSteps(item)}
                     <span className="file-card-live-speed" data-testid={`file-live-speed-${item.id}`} title="Average speech audio recognized per second of model inference. Updates after each completed chunk; excludes model loading, decoding, and silence removal.">
                         {item.transcribedAudioMs != null && item.transcriptionTimeMs != null && formatRealtime(item.transcribedAudioMs, item.transcriptionTimeMs)
-                            ? `Speech speed: ${formatRealtime(item.transcribedAudioMs, item.transcriptionTimeMs)} realtime · ${formatDuration(item.transcribedAudioMs)} speech processed`
-                            : "Measuring speech speed…"}
+                            ? `${formatDuration(item.transcribedAudioMs)} of speech done · ${formatRealtime(item.transcribedAudioMs, item.transcriptionTimeMs)} real time`
+                            : "Measuring speed…"}
                     </span>
                     {item.cancelError && <p id={`file-cancel-error-${item.id}`} data-testid={`file-cancel-error-${item.id}`} className="file-card-error" role="alert">{item.cancelError}</p>}
                 </div>
@@ -158,6 +155,11 @@ export function FileJobDetail({
                         {stepsFor === `job:${item.id}` ? "Hide steps" : "Show steps"}
                     </button>
                     {stepsFor === `job:${item.id}` && fileSteps(item)}
+                    {stepsFor === `job:${item.id}` && item.status === "done" && item.audioDurationMs != null && item.processingTimeMs != null && speedPhrase(item.audioDurationMs, item.processingTimeMs) && (
+                        <p className="files-detail-note" title="File length divided by total processing time, including model loading and decoding">
+                            {speedPhrase(item.audioDurationMs, item.processingTimeMs)!.replace(/^./, c => c.toUpperCase())}
+                        </p>
+                    )}
                 </>
             )}
             {item.status === "done" && (item.transcript

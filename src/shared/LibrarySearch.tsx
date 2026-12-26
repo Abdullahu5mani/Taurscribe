@@ -391,7 +391,7 @@ export function LibrarySearch({
           <p
             id="library-search-status"
             data-testid="library-search-status"
-            className={`library-status${!busy && !error && hits.length === 0 ? " library-sr-only" : ""}`}
+            className={`library-status${hits.length === 0 && (busy || !error) ? " library-sr-only" : ""}`}
             role="status"
           >
             {busy
@@ -400,6 +400,9 @@ export function LibrarySearch({
                 ? `${hits.length}${hits.length === 100 ? "+" : ""} ${hits.length === 1 ? "passage" : "passages"}${hits.length === 100 ? " · Refine your search to see more" : ""}`
                 : "No matches"}
           </p>
+          {busy && !error && hits.length === 0 && (
+            <div className="library-skeleton" aria-hidden="true"><span /><span /><span /><span /></div>
+          )}
           {!busy && !error && hits.length === 0 && (
             <div className="library-empty">
               <IconSearch size={22} aria-hidden="true" />
@@ -486,7 +489,6 @@ export function LibrarySearch({
           <span><kbd>↑</kbd><kbd>↓</kbd> move</span>
           <span><kbd>↵</kbd> open</span>
           <span><kbd>esc</kbd> close</span>
-          <span className="library-footer-note">Dates use your local timezone</span>
         </footer>
       </section>
     </div>

@@ -719,8 +719,8 @@ export function useRecording({
                 // transcribed with another model later.
                 const meeting = meetingSessionRef.current;
                 setHeaderStatus(meeting
-                    ? "The speech model didn't load — the meeting keeps recording and its audio will be kept"
-                    : "The speech model didn't load — your dictation keeps recording and its audio will be kept", 10000);
+                    ? "The speech model didn't load. The meeting keeps recording and its audio is kept"
+                    : "The speech model didn't load. Your dictation keeps recording and its audio is kept", 10000);
                 showNotice({
                     level: "warning",
                     code: "model_load_failed",
@@ -737,7 +737,7 @@ export function useRecording({
             return;
         }
         setLoadedEngine(backgroundLoadEngineRef.current ?? activeEngineRef.current);
-        if (isRecordingRef.current) setHeaderStatus("Model loaded — transcribing", 2500);
+        if (isRecordingRef.current) setHeaderStatus("Model loaded. Transcribing…", 2500);
     };
     const applyBackgroundLoadResultRef = useRef(applyBackgroundLoadResult);
     applyBackgroundLoadResultRef.current = applyBackgroundLoadResult;
@@ -930,7 +930,7 @@ export function useRecording({
                 await ui.tray("done", undefined, "Meeting saved to Meetings");
                 ui.phase(captureNotice ? "warning" : "idle");
                 ui.notice(captureNotice);
-                ui.header(captureNotice ? "Meeting saved with incomplete audio — check the warning" : "Meeting recording saved to Meetings", 6000);
+                ui.header(captureNotice ? "Meeting saved with incomplete audio. Check the warning" : "Meeting recording saved to Meetings", 6000);
                 if (isOverlay) {
                     hideOverlay();
                 }
@@ -986,7 +986,7 @@ export function useRecording({
                 return { kind: outcome.too_short ? "too_short" : "nothing_heard" };
             }
             if (outcome.too_short) {
-                await endWithoutText("too_short", "Recording too short — try holding a little longer", "Recording too short", {
+                await endWithoutText("too_short", "Recording too short. Try speaking a little longer", "Recording too short", {
                     level: "warning",
                     code: "recording_too_short",
                     title: "Recording too short",
@@ -999,7 +999,7 @@ export function useRecording({
             // audio in History, where it can be transcribed again.
             if (!finalTrans.trim() && outcome.history.status === "saved") {
                 onHistorySaved?.();
-                await endWithoutText("nothing_heard", "Transcription failed — re-transcribe it from History", "Transcription failed", {
+                await endWithoutText("nothing_heard", "Transcription failed. Open it in Recent dictations to re-transcribe", "Transcription failed", {
                     level: "warning",
                     code: "transcription_failed",
                     title: "Transcription failed",
@@ -1009,7 +1009,7 @@ export function useRecording({
                 return { kind: "nothing_heard" };
             }
             if (!finalTrans.trim()) {
-                await endWithoutText("nothing_heard", "Nothing was heard — check your mic input or try again", "Nothing heard — check your microphone", {
+                await endWithoutText("nothing_heard", "Nothing was heard. Check your mic and try again", "Nothing heard. Check your microphone", {
                     level: "warning",
                     code: "nothing_heard",
                     title: "Nothing was heard",
@@ -1032,7 +1032,7 @@ export function useRecording({
                     grammarApplied = true;
                     ui.header("Transcribed & Corrected!");
                 } catch (e) {
-                    ui.header("Transcript ready — grammar step failed: " + e, 5000);
+                    ui.header("Transcript ready, but cleanup failed: " + e, 5000);
                     grammarNotice = {
                         level: "warning",
                         code: "unknown",

@@ -133,15 +133,15 @@ export function afterTextNotice(history: HistoryResult, capture: SessionNotice |
 /** The header line and notice code for a paste the target app refused. */
 export function pasteFailure(pasteError: string): { message: string; code: SessionNotice["code"] } {
   if (pasteError.includes("secure_input")) {
-    return { message: "Couldn't paste — a password field has locked keyboard input", code: "paste_blocked_secure_input" };
+    return { message: "Couldn't paste: a password field has locked keyboard input", code: "paste_blocked_secure_input" };
   }
   if (pasteError.includes("console")) {
-    return { message: "Couldn't paste — right-click → Paste in console windows", code: "paste_blocked_console" };
+    return { message: "Couldn't paste. In console windows, right-click and choose Paste", code: "paste_blocked_console" };
   }
   if (pasteError.includes("elevated")) {
-    return { message: "Couldn't paste — that app is running as administrator, so copy the text from here", code: "paste_blocked_elevated" };
+    return { message: "Couldn't paste: that app runs as administrator. Copy the text from here", code: "paste_blocked_elevated" };
   }
-  return { message: "Couldn't paste — transcript is shown above", code: "paste_failed" };
+  return { message: "Couldn't paste. The transcript is shown above", code: "paste_failed" };
 }
 
 /** `text` cut to 60 characters for the overlay and tray. */

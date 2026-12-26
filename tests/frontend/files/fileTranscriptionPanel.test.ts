@@ -128,23 +128,26 @@ test("done progress does not expose incomplete results or unlock removal before 
 
 test("live speed uses measured chunks, survives stale events, and resets between queued files", async () => {
     const h = fixture(); drop("/first.wav", "/second.wav"); await h.settle();
-    expect(text(detail(h.handle.current))).toContain("Measuring speech speed");
+    expect(text(detail(h.handle.current))).toContain("Measuring speed");
     progress(0, 53, "transcribing", jobs[0].args.jobId, { transcribed_audio_ms: 60000, transcription_time_ms: 4000 });
     flushFrames(); await h.settle();
-    expect(text(detail(h.handle.current))).toContain("15.0× realtime");
+    expect(text(detail(h.handle.current))).toContain("15.0× real time");
     // Timing changes even while the pipeline's percent remains unchanged.
     progress(0, 53, "transcribing", jobs[0].args.jobId, { transcribed_audio_ms: 90000, transcription_time_ms: 9000 });
     progress(0, 53, "transcribing", jobs[0].args.jobId, { transcribed_audio_ms: 60000, transcription_time_ms: 4000 });
     flushFrames(); await h.settle();
-    expect(text(detail(h.handle.current))).toContain("10.0× realtime");
+    expect(text(detail(h.handle.current))).toContain("10.0× real time");
     progress(0, 53, "transcribing", "stale-job", { transcribed_audio_ms: 900000, transcription_time_ms: 1 });
     progress(0, 53, "transcribing", jobs[0].args.jobId, { transcribed_audio_ms: 90000, transcription_time_ms: 0 });
     flushFrames(); await h.settle();
-    expect(text(detail(h.handle.current))).toContain("10.0× realtime");
+    expect(text(detail(h.handle.current))).toContain("10.0× real time");
     jobs[0].resolve(result()); await h.settle();
-    expect(text(detail(h.handle.current))).toContain("transcribed 40× faster than real time");
+    // The overall speed is a detail: under the steps, not in the header line.
+    expect(text(detail(h.handle.current))).not.toContain("faster than real time");
+    nodes(detail(h.handle.current)).find(n => n.props?.["data-testid"] === `file-details-${jobs[0].args.jobId}`).props.onClick(); await h.settle();
+    expect(text(detail(h.handle.current))).toContain("Transcribed 40× faster than real time");
     await select(h, 1);
-    expect(text(detail(h.handle.current))).toContain("Measuring speech speed");
+    expect(text(detail(h.handle.current))).toContain("Measuring speed");
     expect(text(detail(h.handle.current))).not.toContain("10.0×");
     jobs[1].resolve(result()); await h.settle();
 });
@@ -153,7 +156,7 @@ test("file phases do not claim a speed during model loading or decoding", async 
     const h = fixture(); drop("/load.wav"); await h.settle();
     progress(0, 0, "loading model"); flushFrames(); await h.settle();
     expect(text(h.handle.current)).toContain("Loading model…");
-    expect(text(h.handle.current)).not.toContain("× realtime");
+    expect(text(h.handle.current)).not.toContain("× real time");
     progress(0, 20, "decoding"); flushFrames(); await h.settle();
     expect(text(h.handle.current)).toContain("Decoding…");
     jobs[0].resolve(result()); await h.settle();
@@ -254,7 +257,7 @@ test("streamed steps stay active until the whole file finishes and saving has it
     expect(step("open").props["data-state"]).toBe("complete");
     expect(step("convert").props["data-state"]).toBe("active");
     expect(text(step("recognize"))).toContain("CUDA");
-    expect(text(h.handle.current)).toContain("16.0× realtime");
+    expect(text(h.handle.current)).toContain("16.0× real time");
     expect(text(h.handle.current)).not.toContain("83%");
     progress(0, 83, "paused"); flushFrames(); await h.settle();
     expect(text(h.handle.current)).toContain("Paused for recording");
@@ -299,12 +302,13 @@ const saved = (id: number, extra: Record<string, unknown> = {}) => ({
 test("saved transcripts are listed with this session's files and open to their text", async () => {
     historyRows = [saved(1)];
     const h = fixture(); await h.settle();
-    expect(text(h.handle.current)).toContain("1 saved transcript");
+    expect(nodes(h.handle.current).some(n => n.props?.["data-testid"] === "file-history-row-1")).toBe(true);
     // The newest entry opens on its own; its transcript is readable at once.
     expect(text(detail(h.handle.current))).toContain("Saved transcript 1");
     nodes(h.handle.current).find(n => n.props?.children === "Details").props.onClick(); await h.settle();
     expect(text(detail(h.handle.current))).toContain("/missing/original/notes.wav");
     expect(text(detail(h.handle.current))).toContain("Dragged and dropped");
+    expect(text(detail(h.handle.current))).toContain("· transcribed 6× faster than real time");
 });
 
 test("legacy history entries label absent metadata honestly", async () => {

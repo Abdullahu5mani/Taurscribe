@@ -50,7 +50,9 @@ export function useFileHistory(refreshKey: number, enabled = true) {
     const loadMore = useCallback(() => fetchPage(false), [fetchPage]);
     useEffect(() => {
         if (enabled) void refresh();
-        else { setRecords([]); offset.current = 0; setHasMore(false); setLoading(false); }
+        // Released while hidden, so it is unloaded again, not empty: reopening
+        // shows the skeleton rather than flashing the empty library.
+        else { setRecords([]); offset.current = 0; setHasMore(false); setLoading(true); }
         // eslint-disable-next-line react-hooks/exhaustive-deps -- a counter bumped on cleanup so late async results are ignored
         return () => { ++generation.current; busy.current = false; };
     }, [refresh, refreshKey, enabled]);

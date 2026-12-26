@@ -7,7 +7,10 @@ const oldWindow = g.window;
 g.window = { addEventListener() {}, removeEventListener() {}, ...oldWindow, setTimeout, clearTimeout, setInterval, clearInterval };
 afterAll(() => { g.window = oldWindow; });
 
+// Spreads the real module: the mock outlives this file, and useRecording imports isMac.
+const realHotkey = { ...(await import("../../../src/dictation/hotkey")) };
 mock.module("../../../src/dictation/hotkey", () => ({
+    ...realHotkey,
     HOTKEY_CHANGED_EVENT: "hotkey-changed",
     KEY_LABELS: { ControlLeft: "Ctrl", AltLeft: "Alt" },
     loadHotkeyBinding: async () => ({ keys: ["ControlLeft", "AltLeft"], mode: "hold" }),

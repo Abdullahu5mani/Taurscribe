@@ -103,11 +103,10 @@ html .meetings-panel--workspace .meeting-library { background: transparent; bord
 html .meetings-panel--workspace .meeting-list-card,
 html .meetings-panel--workspace .meeting-list-card:hover { border-radius: 0; }
 html .meetings-panel--workspace .meeting-list-card.selected {
-  background: transparent; border-color: transparent; box-shadow: none;
+  background: rgba(var(--ink-rgb), 0.07); border-color: transparent; box-shadow: none;
 }
-html .meetings-panel--workspace .meeting-list-card.selected::before { background: var(--brand); }
-/* The legal-pad margin: a thin vermilion rule beside the words. */
-html .meetings-panel--workspace .turn-text { border-left: 1px solid var(--margin-rule); padding-left: 14px; }
+/* Indented to sit under the speaker's name; no rule beside the words. */
+html .meetings-panel--workspace .turn-text { padding-left: 15px; }
 html .meetings-panel--workspace [data-tone="1"] { --tone: var(--tone-1); }
 html .meetings-panel--workspace [data-tone="2"] { --tone: var(--tone-2); }
 html .meetings-panel--workspace [data-tone="3"] { --tone: var(--tone-3); }
@@ -167,9 +166,9 @@ html .quick-settings .qs-header { background: var(--bg-elevated); }
 .qs-close:hover { color: var(--text-primary); background: rgba(var(--ink-rgb), 0.06); }
 @media (prefers-reduced-motion: reduce) { html .quick-settings { transition: none; } }
 
-/* ── Light theme: notices on paper with a rule, not stock tints ────────── */
+/* ── Notices on paper: a plain ink wash, not stock tints ────────── */
 html .settings-sheet .sync-request {
-  background: transparent; border: 0; border-left: 2px solid var(--brand); border-radius: 0; padding-left: 10px;
+  background: rgba(var(--ink-rgb), 0.05); border: 0; border-radius: 5px; padding: 10px 12px;
 }
 
 /* ── The Mic page: one sheet, ruled, no boxes ──────────────────────────── */

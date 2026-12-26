@@ -174,7 +174,7 @@ test("a search whose top result is older than the loaded page shows its transcri
     await findZebra();
     expect(backend.called("get_transcript_history")).toHaveLength(1);
     expect(detail()).toContain("the zebra crossing report");
-    expect(detail()).not.toContain("Loading transcript");
+    expect(screen.queryByTestId("file-history-loading-1")).toBeNull();
 });
 
 test("a search result that didn't open is tried again when it is picked", async () => {
@@ -214,18 +214,40 @@ test("a file that finishes during a search stays in the list", async () => {
     expect(list()).not.toContain("No transcript mentions");
 });
 
-test("the header marks the audio total as partial while there are older files", async () => {
+test("the header is just the title: no transcript count or audio total", async () => {
     history = thirty();
     const { container } = renderPanel();
     await waitFor(() => expect(screen.getByTestId("file-history-row-30")).toBeDefined());
-    expect(container.querySelector(".files-header-title p")!.textContent).toBe("25+ saved transcripts · 25m+ of audio");
+    expect(container.querySelector(".files-header-title")!.textContent).toBe("Files");
 });
 
-test("the header gives the whole audio total when every file is loaded", async () => {
-    history = [saved(2, 0), saved(1, 1)];
+test("while the first page loads, one skeleton stands in for the rows and no empty message shows", async () => {
+    let answer!: (rows: unknown[]) => void;
+    backend.handlers.set("list_transcript_history", () => new Promise((resolve) => { answer = resolve; }));
     const { container } = renderPanel();
+    await waitFor(() => expect(screen.getByTestId("file-history-loading")).toBeDefined());
+    expect(container.querySelector(".files-empty")).toBeNull();
+    expect(detail()).not.toContain("Select a file");
+    await act(async () => { answer([saved(1, 0)]); });
     await waitFor(() => expect(screen.getByTestId("file-history-row-1")).toBeDefined());
-    expect(container.querySelector(".files-header-title p")!.textContent).toBe("2 saved transcripts · 2m of audio");
+    expect(screen.queryByTestId("file-history-loading")).toBeNull();
+});
+
+test("a search with no hits yet shows the skeleton, not its empty message", async () => {
+    let answer!: (hits: unknown[]) => void;
+    backend.handlers.set("search_library", () => new Promise((resolve) => { answer = resolve; }));
+    backend.handlers.set("transcribe_file", () => new Promise(() => {}));
+    history = [];
+    renderPanel();
+    await waitFor(() => expect(dropHandler).not.toBeNull());
+    await act(async () => { dropHandler!({ payload: { type: "drop", paths: ["/audio/budget.wav"] } }); });
+    fireEvent.change(screen.getByTestId("files-search"), { target: { value: "zebra" } });
+    await pause(300);
+    expect(screen.queryByTestId("file-search-empty")).toBeNull();
+    expect(screen.getByTestId("file-search-loading")).toBeDefined();
+    await act(async () => { answer([]); });
+    await waitFor(() => expect(screen.getByTestId("file-search-empty")).toBeDefined());
+    expect(screen.queryByTestId("file-search-loading")).toBeNull();
 });
 
 test("a broken file with cancelled in its name shows as failed, with the reason", async () => {

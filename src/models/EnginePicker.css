@@ -134,7 +134,6 @@
   font-weight: 500;
   color: var(--text-secondary);
 }
-.ep-row-badge--active { color: var(--engine-color); }
 /* Not on this computer yet: the row downloads it in place. */
 .ep-row-badge--get {
   padding: 2px 8px;

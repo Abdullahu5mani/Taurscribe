@@ -171,3 +171,15 @@ test("a passage preview starts on a word near the match and marks cuts with an e
     expect(preview.slice(1).split(" ")[0]).toMatch(/^(lorem|ipsum)$/);
     expect(passagePreview("short budget text", "budget")).toBe("short budget text");
 });
+
+test("while the first results load, a skeleton shows instead of the empty message", async () => {
+    let answer!: (hits: unknown[]) => void;
+    backend.handlers.set("search_library", () => new Promise((resolve) => { answer = resolve; }));
+    const { container } = renderSearch();
+    await waitFor(() => expect(backend.called("search_library").length).toBe(1));
+    expect(container.ownerDocument.querySelector(".library-body .library-skeleton")).not.toBeNull();
+    expect(container.ownerDocument.querySelector(".library-empty")).toBeNull();
+    answer([]);
+    await waitFor(() => expect(screen.getByTestId("library-search-status").textContent).toBe("No matches"));
+    expect(container.ownerDocument.querySelector(".library-body .library-skeleton")).toBeNull();
+});

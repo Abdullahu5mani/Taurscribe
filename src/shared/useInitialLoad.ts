@@ -345,7 +345,6 @@ export function useInitialLoad({
                             if (cancelled) return;
                             applyCurrent[engine](target);
                             setLoadedEngine(engine);
-                            setHeaderStatus(spec.launchLoaded);
                         } catch (e) {
                             if (engine === "granite" && cancelled) return;
                             // A dictation started before this load reached the

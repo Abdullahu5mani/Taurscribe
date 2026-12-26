@@ -208,5 +208,7 @@ test("hidden Files waits until opened and releases saved transcript pages when h
     await h.settle(); expect(calls).toHaveLength(0);
     enabled = true; h.rerender(); await h.settle(); expect(h.handle.current.records).toHaveLength(1);
     enabled = false; h.rerender(); await h.settle(); expect(h.handle.current.records).toHaveLength(0);
+    // Not loaded is not the same as empty: Files must not show its empty state on reopening.
+    expect(h.handle.current.loading).toBe(true);
     h.unmount();
 });

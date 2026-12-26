@@ -5,7 +5,7 @@ import type { FileHistoryRecord, FileImportMethod } from "../shared/types/fileHi
 import { FileLibraryTitle } from "./FileLibraryTitle";
 import { IconCopy, IconDownloadFile } from "../shared/Icons";
 import { FileActionsMenu } from "./FileActionsMenu";
-import { engineLabel, formatDuration, formatRealtime, highlight, speedPhrase, stripExt } from "./fileText";
+import { engineLabel, formatDuration, highlight, speedPhrase, stripExt } from "./fileText";
 
 export function FileHistoryDetail({
     record, titles, renaming, setRenaming, rememberTitle, setFetched, refreshHistory, query, menuAnchorRef, menuOpen, setMenuOpen,
@@ -61,9 +61,6 @@ export function FileHistoryDetail({
                         <span>{new Date(record.created_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</span>
                         {record.duration_ms != null && <span>{formatDuration(record.duration_ms)}</span>}
                         {record.engine && <span title={record.model_id ?? undefined}>{engineLabel(record.engine, record.model_id)}</span>}
-                        {record.duration_ms != null && record.processing_time_ms != null && speedPhrase(record.duration_ms, record.processing_time_ms) && (
-                            <span title={`${formatRealtime(record.duration_ms, record.processing_time_ms)} overall speed: file length divided by total processing time`}>{speedPhrase(record.duration_ms, record.processing_time_ms)}</span>
-                        )}
                     </p>
                 </div>
                 <div className="files-detail-actions">
@@ -92,10 +89,10 @@ export function FileHistoryDetail({
                     <dt>Model</dt><dd>{record.model_id ? <>{formatModelDisplay(record.model_id)} <code>({record.model_id})</code></> : "Unknown (older entry)"}</dd>
                     <dt>Source path</dt><dd>{record.source_path ?? "Not recorded for this older entry"}</dd>
                     <dt>Imported via</dt><dd>{importMethodLabel(record.import_method)}</dd>
-                    {record.processing_time_ms != null && <><dt>Processing time</dt><dd>{(record.processing_time_ms / 1000).toFixed(1)} seconds</dd></>}
+                    {record.processing_time_ms != null && <><dt>Processing time</dt><dd>{(record.processing_time_ms / 1000).toFixed(1)} seconds{record.duration_ms != null && speedPhrase(record.duration_ms, record.processing_time_ms) ? ` · ${speedPhrase(record.duration_ms, record.processing_time_ms)}` : ""}</dd></>}
                 </dl>
             )}
-            {loading ? <p id={`file-history-loading-${record.id}`} data-testid={`file-history-loading-${record.id}`} className="files-detail-empty" role="status">Loading transcript…</p>
+            {loading ? <div id={`file-history-loading-${record.id}`} data-testid={`file-history-loading-${record.id}`} className="library-skeleton files-detail-skeleton" role="status" aria-label="Loading transcript"><span /><span /><span /></div>
                 : <div className="files-transcript" tabIndex={0} data-testid={`file-history-transcript-${record.id}`}><span className="files-transcript-text">{highlight(record.transcript, query)}</span></div>}
         </>
     );

@@ -246,6 +246,9 @@ export function EnginePicker(props: EnginePickerProps) {
             ? (downloading ? "downloading" : "missing")
             : installed.length === 1 ? "single" : "several";
           const size = installed.length === 1 ? installed[0].size : undefined;
+          // "Accurate" over "Accurate, 14 languages": say the rest once.
+          const blurb = named && meta.blurb.toLowerCase().startsWith(title.toLowerCase())
+            ? meta.blurb.slice(title.length).replace(/^[,\s]+/, "") : meta.blurb;
           const row = (
             <button
               key={engine}
@@ -273,7 +276,7 @@ export function EnginePicker(props: EnginePickerProps) {
               <span className="ep-row-dot" />
               <span className="ep-row-text">
                 <span className="ep-row-name">{title}{recommended && <span className="ep-row-pick">Recommended</span>}</span>
-                <span className="ep-row-blurb">{named ? `${meta.label} · ` : ""}{meta.blurb}{size ? ` · ${size}` : ""}</span>
+                <span className="ep-row-blurb">{[named ? meta.label : "", blurb, size ?? ""].filter(Boolean).join(" · ")}</span>
               </span>
               {state === "missing" && (
                 <span className="ep-row-badge ep-row-badge--get" id={`ep-download-${engine}-btn`} data-testid={`ep-download-${engine}-btn`}>
@@ -282,8 +285,6 @@ export function EnginePicker(props: EnginePickerProps) {
               )}
               {state === "downloading" && <span className="ep-row-badge">{pct !== null ? `Downloading ${pct}%` : "Downloading…"}</span>}
               {isLoadingThis && <span className="ep-row-badge">Loading…</span>}
-              {installed.length > 0 && isLoaded && <span className="ep-row-badge ep-row-badge--active">Loaded</span>}
-              {isActive && loadedEngine !== engine && !isLoadingThis && <span className="ep-row-badge">Selected</span>}
               {state === "several" && (
                 <svg className="ep-row-caret" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5" stroke="currentColor" strokeWidth="1.5" fill="none" strokeLinecap="round" strokeLinejoin="round" /></svg>
               )}
@@ -320,11 +321,9 @@ export function EnginePicker(props: EnginePickerProps) {
               <span className="ep-row-dot" />
               <span className="ep-row-text">
                 <span className="ep-row-name">{row.name.toLowerCase().includes(meta.label.toLowerCase()) ? row.name : `${meta.label} ${row.name}`}</span>
-                <span className="ep-row-blurb">On this computer · {row.size}</span>
+                <span className="ep-row-blurb">{row.size}</span>
               </span>
               {isLoadingThis && <span className="ep-row-badge">Loading…</span>}
-              {loaded && <span className="ep-row-badge ep-row-badge--active">Loaded</span>}
-              {isActive && !loaded && !isLoadingThis && <span className="ep-row-badge">Selected</span>}
             </button>
           );
         })}
@@ -332,7 +331,7 @@ export function EnginePicker(props: EnginePickerProps) {
       <div className="ep-unload-section">
         {loadedEngine && (
           <button type="button" id="ep-unload-btn" data-testid="ep-unload-btn" className="ep-unload" disabled={disabled || props.unloadDisabled} onClick={() => { if (disabled || props.unloadDisabled) return; onUnload(); close(); }} aria-label="Unload speech models and free memory">
-            Unload now and free memory
+            Unload and free memory
           </button>
         )}
         <button type="button" id="ep-manage-btn" data-testid="ep-manage-btn" className="ep-unload ep-manage" onClick={() => { onOpenDownloads(activeEngine); close(); }} aria-label="Open Settings to manage models">

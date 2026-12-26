@@ -246,3 +246,27 @@ test.each([
     await press();
     expect(screen.queryByRole("alert") === null).toBe(true);
 });
+
+test("while the first load is pending a skeleton shows, never the empty state", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    backend.handlers.set("list_transcript_history", async () => { await gate; return []; });
+    render(<TranscriptFeed refreshKey={0} />);
+    await act(() => wait(20));
+    expect(screen.getByTestId("feed-skeleton")).toBeDefined();
+    expect(screen.queryByTestId("feed-empty-state")).toBeNull();
+    release();
+    await waitFor(() => expect(screen.getByTestId("feed-empty-state")).toBeDefined());
+    expect(screen.queryByTestId("feed-skeleton")).toBeNull();
+});
+
+test("clicking anywhere on a row opens its review; the row's buttons do their own thing", async () => {
+    rows = [{ id: 1, created_at: at(0, 9), transcript: "call the bank" }];
+    backend.handlers.set("get_transcript_history", () => record(rows[0]));
+    render(<TranscriptFeed refreshKey={0} />);
+    await waitFor(() => expect(screen.getByTestId("transcript-card-1")).toBeDefined());
+    fireEvent.click(screen.getByTestId("transcript-delete-1"));
+    expect(screen.queryByTestId("transcript-review-dialog")).toBeNull();
+    fireEvent.click(screen.getByText("call the bank"));
+    expect(await screen.findByTestId("transcript-review-dialog")).toBeDefined();
+});

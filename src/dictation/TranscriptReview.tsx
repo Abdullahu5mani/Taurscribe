@@ -120,7 +120,7 @@ export function TranscriptReview({
       setDraft(value);
       setNotice(
         revision !== "edited"
-          ? "Saved version restored. Copy it when you are ready."
+          ? "Saved version restored."
           : check && !check.ok
             ? `Edits saved. ${check.reason}`
             : suggestion
@@ -194,10 +194,8 @@ export function TranscriptReview({
         setRememberOpen(false);
         setNotice(
           `Remembered “${correction.soundsLike.trim()}” → “${correction.correct.trim()}”` +
-            (vocabulary
-              ? `, and added “${vocabulary}” to your vocabulary so Whisper models listen for it.`
-              : ".") +
-            " See it under Settings → Dictionary → Learned from your edits.",
+            (vocabulary ? ` and added “${vocabulary}” to your vocabulary.` : ".") +
+            " It is listed in Settings → Dictionary.",
         );
       }
     } catch (e) {
@@ -236,6 +234,7 @@ export function TranscriptReview({
         role="dialog"
         aria-modal="true"
         aria-labelledby="transcript-review-title"
+        aria-busy={!record && !error}
       >
         <header className="library-heading">
           <div>
@@ -252,13 +251,12 @@ export function TranscriptReview({
                   <span>{record.engine === "qwen3" ? "Qwen3-ASR" : record.engine === "cohere2" ? "Cohere Transcribe" : record.engine.charAt(0).toUpperCase() + record.engine.slice(1)}</span>
                   {record.processing_time_ms != null && record.kind !== "file" && <span>Response time: {record.processing_time_ms} ms</span>}
                   {record.grammar_llm_used && <span>Cleanup applied</span>}
-                  {record.kind === "file" && <span className="library-pill">File</span>}
-                  {record.profile_name && (
-                    <span className="library-pill">{record.profile_name}</span>
-                  )}
+                  {record.kind === "file" && <span>File</span>}
+                  {record.profile_name && <span>{record.profile_name}</span>}
                 </>
               ) : (
-                "Loading transcript…"
+                // Holds the line's height; the skeleton below shows the loading.
+                "\u00a0"
               )}
             </p>
           </div>
@@ -380,7 +378,7 @@ export function TranscriptReview({
                 </section>
               ) : (
                 <p className="library-muted">
-                  The original version was not retained for this older entry.
+                  No original version was kept for this dictation.
                 </p>
               )}
               <section className="review-section">
@@ -425,9 +423,8 @@ export function TranscriptReview({
                     }}
                   >
                     <p className="library-muted">
-                      Adds a replacement for future dictations, and adds a name
-                      or uncommon word to your vocabulary. Everyday words are
-                      never saved as a rule. Check the pair before saving.
+                      Applies to future dictations. Names and uncommon words
+                      also join your vocabulary; everyday words are never saved.
                     </p>
                     <div className="remember-fields">
                       <label>

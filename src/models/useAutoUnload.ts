@@ -103,8 +103,8 @@ export function useAutoUnload({
                 }
                 const timeoutLabel = formatTimeoutLabel(event.payload.timeout_seconds);
                 const msg = event.payload.timeout_seconds === 1
-                    ? "Model unloaded immediately after transcription — VRAM freed"
-                    : `Model auto-unloaded after ${timeoutLabel} of inactivity — VRAM freed`;
+                    ? "Model unloaded after transcribing to free memory"
+                    : `Model unloaded after ${timeoutLabel} idle to free memory`;
                 setHeaderStatus(msg, 6000);
             },
         ).then((fn) => {

@@ -126,7 +126,7 @@ function QuickSettingsComponent({
     const llmHint =
         llmStatus === "Not Downloaded" ? "not downloaded" :
             llmStatus === "Loading..." ? "loading…" :
-                llmStatus === "Loaded" ? "loaded" : undefined;
+                undefined;
 
     const volumeLabel = useMemo(() => {
         return soundMuted ? "Off" : `${Math.round(soundVolume * 100)}%`;
@@ -154,10 +154,10 @@ function QuickSettingsComponent({
                 <SyncQuickRow />
 
                 {/* ── Post-processing ─────────────────────────── */}
-                <Section label="Post-processing" />
+                <Section label="Cleanup" />
 
-                <Row label="Grammar LLM" hint={llmHint}
-                    info="FlowScribe fixes grammar, punctuation, and tone after each recording.">
+                <Row label="Fix grammar" hint={llmHint}
+                    info="FlowScribe fixes grammar and punctuation after each dictation, on this computer.">
                     <Toggle
                         id="qs-grammar"
                         aria-label="Grammar LLM post-processing"
@@ -169,7 +169,7 @@ function QuickSettingsComponent({
 
 
                 <Row label="Denoise"
-                    info="Background noise reduction. Only affects the AI input — saved WAV keeps original audio.">
+                    info="Cleans the audio before transcription. The saved recording keeps the original sound.">
                     <Toggle
                         id="qs-denoise"
                         aria-label="Background noise reduction"
@@ -201,7 +201,7 @@ function QuickSettingsComponent({
                 {/* ── Tone and where the LLM runs: only while the grammar LLM is on ── */}
                 {enableGrammarLM && (
                   <>
-                <Section label="Tone" info="Transcription style applied by the grammar LLM." />
+                <Section label="Style" />
                 <div
                     id="qs-style-pills"
                     data-testid="qs-style-pills"
@@ -229,7 +229,7 @@ function QuickSettingsComponent({
 
                     {!isMac && (
                         <div className="qs-backend-row" role="group" aria-label="Grammar LLM runs on" id="qs-llm-backend-group" data-testid="qs-llm-backend-group">
-                            <span className="qs-backend-label">LLM runs on</span>
+                            <span className="qs-backend-label">Cleanup runs on</span>
                             <button
                                 type="button"
                                 id="qs-llm-backend-gpu"
@@ -237,7 +237,7 @@ function QuickSettingsComponent({
                                 className={`qs-backend-btn${llmBackend === "gpu" ? " qs-backend-btn--active" : ""}`}
                                 onClick={() => setLlmBackend("gpu")}
                                 aria-pressed={llmBackend === "gpu"}
-                                title="Run the grammar LLM on the GPU (fast, uses VRAM)"
+                                title="Faster, uses graphics memory"
                             ><IconBolt size={11} style={{ color: 'var(--warning-text)' }} /> GPU</button>
                             <button
                                 type="button"
@@ -246,7 +246,7 @@ function QuickSettingsComponent({
                                 className={`qs-backend-btn${llmBackend === "cpu" ? " qs-backend-btn--active" : ""}`}
                                 onClick={() => setLlmBackend("cpu")}
                                 aria-pressed={llmBackend === "cpu"}
-                                title="Run the grammar LLM on the CPU (works everywhere, slower)"
+                                title="Slower, works on every computer"
                             ><IconCpu size={11} /> CPU</button>
                         </div>
                     )}
@@ -256,7 +256,7 @@ function QuickSettingsComponent({
                 {/* ── Speech engine hardware (hidden on macOS: always Metal) ── */}
                 {!isMac && (
                   <>
-                    <Section label="Speech engine" info="Where the speech-recognition engine (Whisper, Granite, Cohere Transcribe) runs. A GPU is much faster." />
+                    <Section label="Speech model runs on" info="A GPU is much faster." />
                     {showPicker ? (
                         <div className="qs-select-row">
                             <select
@@ -288,7 +288,7 @@ function QuickSettingsComponent({
                                 onClick={() => onToggleAsrBackend("gpu")}
                                 disabled={asrBackendLoading}
                                 aria-pressed={asrBackend === "gpu"}
-                                title={backendInfo || "Run the speech engine on the GPU (faster, uses VRAM)"}
+                                title={backendInfo || "Faster, uses graphics memory"}
                             ><IconBolt size={11} style={{ color: 'var(--warning-text)' }} /> GPU</button>
                             <button
                                 type="button"
@@ -298,7 +298,7 @@ function QuickSettingsComponent({
                                 onClick={() => onToggleAsrBackend("cpu")}
                                 disabled={asrBackendLoading}
                                 aria-pressed={asrBackend === "cpu"}
-                                title="Run the speech engine on the CPU (works everywhere, slower)"
+                                title="Slower, works on every computer"
                             ><IconCpu size={11} /> CPU</button>
                         </div>
                     )}
@@ -306,7 +306,7 @@ function QuickSettingsComponent({
                 )}
 
                 {/* ── Sound ───────────────────────────────────── */}
-                <Section label="Sound" info="Volume for in-app sounds (start, stop, error beeps)." />
+                <Section label="Sounds" info="Start, stop and error sounds." />
                 <div className="qs-volume-row">
                     <button
                         type="button"
