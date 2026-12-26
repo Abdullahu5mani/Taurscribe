@@ -9,7 +9,7 @@
     "lint": "eslint src --max-warnings 0",
     "typecheck": "tsc --noEmit && tsc -p tests/ipc",
     "preview": "vite preview",
-    "test": "bun test ./tests/frontend && bun test ./tests/components && bun test ./tests/bughunt && bun test ./tests/app",
+    "test": "bun test --isolate ./tests/frontend && bun test --isolate ./tests/components && bun test --isolate ./tests/bughunt && bun test --isolate ./tests/app",
     "test:harness": "tools/harness/.venv/bin/python tools/harness/run_unit_tests.py",
     "test:kit": "tools/harness/run.sh",
     "test:decider": "tools/harness/run_decider_benchmark.sh",
