@@ -2,9 +2,14 @@ import { afterAll, expect, mock, test, jest } from "bun:test";
 import { renderHook } from "../hookHarness";
 
 const g = globalThis as any;
-// Another file may have left a window without timers.
+// Another file may have left a window without timers. These look the timer up on
+// each call, so fake timers reach the window too.
 const oldWindow = g.window;
-g.window = { addEventListener() {}, removeEventListener() {}, ...oldWindow, setTimeout, clearTimeout, setInterval, clearInterval };
+g.window = {
+    addEventListener() {}, removeEventListener() {}, ...oldWindow,
+    setTimeout: (...a: any[]) => g.setTimeout(...a), clearTimeout: (id: any) => g.clearTimeout(id),
+    setInterval: (...a: any[]) => g.setInterval(...a), clearInterval: (id: any) => g.clearInterval(id),
+};
 afterAll(() => { g.window = oldWindow; });
 
 // Spreads the real module: the mock outlives this file, and useRecording imports isMac.

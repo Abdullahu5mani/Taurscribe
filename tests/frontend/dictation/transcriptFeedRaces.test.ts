@@ -17,6 +17,8 @@ mock.module("@tauri-apps/api/core", () => ({ ...realCore, invoke: async (cmd: st
     if (cmd === "copy_text_to_clipboard") return navigator.clipboard.writeText(args.text);
     const value = await respond(cmd, args); trace("invoke.finish", { cmd, value }); return value;
 } }));
+const realEvent = { ...(await import("@tauri-apps/api/event")) };
+mock.module("@tauri-apps/api/event", () => ({ ...realEvent, listen: async () => () => {} }));
 const { TranscriptFeed } = await import("../../../src/dictation/TranscriptFeed");
 const nodes = (root: any): any[] => root == null || typeof root !== "object" ? []
     : Array.isArray(root) ? root.flatMap(nodes) : [root, ...nodes(root.props?.children)];
