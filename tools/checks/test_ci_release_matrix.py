@@ -16,6 +16,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
+BUILD_YML = REPO_ROOT / ".github" / "workflows" / "build.yml"
 BUNDLE_MACOS_SCRIPT = REPO_ROOT / "scripts" / "bundle-macos-dylibs.sh"
 BUNDLE_LINUX_SCRIPT = REPO_ROOT / "scripts" / "bundle-linux-solibs.sh"
 
@@ -133,28 +134,31 @@ class TestReleaseWorkflowMatrix(unittest.TestCase):
     def test_windows_x64_is_one_installer_for_every_pc(self):
         x64 = [entry for entry in self.matrix if entry["target"] == "x86_64-pc-windows-msvc"]
         self.assertEqual(len(x64), 1)
-        self.assertEqual(x64[0]["features"], "gpu-nvidia,gpu-vulkan")
+        self.assertEqual(x64[0]["features"], "gpu-vulkan")
         # PCs with one of the earlier separate builds still find their update.
         self.assertIn('UPDATE_KEYS="none -nvidia -vulkan"', self.raw_release)
         # It must work with no graphics driver at all.
         self.assertNotIn("VulkanRT", self.raw_release)
-        self.assertIn("continue-on-error: ${{ matrix.os_name == 'Linux'", self.raw_release)
+        self.assertNotIn("continue-on-error: ${{ matrix.os_name", self.raw_release)
 
-    def test_linux_gpu_flavor_matrix(self):
-        linux_entries = [entry for entry in self.matrix if entry["os_name"] == "Linux"]
-        self.assertGreaterEqual(len(linux_entries), 1)
-        by_flavor = {}
-        for entry in linux_entries:
-            self.assertEqual(entry["target"], "x86_64-unknown-linux-gnu")
-            self.assertTrue(entry["platform"].startswith("ubuntu-"))
-            by_flavor[entry["flavor"]] = entry
+    def test_linux_is_one_vulkan_build(self):
+        linux = [entry for entry in self.matrix if entry["os_name"] == "Linux"]
+        self.assertEqual(len(linux), 1)
+        self.assertEqual(linux[0]["target"], "x86_64-unknown-linux-gnu")
+        self.assertTrue(linux[0]["platform"].startswith("ubuntu-"))
+        self.assertEqual(linux[0]["features"], "gpu-vulkan")
+        self.assertIn("libvulkan1", self.raw_release)
 
-        self.assertIn("nvidia", by_flavor)
-        self.assertIn("gpu-nvidia", by_flavor["nvidia"]["features"])
-        self.assertIn("amd", by_flavor)
-        self.assertIn("gpu-amd", by_flavor["amd"]["features"])
-        self.assertIn("vulkan", by_flavor)
-        self.assertIn("gpu-vulkan", by_flavor["vulkan"]["features"])
+    def test_no_job_installs_a_vendor_toolkit(self):
+        for path in (RELEASE_YML, BUILD_YML):
+            text = read_text_required(path)
+            for word in ("cuda-toolkit", "CUDA_PATH", "gpu-nvidia", "gpu-amd", "rocm", "matrix.cuda"):
+                self.assertNotIn(word, text, f"{word} in {path.name}")
+
+    def test_every_push_builds_what_is_released(self):
+        released = {(e["target"], e["features"]) for e in self.matrix if e["flavor"] != "adreno"}
+        pushed = {(e["target"], e["features"]) for e in parse_matrix_include(read_text_required(BUILD_YML))}
+        self.assertEqual(pushed, released)
 
 
 class TestReleaseWorkflowSteps(unittest.TestCase):
@@ -206,9 +210,7 @@ class TestReleaseWorkflowSteps(unittest.TestCase):
         self.assertIn('cp "$f" "release-assets/$SETUP"', self.raw_release)
         self.assertIn("release-assets/taurscribe-${TAG}-windows-${ARCH}${SUFFIX}-portable.zip", self.raw_release)
 
-    def test_linux_cuda_stubs_linker_flags_and_deb_packaging(self):
-        self.assertIn("/lib64/stubs", self.raw_release)
-        self.assertIn("libcuda.so", self.raw_release)
+    def test_linux_linker_flags_and_deb_packaging(self):
         self.assertIn("-Wl,--allow-multiple-definition", self.raw_release)
         self.assertIn("scripts/bundle-linux-solibs.sh", self.raw_release)
         self.assertIn("bun run tauri build --target ${{ matrix.target }} --bundles deb", self.raw_release)

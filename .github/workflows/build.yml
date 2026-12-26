@@ -64,7 +64,7 @@ jobs:
           - platform: 'macos-latest'
             name: 'macOS (Apple Silicon)'
             target: 'aarch64-apple-darwin'
-            cuda: false
+            features: ''
             os_name: 'macOS'
             arch: 'ARM64'
             acceleration: 'Metal'
@@ -73,27 +73,28 @@ jobs:
           - platform: 'macos-latest'
             name: 'macOS (Intel x86_64)'
             target: 'x86_64-apple-darwin'
-            cuda: false
+            features: ''
             os_name: 'macOS'
             arch: 'x86_64'
             acceleration: 'CPU'
 
           # --- 3. Windows (x86_64) ---
+          # The same Vulkan build as release.yml: NVIDIA, AMD and Intel graphics, and the CPU.
           - platform: 'windows-2022'
             name: 'Windows (x86_64)'
             target: 'x86_64-pc-windows-msvc'
-            cuda: false
+            features: 'gpu-vulkan'
             os_name: 'Windows'
             arch: 'x86_64'
-            acceleration: 'DirectML / CPU'
+            acceleration: 'Vulkan / CPU'
 
           # --- 4. Windows (ARM64) ---
           # Cross-compilation for Windows on ARM (Snapdragon, Surface Pro X).
-          # Does not support CUDA, relies on CPU fallback or NPU (future).
+          # Speech runs on the CPU; release.yml also makes the Snapdragon build.
           - platform: 'windows-latest'
             name: 'Windows (ARM64)'
             target: 'aarch64-pc-windows-msvc'
-            cuda: false
+            features: ''
             os_name: 'Windows'
             arch: 'ARM64'
             acceleration: 'CPU'
@@ -102,11 +103,11 @@ jobs:
           - platform: 'ubuntu-24.04'
             name: 'Linux (x86_64)'
             target: 'x86_64-unknown-linux-gnu'
-            # CPU build: GPU flavors (gpu-nvidia / gpu-amd / gpu-vulkan) are built by release.yml.
-            cuda: false
+            # The same Vulkan build as release.yml.
+            features: 'gpu-vulkan'
             os_name: 'Linux'
             arch: 'x86_64'
-            acceleration: 'CPU'
+            acceleration: 'Vulkan / CPU'
           
           # Note: Linux ARM builds (e.g., Raspberry Pi) are commented out.
           # They require complex cross-compilation setup (linker issues with GTK/Webkit).
@@ -124,59 +125,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # --- CUDA Setup (Windows/Linux x86 Only) ---
-      # This block installs the NVIDIA CUDA Toolkit.
-      # It is ONLY run if 'cuda: true' in the matrix matches the platform.
-
-      - name: Install CUDA Toolkit & Configure Stubs (Linux)
-        if: contains(matrix.platform, 'ubuntu') && matrix.cuda == true
-        run: |
-          # Download the CUDA keyring for Ubuntu 24.04 to get access to NVIDIA repos
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          # Install the toolkit (compiler, libraries, etc.)
-          sudo env DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get -y install cuda-toolkit-12-9
-
-          # Dynamically discover installed CUDA directory
-          CUDA_DIR=$(find /usr/local -maxdepth 1 -type d -name "cuda*" | sort -V | tail -n 1)
-          if [ -z "$CUDA_DIR" ] || [ ! -d "$CUDA_DIR" ]; then
-            CUDA_DIR="/usr/local/cuda-12.9"
-          fi
-          echo "Discovered CUDA at: $CUDA_DIR"
-
-          # Configure driver stub for build-time linking on headless runner
-          STUB_DIR="$CUDA_DIR/lib64/stubs"
-          if [ -d "$STUB_DIR" ]; then
-            if [ -f "$STUB_DIR/libcuda.so" ] && [ ! -e "$STUB_DIR/libcuda.so.1" ]; then
-              sudo ln -sf libcuda.so "$STUB_DIR/libcuda.so.1"
-            fi
-            sudo ln -sf "$STUB_DIR/libcuda.so" /usr/lib/x86_64-linux-gnu/libcuda.so
-            sudo ln -sf "$STUB_DIR/libcuda.so" /usr/lib/x86_64-linux-gnu/libcuda.so.1
-          fi
-
-          echo "CUDA_PATH=$CUDA_DIR" >> $GITHUB_ENV
-          echo "LIBRARY_PATH=$STUB_DIR:$CUDA_DIR/lib64:${LIBRARY_PATH:-}" >> $GITHUB_ENV
-          echo "LD_LIBRARY_PATH=$CUDA_DIR/lib64:$STUB_DIR:${LD_LIBRARY_PATH:-}" >> $GITHUB_ENV
-          echo "PATH=$CUDA_DIR/bin:$PATH" >> $GITHUB_ENV
-          
-      - name: Install CUDA Toolkit (Windows)
-        if: contains(matrix.platform, 'windows') && matrix.cuda == true
-        uses: Jimver/cuda-toolkit@v0.2.35
-        id: cuda-toolkit
-        with:
-          cuda: '12.9.1'          # Lowest release that accepts the runner's MSVC 14.44
-          method: 'network'       # Download dynamically
-          use-github-cache: false # Disable caching to prevent stale artifacts
-          use-local-cache: false
-
-      - name: Show CUDA Info
-        if: matrix.cuda == true
-        run: |
-          # Verify installation by printing version configuration
-          nvcc --version
-          echo "CUDA_PATH=${{ steps.cuda-toolkit.outputs.CUDA_PATH }}"
-          
       # --- System Dependencies ---
       
       # macOS Dependencies
@@ -277,9 +225,8 @@ jobs:
           # Verify Vulkan library is findable by linker
           ldconfig -p | grep libvulkan || echo "NOTE: libvulkan not in ldconfig cache, but SDK path is set via LD_LIBRARY_PATH"
 
-      # Vulkan is only needed for an explicit NVIDIA/Vulkan build.
       - name: Install Vulkan SDK (Windows)
-        if: contains(matrix.platform, 'windows') && matrix.cuda == true
+        if: contains(matrix.platform, 'windows') && contains(matrix.features, 'gpu-vulkan')
         uses: humbletim/install-vulkan-sdk@v1.2
         with:
           version: 1.4.309.0
@@ -288,7 +235,7 @@ jobs:
       # transcribe.cpp's Vulkan backend needs SPIRV-Headers (CMake package), which the
       # minimal Vulkan SDK install above doesn't include. Same version as the SDK.
       - name: Install SPIRV-Headers (Windows)
-        if: contains(matrix.platform, 'windows') && matrix.cuda == true
+        if: contains(matrix.platform, 'windows') && contains(matrix.features, 'gpu-vulkan')
         shell: bash
         run: |
           src="$(cygpath -m "$RUNNER_TEMP")/SPIRV-Headers"
@@ -358,7 +305,7 @@ jobs:
           workspaces: './src-tauri -> target'
           # Bumped when native build inputs change without Cargo noticing: whisper-rs
           # does not rebuild when WHISPER_USE_SYSTEM_GGML changes (scripts/ggml-stack.ts).
-          prefix-key: 'v1-shared-ggml'
+          prefix-key: 'v2-shared-ggml'
 
       - uses: mozilla-actions/sccache-action@v0.0.9
         if: contains(matrix.platform, 'ubuntu')
@@ -521,16 +468,14 @@ jobs:
           if [ "${{ contains(matrix.platform, 'ubuntu') }}" = "true" ]; then unset CCACHE_DISABLE; fi
           # One ggml for whisper.cpp and transcribe.cpp, including macOS.
           # --github-env keeps it for the bundle step's cargo run too.
-          ggml_stack_env=$(bun scripts/ggml-stack.ts --target ${{ matrix.target }} --github-env) || exit $?
+          ggml_stack_env=$(bun scripts/ggml-stack.ts --target ${{ matrix.target }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }} --github-env) || exit $?
           while IFS='=' read -r key value; do export "$key=$value"; done <<< "$ggml_stack_env"
           cd src-tauri
-          cargo build --release --target ${{ matrix.target }}
+          cargo build --release --target ${{ matrix.target }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
           # Rust unit + integration tests. They run in this step so they share its
           # env (and therefore the release build's compiled native deps). Only on
           # the native Apple Silicon runner: the Intel macOS target would run under
-          # Rosetta, and the Linux CUDA build links against driver stubs, so its
-          # test binaries cannot start on a GPU-less runner. Model-dependent tests
-          # are #[ignore]d and skipped.
+          # Rosetta. Model-dependent tests are #[ignore]d and skipped.
           if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
             cargo test --release --target ${{ matrix.target }} --lib --tests
             cargo clippy --release --target ${{ matrix.target }} --all-targets -- -D warnings
@@ -563,21 +508,11 @@ jobs:
           GGML_FMA: "ON"
           GGML_F16C: "ON"
 
-          # Force CUDA architectures:
-          # In CI (headless), cmake cannot auto-detect the GPU architecture.
-          # Only target desktop-relevant GPUs to keep CUDA compile times reasonable:
-          # 75 = Turing (RTX 2000), 86 = Ampere (RTX 3000), 89 = Ada (RTX 4000),
-          # 120 = Blackwell (RTX 5000). Without 120, RTX 50 cards compile the
-          # kernels from PTX when a model loads: a slow first load, repeated
-          # whenever the driver's compute cache is full. 120 needs CUDA 12.8+.
-          CMAKE_CUDA_ARCHITECTURES: "75;86;89;120"
-
           # macOS: Set minimum deployment target for ONNX Runtime/CoreML support.
           MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.platform, 'macos') && '14.0' || '' }}
           CMAKE_OSX_DEPLOYMENT_TARGET: ${{ contains(matrix.platform, 'macos') && '14.0' || '' }}
 
           # Pass environment variables set in previous steps to the build process
-          CUDA_PATH: ${{ contains(matrix.platform, 'ubuntu') && env.CUDA_PATH || steps.cuda-toolkit.outputs.CUDA_PATH }}
           VULKAN_SDK: ${{ env.VULKAN_SDK }}
           VK_ICD_FILENAMES: ${{ env.VK_ICD_FILENAMES }}
           VK_LAYER_PATH: ${{ env.VK_LAYER_PATH }}
@@ -585,8 +520,8 @@ jobs:
           # LD_LIBRARY_PATH is set via GITHUB_ENV but we also pass it explicitly here
           # and add a -L flag via RUSTFLAGS so rustc's linker invocation finds libvulkan.so.
           LD_LIBRARY_PATH: ${{ env.LD_LIBRARY_PATH }}
-          RUSTFLAGS: ${{ contains(matrix.platform, 'ubuntu') && format('-L {0}/lib -L {1}/lib64/stubs -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--allow-multiple-definition', env.VULKAN_SDK, env.CUDA_PATH) || (contains(matrix.platform, 'windows') && '-C link-arg=/FORCE:MULTIPLE -C link-arg=/ignore:4006' || '') }}
-          # transcribe.cpp's CUDA objects must be -fPIC to link into the app (mold rejects them otherwise).
+          RUSTFLAGS: ${{ contains(matrix.platform, 'ubuntu') && format('-L {0}/lib -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--allow-multiple-definition', env.VULKAN_SDK) || (contains(matrix.platform, 'windows') && '-C link-arg=/FORCE:MULTIPLE -C link-arg=/ignore:4006' || '') }}
+          # transcribe.cpp's objects must be -fPIC to link into the app (mold rejects them otherwise).
           TRANSCRIBE_CMAKE_ARGS: ${{ contains(matrix.platform, 'ubuntu') && '-DCMAKE_POSITION_INDEPENDENT_CODE=ON' || '' }}
           # Match Bundle step env vars so cargo doesn't see a changed environment and recompile
           CI: "true"
@@ -629,10 +564,11 @@ jobs:
           if [ "${{ contains(matrix.platform, 'ubuntu') }}" = "true" ]; then unset CCACHE_DISABLE; fi
           if [ "${{ matrix.os_name }}" = "Windows" ]; then
             # Use build-windows.ts which handles DLL bundling
-            bun scripts/build-windows.ts --target ${{ matrix.target }} --bundles nsis
+            bun scripts/build-windows.ts --target ${{ matrix.target }} --bundles nsis \
+              ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
           elif [ "${{ matrix.os_name }}" = "Linux" ]; then
             bash scripts/bundle-linux-solibs.sh
-            bun run tauri build --target ${{ matrix.target }} --bundles deb
+            bun run tauri build --target ${{ matrix.target }} --bundles deb --features ${{ matrix.features }}
           else
             # bundle_dmg.sh drives hdiutil, which intermittently fails on hosted
             # runners even with CI=true. The .app is already built by this point,
@@ -675,28 +611,18 @@ jobs:
           GGML_FMA: "ON"
           GGML_F16C: "ON"
           
-          # Force CUDA architectures:
-          # In CI (headless), cmake cannot auto-detect the GPU architecture.
-          # Only target desktop-relevant GPUs to keep CUDA compile times reasonable:
-          # 75 = Turing (RTX 2000), 86 = Ampere (RTX 3000), 89 = Ada (RTX 4000),
-          # 120 = Blackwell (RTX 5000). Without 120, RTX 50 cards compile the
-          # kernels from PTX when a model loads: a slow first load, repeated
-          # whenever the driver's compute cache is full. 120 needs CUDA 12.8+.
-          CMAKE_CUDA_ARCHITECTURES: "75;86;89;120"
-          
           # macOS: Set minimum deployment target for ONNX Runtime/CoreML support.
           MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.platform, 'macos') && '14.0' || '' }}
           CMAKE_OSX_DEPLOYMENT_TARGET: ${{ contains(matrix.platform, 'macos') && '14.0' || '' }}
           
           # Pass environment variables set in previous steps to the build process
-          CUDA_PATH: ${{ contains(matrix.platform, 'ubuntu') && env.CUDA_PATH || steps.cuda-toolkit.outputs.CUDA_PATH }}
           VULKAN_SDK: ${{ env.VULKAN_SDK }}
           VK_ICD_FILENAMES: ${{ env.VK_ICD_FILENAMES }}
           VK_LAYER_PATH: ${{ env.VK_LAYER_PATH }}
           # Linux: ensure the Vulkan SDK lib dir is on the linker search path.
           LD_LIBRARY_PATH: ${{ env.LD_LIBRARY_PATH }}
-          RUSTFLAGS: ${{ contains(matrix.platform, 'ubuntu') && format('-L {0}/lib -L {1}/lib64/stubs -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--allow-multiple-definition', env.VULKAN_SDK, env.CUDA_PATH) || (contains(matrix.platform, 'windows') && '-C link-arg=/FORCE:MULTIPLE -C link-arg=/ignore:4006' || '') }}
-          # transcribe.cpp's CUDA objects must be -fPIC to link into the app (mold rejects them otherwise).
+          RUSTFLAGS: ${{ contains(matrix.platform, 'ubuntu') && format('-L {0}/lib -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--allow-multiple-definition', env.VULKAN_SDK) || (contains(matrix.platform, 'windows') && '-C link-arg=/FORCE:MULTIPLE -C link-arg=/ignore:4006' || '') }}
+          # transcribe.cpp's objects must be -fPIC to link into the app (mold rejects them otherwise).
           TRANSCRIBE_CMAKE_ARGS: ${{ contains(matrix.platform, 'ubuntu') && '-DCMAKE_POSITION_INDEPENDENT_CODE=ON' || '' }}
           # Linux AppImage: linuxdeploy requires FUSE to self-mount, but CI runners lack it.
           # This flag makes it extract to a temp directory instead.
@@ -727,7 +653,7 @@ jobs:
       - name: Verify Windows installer and portable DLLs
         if: matrix.os_name == 'Windows'
         shell: pwsh
-        run: ./scripts/verify-windows-artifacts.ps1 -TargetTriple '${{ matrix.target }}'
+        run: ./scripts/verify-windows-artifacts.ps1 -TargetTriple '${{ matrix.target }}' -Flavor '${{ matrix.features == 'gpu-vulkan' && 'vulkan' || 'cpu' }}'
 
       # --- Upload Artifacts ---
 

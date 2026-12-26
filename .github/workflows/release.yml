@@ -4,7 +4,7 @@ name: Release
 on:
   push:
     tags: ['v*']
-    # Build + smoke-test every GPU flavor without publishing anything.
+    # Build + smoke-test every installer without publishing anything.
     branches: ['gpu-smoke/**']
   workflow_dispatch:
 
@@ -20,8 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         # flavor = the GPU build (see src-tauri/src/speech/gpu.rs); features = its Cargo feature.
-        # Windows x86_64 has one installer for every PC: CUDA, Vulkan and the CPU, chosen
-        # at startup. Elsewhere each GPU vendor gets its own build.
+        # Windows and Linux x86_64 have one build for every PC: Vulkan (NVIDIA, AMD, Intel)
+        # and the CPU. The app picks at startup; each job can run on its own chip.
         include:
           - platform: 'macos-latest'
             name: 'macOS (Apple Silicon)'
@@ -42,8 +42,8 @@ jobs:
           - platform: 'windows-2022'
             name: 'Windows (x86_64)'
             target: 'x86_64-pc-windows-msvc'
-            flavor: 'nvidia'
-            features: 'gpu-nvidia,gpu-vulkan'
+            flavor: 'vulkan'
+            features: 'gpu-vulkan'
             os_name: 'Windows'
             arch: 'x86_64'
 
@@ -64,23 +64,7 @@ jobs:
             arch: 'ARM64'
 
           - platform: 'ubuntu-24.04'
-            name: 'Linux (x86_64, NVIDIA: CUDA + Vulkan)'
-            target: 'x86_64-unknown-linux-gnu'
-            flavor: 'nvidia'
-            features: 'gpu-nvidia,gpu-vulkan'
-            os_name: 'Linux'
-            arch: 'x86_64'
-
-          - platform: 'ubuntu-24.04'
-            name: 'Linux (x86_64, AMD ROCm)'
-            target: 'x86_64-unknown-linux-gnu'
-            flavor: 'amd'
-            features: 'gpu-amd'
-            os_name: 'Linux'
-            arch: 'x86_64'
-
-          - platform: 'ubuntu-24.04'
-            name: 'Linux (x86_64, Vulkan: Intel / other)'
+            name: 'Linux (x86_64)'
             target: 'x86_64-unknown-linux-gnu'
             flavor: 'vulkan'
             features: 'gpu-vulkan'
@@ -96,73 +80,6 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      # ── CUDA Setup ──
-      - name: Install CUDA Toolkit & Configure Stubs (Linux)
-        if: contains(matrix.platform, 'ubuntu') && matrix.flavor == 'nvidia'
-        run: |
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get -y install cuda-toolkit-12-9
-
-          # Dynamically discover installed CUDA directory
-          CUDA_DIR=$(find /usr/local -maxdepth 1 -type d -name "cuda*" | sort -V | tail -n 1)
-          if [ -z "$CUDA_DIR" ] || [ ! -d "$CUDA_DIR" ]; then
-            CUDA_DIR="/usr/local/cuda-12.9"
-          fi
-          echo "Discovered CUDA at: $CUDA_DIR"
-
-          # Configure driver stub for build-time linking on headless runner
-          STUB_DIR="$CUDA_DIR/lib64/stubs"
-          if [ -d "$STUB_DIR" ]; then
-            if [ -f "$STUB_DIR/libcuda.so" ] && [ ! -e "$STUB_DIR/libcuda.so.1" ]; then
-              sudo ln -sf libcuda.so "$STUB_DIR/libcuda.so.1"
-            fi
-            sudo ln -sf "$STUB_DIR/libcuda.so" /usr/lib/x86_64-linux-gnu/libcuda.so
-            sudo ln -sf "$STUB_DIR/libcuda.so" /usr/lib/x86_64-linux-gnu/libcuda.so.1
-          fi
-
-          echo "CUDA_PATH=$CUDA_DIR" >> $GITHUB_ENV
-          echo "LIBRARY_PATH=$STUB_DIR:$CUDA_DIR/lib64:${LIBRARY_PATH:-}" >> $GITHUB_ENV
-          echo "LD_LIBRARY_PATH=$CUDA_DIR/lib64:$STUB_DIR:${LD_LIBRARY_PATH:-}" >> $GITHUB_ENV
-          echo "PATH=$CUDA_DIR/bin:$PATH" >> $GITHUB_ENV
-
-      - name: Install CUDA Toolkit (Windows)
-        if: contains(matrix.platform, 'windows') && matrix.flavor == 'nvidia'
-        uses: Jimver/cuda-toolkit@v0.2.35
-        id: cuda-toolkit
-        with:
-          cuda: '12.9.1'
-          method: 'network'
-          use-github-cache: false
-          use-local-cache: false
-
-      - name: Show CUDA Info
-        if: matrix.flavor == 'nvidia'
-        run: |
-          nvcc --version
-          echo "CUDA_PATH=${{ steps.cuda-toolkit.outputs.CUDA_PATH }}"
-
-      # ── AMD ROCm (Linux AMD flavor) ──
-      # HIP compiler + hipBLAS/rocBLAS dev packages only (the full SDK won't fit on
-      # a hosted runner). Users need ROCm 6.x installed; the .deb depends on it.
-      - name: Install ROCm (Linux)
-        if: contains(matrix.platform, 'ubuntu') && matrix.flavor == 'amd'
-        run: |
-          sudo mkdir -p --mode=0755 /etc/apt/keyrings
-          wget -qO- https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor | sudo tee /etc/apt/keyrings/rocm.gpg > /dev/null
-          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.4 noble main" | sudo tee /etc/apt/sources.list.d/rocm.list
-          printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/rocm-pin-600
-          sudo apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            hipcc hip-dev rocm-llvm rocm-device-libs rocm-cmake hipblas-dev rocblas-dev
-          echo "ROCM_PATH=/opt/rocm" >> $GITHUB_ENV
-          echo "HIP_PATH=/opt/rocm" >> $GITHUB_ENV
-          echo "/opt/rocm/bin" >> $GITHUB_PATH
-          # RDNA2 / RDNA3 / RDNA4 consumer cards, plus CDNA2/3 workstation parts.
-          echo "AMDGPU_TARGETS=gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201;gfx90a;gfx942" >> $GITHUB_ENV
-          echo "GPU_TARGETS=gfx1030;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201;gfx90a;gfx942" >> $GITHUB_ENV
 
       # ── OpenCL SDK (Windows ARM64 Snapdragon flavor) ──
       # llama.cpp's Adreno backend needs OpenCL headers and an ICD loader import
@@ -308,7 +225,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
-          # Bumped when native build flags change (whisper-rs doesn't rerun on them).
           # Bumped when native build inputs change without Cargo noticing: whisper-rs
           # does not rebuild when WHISPER_USE_SYSTEM_GGML changes (scripts/ggml-stack.ts).
           prefix-key: 'v3-shared-ggml'
@@ -458,16 +374,14 @@ jobs:
           # llama.cpp 0.1.157 (iqp.cpp) uses FMA intrinsics; every AVX2 CPU has FMA and F16C.
           GGML_FMA: "ON"
           GGML_F16C: "ON"
-          CMAKE_CUDA_ARCHITECTURES: "61;75;86;89;120"
           MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.platform, 'macos') && '14.0' || '' }}
           CMAKE_OSX_DEPLOYMENT_TARGET: ${{ contains(matrix.platform, 'macos') && '14.0' || '' }}
-          CUDA_PATH: ${{ contains(matrix.platform, 'ubuntu') && env.CUDA_PATH || steps.cuda-toolkit.outputs.CUDA_PATH }}
           VULKAN_SDK: ${{ env.VULKAN_SDK }}
           VK_ICD_FILENAMES: ${{ env.VK_ICD_FILENAMES }}
           VK_LAYER_PATH: ${{ env.VK_LAYER_PATH }}
           LD_LIBRARY_PATH: ${{ env.LD_LIBRARY_PATH }}
-          RUSTFLAGS: ${{ contains(matrix.platform, 'ubuntu') && format('-L {0}/lib -L {1}/lib64/stubs -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--allow-multiple-definition', env.VULKAN_SDK, env.CUDA_PATH) || (contains(matrix.platform, 'windows') && '-C link-arg=/FORCE:MULTIPLE -C link-arg=/ignore:4006' || '') }}
-          # transcribe.cpp's CUDA objects must be -fPIC to link into the app (mold rejects them otherwise).
+          RUSTFLAGS: ${{ contains(matrix.platform, 'ubuntu') && format('-L {0}/lib -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--allow-multiple-definition', env.VULKAN_SDK) || (contains(matrix.platform, 'windows') && '-C link-arg=/FORCE:MULTIPLE -C link-arg=/ignore:4006' || '') }}
+          # transcribe.cpp's objects must be -fPIC to link into the app (mold rejects them otherwise).
           TRANSCRIBE_CMAKE_ARGS: ${{ contains(matrix.platform, 'ubuntu') && '-DCMAKE_POSITION_INDEPENDENT_CODE=ON -DGGML_NATIVE=OFF' || contains(matrix.platform, 'windows') && '-DGGML_NATIVE=OFF' || '' }}
           # whisper.cpp and transcribe.cpp default to -march=native, which bakes the
           # build runner's CPU (often AVX-512) into the package and crashes users'
@@ -617,19 +531,12 @@ jobs:
               ${WINDOWS_SIGNING_CONFIG:+--config "$WINDOWS_SIGNING_CONFIG"}
           elif [ "${{ matrix.os_name }}" = "Linux" ]; then
             GPU_FLAVOR=${{ matrix.flavor }} bash scripts/bundle-linux-solibs.sh
-            # rpm and appimage are dropped: packaging a ~1 GB payload (531 MB binary +
-            # 490 MB libggml-cuda.so) via rpmbuild/mksquashfs takes 4+ hours and risks
-            # hitting the 6-hour GHA timeout. .deb + .tar.gz cover all practical Linux
-            # install scenarios. Re-add rpm/appimage if the binary size is reduced.
-            # Each flavor's .deb pulls in the runtime its GPU stack needs.
-            case "${{ matrix.flavor }}" in
-              amd)    DEPENDS='["rocm-hip-runtime", "hipblas", "rocblas"]' ;;
-              vulkan|nvidia) DEPENDS='["libvulkan1"]' ;;
-              *)      DEPENDS='[]' ;;
-            esac
+            # .deb + .tar.gz cover the practical Linux installs. rpm and appimage were
+            # dropped when the CUDA build made them take 4+ hours.
+            # The .deb pulls in the Vulkan loader; the driver comes with the graphics card.
             bun run tauri build --target ${{ matrix.target }} --bundles deb \
               ${{ matrix.features && format('--features {0}', matrix.features) || '' }} \
-              --config "{\"bundle\":{\"linux\":{\"deb\":{\"depends\":$DEPENDS}}}}"
+              --config "{\"bundle\":{\"linux\":{\"deb\":{\"depends\":[\"libvulkan1\"]}}}}"
           else
             # bundle_dmg.sh drives hdiutil, which intermittently fails on hosted
             # runners even with CI=true. The .app is already built by this point,
@@ -672,16 +579,14 @@ jobs:
           # llama.cpp 0.1.157 (iqp.cpp) uses FMA intrinsics; every AVX2 CPU has FMA and F16C.
           GGML_FMA: "ON"
           GGML_F16C: "ON"
-          CMAKE_CUDA_ARCHITECTURES: "61;75;86;89;120"
           MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.platform, 'macos') && '14.0' || '' }}
           CMAKE_OSX_DEPLOYMENT_TARGET: ${{ contains(matrix.platform, 'macos') && '14.0' || '' }}
-          CUDA_PATH: ${{ contains(matrix.platform, 'ubuntu') && env.CUDA_PATH || steps.cuda-toolkit.outputs.CUDA_PATH }}
           VULKAN_SDK: ${{ env.VULKAN_SDK }}
           VK_ICD_FILENAMES: ${{ env.VK_ICD_FILENAMES }}
           VK_LAYER_PATH: ${{ env.VK_LAYER_PATH }}
           LD_LIBRARY_PATH: ${{ env.LD_LIBRARY_PATH }}
-          RUSTFLAGS: ${{ contains(matrix.platform, 'ubuntu') && format('-L {0}/lib -L {1}/lib64/stubs -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--allow-multiple-definition', env.VULKAN_SDK, env.CUDA_PATH) || (contains(matrix.platform, 'windows') && '-C link-arg=/FORCE:MULTIPLE -C link-arg=/ignore:4006' || '') }}
-          # transcribe.cpp's CUDA objects must be -fPIC to link into the app (mold rejects them otherwise).
+          RUSTFLAGS: ${{ contains(matrix.platform, 'ubuntu') && format('-L {0}/lib -C link-arg=-fuse-ld=mold -C link-arg=-Wl,--allow-multiple-definition', env.VULKAN_SDK) || (contains(matrix.platform, 'windows') && '-C link-arg=/FORCE:MULTIPLE -C link-arg=/ignore:4006' || '') }}
+          # transcribe.cpp's objects must be -fPIC to link into the app (mold rejects them otherwise).
           TRANSCRIBE_CMAKE_ARGS: ${{ contains(matrix.platform, 'ubuntu') && '-DCMAKE_POSITION_INDEPENDENT_CODE=ON -DGGML_NATIVE=OFF' || contains(matrix.platform, 'windows') && '-DGGML_NATIVE=OFF' || '' }}
           # whisper.cpp and transcribe.cpp default to -march=native, which bakes the
           # build runner's CPU (often AVX-512) into the package and crashes users'
@@ -723,16 +628,13 @@ jobs:
           # Branch runs (gpu-smoke/foo) have a slash in the ref name.
           TAG="${{ github.ref_name }}"
           TAG="${TAG//\//-}"
-          # GPU builds carry their flavor in the file name; standard builds don't.
-          case "${{ matrix.flavor }}" in
-            cpu|apple) SUFFIX="" ;;
-            *) SUFFIX="-${{ matrix.flavor }}" ;;
-          esac
+          # Only the Snapdragon build is an extra for its platform and says so in its name.
+          SUFFIX=""
+          if [ "${{ matrix.flavor }}" = "adreno" ]; then SUFFIX="-adreno"; fi
           UPDATE_KEYS="$SUFFIX"
           if [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then
             # The one x86_64 installer. It also updates PCs that have one of the
-            # earlier separate builds (standard, Vulkan).
-            SUFFIX=""
+            # earlier separate builds (standard, NVIDIA).
             UPDATE_KEYS="none -nvidia -vulkan"
           fi
           mkdir -p release-assets
@@ -810,15 +712,12 @@ jobs:
 
       # ── Smoke test on a GPU-less runner ──
       # Proves the packaged app starts, the CLI answers, the GPU detector runs,
-      # and speech transcribes (on the CPU fallback here). The Windows x86_64
-      # installer is for every PC, so it must pass with no NVIDIA driver and no
-      # vulkan-1.dll. The Linux NVIDIA / AMD builds may need their driver just to
-      # start, so for them a failure is a warning that tells us exactly that.
+      # and speech transcribes (on the CPU fallback here). The x86_64 builds are for
+      # every PC, so they must pass with no graphics card or driver.
       # Windows ARM64 is cross-compiled on an x64 runner, so its smoke test runs
       # in the smoke-arm64 job below on a real ARM64 machine.
       - name: Smoke test (no GPU)
         if: matrix.target != 'aarch64-pc-windows-msvc'
-        continue-on-error: ${{ matrix.os_name == 'Linux' && contains(fromJSON('["nvidia", "amd"]'), matrix.flavor) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -834,8 +733,6 @@ jobs:
             Linux)
               APP=$(find /tmp/taurscribe-deb-root/usr/bin -type f | head -1)
               LIBDIR=$(dirname "$(find /tmp/taurscribe-deb-root -name 'libllama.so*' | head -1)")
-              # Not $ROCM_PATH/lib: the AMD build must find ROCm through its own
-              # RPATH (/opt/rocm/lib), as it does on a user's machine.
               export LD_LIBRARY_PATH="$LIBDIR"
               BENCH="$TD/$T/release/engine_bench" ;;
             macOS)

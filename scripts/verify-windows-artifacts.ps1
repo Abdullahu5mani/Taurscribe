@@ -74,15 +74,26 @@ if ($TargetTriple -eq 'x86_64-pc-windows-msvc' -and $Flavor -eq 'cpu') {
     Write-Host 'Verified the standard x64 executable has no mandatory CUDA or Vulkan imports.'
 }
 
+# The Vulkan build is for every PC and small: no CUDA library may slip in.
+if ($Flavor -eq 'vulkan') {
+    foreach ($artifact in @($installers[0].FullName, $portable)) {
+        $listing = & $sevenZipPath l -slt $artifact
+        $hit = $listing | Where-Object { $_ -match '^Path = (.+)$' -and [IO.Path]::GetFileName($Matches[1]) -match '^(cublas|cudart|ggml-cuda)' }
+        if ($hit) { throw "$artifact carries CUDA files: $($hit -join ', ')" }
+    }
+    Write-Host 'Verified the Vulkan build carries no CUDA files.'
+}
+
 # nvcuda.dll comes with the NVIDIA driver and vulkan-1.dll with any graphics
 # driver. The build delay-loads both so the app starts on a PC without them.
-if ($Flavor -eq 'nvidia') {
+if ($Flavor -in 'nvidia', 'vulkan') {
     $readObj = Get-Command llvm-readobj.exe -ErrorAction SilentlyContinue
     $readObjPath = if ($readObj) { $readObj.Source } else { Join-Path $env:ProgramFiles 'LLVM\bin\llvm-readobj.exe' }
     if (-not (Test-Path -LiteralPath $readObjPath)) {
         throw 'llvm-readobj is required to check Windows startup DLL imports.'
     }
-    foreach ($bin in @('taurscribe.exe', 'ggml-cuda.dll', 'ggml-vulkan.dll')) {
+    $bins = @('taurscribe.exe', 'ggml-vulkan.dll') + $(if ($Flavor -eq 'nvidia') { 'ggml-cuda.dll' })
+    foreach ($bin in $bins) {
         $path = Join-Path $targetDir "$TargetTriple/release/$bin"
         $imports = (& $readObjPath --coff-imports $path) -join "`n"
         if ($LASTEXITCODE -ne 0) { throw "Could not inspect PE imports in $path." }
