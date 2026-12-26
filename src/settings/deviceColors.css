@@ -12,11 +12,11 @@
 .device-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* A meeting or dictation a sync just brought in (useSyncArrivals): it slides
- * in and glows in its computer's color, then settles. "updated" only glows. */
+ * in with a wash of its computer's color, then settles. "updated" only flashes. */
 @keyframes synced-slide { from { opacity: 0; transform: translateX(-14px); } 60% { opacity: 1; } }
 @keyframes synced-glow {
-  0%, 45% { box-shadow: inset 3px 0 0 var(--dot); background-color: color-mix(in srgb, var(--dot) 13%, transparent); }
-  100% { box-shadow: inset 3px 0 0 transparent; }
+  0%, 45% { background-color: color-mix(in srgb, var(--dot) 13%, transparent); }
+  100% { }
 }
 @keyframes synced-flash {
   0% { background-color: color-mix(in srgb, var(--dot) 12%, transparent); }

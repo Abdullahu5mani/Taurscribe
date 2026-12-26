@@ -113,6 +113,18 @@ const TABS: { id: Tab; label: string; blurb: string; icon: React.ReactNode }[] =
       icon: <><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></> },
 ];
 
+/** A click anywhere on a switch row (`.setting-card-header` holding a `.switch`)
+ *  toggles that switch. Clicks on the switch itself, or on any other control,
+ *  label or link in the row, are left alone so nothing toggles twice. */
+export function toggleSwitchRow(e: React.MouseEvent<HTMLElement>) {
+    const target = e.target as HTMLElement;
+    const row = target.closest('.setting-card-header');
+    if (!row || target.closest('button, a, input, select, textarea, label, [role="button"]')) return;
+    const inputs = row.querySelectorAll<HTMLInputElement>('.switch input[type="checkbox"]');
+    if (inputs.length !== 1 || inputs[0].disabled) return;
+    inputs[0].click();
+}
+
 export function SettingsModal({
     appProfiles,
     isOpen, onClose, initialTab, meetingSpeechModels = [], activeSpeechModelId, onRunSetup, runSetupBlockedReason,
@@ -417,6 +429,7 @@ export function SettingsModal({
                             data-testid={`settings-tabpanel-${activeTab}`}
                             role="tabpanel"
                             aria-labelledby={`settings-tab-${activeTab}`}
+                            onClick={toggleSwitchRow}
                         >
                             <div className="settings-content-inner">
                                 {renderContent()}

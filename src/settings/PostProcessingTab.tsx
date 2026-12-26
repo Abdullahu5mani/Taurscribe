@@ -20,13 +20,6 @@ const STYLES = [
     { value: 'Formatted', label: 'Formatted', desc: 'Clean, plus the layout of the app you are typing into' },
 ];
 
-function statusColor(status: string, enabled: boolean): string {
-    if (!enabled) return 'var(--text-muted)';
-    if (status === 'Loaded') return 'var(--success)';
-    if (status === 'Loading...') return 'var(--accent-primary)';
-    return 'var(--error)';
-}
-
 export function PostProcessingTab({
     enableGrammarLM, setEnableGrammarLM, llmStatus, llmBackend, setLlmBackend,
     transcriptionStyle, setTranscriptionStyle,
@@ -41,6 +34,8 @@ export function PostProcessingTab({
     const llmLoaded = llmStatus === 'Loaded';
     const llmNotDownloaded = llmStatus === 'Not Downloaded';
     const llmBackendLocked = enableGrammarLM; // can't change backend while model is loaded/loading
+    // Not downloaded has its own message below; Loaded and Not Loaded are the normal states.
+    const showStatus = enableGrammarLM && !llmLoaded && !llmNotDownloaded && llmStatus !== 'Not Loaded';
 
     return (
         <div className="pp-tab">
@@ -50,11 +45,14 @@ export function PostProcessingTab({
 
             <div className="setting-card">
                 <div className="setting-card-header">
-                    <div className="setting-card-label">
-                        <span className="status-dot" style={{ background: statusColor(llmStatus, enableGrammarLM) }} />
-                        <span>Grammar LLM</span>
-                        <span className="setting-card-meta">FlowScribe (beta)</span>
-                    </div>
+                    <span className="setting-card-label">Clean up what I dictate</span>
+                    {/* Only an unusual state is shown; "Loaded" and "off" say nothing. */}
+                    {showStatus && (
+                        <span id="pp-llm-status" data-testid="pp-llm-status" className="setting-card-aside" role="status"
+                            style={{ marginLeft: 'auto', color: llmLoading ? undefined : 'var(--error)' }}>
+                            {llmLoading ? 'Loading…' : 'Couldn’t load'}
+                        </span>
+                    )}
                     <label className={`switch ${llmLoading || llmNotDownloaded ? 'switch--disabled' : ''}`} htmlFor="grammar-llm-toggle">
                         <input
                             id="grammar-llm-toggle"
@@ -73,14 +71,9 @@ export function PostProcessingTab({
 
                 {llmNotDownloaded && (
                     <p className="setting-card-desc" style={{ color: 'var(--error)', marginTop: '8px' }}>
-                        Model not downloaded. Download FlowScribe from the <strong>Models</strong> tab.
+                        FlowScribe, the clean-up model, isn't downloaded. Get it in <strong>Models</strong>.
                     </p>
                 )}
-
-                <div className="setting-row">
-                    <span className="setting-row-label">Status</span>
-                    <span className="status-badge" style={{ color: statusColor(llmStatus, true) }}>{llmStatus}</span>
-                </div>
 
                 {/* macOS fix: Hide the LLM backend GPU/CPU toggle on macOS —
                     Apple Silicon uses Metal automatically, no user choice needed. */}
@@ -90,7 +83,7 @@ export function PostProcessingTab({
                             Backend
                             {llmBackendLocked && (
                                 <span style={{ display: 'block', fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
-                                    disable LLM to change
+                                    turn off clean-up to change
                                 </span>
                             )}
                         </span>
@@ -135,7 +128,7 @@ export function PostProcessingTab({
                 <div className="setting-card-header">
                     <span className="setting-card-label-plain">Transcription style</span>
                     {!llmLoaded && (
-                        <span className="setting-card-meta">requires Grammar LLM</span>
+                        <span className="setting-card-aside">Needs clean-up on</span>
                     )}
                 </div>
                 <div

@@ -137,7 +137,10 @@ export function BackupCard() {
             <p className="setting-card-desc">
                 Save your meetings, dictations, speakers and settings to one file, to keep somewhere safe or move to another computer. Models aren’t included; they download again.
             </p>
-            {estimate && <p className="storage-estimate" id="backup-estimate" data-testid="backup-estimate">Right now: <strong>{contents(estimate)}</strong>.</p>}
+            {/* The line keeps its space while the count loads, so the switches below don't jump. */}
+            {estimate
+                ? <p className="storage-estimate" id="backup-estimate" data-testid="backup-estimate">Right now: <strong>{contents(estimate)}</strong>.</p>
+                : <p className="storage-estimate" aria-hidden="true">{'\u00A0'}</p>}
 
             <label className="sync-option" htmlFor="backup-include-audio">
                 <span className="switch">

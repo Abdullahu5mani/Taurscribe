@@ -52,19 +52,19 @@ export function VocabularySection({
                 <h3 className="settings-section-title" style={{ margin: 0 }}>
                     Custom vocabulary
                 </h3>
-                <span className="vocab-count-badge">
-                    {customVocabulary.length} {customVocabulary.length === 1 ? "term" : "terms"}
-                </span>
+                {customVocabulary.length > 0 && (
+                    <span className="vocab-count-badge">
+                        {customVocabulary.length} {customVocabulary.length === 1 ? "term" : "terms"}
+                    </span>
+                )}
             </div>
 
             <div className="setting-card">
-                <p className="setting-card-desc">Helps the engine spell names, acronyms and jargon.</p>
+                <p className="setting-card-desc">Helps dictation spell names, acronyms and jargon.</p>
 
                 {/* Context Bias Toggle */}
-                <div className="setting-row" style={{ padding: "8px 0 16px 0", borderBottom: "1px solid rgba(255,255,255,0.06)" }}>
-                    <div className="setting-info">
-                        <span className="setting-label">Use the focused app for context</span>
-                    </div>
+                <div className="setting-card-header" style={{ marginTop: "12px" }}>
+                    <span className="setting-card-label">Use the focused app for context</span>
                     <label className="switch" htmlFor="context-bias-toggle">
                         <input
                             type="checkbox"
@@ -150,7 +150,7 @@ export function VocabularySection({
                                 onClick={() => clearVocab?.()}
                                 title="Remove all custom vocabulary terms"
                             >
-                                Clear All
+                                Clear all
                             </button>
                         )}
                     </div>
@@ -160,7 +160,7 @@ export function VocabularySection({
                 {customVocabulary.length === 0 ? (
                     <div className="dict-empty" style={{ padding: "16px 0" }}>
                         <span className="dict-empty-icon"><IconBolt size={24} /></span>
-                        <span>No custom terms configured. Add terms or pick a domain preset above.</span>
+                        <span>No terms yet. Add one or pick a preset above.</span>
                     </div>
                 ) : (
                     <div className="vocab-tags-container">
@@ -186,7 +186,7 @@ export function VocabularySection({
                 {/* Live Context Prompt Preview */}
                 <div className="vocab-preview-container">
                     <div className="vocab-preview-header">
-                        <span className="vocab-preview-title">Decoder prompt preview</span>
+                        <span className="vocab-preview-title">What the speech model is told</span>
                         <button
                             type="button"
                             id="vocab-preview-refresh"
@@ -201,13 +201,13 @@ export function VocabularySection({
                     {previewData && (
                         <div className="vocab-preview-body">
                             <div className="vocab-preview-item">
-                                <span className="vocab-preview-key">Active Window:</span>
-                                <span className="vocab-preview-val">{previewData.active_window || "(none detected)"}</span>
+                                <span className="vocab-preview-key">Focused app:</span>
+                                <span className="vocab-preview-val">{previewData.active_window || "(none)"}</span>
                             </div>
                             <div className="vocab-preview-item">
-                                <span className="vocab-preview-key">Whisper Initial Prompt:</span>
+                                <span className="vocab-preview-key">Hint:</span>
                                 <span className="vocab-preview-prompt">
-                                    {previewData.assembled_prompt ? `"${previewData.assembled_prompt}"` : "(none - vocabulary empty & context disabled)"}
+                                    {previewData.assembled_prompt ? `"${previewData.assembled_prompt}"` : "(none: no terms, and the focused app is off)"}
                                 </span>
                             </div>
                         </div>

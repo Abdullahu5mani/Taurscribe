@@ -98,11 +98,12 @@
 .progress-fill--download { background: var(--cyan); transition: width 0.2s; }
 .progress-fill--delete   { background: var(--danger); transition: width 0.15s ease-out; }
 
-/* Unverified model badge — warning amber */
-.download-btn--unverified {
-  background: var(--warning);
-  color: var(--black);
-  border-color: #ca8a04;
+/* A file not integrity-checked yet: quiet text beside the delete button. */
+.model-unverified {
+  align-self: center;
+  font-size: var(--font-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 /* Delete icon button */

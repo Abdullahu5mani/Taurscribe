@@ -50,8 +50,8 @@ export function StepText({ meetings, flowScribe, setFlowScribe, flowScribeModel,
     <>
       <Head title={meetings ? 'Clean-up and action items' : 'Cleaning up your text'}
         sub={meetings
-          ? 'Once your words are transcribed, two more models can work on them. Both run on this computer.'
-          : 'Once your words are transcribed, one more model can tidy them before they are typed. It runs on this computer.'} />
+          ? 'Two more models can work on your words once they are transcribed.'
+          : 'One more model can tidy your words before they are typed.'} />
 
       <section className="wz-job" aria-labelledby="wizard-cleanup-title">
         <div className="wz-job-head">
@@ -77,7 +77,6 @@ export function StepText({ meetings, flowScribe, setFlowScribe, flowScribeModel,
           </figure>
         </div>
         <ol className="wz-job-steps">
-          <li>The speech model writes down what it heard.</li>
           <li>{verbatim
             ? 'The clean-up model adds punctuation, capitals and figures, and keeps every word.'
             : 'The clean-up model takes out fillers, repeats and words you took back, and adds punctuation and figures.'}</li>
@@ -101,7 +100,7 @@ export function StepText({ meetings, flowScribe, setFlowScribe, flowScribeModel,
         <section className="wz-job" aria-labelledby="wizard-actions-title">
           <div className="wz-job-head">
             <div className="wz-job-copy">
-              <h2 className="wz-job-title" id="wizard-actions-title">Find action items in meetings <span className="wz-tag">Optional</span></h2>
+              <h2 className="wz-job-title" id="wizard-actions-title">Find action items in meetings</h2>
               <ModelLine id="wizard-actions-model" model={actionModel} on={actionItems} />
             </div>
             <Switch id="wizard-toggle-action-items" label="Download the action items model" on={actionItems}
@@ -123,14 +122,13 @@ export function StepText({ meetings, flowScribe, setFlowScribe, flowScribeModel,
           </div>
           <ol className="wz-job-steps">
             <li>After the call, open the meeting and press “Find action items”.</li>
-            <li>The model reads the whole transcript and notes who agreed to do what, and by when.</li>
             <li>Every task has to quote the transcript word for word. Any that doesn’t is left out.</li>
             <li>You choose which ones to keep. Nothing is added until you do.</li>
           </ol>
           {actionItems && (
             <div className="wz-choices" data-testid="wizard-action-choices">
               <h3 className="wz-choices-title">What should it look for?</h3>
-              <p className="wz-hint">It always finds what people agreed to do or were asked to do. You can add more, and change this later in Settings → Meetings.</p>
+              <p className="wz-hint">It always finds what people agreed or were asked to do.</p>
               <div className="wz-card">
                 {ACTION_CHOICE_ROWS.map(({ key, id, title, body }) => (
                   <div className="wz-row" key={key}>

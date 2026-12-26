@@ -24,11 +24,7 @@ export function MeetingSpeakersSection({
 
             <div className="setting-card">
                 <div className="setting-card-header">
-                    <div className="setting-card-label">
-                        <span className="status-dot" style={{ background: diarizationModelDownloaded ? 'var(--success)' : 'var(--text-muted)' }} />
-                        <span>Speaker separation</span>
-                        <span className="setting-card-meta">{diarizationModelDownloaded ? 'Nemotron 3 · up to 8 people' : 'Built-in voice grouping'}</span>
-                    </div>
+                    <span className="setting-card-label">Speaker separation</span>
                     {!diarizationModelDownloaded && (
                         <button
                             type="button"
@@ -40,10 +36,9 @@ export function MeetingSpeakersSection({
                     )}
                 </div>
                 <p className="setting-card-desc">
-                    Splits the call audio into speakers.
                     {diarizationModelDownloaded
-                        ? ' Runs once when a meeting ends.'
-                        : ' Without the Nemotron model, similar-sounding people can be merged into one speaker.'}
+                        ? 'Splits the call audio into up to 8 speakers when a meeting ends.'
+                        : 'Splits the call audio into speakers. Without the Nemotron model, similar-sounding people can be merged into one.'}
                 </p>
                 <div className="setting-card-header" style={{ marginTop: '12px' }}>
                     <span className="setting-card-label-plain">Separate people talking at once</span>
@@ -57,11 +52,7 @@ export function MeetingSpeakersSection({
 
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <div className="setting-card-header">
-                    <div className="setting-card-label">
-                        <span className="status-dot" style={{ background: speakerModelDownloaded ? 'var(--success)' : 'var(--text-muted)' }} />
-                        <span>Speaker recognition</span>
-                        <span className="setting-card-meta">CAM++ · 192-d voiceprints</span>
-                    </div>
+                    <span className="setting-card-label">Speaker recognition</span>
                     {!speakerModelDownloaded && (
                         <button
                             type="button"
@@ -79,10 +70,10 @@ export function MeetingSpeakersSection({
 
                 <div className="setting-card-header" style={{ marginTop: '12px' }}>
                     <span className="setting-card-label-plain">Match strictness</span>
-                    <span className="setting-card-meta">{strictness} · {matchThreshold.toFixed(2)}</span>
+                    <span className="setting-card-aside">{strictness} · {matchThreshold.toFixed(2)}</span>
                 </div>
                 <div className="volume-row" style={{ opacity: speakerModelDownloaded ? 1 : 0.4 }}>
-                    <span className="setting-card-meta">Looser</span>
+                    <span className="setting-card-aside">Looser</span>
                     <input
                         type="range"
                         id="speaker-match-threshold-slider"
@@ -96,7 +87,7 @@ export function MeetingSpeakersSection({
                         onKeyUp={e => handleThreshold(Number((e.target as HTMLInputElement).value))}
                         className="volume-slider"
                     />
-                    <span className="setting-card-meta">Stricter</span>
+                    <span className="setting-card-aside">Stricter</span>
                 </div>
                 <p className="setting-card-desc" style={{ marginTop: '8px' }}>
                     Looser finds more matches but may confuse similar voices.

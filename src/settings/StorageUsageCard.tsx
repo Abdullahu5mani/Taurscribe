@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { MODELS, type DownloadableModel } from './types';
 import { modelFriendlyName } from '../models/speechChoices';
 import { log } from '../shared/log';
+import './StorageTab.css';
 
 /** What `get_storage_breakdown` returns (storage.rs). */
 export interface StorageBreakdown {
@@ -75,7 +76,15 @@ export function StorageUsageCard() {
                 <h4 className="setting-card-label-plain" style={{ margin: 0 }}>Storage used</h4>
                 {usage && <span className="storage-usage-total" data-testid="storage-usage-total">{formatUsageBytes(total)}</span>}
             </div>
-            {!usage && !failed && <p className="setting-card-desc">Measuring…</p>}
+            {!usage && !failed && (
+                <div role="status" aria-label="Measuring…" data-testid="storage-usage-loading">
+                    {PARTS.map(p => (
+                        <div key={p.key} className="storage-skeleton-row" aria-hidden="true">
+                            <span className="storage-skeleton-bar" /><span className="storage-skeleton-bar" />
+                        </div>
+                    ))}
+                </div>
+            )}
             {failed && <p className="setting-card-desc">Couldn't measure the space Taurscribe uses.</p>}
             {usage && total > 0 && (
                 <>

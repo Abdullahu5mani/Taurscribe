@@ -73,14 +73,11 @@ export function LlmAccessSection() {
 
     return (
         <>
-            <h3 className="settings-section-title" style={{ marginTop: '36px' }}>LLM Access</h3>
+            <h3 className="settings-section-title" style={{ marginTop: '36px' }}>LLM access</h3>
 
             <div className="setting-card">
                 <div className="setting-card-header">
-                    <div className="setting-card-label">
-                        <span>Let LLM apps read my transcripts</span>
-                        <span className="setting-card-meta">MCP · read-only</span>
-                    </div>
+                    <span className="setting-card-label">Let LLM apps read my transcripts</span>
                     <label className="switch" htmlFor="mcp-enabled-toggle">
                         <input
                             id="mcp-enabled-toggle"
@@ -95,7 +92,7 @@ export function LlmAccessSection() {
                         <span className="slider round" />
                     </label>
                 </div>
-                <p className="setting-card-desc">Lets apps like Claude and Cursor search your transcripts. Read-only; what they read may reach their model provider.</p>
+                <p className="setting-card-desc">Apps like Claude and Cursor can search your transcripts over MCP. Read-only; what they read may reach their model provider.</p>
 
                 {enabled && setup && (
                     <>

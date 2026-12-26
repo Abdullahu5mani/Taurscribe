@@ -58,15 +58,15 @@ interface Props {
 }
 
 type StepId = 'uses' | 'setup' | 'permissions' | 'dictation' | 'meetings' | 'text' | 'benchmark' | 'try';
-const STEP_TITLES: Record<StepId, { title: string; hint: string }> = {
-  uses: { title: 'What it’s for', hint: 'Shapes the rest of setup' },
-  setup: { title: 'Models & storage', hint: 'Downloads start here' },
-  permissions: { title: 'Permissions', hint: 'Microphone, hotkey, typing' },
-  dictation: { title: 'Dictation', hint: 'Hotkey and recording' },
-  meetings: { title: 'Meetings', hint: 'Detection and speakers' },
-  text: { title: 'Clean-up & action items', hint: 'What happens to the text' },
-  benchmark: { title: 'Test the models', hint: 'Speed on this computer' },
-  try: { title: 'Try it', hint: 'Dictate your first words' },
+const STEP_TITLES: Record<StepId, string> = {
+  uses: 'What it’s for',
+  setup: 'Models & storage',
+  permissions: 'Permissions',
+  dictation: 'Dictation',
+  meetings: 'Meetings',
+  text: 'Clean-up & action items',
+  benchmark: 'Test the models',
+  try: 'Try it',
 };
 
 export function SetupWizard({
@@ -255,8 +255,7 @@ export function SetupWizard({
                     onClick={() => goTo(i)}>
                     <span className="wz-step-mark">{state === 'done' ? <Check /> : i + 1}</span>
                     <span className="wz-step-text">
-                      <span className="wz-step-title">{id === 'text' && !meetings ? 'Text clean-up' : STEP_TITLES[id].title}</span>
-                      <span className="wz-step-hint">{STEP_TITLES[id].hint}</span>
+                      <span className="wz-step-title">{id === 'text' && !meetings ? 'Text clean-up' : STEP_TITLES[id]}</span>
                     </span>
                   </button>
                 </li>

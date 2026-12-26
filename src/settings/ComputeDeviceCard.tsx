@@ -262,7 +262,7 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
                 <span className="setting-card-label">What each chip does</span>
             </div>
             <p className="setting-card-desc">
-                Drag a tag to the chip that should do that work, or select it and then the chip. Work on different chips runs at the same time. Each chip loads its own copy of the model: a graphics card keeps it in its own memory, the others in RAM. When memory runs low, everything shares dictation’s copy.
+                Drag a tag to a chip, or select the tag and then the chip. Work on different chips runs at the same time, and each chip loads its own copy of the model (a graphics card in its own memory, the others in RAM). When memory runs low, everything shares dictation’s copy.
             </p>
             <ChipBoard chips={chips} placed={placed} onMove={moveJob} disabled={locked} rehearsing={rehearsing} busy={busyChips} speeds={chipSpeeds} notes={notes} suggested={rehearsing || follows ? undefined : suggested} />
             {npus.length > 0 && <p className="setting-card-desc" data-testid="npu-note">{npus.map((d) => d.name).join(', ')}: the speech models can’t use this chip yet.</p>}
@@ -319,7 +319,7 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
                 <div className="model-memory-launch-text">
                     <span className="setting-card-label">Keep GPU ready while recording</span>
                     <p className="setting-card-desc">
-                        After a couple of seconds idle, a graphics card drops to power saving, which adds a few hundred milliseconds when you stop. This keeps it busy while you talk so text arrives faster. <strong>Uses more power while recording</strong> (on a laptop GPU, about 4 W more with Granite and up to 20 W with larger models) and drains a laptop battery faster. “Time each chip alone” shows the difference on this PC.
+                        Stops the graphics card dropping to power saving while you talk, so text arrives a few hundred milliseconds sooner. <strong>Uses more power while recording</strong>: on a laptop GPU about 4 W more with Granite and up to 20 W with larger models. “Time each chip alone” shows the difference here.
                     </p>
                 </div>
                 <label className="switch" htmlFor="keep-gpu-ready-toggle">

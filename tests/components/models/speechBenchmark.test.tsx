@@ -105,6 +105,19 @@ test("Use these applies the dictation model and both meeting models", async () =
     expect(backend.called("set_meeting_transcription_model").map(c => c.args)).toEqual([{ modelId: "cohere-transcribe-2.0" }]);
 });
 
+test("while it runs, each model already has its row in the results table", async () => {
+    let finish!: (v: unknown) => void;
+    backend.handlers.set("benchmark_speech_models", () => new Promise((resolve) => { finish = resolve; }));
+    render(step());
+    fireEvent.click(screen.getByTestId("wizard-bench-run"));
+    const table = await screen.findByTestId("wizard-bench-progress");
+    expect(table.tagName).toBe("TABLE");
+    expect(table.className).toContain("bench-table");
+    for (const m of models) expect(screen.getByTestId(`wizard-bench-progress-${m.id}`).textContent).toContain(m.name);
+    finish({ ok: true, data: fast, error: null });
+    await waitFor(() => expect(screen.getByTestId("wizard-bench-results")).toBeTruthy());
+});
+
 test("a refused test says why and can run again", async () => {
     backend.handlers.set("benchmark_speech_models", () => ({ ok: false, data: null, error: { code: "already_recording", message: "Stop recording first" } }));
     render(step());

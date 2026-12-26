@@ -174,11 +174,12 @@ export function SyncFolderCard() {
         <div className="setting-card storage-card sync-card" id="storage-sync" data-testid="storage-sync">
             <div className="setting-card-header">
                 <span className="setting-card-label">Sync across computers</span>
-                <span className={`storage-chip${chip.tone}`} id="sync-state" data-testid="sync-state" role="status">{chip.text}</span>
+                {/* Only a problem gets a pill; the normal states are plain text. */}
+                <span className={chip.tone ? `storage-chip${chip.tone}` : 'storage-hint'} id="sync-state" data-testid="sync-state" role="status">{chip.text}</span>
             </div>
             <p className="setting-card-desc">
                 Meetings and dictations are copied to a folder you choose, and the ones other computers put there show up here.
-                Keep that folder in sync with Syncthing, or with the Nextcloud, Dropbox or OneDrive app. Each computer keeps its own copy, so it all works offline.
+                Sync that folder with Syncthing, Nextcloud, Dropbox or OneDrive. Each computer keeps its own copy, so it all works offline.
             </p>
 
             {on ? (

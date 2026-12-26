@@ -49,15 +49,16 @@ export function TextTab({
             {/* ── Learned from edited dictations ──────────────────── */}
             <div className="vocab-header-row">
                 <h3 className="settings-section-title" style={{ margin: 0 }}>Learned from your edits</h3>
-                <span className="vocab-count-badge" data-testid="learned-count">
-                    {learned.length} {learned.length === 1 ? "correction" : "corrections"}
-                </span>
+                {learned.length > 0 && (
+                    <span className="vocab-count-badge" data-testid="learned-count">
+                        {learned.length} {learned.length === 1 ? "correction" : "corrections"}
+                    </span>
+                )}
             </div>
             <div className="setting-card" id="learned-corrections" data-testid="learned-corrections">
                 <p className="setting-card-desc">
-                    When you fix a dictation and choose Remember, the fix is used in every later dictation, and a name
-                    or uncommon word is added to your vocabulary. Everyday words like “there” or “its” are never learned.
-                    Removing one here undoes both.
+                    A fix you choose Remember for is used in every later dictation, and a name or uncommon word also
+                    joins your vocabulary. Everyday words like “its” are never learned. Removing one undoes both.
                 </p>
                 {learned.length === 0 ? (
                     <div className="dict-empty" data-testid="learned-empty">

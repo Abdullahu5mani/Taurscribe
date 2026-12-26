@@ -245,10 +245,10 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
                     <span className="setting-card-label">Speed on this computer</span>
                     <button type="button" id="models-speech-test-btn" data-testid="models-speech-test-btn" className="ghost-btn"
                         aria-expanded={testOpen} onClick={() => setTestOpen(o => !o)}>
-                        {testOpen ? 'Close' : 'Test models on this computer'}
+                        {testOpen ? 'Close' : 'Test speed'}
                     </button>
                 </div>
-                <p className="setting-card-desc">Times your downloaded speech models here and suggests one for dictation, live meeting text and the final meeting transcript.</p>
+                <p className="setting-card-desc">Suggests a model for dictation, live meeting text and the final meeting transcript.</p>
                 {testOpen && (
                     <SpeechBenchmark idPrefix="models" models={testable} showSaved
                         onUseDictation={(id) => onUseSpeechModel?.(id)} />

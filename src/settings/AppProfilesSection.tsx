@@ -65,9 +65,9 @@ export function AppProfilesSection({
         App profiles
       </h3>
       <p className="setting-card-desc">
-        Pick cleanup and vocabulary per app. A rule matches the app name or
-        window title and the longest match wins; the profile stays fixed for
-        the whole dictation. Cleanup styles need FlowScribe enabled.
+        Different cleanup and vocabulary per app. A profile applies when the
+        app name or window title contains its text; the longest match wins.
+        Cleanup styles need clean-up turned on.
       </p>
       {(error || model.error) && (
         <p
@@ -106,10 +106,10 @@ export function AppProfilesSection({
           void save();
         }}
       >
-        {model.loaded && draft.length === 0 && (
-          <div className="profile-empty">
-            No profiles yet. Every app uses your global cleanup style. Start
-            from a preset below or add your own.
+        {/* The box is there while profiles load, so the toolbar doesn't jump. */}
+        {draft.length === 0 && (model.loaded || !model.error) && (
+          <div className="profile-empty" aria-busy={!model.loaded}>
+            {model.loaded ? "No profiles yet. Every app uses your global cleanup style." : "\u00a0"}
           </div>
         )}
         <div className="profile-list">

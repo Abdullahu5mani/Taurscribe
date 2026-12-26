@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { BackupCard } from './BackupCard';
+import './StorageTab.css';
 import { changeStorageFolder, folderChanges, useTask, type AreaInfo, type StorageArea as Area } from './backgroundTasks';
 
 interface Speed {
@@ -156,7 +157,8 @@ function AreaCard({ info, onChanged }: { info: AreaInfo; onChanged: (next: AreaI
         <div className="setting-card storage-card" id={`storage-${area}`} data-testid={`storage-card-${area}`}>
             <div className="setting-card-header">
                 <span className="setting-card-label">{COPY[area].title}</span>
-                <span className={`storage-chip${!info.available ? ' storage-chip--error' : info.is_other_drive ? ' storage-chip--warn' : ''}`}>
+                {/* The built-in drive is the normal case: plain text. Another drive, or a missing one, gets a pill. */}
+                <span className={!info.available ? 'storage-chip storage-chip--error' : info.is_other_drive ? 'storage-chip storage-chip--warn' : 'storage-hint'}>
                     {driveLabel}
                 </span>
             </div>
@@ -263,7 +265,18 @@ export function StorageTab() {
 
     // A failed re-read keeps what is on screen.
     if (!areas && loadError) return <p className="storage-warning storage-warning--error">{loadError}</p>;
-    if (!areas) return <p className="storage-estimate storage-estimate--busy"><span className="storage-spinner" /> Checking folders…</p>;
+    if (!areas) return (
+        <div className="storage-tab" role="status" aria-label="Checking folders…" data-testid="storage-loading">
+            <h3 className="settings-section-title">Where files are kept</h3>
+            {[0, 1].map((i) => (
+                <div key={i} className="setting-card storage-card storage-skeleton" aria-hidden="true">
+                    <span className="storage-skeleton-bar storage-skeleton-bar--label" />
+                    <span className="storage-skeleton-bar storage-skeleton-bar--path" />
+                    <span className="storage-skeleton-bar storage-skeleton-bar--meta" />
+                </div>
+            ))}
+        </div>
+    );
 
     return (
         <div className="storage-tab">

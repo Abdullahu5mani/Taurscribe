@@ -163,15 +163,21 @@ export function SpeechBenchmark({ idPrefix, wizard = false, models, pending = []
         </div>
       )}
 
+      {/* While it runs, the results table is already there: one row per model with its stage, filled in at the end. */}
       {phase === 'running' && (
-        <div id={id('progress')} className="bench-list" data-testid={id('progress')} role="status">
-          {models.map(m => (
-            <div className="bench-line" key={m.id} data-testid={id(`progress-${m.id}`)}>
-              <span className="bench-name">{m.name}</span>
-              <span className="bench-meta">{stages[m.id] ? STAGES[stages[m.id]] : 'Waiting'}</span>
-            </div>
-          ))}
-        </div>
+        <table id={id('progress')} className="bench-table" data-testid={id('progress')} role="status">
+          <thead>
+            <tr><th>Model</th><th>Load</th><th>Dictation (11 s clip)</th><th>Speed</th></tr>
+          </thead>
+          <tbody>
+            {models.map(m => (
+              <tr key={m.id} data-testid={id(`progress-${m.id}`)}>
+                <td>{m.name}</td>
+                <td colSpan={3} className="bench-meta">{stages[m.id] ? STAGES[stages[m.id]] : 'Waiting'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       )}
 
       {(phase === 'results' || phase === 'applied') && saved && (

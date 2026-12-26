@@ -52,20 +52,24 @@ export function MeetingAudioPermissions() {
         } catch { setError('Could not request recording access. Open Privacy & Security in System Settings and enable Taurscribe.'); }
         finally { setRequesting(false); }
     };
+    const ready = audioOk && micOk;
+    // Until the first check answers, nothing claims a problem.
+    const checking = !permissions && !error;
     return <div className="setting-card" data-testid="meeting-audio-permissions" style={{ marginBottom: 12 }}>
         <div className="setting-card-header">
-            <div className="setting-card-label"><span>Meeting audio permissions</span></div>
-            <span id="meeting-audio-permissions-status" data-testid="meeting-audio-permissions-status" role="status">{audioOk && micOk ? 'Ready' : 'Needs attention'}</span>
+            <span className="setting-card-label">Meeting audio permissions</span>
+            <span id="meeting-audio-permissions-status" data-testid="meeting-audio-permissions-status" role="status"
+                className={ready || checking ? 'setting-card-aside' : undefined}>{checking ? 'Checking…' : ready ? 'Ready' : 'Needs attention'}</span>
         </div>
-        <p className="setting-card-desc">Microphone: {label(permissions?.microphone)} · Call audio: {label(audio)}</p>
+        {!ready && !checking && <p className="setting-card-desc">Microphone: {label(permissions?.microphone)} · Call audio: {label(audio)}</p>}
         {audio === 'unsupported' ? <p className="setting-card-desc">Meeting audio requires macOS 14.2 or later.</p> :
-            !(audioOk && micOk) && <>
+            !ready && !checking && <>
                 <p className="setting-card-desc">Allow Taurscribe in Privacy & Security → Microphone and Screen & System Audio Recording. After changing system audio access, quit and reopen Taurscribe.</p>
                 <button id="meeting-audio-enable-btn" data-testid="meeting-audio-enable-btn" type="button" className="about-open-btn" disabled={requesting || !permissions}
                     onClick={request}>{requesting ? 'Requesting…' : 'Enable meeting audio'}</button>
             </>}
         {error && <p id="meeting-audio-permissions-error" data-testid="meeting-audio-permissions-error" role="alert" className="setting-card-desc">{error}</p>}
-        <button id="meeting-audio-check-again-btn" data-testid="meeting-audio-check-again-btn" type="button" className="ghost-btn" onClick={async () => {
+        <button id="meeting-audio-check-again-btn" data-testid="meeting-audio-check-again-btn" type="button" className="ghost-btn" style={{ marginTop: 8 }} onClick={async () => {
             // A plain read cannot clear the "Not enabled" a macOS update leaves behind.
             if (permissions?.microphone === 'undetermined') await recheckMicrophoneAccess().catch(() => {});
             await refresh();

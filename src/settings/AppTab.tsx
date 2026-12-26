@@ -88,9 +88,7 @@ export function AppTab({
     ) => (
         <div className="setting-card">
             <div className="setting-card-header">
-                <div className="setting-card-label">
-                    <span>{label}</span>
-                </div>
+                <span className="setting-card-label">{label}</span>
                 <label className="switch" htmlFor={id}>
                     <input
                         id={id}
@@ -118,7 +116,7 @@ export function AppTab({
                 <div className="setting-card-header">
                     <label className="setting-card-label" htmlFor="app-your-name">Your name</label>
                 </div>
-                <p className="setting-card-desc">Shown instead of “You” for your side of calls, your voice in in-person meetings, and action items for you.</p>
+                <p className="setting-card-desc">Used instead of “You” in meetings and action items.</p>
                 <input id="app-your-name" data-testid="app-your-name" className="setting-text-input setting-text-input--name" type="text" maxLength={60} placeholder="You"
                     value={nameDraft ?? savedName} onChange={e => setNameDraft(e.target.value)}
                     onBlur={() => { if (nameDraft !== null) { void setMyName(nameDraft); setNameDraft(null); } }}
@@ -134,7 +132,7 @@ export function AppTab({
             {switchRow('app-start-hidden-toggle', 'Start hidden',
                 noWayBack
                     ? `Needs the ${trayName}: without it the window opens, as it's the only way back to Taurscribe.`
-                    : 'Open in the background, without the window.',
+                    : '',
                 startHidden, toggleStartHidden)}
             {switchRow('app-show-tray-icon-toggle', `Show ${trayName}`,
                 noWayBack ? 'Off: closing the window minimises it instead of hiding it.' : '',

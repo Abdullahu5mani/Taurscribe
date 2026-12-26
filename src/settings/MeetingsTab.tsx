@@ -216,7 +216,6 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
                     className="recording-mode-seg"
                     role="radiogroup"
                     aria-label="Default audio source mode"
-                    style={{ marginBottom: '16px' }}
                 >
                     <button
                         type="button"
@@ -237,14 +236,6 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
                         onClick={() => handleSourceMode('dual_channel')}
                     >Mic + call audio</button>
                 </div>
-                <div className="info-row">
-                    <span className="info-row-label">Left channel</span>
-                    <span className="info-row-value">Microphone (you)</span>
-                </div>
-                <div className="info-row">
-                    <span className="info-row-label">Right channel</span>
-                    <span className="info-row-value">System audio (other participants)</span>
-                </div>
             </div>
 
             <AlignSettings />
@@ -253,9 +244,7 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
                 <div className="setting-card-header">
                     <span className="setting-card-label">Live transcript model</span>
                 </div>
-                <p className="setting-card-desc">
-                    Transcribes while the call is happening. Dictation and files keep using your usual model.
-                </p>
+                <p className="setting-card-desc">Dictation and files keep using your usual model.</p>
                 {speechModels.length === 0 ? (
                     <p className="setting-card-desc">Download a speech model first.{' '}
                         <button id="settings-meetings-open-models" data-testid="settings-meetings-open-models" type="button" className="ghost-btn" onClick={onOpenModels}>Open Models</button></p>
@@ -272,8 +261,8 @@ export function MeetingsTab({ speakerModelDownloaded, diarizationModelDownloaded
                     <span className="setting-card-label">Final transcript model</span>
                 </div>
                 <p className="setting-card-desc">
-                    Re-transcribes the whole recording after the call, which takes a few minutes but can catch what the live
-                    pass missed. Imported recordings and re-transcriptions use it too.
+                    Runs once the call ends. Takes a few minutes but can catch what the live pass missed.
+                    Imported recordings and re-transcriptions use it too.
                 </p>
                 <select id="settings-meeting-model-select" data-testid="settings-meeting-model-select" aria-label="Final transcript model"
                     className="select-input select-input--full" value={shownFinal} onChange={e => handleMeetingModel(e.target.value)}>

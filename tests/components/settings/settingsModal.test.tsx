@@ -70,3 +70,20 @@ test("a window resize that leaves the nav marker in place doesn't re-render the 
         globalThis.ResizeObserver = Real;
     }
 });
+
+test("clicking a switch row's label toggles its switch once; the switch itself and disabled switches are not toggled twice", () => {
+    const changes: boolean[] = [];
+    render(<SettingsModal {...props({ initialTab: "recording", enableOverlay: true, setEnableOverlay: (v: boolean) => changes.push(v),
+        enableDenoise: false, setEnableDenoise: () => {}, muteBackgroundAudio: false, setMuteBackgroundAudio: () => {} })} />);
+    const overlay = screen.getByTestId("recording-overlay-toggle");
+    const row = overlay.closest(".setting-card-header")!;
+    fireEvent.click(row.querySelector(".setting-card-label")!);
+    fireEvent.click(row);
+    expect(changes).toEqual([false, false]);
+    // A click on the switch toggles natively; the row handler must not add a second toggle.
+    fireEvent.click(overlay);
+    expect(changes).toEqual([false, false, false]);
+    // The description under the row is not part of it.
+    fireEvent.click(row.parentElement!.querySelector(".setting-card-desc")!);
+    expect(changes.length).toBe(3);
+});

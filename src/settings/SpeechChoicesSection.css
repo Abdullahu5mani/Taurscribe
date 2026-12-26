@@ -83,3 +83,16 @@
   animation: download-cta-pulse 1.8s ease-in-out 3;
   animation-delay: 0.4s;
 }
+
+/* Loading placeholder for the speech choices: the same card, bars for the lines. */
+.model-item.model-skeleton { flex-direction: column; justify-content: flex-start; gap: 10px; min-height: 112px; }
+.model-skeleton-bar {
+  display: block; width: 60%; height: 12px; border-radius: 4px;
+  background: linear-gradient(90deg, var(--ink-05), var(--ink-08), var(--ink-05));
+  background-size: 200% 100%;
+  animation: model-skeleton-shimmer 1.2s ease-in-out infinite;
+}
+.model-skeleton-bar--title { width: 22%; height: 16px; }
+.model-skeleton-bar--meta { width: 30%; }
+@keyframes model-skeleton-shimmer { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .model-skeleton-bar { animation: none; } }

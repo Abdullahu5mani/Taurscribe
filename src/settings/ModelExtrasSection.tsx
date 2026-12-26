@@ -57,7 +57,6 @@ export function ModelExtrasSection({
             <div className="model-group" id="models-group-extras" data-testid="models-group-extras">
                 <div className="model-group-header">
                     <h3 className="settings-section-title">Extras</h3>
-                    <span className="model-group-sub">optional · download the ones you want</span>
                 </div>
                 <div className="model-list">
                     <div id="models-group-postprocessing" data-testid="models-group-postprocessing" className="model-item-wrapper">
@@ -84,12 +83,11 @@ export function ModelExtrasSection({
             <div className="model-group" id="models-group-builtin" data-testid="models-group-builtin">
                 <div className="model-group-header">
                     <h3 className="settings-section-title">Built into the app</h3>
-                    <span className="model-group-sub">always installed · no download</span>
                 </div>
                 <ul className="builtin-list">
                     <li data-testid="models-builtin-tick" aria-label="Tick word timing, built in">
                         <span className="builtin-name">Tick</span>
-                        <span className="builtin-what">Taurscribe’s own word timing model: places each word on the recording, so word-by-word playback lands on the word being said.</span>
+                        <span className="builtin-what">Taurscribe’s own word timing model: word-by-word playback lands on the word being said.</span>
                         <span className="builtin-size">{tickSize}</span>
                     </li>
                     <li aria-label="RNNoise noise reduction, built in">
@@ -100,7 +98,7 @@ export function ModelExtrasSection({
                     <li data-testid="models-builtin-voice-isolation" aria-label="Overlapping voice isolation, built in">
                         <span className="builtin-name">Duet</span>
                         <span className="builtin-what">
-                            Splits moments where two people talk at once into two voices, so a meeting transcript can give each person their own line, and for voice previews. Never changes the recording. Based on SEAL-small: <a href="https://github.com/Xiang-Lin75/SEAL" target="_blank" rel="noreferrer">model and credits (MIT)</a>
+                            Separates two people talking at once, so each gets their own line in a meeting transcript and voice preview. Never changes the recording. Based on SEAL-small: <a href="https://github.com/Xiang-Lin75/SEAL" target="_blank" rel="noreferrer">model and credits (MIT)</a>
                         </span>
                         <span className="builtin-size">2.8 MB</span>
                     </li>

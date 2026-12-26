@@ -72,10 +72,18 @@ export function SpeechChoicesSection({
             <div className="model-group" id="models-speech" data-testid="models-speech">
                 <div className="model-group-header">
                     <h3 className="settings-section-title">Speech model</h3>
-                    <span className="model-group-sub">turns your voice into text · pick one, switch any time</span>
                 </div>
                 {!machine ? (
-                    <p id="models-speech-loading" className="model-group-desc" data-testid="models-speech-loading" role="status">Checking this computer…</p>
+                    // Placeholder rows shaped like the choices, so the list fills in without a jump.
+                    <div className="model-list" id="models-speech-loading" data-testid="models-speech-loading" role="status" aria-label="Checking this computer…">
+                        {[0, 1].map(i => (
+                            <div key={i} className="model-item model-skeleton" aria-hidden="true">
+                                <span className="model-skeleton-bar model-skeleton-bar--title" />
+                                <span className="model-skeleton-bar" />
+                                <span className="model-skeleton-bar model-skeleton-bar--meta" />
+                            </div>
+                        ))}
+                    </div>
                 ) : (
                     <div className="model-list" id="models-speech-choices" data-testid="models-speech-choices">
                         {choices.map(c => speechRow(c.model, { title: c.title, recommended: c.recommended }))}
@@ -109,9 +117,8 @@ export function SpeechChoicesSection({
                                     <div className="model-group" id="models-group-older" data-testid="models-group-older">
                                         <div className="model-group-header">
                                             <h3 className="settings-section-title">Older models</h3>
-                                            <span className="model-group-sub">no longer offered · still work · delete to free space</span>
                                         </div>
-                                        <p className="model-group-desc">Replaced by the models above. They keep working until you delete them.</p>
+                                        <p className="model-group-desc">No longer offered. They keep working until you delete them.</p>
                                         <div className="model-list">
                                             {olderModels.map(m => (
                                                 <ModelRow

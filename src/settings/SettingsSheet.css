@@ -291,6 +291,34 @@
   padding: 1px 8px;
 }
 
+/* Plain secondary text beside a label or control (a value, a hint), not a pill. */
+.settings-sheet .setting-card-aside {
+  font: 400 12px/1.4 var(--font-sans);
+  color: var(--s-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* A row with a switch toggles from anywhere on it (SettingsModal handles the click). */
+.settings-sheet .setting-card-header:has(.switch input:not(:disabled)) { cursor: pointer; }
+.settings-sheet .setting-card-header:has(.switch input:not(:disabled)):hover .setting-card-label,
+.settings-sheet .setting-card-header:has(.switch input:not(:disabled)):hover .setting-card-label-plain { text-decoration: underline; text-decoration-color: var(--s-border); text-underline-offset: 3px; }
+
+/* One loading placeholder shaped like the rows it stands in for. */
+.settings-sheet .settings-skeleton-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 9px 0;
+  border-top: 1px solid var(--s-divider);
+}
+.settings-sheet .settings-skeleton-row span {
+  height: 10px;
+  border-radius: 4px;
+  background: rgba(var(--ink-rgb), 0.07);
+}
+.settings-sheet .settings-skeleton-row span:first-child { width: 22%; }
+.settings-sheet .settings-skeleton-row span:last-child { width: 38%; }
+
 .settings-sheet .saved-confirm {
   font: 500 12px/1 var(--font-sans);
   color: var(--success, var(--emerald));

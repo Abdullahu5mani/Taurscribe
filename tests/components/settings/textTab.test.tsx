@@ -33,4 +33,6 @@ test("learned corrections are listed newest first and Forget removes the one cli
 test("with nothing learned the section explains how to teach it", () => {
     render(<TextTab {...base} dictionary={[{ id: "manual", soundsLike: "a b", correct: "AB" }]} />);
     expect(screen.getByTestId("learned-empty").textContent).toContain("choose Remember");
+    // The empty message says it; no "0 corrections" beside the heading.
+    expect(screen.queryByTestId("learned-count")).toBeNull();
 });

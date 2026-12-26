@@ -86,7 +86,7 @@ export function StepSetup({ sysInfo, gpuReport, isMac, recommendation, primary, 
   return (
     <>
       <Head title="What we'll download"
-        sub="Everything runs on this computer, so the models download once. They keep downloading while you finish setup." />
+        sub="They keep downloading while you finish setup." />
 
       <div className="wz-hw" data-testid="wizard-hardware">
         {sysInfo === null ? <span className="wz-hw-loading">Checking this computer…</span> : (
@@ -126,7 +126,7 @@ export function StepSetup({ sysInfo, gpuReport, isMac, recommendation, primary, 
           return (
             <div className="wz-row" key={item.id} data-testid={`wizard-model-${item.id}`}>
               <div className="wz-row-copy">
-                <span className="wz-row-title">{item.label}{!item.required && !item.speech && <span className="wz-tag">Recommended</span>}</span>
+                <span className="wz-row-title">{item.label}</span>
                 <span className="wz-row-desc">{item.why}</span>
               </div>
               <span className="wz-row-meta">{isDone ? <span className="wz-ok"><Check /> Ready</span> : state ? state.label : sizeOf(item.id, item.also)}</span>
@@ -150,7 +150,6 @@ export function StepSetup({ sysInfo, gpuReport, isMac, recommendation, primary, 
           </button>
         </div>
       </div>
-      <p className="wz-hint">Short on space? Pick a folder on another drive before downloading.</p>
 
       <Nav id="setup" onBack={onBack} onNext={start} nextLabel={allDone ? 'Continue' : 'Download and continue'} />
     </>

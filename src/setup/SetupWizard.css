@@ -91,7 +91,6 @@
 
 .wz-step-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding-top: 1px; }
 .wz-step-title { font-size: 13px; font-weight: 600; }
-.wz-step-hint { font-size: 11.5px; color: var(--text-muted); }
 
 .wz-rail-foot {
   margin: auto 0 0;
@@ -188,7 +187,7 @@
   color: var(--text-secondary);
 }
 
-.wz-ok { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--success); white-space: nowrap; }
+.wz-ok { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-muted); white-space: nowrap; }
 .wz-bad { font-size: 12.5px; color: var(--error-light); white-space: nowrap; }
 
 .wz-perm-mark {
@@ -406,11 +405,11 @@
 /* ── Paper and ink: ruled lists, mono margins, one accent ─── */
 .wz-title { font-family: var(--font-text, var(--font-display, var(--font-sans))); font-weight: 500; letter-spacing: 0; }
 
-/* Rail: numerals in the margin, a bar on the current step, its hint only. */
+/* Rail: numerals in the margin; the current step sits on a plain wash. */
 .wz-rail { background: transparent; }
-.wz-step, .wz-step--current, .wz-step:not(:disabled):hover { background: transparent; border-radius: 0; }
+.wz-step, .wz-step:not(:disabled):hover { background: transparent; border-radius: var(--radius-sm, 4px); }
 .wz-step { position: relative; padding: 8px 8px 8px 14px; }
-.wz-step--current::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 2px; background: var(--brand); }
+.wz-step--current { background: rgba(var(--ink-rgb), 0.06); }
 .wz-step:not(:disabled):hover .wz-step-title { text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
 .wz-step-mark, .wz-step--current .wz-step-mark, .wz-step--done .wz-step-mark {
   width: auto; height: auto; min-width: 18px; display: inline-block; place-items: initial;
@@ -420,14 +419,13 @@
 .wz-step--current .wz-step-mark { color: var(--brand); }
 .wz-step--done .wz-step-mark svg { width: 11px; height: 11px; }
 .wz-step-title { font-weight: 500; }
-.wz-step-hint { display: none; }
-.wz-step--current .wz-step-hint { display: block; }
+.wz-step--current .wz-step-title { font-weight: 600; }
 
 
-/* Step 2: hardware as one muted line, notes with a rule, rows not boxes. */
+/* Step 2: hardware as one muted line, notes on a plain wash, rows not boxes. */
 .wz-hw-line { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--text-muted); }
-.wz-note, .wz-note--warn { border: 0; border-left: 2px solid var(--border-hover); border-radius: 0; background: transparent; padding: 2px 0 2px 12px; }
-.wz-note--warn { border-left-color: var(--warning); }
+.wz-note, .wz-note--warn { border: 0; border-radius: var(--radius-sm, 4px); background: rgba(var(--ink-rgb), 0.04); padding: 10px 12px; }
+.wz-note--warn { background: rgba(234, 179, 8, 0.08); }
 .wz-note--warn strong { color: var(--warning-text, var(--warning)); }
 .wz-card { border: 0; border-top: 1px solid var(--border-color); border-bottom: 1px solid var(--border-color); border-radius: 0; background: transparent; }
 .wz-card + .wz-card { margin-top: 18px; }

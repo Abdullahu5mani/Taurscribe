@@ -135,6 +135,19 @@ test("a downloaded model can be put to use, and the one in use says so", async (
     expect(screen.queryByTestId("model-status-badge-cohere-transcribe-2.0-nano")).toBeNull();
 });
 
+test("a verified extra shows no status; a file not checked yet says so in plain text", async () => {
+    const models = MODELS.map((m) => ({ ...m, downloaded: m.id === "flowscribe-350m" || m.id === "taurscribe-actions-4b-q4", verified: m.id === "flowscribe-350m" }));
+    renderTab(models);
+    await choices();
+    expect(screen.queryByTestId("model-status-badge-flowscribe-350m")).toBeNull();
+    const unchecked = screen.getByTestId("model-status-badge-taurscribe-actions-4b-q4");
+    expect(unchecked.textContent).toBe("Not checked yet");
+    expect(unchecked.tagName).toBe("SPAN");
+    // Delete stays on both.
+    expect(screen.getByTestId("model-delete-btn-flowscribe-350m")).toBeDefined();
+    expect(screen.getByTestId("model-delete-btn-taurscribe-actions-4b-q4")).toBeDefined();
+});
+
 test("switching is off, with the reason, while the app can't change models", async () => {
     const used: string[] = [];
     renderTab(withDownloaded("cohere-transcribe-2.0-nano"), { onUseSpeechModel: (id: string) => used.push(id), speechSwitchBlockedReason: "Stop recording first." });

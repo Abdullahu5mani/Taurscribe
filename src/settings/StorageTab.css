@@ -1,0 +1,19 @@
+/* The loading placeholder for Storage and Storage used: bars where the real
+   lines will be, so the content replaces them without a jump. */
+.storage-skeleton { display: flex; flex-direction: column; gap: 10px; }
+.storage-skeleton-bar {
+  display: block;
+  height: 14px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--ink-05), var(--ink-08), var(--ink-05));
+  background-size: 200% 100%;
+  animation: storage-skeleton-shimmer 1.2s ease-in-out infinite;
+}
+.storage-skeleton-bar--label { width: 28%; }
+.storage-skeleton-bar--path { height: 32px; }
+.storage-skeleton-bar--meta { width: 40%; }
+.storage-skeleton-row { display: flex; justify-content: space-between; gap: 16px; padding: 8px 0; }
+.storage-skeleton-row .storage-skeleton-bar { width: 40%; }
+.storage-skeleton-row .storage-skeleton-bar + .storage-skeleton-bar { width: 14%; }
+@keyframes storage-skeleton-shimmer { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .storage-skeleton-bar { animation: none; } }

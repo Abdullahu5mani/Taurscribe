@@ -139,7 +139,7 @@ export function StepMeetings({ speakerModel, liveModel, liveModels,
           <div className="wz-row-copy">
             <span className="wz-row-title">Transcribe as the call goes</span>
             <span className="wz-row-desc">
-              Read what was said while you're still in the call, and scroll back to anything you missed. Written by {writer.label}{writer.id === liveModel.id ? ', your dictation model' : ''}.
+              Written by {writer.label}{writer.id === liveModel.id ? ', your dictation model' : ''}.
               {' '}Off saves power: the transcript is then made when the call ends.
             </span>
           </div>
@@ -180,7 +180,6 @@ export function StepMeetings({ speakerModel, liveModel, liveModels,
           description="Read this aloud once so in-person meetings label you as “Me”. Calls already know which side is you. It stays on this computer."
           speakerModel={speakerModel} />
       </div>
-      <p className="wz-hint">You can change all of this later in Settings → Meetings.</p>
       <Nav id="meetings" onBack={onBack} onNext={() => void leave()} />
     </>
   );

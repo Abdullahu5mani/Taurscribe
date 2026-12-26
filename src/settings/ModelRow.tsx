@@ -317,22 +317,19 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
                                         <IconTrash size={16} />
                                     </button>
 
-                                    {/* A row that can be put to use leads with Use / In use; only a failed check is worth a badge there. */}
-                                    {(!onUse || !model.verified) && <button
-                                        type="button"
-                                        id={`model-status-badge-${model.id}`}
-                                        data-testid={`model-status-badge-${model.id}`}
-                                        className={`download-btn downloaded${!model.verified ? ' download-btn--unverified' : ''}`}
-                                        disabled
-                                        aria-label={`${model.name} is ${model.verified ? 'Verified' : 'Installed'}`}
-                                        title={model.verified ? "Verified Integrity" : "Installed · not integrity-checked yet"}
-                                    >
-                                        {model.verified ? (
-                                            <><IconShieldCheck size={14} /> Verified</>
-                                        ) : (
-                                            <><IconCheck size={14} /> Installed</>
-                                        )}
-                                    </button>}
+                                    {/* Verified is the normal state and shows nothing; only a file not checked yet is marked. */}
+                                    {!model.verified && (
+                                        <span
+                                            id={`model-status-badge-${model.id}`}
+                                            data-testid={`model-status-badge-${model.id}`}
+                                            className="model-unverified"
+                                            role="status"
+                                            aria-label={`${model.name} is Installed`}
+                                            title="Installed · not integrity-checked yet"
+                                        >
+                                            Not checked yet
+                                        </span>
+                                    )}
                                 </>
                             )
                         ) : (

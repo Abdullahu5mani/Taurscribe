@@ -28,7 +28,7 @@ export function SnippetsSection({
             <h3 className="settings-section-title" style={{ marginTop: '36px' }}>Text snippets</h3>
 
             <div className="setting-card">
-                <p className="setting-card-desc">Say a trigger phrase to insert longer text. Expands after grammar correction.</p>
+                <p className="setting-card-desc">Say a trigger phrase to insert longer text. Runs after clean-up.</p>
 
                 <div className="snippet-add-section">
                     <div className="snippet-add-row">
@@ -74,7 +74,7 @@ export function SnippetsSection({
                 {snippets.length === 0 ? (
                     <div className="dict-empty">
                         <span className="dict-empty-icon"><IconFileLightning size={28} /></span>
-                        <span>No snippets yet — create shortcuts for text you repeat often.</span>
+                        <span>No snippets yet.</span>
                     </div>
                 ) : (
                     <div className="snippet-list">

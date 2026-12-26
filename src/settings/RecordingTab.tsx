@@ -70,9 +70,7 @@ export function RecordingTab({
 
             <div className="setting-card">
                 <div className="setting-card-header">
-                    <div className="setting-card-label">
-                        <span>Recording overlay</span>
-                    </div>
+                    <span className="setting-card-label">Recording overlay</span>
                     <label className="switch" htmlFor="recording-overlay-toggle">
                         <input
                             id="recording-overlay-toggle"
@@ -117,25 +115,24 @@ export function RecordingTab({
                         </span>
                     )}
                 </div>
-                {loadingDevices ? (
-                    <div className="audio-detecting">Detecting devices…</div>
-                ) : (
-                    <select
-                        id="recording-device-select"
-                        data-testid="recording-device-select"
-                        aria-label="Microphone input device"
-                        className="select-input select-input--full"
-                        value={selected}
-                        onChange={e => handleDeviceChange(e.target.value)}
-                        onFocus={() => invoke<string[]>('list_input_devices').then(setDevices).catch(() => {})}
-                        onMouseEnter={() => invoke<string[]>('list_input_devices').then(setDevices).catch(() => {})}
-                    >
-                        <option value="">System default</option>
-                        {devices.map(name => (
-                            <option key={name} value={name}>{name}</option>
-                        ))}
-                    </select>
-                )}
+                {/* The same select while devices load, so nothing moves when they arrive. */}
+                <select
+                    id="recording-device-select"
+                    data-testid="recording-device-select"
+                    aria-label="Microphone input device"
+                    aria-busy={loadingDevices}
+                    className="select-input select-input--full"
+                    value={selected}
+                    disabled={loadingDevices}
+                    onChange={e => handleDeviceChange(e.target.value)}
+                    onFocus={() => invoke<string[]>('list_input_devices').then(setDevices).catch(() => {})}
+                    onMouseEnter={() => invoke<string[]>('list_input_devices').then(setDevices).catch(() => {})}
+                >
+                    <option value="">{loadingDevices ? 'Finding microphones…' : 'System default'}</option>
+                    {devices.map(name => (
+                        <option key={name} value={name}>{name}</option>
+                    ))}
+                </select>
                 {devices.length === 0 && !loadingDevices && (
                     <p className="audio-no-devices">No input devices detected. Check that a microphone is connected.</p>
                 )}
@@ -143,10 +140,7 @@ export function RecordingTab({
 
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <div className="setting-card-header">
-                    <div className="setting-card-label">
-                        <span>RNNoise</span>
-                        <span className="setting-card-meta">CPU · real-time</span>
-                    </div>
+                    <span className="setting-card-label">Reduce background noise</span>
                     <label className="switch" htmlFor="recording-denoise-toggle">
                         <input
                             id="recording-denoise-toggle"
@@ -166,9 +160,7 @@ export function RecordingTab({
 
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <div className="setting-card-header">
-                    <div className="setting-card-label">
-                        <span>Mute while recording</span>
-                    </div>
+                    <span className="setting-card-label">Mute other sounds while recording</span>
                     <label className="switch" htmlFor="recording-mute-bg-toggle">
                         <input
                             id="recording-mute-bg-toggle"

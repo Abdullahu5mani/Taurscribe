@@ -85,3 +85,14 @@ test("Post-processing: a missing model cannot be switched on", () => {
     render(<PostProcessingTab {...pp({ llmStatus: "Not Downloaded" })} />);
     expect((screen.getByTestId("grammar-llm-toggle") as HTMLInputElement).disabled).toBe(true);
 });
+
+test("Post-processing: only loading or a failed load is shown as a status; Loaded says nothing", () => {
+    const { rerender } = render(<PostProcessingTab {...pp({ enableGrammarLM: true, llmStatus: "Loaded" })} />);
+    expect(screen.queryByTestId("pp-llm-status")).toBeNull();
+    rerender(<PostProcessingTab {...pp({ enableGrammarLM: true, llmStatus: "Loading..." })} />);
+    expect(screen.getByTestId("pp-llm-status").textContent).toBe("Loading…");
+    rerender(<PostProcessingTab {...pp({ enableGrammarLM: true, llmStatus: "Error" })} />);
+    expect(screen.getByTestId("pp-llm-status").textContent).toBe("Couldn’t load");
+    rerender(<PostProcessingTab {...pp({ enableGrammarLM: false, llmStatus: "Error" })} />);
+    expect(screen.queryByTestId("pp-llm-status")).toBeNull();
+});

@@ -85,9 +85,7 @@ export function UpdatesCard() {
     return (
         <div className="setting-card" style={{ marginTop: "12px" }} data-testid="updates-card">
             <div className="setting-card-header">
-                <div className="setting-card-label">
-                    <span>Install updates automatically</span>
-                </div>
+                <span className="setting-card-label">Install updates automatically</span>
                 <label className="switch" htmlFor="auto-update-toggle">
                     <input id="auto-update-toggle" data-testid="auto-update-toggle" role="switch"
                         aria-checked={auto} aria-label="Install updates automatically" type="checkbox"
@@ -96,8 +94,8 @@ export function UpdatesCard() {
                 </label>
             </div>
             <p className="setting-card-desc">
-                New versions download in the background and are checked against Taurscribe's signing key
-                before they install. Nothing installs while you're recording or a meeting is processing.
+                New versions download in the background and are checked against Taurscribe's signing key.
+                Nothing installs while you're recording or a meeting is processing.
             </p>
             <p className="setting-card-desc" data-testid="update-status-line">{error ?? describeUpdate(status)}</p>
             <div style={{ display: "flex", gap: 8 }}>

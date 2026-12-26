@@ -42,6 +42,15 @@ function backendOf(framework: string): string {
     return framework.split(' · ').slice(1).join(' · ') || framework;
 }
 
+/** The technical names behind features that Settings describes in plain words. */
+const MODEL_NAMES: [string, string][] = [
+    ['Text clean-up', 'FlowScribe (beta)'],
+    ['Speaker separation', 'Nemotron 3 · up to 8 people'],
+    ['Speaker recognition', 'CAM++ · 192-d voiceprints'],
+    ['Noise reduction', 'RNNoise · CPU, real time'],
+    ['LLM access', 'MCP server · read-only'],
+];
+
 export interface HardwareDiagnostics {
     platform: string;
     platform_label: string;
@@ -182,8 +191,6 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
 
     return (
         <div className="about-tab">
-            <h3 className="settings-section-title">About</h3>
-
             <div className="setting-card">
                 <div className="about-hero">
                     <span className="about-app-name">Taurscribe</span>
@@ -205,9 +212,15 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                     <span className="about-row-value">Tauri 2 · React · Rust</span>
                 </div>
                 <div className="about-row" data-testid="about-tick">
-                    <span className="about-row-label">Own model</span>
-                    <span className="about-row-value" title="Places each word on the recording for word-by-word playback. Built into the app; runs on this device.">Tick · word timing{tickSize ? ` · ${tickSize}` : ''}</span>
+                    <span className="about-row-label">Word timing</span>
+                    <span className="about-row-value" title="Taurscribe's own model. Places each word on the recording for word-by-word playback; runs on this device.">Tick · built in{tickSize ? ` · ${tickSize}` : ''}</span>
                 </div>
+                {MODEL_NAMES.map(([what, name]) => (
+                    <div className="about-row" key={what}>
+                        <span className="about-row-label">{what}</span>
+                        <span className="about-row-value">{name}</span>
+                    </div>
+                ))}
             </div>
 
             <UpdatesCard />
@@ -215,7 +228,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
             {/* Hardware & AI Acceleration Card */}
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <div className="about-section-header">
-                    <h4 className="setting-card-label-plain" style={{ margin: 0 }}>Hardware & AI Acceleration</h4>
+                    <h4 className="setting-card-label-plain" style={{ margin: 0 }}>Hardware</h4>
                     {hw && (
                         <span className={`about-chip-badge ${chipFor(hw.whisper_framework).className}`} title="What this build runs speech on">
                             <span className="about-chip-dot" /> {chipFor(hw.whisper_framework).label}
@@ -224,11 +237,13 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                 </div>
 
                 {hwLoading ? (
-                    <div className="about-hw-loading">Detecting hardware accelerators…</div>
+                    <div data-testid="about-hw-skeleton" aria-busy="true" aria-label="Detecting hardware">
+                        {[0, 1, 2, 3, 4, 5].map(i => <div key={i} className="settings-skeleton-row"><span /><span /></div>)}
+                    </div>
                 ) : hw ? (
                     <>
                         <div className="about-hw-group">
-                            <div className="about-hw-group-title">System & Compute Topology</div>
+                            <div className="about-hw-group-title">System</div>
 
                             <div className="about-row">
                                 <span className="about-row-label">Processor</span>
@@ -238,7 +253,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                             <div className="about-row">
                                 <span className="about-row-label">Memory (RAM)</span>
                                 <span className="about-row-value">
-                                    {hw.ram_total_gb.toFixed(1)} GB Total
+                                    {hw.ram_total_gb.toFixed(1)} GB total
                                     {hw.ram_used_gb > 0 && <span className="about-subvalue"> ({hw.ram_used_gb.toFixed(1)} GB active)</span>}
                                 </span>
                             </div>
@@ -247,7 +262,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                                 <span className="about-row-label">Graphics (GPU)</span>
                                 <span className="about-row-value">
                                     {hw.gpu_name}
-                                    {hw.gpu_cores ? ` · ${hw.gpu_cores} GPU Cores` : ''}
+                                    {hw.gpu_cores ? ` · ${hw.gpu_cores} GPU cores` : ''}
                                     {hw.metal_version ? ` · ${hw.metal_version}` : ''}
                                     {hw.vram_gb ? ` · ${hw.vram_gb.toFixed(1)} GB VRAM` : ''}
                                 </span>
@@ -323,7 +338,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
 
                             <div className="about-engine-row">
                                 <div className="about-engine-header">
-                                    <span className="about-engine-name">Grammar LLM (FlowScribe)</span>
+                                    <span className="about-engine-name">Text clean-up (FlowScribe)</span>
                                     <span className={`about-badge ${badgeFor(hw.grammar_framework)}`}>
                                         {backendOf(hw.grammar_framework)}
                                     </span>
@@ -362,7 +377,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
 
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <h4 className="setting-card-label-plain">Setup</h4>
-                <p className="setting-card-desc">Go through first-run setup again to pick a model, set the hotkey, FlowScribe and meeting options. Your history, models and other settings are kept.</p>
+                <p className="setting-card-desc">Pick a model, the hotkey, clean-up and meeting options again. Your history, models and other settings are kept.</p>
                 <div className="about-reset-actions">
                     <button
                         type="button"
@@ -392,7 +407,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                         disabled={resetting}
                         aria-label={confirmReset ? "Confirm factory reset of all application data" : "Factory reset application data"}
                     >
-                        {resetting ? 'Resetting…' : confirmReset ? 'Confirm Factory Reset' : 'Factory Reset'}
+                        {resetting ? 'Resetting…' : confirmReset ? 'Confirm factory reset' : 'Factory reset'}
                     </button>
                     {confirmReset && !resetting && (
                         <button

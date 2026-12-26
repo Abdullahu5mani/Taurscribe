@@ -6,8 +6,6 @@
 
 .model-memory-warning {
   margin: 10px 0 0;
-  padding-left: 10px;
-  border-left: 2px solid var(--warning);
 }
 
 .model-memory-launch {

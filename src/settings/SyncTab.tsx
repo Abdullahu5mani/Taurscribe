@@ -7,7 +7,6 @@ import { SyncFolderCard } from './SyncFolderCard';
 export function SyncTab() {
     return (
         <div className="storage-tab sync-tab" data-testid="settings-sync-tab">
-            <h3 className="settings-section-title">Your meetings on every computer</h3>
             <SyncFolderCard />
         </div>
     );

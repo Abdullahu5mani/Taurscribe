@@ -53,8 +53,9 @@ test("without a saved binding the backend's hotkey is shown", async () => {
 
 test("choosing a microphone saves it, and System default removes the saved one", async () => {
     render(<RecordingTab {...props()} />);
-    const select = await screen.findByTestId("recording-device-select");
-    await waitFor(() => expect(select.querySelectorAll("option").length).toBeGreaterThan(2));
+    const select = await screen.findByTestId("recording-device-select") as HTMLSelectElement;
+    await waitFor(() => expect(select.disabled).toBe(false));
+    expect(select.querySelectorAll("option").length).toBeGreaterThan(2);
     fireEvent.change(select, { target: { value: "USB Mic" } });
     await waitFor(() => expect(backend.settings.input_device).toBe("USB Mic"));
     expect(backend.called("set_input_device").at(-1)?.args).toEqual({ name: "USB Mic" });
@@ -81,4 +82,17 @@ test("the overlay, noise reduction and mute toggles report their new values", ()
     fireEvent.click(screen.getByTestId("recording-denoise-toggle"));
     fireEvent.click(screen.getByTestId("recording-mute-bg-toggle"));
     expect(changes).toEqual([["overlay", false], ["denoise", true], ["mute", true]]);
+});
+
+test("the microphone select is in place, disabled, while devices load, so nothing moves when they arrive", async () => {
+    let answer: (list: string[]) => void = () => {};
+    backend.handlers.set("list_input_devices", () => new Promise<string[]>((resolve) => { answer = resolve; }));
+    render(<RecordingTab {...props()} />);
+    const select = screen.getByTestId("recording-device-select") as HTMLSelectElement;
+    expect(select.disabled).toBe(true);
+    expect(select.getAttribute("aria-busy")).toBe("true");
+    answer(["USB Mic"]);
+    await waitFor(() => expect(select.disabled).toBe(false));
+    expect(screen.getByTestId("recording-device-select")).toBe(select);
+    expect([...select.options].map((o) => o.textContent)).toEqual(["System default", "USB Mic"]);
 });

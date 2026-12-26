@@ -28,7 +28,7 @@ export function DictionarySection({
             <h3 className="settings-section-title" style={{ marginTop: '36px' }}>Replacements</h3>
 
             <div className="setting-card">
-                <p className="setting-card-desc">Fix words the engine keeps getting wrong. Runs before grammar correction.</p>
+                <p className="setting-card-desc">Fix words dictation keeps getting wrong. Runs before clean-up.</p>
 
                 <div className="dict-add-row">
                     <div className="dict-add-fields">
@@ -76,7 +76,7 @@ export function DictionarySection({
                 {dictionary.length === 0 ? (
                     <div className="dict-empty">
                         <span className="dict-empty-icon"><IconBook size={28} /></span>
-                        <span>No entries yet — add words the AI keeps getting wrong.</span>
+                        <span>No replacements yet.</span>
                     </div>
                 ) : (
                     <div className="dict-list">

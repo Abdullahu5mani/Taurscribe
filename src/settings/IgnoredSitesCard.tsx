@@ -42,8 +42,7 @@ export function IgnoredSitesCard() {
                 <span className="setting-card-label">Ignored websites</span>
             </div>
             <p className="setting-card-desc">
-                Using the microphone on these sites, like dictating into ChatGPT, is never taken for a call.
-                Add one from the meeting banner, the menu bar, or a meeting's menu.
+                Microphone use on these sites, like dictating into ChatGPT, is never taken for a call.
             </p>
             {sites.length > 0 && (
                 <div className="vocab-tags-container" data-testid="settings-ignored-sites-list">

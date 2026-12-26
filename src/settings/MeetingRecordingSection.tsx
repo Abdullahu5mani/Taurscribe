@@ -19,8 +19,7 @@ export function MeetingRecordingSection({ toggle }: { toggle: Toggle }) {
                     })}
                 </div>
                 <p className="setting-card-desc">
-                    Shows what's been said so far while you record. Off saves power: press Transcribe now during a call to catch up whenever you need it.
-                    Either way the full transcript, with speakers, is made when the call ends.
+                    Off saves power; press Transcribe now during a call to catch up. Either way the full transcript, with speakers, is made when the call ends.
                 </p>
             </div>
         </>

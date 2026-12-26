@@ -29,6 +29,7 @@ const push = (next: any) => act(async () => { status = next; backend.emit("meeti
 test("the chip follows the backend: waiting, syncing, synced, then a failure", async () => {
     render(<SyncFolderCard />);
     await waitFor(() => expect(chip()).toBe("Waiting to sync"));
+    expect(screen.getByTestId("sync-state").className).not.toContain("storage-chip");
     expect((screen.getByTestId("sync-include-audio") as HTMLInputElement).checked).toBe(false);
     await push({ ...on, running: true });
     expect(chip()).toBe("Syncing…");
@@ -39,6 +40,8 @@ test("the chip follows the backend: waiting, syncing, synced, then a failure", a
     expect(screen.getByTestId("sync-report").textContent).toBe("Last sync: 3 dictations received · 1 removed.");
     await push({ ...on, last_sync: status.last_sync, last_error: "The sync folder isn't available." });
     expect(chip()).toBe("Can’t sync");
+    // Only a problem is a pill; the normal states before it were plain text.
+    expect(screen.getByTestId("sync-state").className).toContain("storage-chip--error");
     expect(screen.queryByTestId("sync-report")).toBeNull();
     expect(screen.getByTestId("sync-error").textContent).toContain("isn't available");
 });

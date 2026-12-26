@@ -41,15 +41,11 @@ export function CliSection() {
 
     return (
         <>
-            <h3 className="settings-section-title" style={{ marginTop: '36px' }}>Command Line</h3>
+            <h3 className="settings-section-title" style={{ marginTop: '36px' }}>Command line</h3>
 
             <div className="setting-card">
                 <div className="setting-card-header">
-                    <div className="setting-card-label">
-                        <span className="status-dot" style={{ background: status.installed ? 'var(--success)' : 'var(--text-muted)' }} />
-                        <span>taurscribe command</span>
-                        <span className="setting-card-meta">{status.installed ? 'installed' : 'not installed'}</span>
-                    </div>
+                    <span className="setting-card-label">taurscribe command</span>
                     {!status.managed && (
                         <button
                             type="button"
