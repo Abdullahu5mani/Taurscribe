@@ -63,6 +63,22 @@ test("at 50 profiles nothing more can be added", async () => {
         expect((screen.getByTestId(id) as HTMLButtonElement).disabled).toBe(true);
 });
 
+test("a profile added the instant the list loads is kept", async () => {
+    const { container } = render(<Profiles />);
+    // Click as soon as the loaded list reaches the page, before React's effects run.
+    await new Promise<void>(resolve => {
+        const seen = new MutationObserver(() => {
+            if (!screen.queryByText(/No profiles yet/)) return;
+            seen.disconnect();
+            screen.getByTestId("profile-add").click();
+            resolve();
+        });
+        seen.observe(container, { childList: true, subtree: true, characterData: true, attributes: true });
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(cards(container)).toHaveLength(1);
+});
+
 test("a pattern shorter than two characters is refused with a message and not saved", async () => {
     const { container } = render(<Profiles />);
     await waitFor(() => expect(screen.getByText(/No profiles yet/)).toBeDefined());

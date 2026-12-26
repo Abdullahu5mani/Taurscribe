@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { useAppProfiles } from "../dictation/useAppProfiles";
 import type { AppProfile, ProfileStyle } from "../dictation/appProfiles";
 import { IconTrash } from "../shared/Icons";
@@ -14,7 +14,13 @@ export function AppProfilesSection({
     [message, setMessage] = useState(""),
     [error, setError] = useState("");
   const guard = useRef(false);
-  useEffect(() => setDraft(model.profiles), [model.profiles]);
+  // Follow the saved list while rendering: an effect runs later, and would drop
+  // a profile added in between.
+  const [followed, setFollowed] = useState(model.profiles);
+  if (followed !== model.profiles) {
+    setFollowed(model.profiles);
+    setDraft(model.profiles);
+  }
   const update = (id: string, patch: Partial<AppProfile>) => {
     setDraft((rows) =>
       rows.map((row) => (row.id === id ? { ...row, ...patch } : row)),
