@@ -80,7 +80,7 @@ function transcribeSource(target: string | null): { dir: string; rev: string } {
 }
 
 /** CMake options for the features, as transcribe-cpp-sys's build.rs sets them. */
-function cmakeDefines(features: string[], target: string): string[] {
+export function cmakeDefines(features: string[], target: string): string[] {
   const d = [
     "-DCMAKE_BUILD_TYPE=Release",
     "-DTRANSCRIBE_INSTALL=ON",
@@ -100,6 +100,17 @@ function cmakeDefines(features: string[], target: string): string[] {
   }
   if (features.includes("gpu-vulkan")) d.push("-DTRANSCRIBE_VULKAN=ON");
   if (features.includes("gpu-amd")) d.push("-DTRANSCRIBE_HIP=ON");
+  if (target === "aarch64-pc-windows-msvc") {
+    // Cross-compiled on an x64 PC. ggml doesn't support MSVC for ARM, so clang-cl.
+    d.push(
+      "-DCMAKE_SYSTEM_NAME=Windows",
+      "-DCMAKE_SYSTEM_PROCESSOR=ARM64",
+      "-DCMAKE_C_COMPILER=clang-cl",
+      "-DCMAKE_CXX_COMPILER=clang-cl",
+      `-DCMAKE_C_COMPILER_TARGET=${target}`,
+      `-DCMAKE_CXX_COMPILER_TARGET=${target}`,
+    );
+  }
   if (target.endsWith("apple-darwin")) {
     d.push(
       "-DTRANSCRIBE_METAL=ON",

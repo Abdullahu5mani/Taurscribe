@@ -66,6 +66,20 @@ fn main() {
         }
     }
 
+    // The oldest NVIDIA generation with code in this build (speech/gpu.rs hides
+    // older cards from CUDA, where they would crash the app).
+    println!("cargo:rerun-if-env-changed=CMAKE_CUDA_ARCHITECTURES");
+    if gpu_nvidia {
+        let architectures = std::env::var("CMAKE_CUDA_ARCHITECTURES").unwrap_or_default();
+        let oldest = architectures
+            .split([';', ','])
+            .filter_map(|a| a.trim().split('-').next()?.parse::<u32>().ok())
+            .min();
+        if let Some(oldest) = oldest {
+            println!("cargo:rustc-env=TAURSCRIBE_CUDA_FLOOR={oldest}");
+        }
+    }
+
     // The CUDA ggml linked into whisper.cpp and transcribe.cpp imports nvcuda.dll,
     // which only the NVIDIA driver installs. Delay-load it so the app starts on a
     // PC without the driver; with no CUDA device ggml never calls into it.

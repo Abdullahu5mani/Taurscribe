@@ -37,6 +37,7 @@ import { join, resolve } from "path";
 import { createHash } from "crypto";
 import { spawnSync } from "child_process";
 import { ggmlStackEnv, hasWhisperGgml } from "./ggml-stack";
+import { startupImports } from "./pe-imports";
 import { findVcRuntime, VC_RUNTIME_DLLS, vcRedistVersionDirs } from "./vc-runtime";
 
 const root = join(import.meta.dir, "..");
@@ -258,7 +259,7 @@ writeFileSync(windowsConfPath, JSON.stringify(bootstrapWindowsConf, null, 2) + "
 const delayLoaded = [
   /\bgpu-nvidia\b/.test(features ?? "") && "nvcuda.dll",
   /\bgpu-vulkan\b/.test(features ?? "") && !targetTriple?.startsWith("aarch64") && "vulkan-1.dll",
-].filter(Boolean);
+].filter((dll): dll is string => !!dll);
 if (delayLoaded.length > 0) {
   process.env.CMAKE_SHARED_LINKER_FLAGS = [...delayLoaded.map((dll) => `/DELAYLOAD:${dll}`), "delayimp.lib"].join(" ");
 }
@@ -267,8 +268,9 @@ if (delayLoaded.length > 0) {
 // static copies of different versions otherwise end up mixed in the exe.
 // Every spawnSync below passes `env: process.env`: Bun on Windows starts child
 // processes with the environment it was launched with, ignoring later changes.
-// x64 only: the ARM64 builds are cross-compiled with their own toolchain setup.
-if (!bundleOnly && (!targetTriple || targetTriple.startsWith("x86_64"))) {
+// ARM64 needs it too: with both ggmls in the exe it crashed at startup, listing
+// the computer's chips.
+if (!bundleOnly) {
   Object.assign(process.env, ggmlStackEnv(features, targetTriple));
 }
 
@@ -310,6 +312,12 @@ if (!existsSync(releaseDir)) {
   failAndExit(`❌ Release directory not found: ${releaseDir}`);
 }
 stageLlamaDlls();
+// Cargo keeps llama.cpp DLLs from an earlier build made without /DELAYLOAD. With one of
+// those the app can't start on a PC that has no graphics driver.
+for (const name of readdirSync(releaseDir).filter((file) => /^ggml.*\.dll$/i.test(file))) {
+  const needed = startupImports(join(releaseDir, name)).find((dll) => delayLoaded.includes(dll.toLowerCase()));
+  if (needed) failAndExit(`❌ ${name} needs ${needed} to start. Run \`cargo clean -p llama-cpp-sys-2 --release\` and build again.`);
+}
 
 stageGpuRuntimeDlls();
 stageVcRuntimeDlls();
@@ -322,12 +330,15 @@ stageVcRuntimeDlls();
     .map((file) => /^cudart64_(\d+)\.dll$/i.exec(file)?.[1])
     .filter((major): major is string => !!major)
     .map(Number);
-  if (majors.length > 0) {
-    const current = Math.max(...majors);
+  // A build without CUDA removes every version: nothing loads those any more.
+  const cuda = /\bgpu-nvidia\b/.test(features ?? "");
+  if (majors.length > 0 || !cuda) {
+    const current = cuda ? Math.max(...majors) : 14;
     const stale: string[] = [];
     for (let major = 10; major < current; major++) {
       for (const base of ["cudart64_", "cublas64_", "cublasLt64_"]) stale.push(`${base}${major}.dll`);
     }
+    if (!cuda) stale.push("ggml-cuda.dll");
     const deletes = stale.map((name) => `  Delete "$INSTDIR\\${nsisString(name)}"`).join("\n");
     writeFileSync(runtimeConfigPath, readFileSync(runtimeConfigPath, "utf8") +
       `\n!macro TAURSCRIBE_DELETE_STALE_CUDA\n${deletes}\n!macroend\n`);

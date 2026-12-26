@@ -218,6 +218,10 @@ ort = { version = "=2.0.0-rc.12", features = [
     "api-24",
 ] }
 
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+# NVIDIA's management library, loaded only if the driver installed it (speech/gpu.rs).
+libloading = "0.8"
+
 # 2c. Intel x86_64 Mac Specific (Core i5/i7/i9)
 # Uses dynamic loading with api-20 compatible with official macOS x86_64 ONNX Runtime builds.
 [target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]

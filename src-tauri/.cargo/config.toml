@@ -66,6 +66,10 @@ CMAKE_POLICY_VERSION_MINIMUM = "3.5"
 # LIBCLANG_PATH = "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin"
 CFLAGS = "-MD"
 CXXFLAGS = "-MD"
+# Windows ARM64: libopus tests for NEON by running hex-coded 32-bit instructions
+# (__emit), which clang-cl doesn't have. Every ARM64 chip has NEON, so the tests
+# may do nothing: each one then reports its feature as present.
+CFLAGS_aarch64_pc_windows_msvc = "-MD -D__emit=__noop"
 # Force MSVC (and nvcc's host compiler) to use dynamic CRT (-MD) so
 # llama-cpp-sys-2 CUDA kernels match whisper_rs. Without this, nvcc
 # builds with /MT and link fails with LNK2038.

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { dropStaleWhisperBuilds, hasWhisperGgml, nativeSearchFlags } from "../../../scripts/ggml-stack";
+import { cmakeDefines, dropStaleWhisperBuilds, hasWhisperGgml, nativeSearchFlags } from "../../../scripts/ggml-stack";
 
 test("native archive search paths with spaces remain one rustc argument", () => {
   const flags = nativeSearchFlags("/Volumes/ExternalSSD/Code Projects/lib",
@@ -86,4 +86,19 @@ test("the Windows build hands its environment to every command it starts", () =>
   const calls = [...afterStack.matchAll(/spawnSync\(\s*"(cargo|bunx|powershell\.exe)"[\s\S]*?\}\s*\)/g)];
   expect(calls.length).toBeGreaterThanOrEqual(4);
   for (const call of calls) expect(call[0]).toContain("env: process.env");
+});
+
+test("Windows ARM64 builds the shared ggml for ARM, not for the PC building it", () => {
+  const arm = cmakeDefines([], "aarch64-pc-windows-msvc");
+  expect(arm).toContain("-DCMAKE_SYSTEM_PROCESSOR=ARM64");
+  expect(arm).toContain("-DCMAKE_C_COMPILER_TARGET=aarch64-pc-windows-msvc");
+  expect(arm).toContain("-DCMAKE_CXX_COMPILER=clang-cl");
+  expect(cmakeDefines([], "x86_64-pc-windows-msvc").join(" ")).not.toContain("ARM64");
+});
+
+test("every Windows target uses the shared ggml", () => {
+  // The ARM64 build once skipped it: two ggmls in one exe crashed the app at startup.
+  const source = require("fs").readFileSync(join(import.meta.dir, "../../../scripts/build-windows.ts"), "utf8") as string;
+  const guard = /if \(([^\n]*)\) \{\n  Object\.assign\(process\.env, ggmlStackEnv\(/.exec(source);
+  expect(guard?.[1]).toBe("!bundleOnly");
 });

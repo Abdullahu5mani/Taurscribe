@@ -7,11 +7,11 @@
 //! | flavor   | whisper.cpp | transcribe.cpp | llama.cpp | who gets it                     |
 //! |----------|-------------|----------------|-----------|---------------------------------|
 //! | apple    | Metal (+CoreML encoder) | Metal | Metal | every Mac                      |
-//! | nvidia   | CUDA+Vulkan | CUDA+Vulkan    | CUDA+Vulkan | NVIDIA, Windows / Linux x64   |
-//! | amd      | HIP (ROCm)  | ROCm           | ROCm      | Radeon RX / Pro cards, Linux    |
-//! | vulkan   | Vulkan      | Vulkan         | Vulkan    | AMD on Windows, AMD APUs, Intel |
+//! | vulkan   | Vulkan      | Vulkan         | Vulkan    | every Windows and Linux x64 PC  |
 //! | adreno   | CPU         | CPU            | OpenCL    | Snapdragon (Windows / Linux)    |
 //! | cpu      | CPU         | CPU            | CPU       | no usable GPU                   |
+//! | nvidia   | CUDA        | CUDA           | CUDA      | own builds only                 |
+//! | amd      | HIP (ROCm)  | ROCm           | ROCm      | own builds only, Linux          |
 //!
 //! Why AMD on Windows gets Vulkan: whisper-rs cannot build HIP on Windows, and
 //! whisper.cpp and transcribe.cpp link ggml statically into one binary, so they
@@ -19,9 +19,11 @@
 //! there, without shipping ~1 GB of rocBLAS. Intel is Vulkan for the same reason:
 //! only whisper.cpp has SYCL.
 //!
-//! Releases build the NVIDIA flavor with `gpu-nvidia,gpu-vulkan`: the user can
-//! then pick an integrated GPU, or Vulkan instead of CUDA, in Settings → Models
-//! (`compute_devices`). CUDA stays the default ("auto": ggml lists it first).
+//! NVIDIA gets Vulkan too. CUDA was faster on an RTX 5070 (an 11 s dictation:
+//! Whisper turbo 0.15 s against 0.35, the others within 0.04 s), but the one
+//! installer is far smaller without cuBLAS (490 MB). `gpu-nvidia` and `gpu-amd` still build. With
+//! `gpu-nvidia,gpu-vulkan` both are choices in Settings → Models (`compute_devices`)
+//! and CUDA is the default ("auto": ggml lists it first).
 //!
 //! ONNX Runtime (CAM++ voiceprints) uses CoreML on Apple Silicon; elsewhere its
 //! tiny model runs on the CPU (DirectML fails it for many input lengths).
@@ -81,7 +83,7 @@ pub fn flavor_label(flavor: &str) -> &'static str {
         "apple" => "Apple (Metal)",
         "nvidia" => "NVIDIA (CUDA)",
         "amd" => "AMD (ROCm)",
-        "vulkan" => "Vulkan (AMD on Windows, Intel, other GPUs)",
+        "vulkan" => "Vulkan (NVIDIA, AMD and Intel)",
         "adreno" => "Snapdragon (OpenCL)",
         _ => "CPU",
     }
@@ -140,7 +142,7 @@ pub fn primary() -> Option<&'static GpuDevice> {
     devices().iter().max_by_key(|d| rank(d))
 }
 
-/// The flavor that would be fastest on this machine.
+/// The released build for this machine.
 pub fn recommended_flavor() -> &'static str {
     if cfg!(target_os = "macos") {
         return "apple";
@@ -148,12 +150,9 @@ pub fn recommended_flavor() -> &'static str {
     let Some(gpu) = primary() else { return "cpu" };
     let arm = cfg!(target_arch = "aarch64");
     match gpu.vendor {
-        Vendor::Nvidia if !arm => "nvidia",
-        // ROCm covers discrete Radeon cards on Linux; APUs and Windows use AMD's Vulkan driver.
-        Vendor::Amd if !arm && gpu.discrete && cfg!(target_os = "linux") => "amd",
-        Vendor::Amd if !arm => "vulkan",
+        // The one x64 build runs every card on Vulkan: a little slower than CUDA, without its 500 MB.
+        Vendor::Nvidia | Vendor::Amd | Vendor::Intel if !arm => "vulkan",
         Vendor::Qualcomm => "adreno",
-        Vendor::Intel if !arm => "vulkan",
         Vendor::Other if !arm && gpu.discrete => "vulkan",
         _ => "cpu",
     }
@@ -538,6 +537,142 @@ pub fn skip_missing_vulkan() {
     }
 }
 
+/// The oldest NVIDIA generation this build has CUDA code for (61 = GTX 10
+/// series), from `CMAKE_CUDA_ARCHITECTURES` (build.rs). None: ggml's own list.
+fn oldest_cuda_card() -> Option<u32> {
+    option_env!("TAURSCRIBE_CUDA_FLOOR")?.parse().ok()
+}
+
+/// Keeps CUDA off cards older than this build has code for: ggml ends the app
+/// at the first load there ("no kernel image is available"), so it would crash
+/// at every start. A hidden card still runs through Vulkan. Runs before
+/// anything uses CUDA, which reads the variable once.
+pub fn hide_old_nvidia_cards() {
+    if !cfg!(feature = "gpu-nvidia") || std::env::var_os("CUDA_VISIBLE_DEVICES").is_some() {
+        return;
+    }
+    let Some(floor) = oldest_cuda_card() else { return };
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(visible) = nvml::cards().and_then(|cards| cuda_cards_to_use(&cards, floor)) {
+        log::warn!(
+            "[GPU] An NVIDIA card here is older than this build's CUDA code ({floor}); it runs on Vulkan instead"
+        );
+        std::env::set_var("CUDA_VISIBLE_DEVICES", visible);
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = floor;
+}
+
+/// `CUDA_VISIBLE_DEVICES` leaving out cards below `floor`, given each card's
+/// (uuid, generation). None when every card is new enough.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn cuda_cards_to_use(cards: &[(String, u32)], floor: u32) -> Option<String> {
+    let new: Vec<&str> = cards
+        .iter()
+        .filter(|(_, generation)| *generation >= floor)
+        .map(|(uuid, _)| uuid.as_str())
+        .collect();
+    match new.len() {
+        n if n == cards.len() => None,
+        0 => Some("-1".into()),
+        _ => Some(new.join(",")),
+    }
+}
+
+/// NVIDIA's management library, part of the driver. Unlike CUDA it can be asked
+/// about a card without fixing which cards CUDA may use.
+#[cfg(any(windows, target_os = "linux"))]
+mod nvml {
+    use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+
+    type Card = *mut c_void;
+
+    /// Every NVIDIA card as (uuid, CUDA generation, e.g. 89). None without a driver.
+    pub fn cards() -> Option<Vec<(String, u32)>> {
+        // SAFETY: NVIDIA's documented C signatures; every pointer outlives its call.
+        unsafe {
+            #[cfg(windows)]
+            let lib: libloading::Library =
+                libloading::os::windows::Library::load_with_flags("nvml.dll", 0x800 /* System32 only */)
+                    .ok()?
+                    .into();
+            #[cfg(not(windows))]
+            let lib = libloading::Library::new("libnvidia-ml.so.1").ok()?;
+            let init = lib.get::<unsafe extern "C" fn() -> c_int>(b"nvmlInit_v2\0").ok()?;
+            let shutdown = lib.get::<unsafe extern "C" fn() -> c_int>(b"nvmlShutdown\0").ok()?;
+            let count = lib
+                .get::<unsafe extern "C" fn(*mut c_uint) -> c_int>(b"nvmlDeviceGetCount_v2\0")
+                .ok()?;
+            let card_at = lib
+                .get::<unsafe extern "C" fn(c_uint, *mut Card) -> c_int>(b"nvmlDeviceGetHandleByIndex_v2\0")
+                .ok()?;
+            let uuid_of = lib
+                .get::<unsafe extern "C" fn(Card, *mut c_char, c_uint) -> c_int>(b"nvmlDeviceGetUUID\0")
+                .ok()?;
+            let generation_of = lib
+                .get::<unsafe extern "C" fn(Card, *mut c_int, *mut c_int) -> c_int>(
+                    b"nvmlDeviceGetCudaComputeCapability\0",
+                )
+                .ok()?;
+            if init() != 0 {
+                return None;
+            }
+            let read = || {
+                let mut total = 0;
+                if count(&mut total) != 0 {
+                    return None;
+                }
+                (0..total)
+                    .map(|i| {
+                        let (mut card, mut major, mut minor) = (std::ptr::null_mut(), 0, 0);
+                        let mut uuid = [0 as c_char; 96];
+                        let ok = card_at(i, &mut card) == 0
+                            && uuid_of(card, uuid.as_mut_ptr(), uuid.len() as c_uint) == 0
+                            && generation_of(card, &mut major, &mut minor) == 0;
+                        ok.then(|| {
+                            let uuid = CStr::from_ptr(uuid.as_ptr()).to_string_lossy().into_owned();
+                            (uuid, (major * 10 + minor) as u32)
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+            };
+            let cards = read();
+            shutdown();
+            cards
+        }
+    }
+}
+
+#[cfg(test)]
+mod old_nvidia_tests {
+    use super::cuda_cards_to_use;
+
+    #[test]
+    fn cards_older_than_the_build_are_kept_from_cuda() {
+        let card = |uuid: &str, generation| (uuid.to_string(), generation);
+        let gtx_980 = card("GPU-old", 52);
+        let rtx_4070 = card("GPU-new", 89);
+        assert_eq!(cuda_cards_to_use(std::slice::from_ref(&rtx_4070), 61), None);
+        assert_eq!(cuda_cards_to_use(&[card("GPU-1080", 61)], 61), None);
+        assert_eq!(
+            cuda_cards_to_use(std::slice::from_ref(&gtx_980), 61).as_deref(),
+            Some("-1")
+        );
+        assert_eq!(cuda_cards_to_use(&[gtx_980, rtx_4070], 61).as_deref(), Some("GPU-new"));
+        assert_eq!(cuda_cards_to_use(&[], 61), None);
+    }
+
+    /// On a PC with an NVIDIA driver, what NVIDIA reports makes sense.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn nvml_reads_each_cards_generation() {
+        for (uuid, generation) in super::nvml::cards().unwrap_or_default() {
+            assert!(uuid.starts_with("GPU-"), "{uuid}");
+            assert!((20..400).contains(&generation), "{generation}");
+        }
+    }
+}
+
 /// Every device the user can pick: GPUs best first, then the CPU, then NPUs.
 pub fn compute_devices() -> Vec<ComputeDevice> {
     let mut out: Vec<ComputeDevice> = if gpu_worth_using() {
@@ -659,16 +794,15 @@ impl Target {
             Target::Cpu => None,
             Target::Auto => best(),
             Target::Gpu(id) => {
-                if registry_gpus()
+                let present: Vec<String> = registry_gpus()
                     .iter()
-                    .any(|d| &device_id(&d.kind, &d.description) == id)
-                {
-                    Some(id.clone())
-                } else {
+                    .map(|d| device_id(&d.kind, &d.description))
+                    .collect();
+                present_or_same_card(id, &present).or_else(|| {
                     // An eGPU unplugged or a driver gone since it was chosen.
                     log::info!("[GPU] Chosen device '{id}' not found; using the best GPU");
                     best()
-                }
+                })
             }
         }
     }
@@ -694,7 +828,7 @@ impl Target {
     pub fn card_memory(&self) -> Option<(u64, u64)> {
         let device = self.transcribe_device()?;
         (device.device_type == transcribe_cpp::DeviceType::Gpu && device.memory_total > 0)
-            .then_some((device.memory_free as u64, device.memory_total as u64))
+            .then_some((device.memory_free, device.memory_total))
     }
 
     /// Whether models here stay out of the computer's RAM. The processor and
@@ -716,6 +850,17 @@ impl Target {
             .collect();
         match_llama_device(&id, &devices).and_then(|i| i32::try_from(i).ok())
     }
+}
+
+/// The chosen device, or the same card through another driver: one chosen as
+/// CUDA in an earlier version is offered as Vulkan now.
+fn present_or_same_card(id: &str, present: &[String]) -> Option<String> {
+    let card = |id: &str| id.split_once(':').map_or(id, |(_, name)| name).to_string();
+    present
+        .iter()
+        .find(|p| *p == id)
+        .or_else(|| present.iter().find(|p| card(p) == card(id)))
+        .cloned()
 }
 
 /// llama.cpp names some backends differently from transcribe.cpp ("MTL" for
@@ -1001,7 +1146,10 @@ mod tests {
             better_build("nvidia", false, "vulkan"),
             "a CUDA-only build on a Radeon PC"
         );
-        assert!(better_build("cpu", false, "nvidia"));
+        assert!(better_build("cpu", false, "vulkan"));
+        for recommended in ["vulkan", "cpu"] {
+            assert!(!better_build("vulkan", true, recommended), "{recommended}");
+        }
         assert!(!better_build("cpu", false, "cpu"));
     }
 
@@ -1027,10 +1175,29 @@ mod tests {
     }
 
     #[test]
+    fn a_card_chosen_as_cuda_is_still_that_card_in_a_vulkan_build() {
+        let present = [
+            "vulkan:AMD Radeon 780M".to_string(),
+            "vulkan:NVIDIA RTX 4070".to_string(),
+        ];
+        assert_eq!(
+            present_or_same_card("cuda:NVIDIA RTX 4070", &present).as_deref(),
+            Some("vulkan:NVIDIA RTX 4070")
+        );
+        assert_eq!(present_or_same_card(&present[0], &present), Some(present[0].clone()));
+        assert_eq!(present_or_same_card("cuda:NVIDIA RTX 3060", &present), None);
+    }
+
+    #[test]
     fn the_cpu_is_always_a_choice() {
         let devices = compute_devices();
         assert!(devices.iter().any(|d| d.id == CPU_DEVICE && d.usable));
         assert!(devices.iter().filter(|d| d.kind == "npu").all(|d| !d.usable));
+    }
+
+    #[test]
+    fn only_released_builds_are_recommended() {
+        assert!(["apple", "vulkan", "adreno", "cpu"].contains(&recommended_flavor()));
     }
 
     #[test]

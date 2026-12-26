@@ -299,6 +299,8 @@ pub fn run() {
     let reset = library::commands::reset::perform_pending_factory_reset_on_startup();
     // After the reset, which would otherwise delete the open log.
     app::log_file::start();
+    // Before anything uses CUDA; the worker processes inherit the result.
+    speech::gpu::hide_old_nvidia_cards();
     match reset {
         Ok(true) => log::info!("[RESET] Factory reset completed"),
         Ok(false) => {}

@@ -12,7 +12,7 @@ Hold a hotkey, talk, let go. Taurscribe transcribes what you said, cleans it up,
 
 Your audio and transcripts are never sent to anyone. The models run on your machine, so it works offline, on a plane, or on a laptop with no account at all. It only uses the network to download models, check for updates, and sync between your own computers if you turn that on.
 
-It runs on macOS, Windows and Linux, and uses your GPU when it can (Metal on Macs, CUDA or Vulkan elsewhere).
+It runs on macOS, Windows and Linux, and uses your GPU when it can (Metal on Macs, Vulkan elsewhere).
 
 ## Dictation
 
@@ -125,7 +125,7 @@ The first time you open it, a short setup asks what you'll use it for, recommend
 
 ## Building from source
 
-You need [Rust](https://rustup.rs), [Bun](https://bun.sh), CMake, and the usual platform build tools (Xcode command line tools on macOS, Visual Studio Build Tools on Windows). CUDA and the Vulkan SDK are only needed for GPU builds on Windows and Linux.
+You need [Rust](https://rustup.rs), [Bun](https://bun.sh), CMake, and the usual platform build tools (Xcode command line tools on macOS, Visual Studio Build Tools on Windows). The Vulkan SDK is only needed for GPU builds on Windows and Linux (`--features gpu-vulkan`).
 
 ```bash
 bun install
