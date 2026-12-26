@@ -149,7 +149,7 @@ Use `bun scripts/cargo-native.ts <cargo arguments>` for other native commands.
 This wrapper gives Whisper and transcribe.cpp one compatible ggml build.
 Direct Cargo commands omit that setup and can link incompatible inference code.
 
-The slower tests that load real models (a JFK clip through every engine, memory leak checks, LibriSpeech accuracy) are marked `#[ignore]`. [TESTING.md](TESTING.md) explains how to run them.
+The slower tests that load real models (a JFK clip through every engine, memory leak checks, LibriSpeech accuracy) are marked `#[ignore]`. Run them with `cargo test -- --ignored`; some need model files.
 
 If you're working on the interface, `bun run dev` and then opening `http://localhost:1420/#preview/app` shows the whole app in a normal browser with example data, no Rust build needed. That's also where the screenshots above come from.
 

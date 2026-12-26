@@ -40,7 +40,9 @@ ENGINES.md
 TAURSCRIBE_AUDIT_REPORT.md
 # Documentation is kept locally, not on GitHub.
 docs/
-tools/harness/TESTING.md
+TESTING.md
+training/flowscribe_train/MODEL_CARD.md
+src-tauri/vendor/meeting-record/README.md
 src-tauri/windows/README.md
 src-tauri/tests/fixtures/*.md
 tests/bughunt/README.md
