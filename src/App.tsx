@@ -996,7 +996,7 @@ function App() {
     // Granite is no longer offered: a link to download it lands on Cohere Transcribe.
     setSettingsScrollTarget(engine === "granite" && graniteModels.length === 0 ? "cohere2" : engine);
     setIsSettingsOpen(true);
-  }, []);
+  }, [graniteModels.length]);
 
   const handleCloseSettings = useCallback(() => {
     setIsSettingsOpen(false);

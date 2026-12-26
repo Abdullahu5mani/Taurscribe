@@ -368,3 +368,16 @@ test("an ordinary launch shows no reset notice", async () => {
     expect(notice).toBeNull();
     view.unmount();
 });
+
+test("a load refused at launch leaves the backend on the saved engine, not Whisper", async () => {
+    // With too little free memory the tray said "No speech model downloaded"
+    // and a file asked for a Whisper model, though Granite was installed.
+    loadError = "Not enough free memory to load Granite Speech 5";
+    saved = { setup_complete: true, active_engine: "granite", granite_model: "granite-speech-5-q4" };
+    await launch();
+    const order = calls.map((c) => c.cmd).filter((c) => c === "select_idle_asr_engine" || c === "init_granite");
+    expect(order).toEqual(["select_idle_asr_engine", "init_granite"]);
+    expect(invoked("select_idle_asr_engine")[0].args).toEqual({ engine: "granite" });
+    expect(state.activeEngine).toBe("granite");
+    expect(statuses.some((s) => s.includes("Not enough free memory"))).toBe(true);
+});

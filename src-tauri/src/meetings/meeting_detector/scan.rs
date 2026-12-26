@@ -193,8 +193,10 @@ pub(super) mod platform_impl {
             let (tx, rx) = mpsc::channel::<Job>();
             let spawned = std::thread::Builder::new().name("applescript".into()).spawn(move || {
                 for (source, reply) in rx {
-                    let _ = reply.send(execute_applescript(&source));
+                    let text = execute_applescript(&source);
+                    // Before the reply: its caller may run the next script at once.
                     BUSY.store(false, Ordering::SeqCst);
+                    let _ = reply.send(text);
                 }
             });
             Mutex::new(spawned.ok().map(|_| tx))

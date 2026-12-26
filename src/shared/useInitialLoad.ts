@@ -308,8 +308,11 @@ export function useInitialLoad({
                     ]);
                     const loadOnStartup = savedUnload !== 1 && savedLoadOnLaunch !== false;
                     if (cancelled) return;
-                    if (!loadOnStartup && savedEngine && !engineState.loaded_engine) {
-                        await invoke("select_idle_asr_engine", { engine: savedEngine });
+                    // Before the load too: if it's refused (too little free memory),
+                    // the backend would stay on Whisper and say no model is downloaded.
+                    // It refuses while a dictation is already starting; that's fine.
+                    if (savedEngine && !engineState.loaded_engine) {
+                        await invoke("select_idle_asr_engine", { engine: savedEngine }).catch(e => log.warn("Engine choice not restored:", e));
                         if (cancelled) return;
                     }
 
