@@ -94,8 +94,8 @@ export function recommend(all: SpeechBenchResult[]): Recommendations {
         ? { modelId: quick.model_id, reason: `Most accurate that answers in under a second here (${seconds(quick.dictation_ms)})` }
         : { modelId: quickest.model_id, reason: `None answered in under a second here; this was quickest (${seconds(quickest.dictation_ms)})` };
 
-    // Live meeting text: Granite keeps up anywhere, then the others.
-    const liveOrder = preferred(results, [...GRANITE_IDS, COHERE_NANO, COHERE_2B], whispers(results));
+    // Live meeting text: the lightest Cohere first.
+    const liveOrder = preferred(results, [COHERE_NANO, COHERE_2B, ...GRANITE_IDS], whispers(results));
     const keepsUp = liveOrder.find(r => r.realtime_factor >= LIVE_MIN_REALTIME);
     const fastest = [...results].sort((a, b) => b.realtime_factor - a.realtime_factor)[0];
     const live = keepsUp

@@ -787,7 +787,7 @@ export function MeetingsPanel({
         <div id="meetings-no-model" data-testid="meetings-no-model" className="meeting-processing-card meeting-no-model-card" role="status">
           <div className="meeting-processing-body">
             <span className="meeting-processing-label">No speech model downloaded</span>
-            <span className="meeting-processing-detail">Meetings need one to transcribe imports and recordings. Granite Speech is the fastest. This goes away once one is installed.</span>
+            <span className="meeting-processing-detail">Meetings need one to transcribe imports and recordings. Cohere Transcribe 2 Nano suits most computers. This goes away once one is installed.</span>
           </div>
           {onOpenModelSettings && <button id="meetings-no-model-open" data-testid="meetings-no-model-open" className="detail-tool-btn" type="button" onClick={onOpenModelSettings}>Get a model</button>}
         </div>

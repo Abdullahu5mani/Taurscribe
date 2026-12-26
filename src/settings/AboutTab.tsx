@@ -311,7 +311,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                                 )}
                             </div>
 
-                            <div className="about-engine-row">
+                            {hw.active_engine === 'granite' && <div className="about-engine-row">
                                 <div className="about-engine-header">
                                     <span className="about-engine-name">Granite Speech 5</span>
                                     <span className={`about-badge ${badgeFor(hw.granite_framework)}`}>
@@ -319,7 +319,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                                     </span>
                                 </div>
                                 <div className="about-engine-desc">{hw.granite_framework}</div>
-                            </div>
+                            </div>}
 
                             <div className="about-engine-row">
                                 <div className="about-engine-header">

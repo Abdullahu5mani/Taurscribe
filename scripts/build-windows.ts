@@ -254,8 +254,13 @@ writeFileSync(windowsConfPath, JSON.stringify(bootstrapWindowsConf, null, 2) + "
 // Delay-load it so the app still starts (and runs on the CPU) on a PC without the
 // driver. Set on process.env so `tauri build` sees the same env and doesn't
 // rebuild llama.cpp without it. build.rs does the same for the exe itself.
-if (features && /\bgpu-nvidia\b/.test(features)) {
-  process.env.CMAKE_SHARED_LINKER_FLAGS = "/DELAYLOAD:nvcuda.dll delayimp.lib";
+// The same for vulkan-1.dll, which comes with any graphics driver.
+const delayLoaded = [
+  /\bgpu-nvidia\b/.test(features ?? "") && "nvcuda.dll",
+  /\bgpu-vulkan\b/.test(features ?? "") && !targetTriple?.startsWith("aarch64") && "vulkan-1.dll",
+].filter(Boolean);
+if (delayLoaded.length > 0) {
+  process.env.CMAKE_SHARED_LINKER_FLAGS = [...delayLoaded.map((dll) => `/DELAYLOAD:${dll}`), "delayimp.lib"].join(" ");
 }
 
 // One ggml for whisper.cpp and transcribe.cpp (scripts/ggml-stack.ts): two

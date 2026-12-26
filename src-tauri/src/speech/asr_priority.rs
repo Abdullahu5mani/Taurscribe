@@ -1,5 +1,6 @@
 //! File inference yields to capture and its final pass at a chunk boundary,
 //! and stops there while the user has paused file transcription.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -10,20 +11,29 @@ struct Activity {
     /// an earlier meeting's transcription.
     dictations: usize,
     background: bool,
+    holds: Arc<Holds>,
+}
+
+/// What holds up work on every device, so all lanes (lanes.rs) share it.
+#[derive(Default)]
+struct Holds {
     /// "Pause all" in Files: no file starts its next chunk until resumed.
-    user_paused: bool,
+    user_paused: AtomicBool,
     /// A recording meeting has the computer at its limit (meeting_load.rs):
     /// files and earlier meetings' processing wait until it eases.
-    pressure: bool,
+    pressure: AtomicBool,
 }
 
 impl Activity {
     fn file_must_wait(&self) -> bool {
-        self.foreground > 0 || self.background || self.user_paused || self.pressure
+        self.foreground > 0
+            || self.background
+            || self.holds.user_paused.load(Ordering::Acquire)
+            || self.holds.pressure.load(Ordering::Acquire)
     }
     /// A meeting's transcription is not a file: "Pause all" in Files leaves it running.
     fn meeting_must_wait(&self) -> bool {
-        self.dictations > 0 || self.background || self.pressure
+        self.dictations > 0 || self.background || self.holds.pressure.load(Ordering::Acquire)
     }
 }
 #[derive(Default)]
@@ -95,22 +105,43 @@ impl Priority {
     /// Pauses or resumes file transcription at the next chunk boundary.
     /// Recording is unaffected: it never waits on a paused file.
     pub(crate) fn set_user_paused(&self, paused: bool) {
-        self.activity.lock().unwrap_or_else(|e| e.into_inner()).user_paused = paused;
-        self.changed.notify_all();
+        self.holds().user_paused.store(paused, Ordering::Release);
+        self.wake_all();
     }
 
     /// Holds (or releases) background transcription while a meeting strains the computer.
     pub(crate) fn set_pressure(&self, on: bool) {
-        let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
-        if activity.pressure != on {
-            activity.pressure = on;
-            drop(activity);
-            self.changed.notify_all();
+        if self.holds().pressure.swap(on, Ordering::AcqRel) != on {
+            self.wake_all();
         }
     }
 
+    /// A separate queue that the same pause and memory holds apply to.
+    pub(crate) fn sharing_holds(&self) -> Self {
+        Self {
+            activity: Mutex::new(Activity {
+                holds: self.holds(),
+                ..Default::default()
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn holds(&self) -> Arc<Holds> {
+        self.activity.lock().unwrap_or_else(|e| e.into_inner()).holds.clone()
+    }
+
+    pub(crate) fn wake(&self) {
+        self.changed.notify_all();
+    }
+
+    fn wake_all(&self) {
+        self.wake();
+        crate::speech::lanes::wake();
+    }
+
     pub(crate) fn user_paused(&self) -> bool {
-        self.activity.lock().unwrap_or_else(|e| e.into_inner()).user_paused
+        self.holds().user_paused.load(Ordering::Acquire)
     }
 }
 

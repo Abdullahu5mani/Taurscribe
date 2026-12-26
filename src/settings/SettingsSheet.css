@@ -693,6 +693,11 @@
 .settings-sheet .device-cleanup-select { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 16px 0; font-size: 13px; }
 .settings-sheet .device-cleanup-select select { flex: 1; min-width: 170px; max-width: 100%; padding: 8px; border: 1px solid var(--s-border); border-radius: 4px; background: var(--s-card); color: var(--s-text); }
 .settings-sheet .device-cleanup-select .storage-hint { flex-basis: 100%; }
+.settings-sheet .device-jobs { margin-top: 20px; }
+.settings-sheet .device-jobs .device-cleanup-select { margin: 10px 0; }
+.settings-sheet .device-jobs .device-cleanup-select > span { flex: 0 0 170px; }
+.settings-sheet .device-suggestion { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 10px 0; padding: 10px 12px; border: 1px solid var(--border-color); border-radius: 6px; font-size: 13px; }
+.settings-sheet .device-suggestion .ghost-btn { flex: none; }
 .settings-sheet .device-benchmark-toggle { display: flex; align-items: center; gap: 8px; width: 100%; font-size: 13px; }
 @media (max-width: 560px) {
   .settings-sheet .device-row { grid-template-columns: 14px 1fr; }

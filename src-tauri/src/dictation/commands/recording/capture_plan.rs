@@ -461,10 +461,11 @@ pub fn set_meeting_model(model_id: Option<String>) {
 /// meeting transcribed in the background never keeps the speech model from
 /// it. Only a meeting's pass has a cancel flag; a dictation's never waits.
 pub fn meeting_turn(
+    priority: &Arc<crate::speech::asr_priority::Priority>,
     cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Option<crate::speech::asr_priority::Background>, String> {
     match cancel {
-        Some(cancel) => crate::speech::asr_priority::shared()
+        Some(cancel) => priority
             .meeting_chunk(|| crate::meetings::meeting_job::check(cancel))
             .map(Some),
         None => Ok(None),
@@ -503,6 +504,7 @@ pub fn live_catch_up_transcriber<'a>(
 ) -> crate::meetings::diarization::BoxedTurnTranscriber<'a> {
     let known = crate::meetings::known_names::KnownNames::load();
     let prompt = known.prompt();
+    let priority = crate::speech::lanes::priority_of(whisper_arc);
     Box::new(move |samples: &[f32], rate: u32| {
         let check = || {
             if keep_going() {
@@ -513,7 +515,7 @@ pub fn live_catch_up_transcriber<'a>(
         };
         check()?;
         let audio = crate::audio::audio_preprocess::resample_mono_to_16k(samples, rate)?;
-        let _turn = crate::speech::asr_priority::shared().meeting_chunk(check)?;
+        let _turn = priority.meeting_chunk(check)?;
         let text = match active_engine {
             ASREngine::Whisper => whisper_arc
                 .lock()
@@ -535,12 +537,13 @@ fn meeting_turn_transcriber_with<'a>(
     gguf: Option<&'a Arc<std::sync::Mutex<crate::speech::gguf_asr::GgufAsrManager>>>,
     prompt: Option<String>,
 ) -> crate::meetings::diarization::BoxedTurnTranscriber<'a> {
+    let priority = crate::speech::lanes::priority_of(whisper_arc);
     Box::new(move |samples: &[f32], rate: u32| {
         let prompt = prompt.as_deref();
         crate::meetings::meeting_job::check_current()?;
         let audio = crate::audio::audio_preprocess::resample_mono_to_16k(samples, rate)?;
         if let Some(cancel) = crate::meetings::meeting_job::current_cancel() {
-            let _turn = meeting_turn(Some(&cancel))?;
+            let _turn = meeting_turn(&priority, Some(&cancel))?;
             let text = match active_engine {
                 ASREngine::Whisper => {
                     whisper_arc
@@ -558,7 +561,7 @@ fn meeting_turn_transcriber_with<'a>(
             crate::meetings::meeting_job::check_current()?;
             return Ok(crate::app::utils::clean_transcript(&text));
         }
-        let _turn = crate::speech::asr_priority::shared().meeting_chunk(crate::meetings::meeting_job::check_current)?;
+        let _turn = priority.meeting_chunk(crate::meetings::meeting_job::check_current)?;
         let text = match active_engine {
             ASREngine::Whisper => whisper_arc
                 .lock()

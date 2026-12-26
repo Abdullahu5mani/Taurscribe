@@ -34,12 +34,12 @@ const loaded = () => waitFor(() => expect(backend.called("get_meeting_detection_
 const select = (id: string) => screen.getByTestId(id) as HTMLSelectElement;
 const LIVE = "settings-meeting-live-model-select", FINAL = "settings-meeting-model-select";
 
-test("by default meetings are live on Granite and finished with Cohere Transcribe 2", async () => {
+test("by default meetings are live on Cohere Nano and finished with Cohere Transcribe 2", async () => {
     backend.handlers.set("get_meeting_transcription_model", () => null);
     meetingsTab([...cohere, ...models]); await loaded();
-    expect(select(LIVE).value).toBe("granite-speech-5");
+    expect(select(LIVE).value).toBe("cohere-transcribe-2.0-nano");
     expect(select(FINAL).value).toBe("cohere-transcribe-2.0");
-    expect(select(LIVE).selectedOptions[0].textContent).toBe("Granite Speech 5 (default)");
+    expect(select(LIVE).selectedOptions[0].textContent).toBe("Cohere Transcribe 2 Nano (default)");
     expect(select(FINAL).selectedOptions[0].textContent).toBe("Cohere Transcribe 2 (default)");
     expect([...select(FINAL).options].map(o => o.value)).toEqual(["live", "cohere-transcribe-2.0", "cohere-transcribe-2.0-nano", "granite-speech-5", "small.en-q5_1"]);
 });

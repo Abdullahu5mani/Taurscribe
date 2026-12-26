@@ -63,10 +63,10 @@ export function preferredGranite(choices: SpeechModelChoice[]): SpeechModelChoic
         ?? choices.find(c => c.engine === "granite");
 }
 
-/** A meeting's live transcript runs on Granite unless the user picks another:
- * it keeps up easily on any computer. Null when no Granite is downloaded. */
+/** A meeting's live transcript runs on Cohere Transcribe 2 Nano unless the user
+ * picks another, or on Granite where only that is downloaded. Else null. */
 export function defaultLiveModel(choices: SpeechModelChoice[]): string | null {
-    return preferredGranite(choices)?.id ?? null;
+    return (choices.find(c => c.id === "cohere-transcribe-2.0-nano") ?? preferredGranite(choices))?.id ?? null;
 }
 
 /** The saved live model while it is still downloaded, else the default. */
@@ -76,7 +76,7 @@ export function liveModelFor(choices: SpeechModelChoice[], saved: string | null 
 }
 
 /** The engine and model a meeting's live transcript starts on: the saved live
- * model while downloaded, else Granite. Null when neither is downloaded. */
+ * model while downloaded, else the default. Null when neither is downloaded. */
 export function meetingLiveChoice(
     saved: string | null | undefined,
     whisper: Parameters<typeof speechModelChoices>[0],

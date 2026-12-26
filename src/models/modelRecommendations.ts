@@ -119,11 +119,11 @@ const ENGINE_LABELS: Record<RecommendationEngine, string> = {
 /**
  * The non-Whisper picks. Measured on a Mac (AMI meetings / LibriSpeech
  * dictation word error, speed): Cohere Nano 16.7% / 1.8% at 85× real time,
- * Cohere 2B 17.5% / 1.5% at 32×, Granite 5 24.2% / 1.9% at 137×.
+ * Cohere 2B 17.5% / 1.5% at 32×. Granite 5 (24.2% / 1.9% at 137×) is no longer
+ * offered: Nano waits about 0.1 s longer after 30 s of speech, with fewer mistakes.
  */
 const COHERE_NANO = { engine: "cohere2" as const, id: "cohere-transcribe-2.0-nano", label: "Cohere Transcribe 2 Nano" };
 const COHERE_2B = { engine: "cohere2" as const, id: "cohere-transcribe-2.0", label: "Cohere Transcribe 2" };
-const GRANITE = { engine: "granite" as const, id: "granite-speech-5", label: "Granite Speech 5" };
 type Pick = { engine: RecommendationEngine; id: string; label: string };
 
 function hasDiscreteGpu(sysInfo: SystemInfo | null): boolean {
@@ -161,12 +161,6 @@ export function whisperModelIdFor(isAppleSilicon: boolean): string {
 export function cohere2bFitsMachine(sysInfo: SystemInfo | null, isAppleSilicon: boolean): boolean {
   const profile = hardwareProfile(sysInfo, isAppleSilicon);
   return profile.accelerated && profile.mediumHeadroom;
-}
-
-/** Granite, the fastest English model, is offered for live text where a GPU runs it. */
-export function graniteFitsMachine(sysInfo: SystemInfo | null, isAppleSilicon: boolean): boolean {
-  const profile = hardwareProfile(sysInfo, isAppleSilicon);
-  return profile.accelerated && profile.entryHeadroom;
 }
 
 function hardwareLine(sysInfo: SystemInfo | null, profile: ReturnType<typeof hardwareProfile>): string {
@@ -220,6 +214,7 @@ export function computeModelRecommendation({
     hardwareLine: baseHardwareLine,
   });
   const largeFits = profile.accelerated && profile.mediumHeadroom;
+  const backup = largeFits ? COHERE_2B : WHISPER;
 
   // Cohere Transcribe 2 Nano is the default for every use: accurate, quick,
   // and it detects which of its 14 languages is spoken.
@@ -231,9 +226,9 @@ export function computeModelRecommendation({
       [
         "Few mistakes on everyday dictation, with punctuation and capitals.",
         "Handles 14 languages without a setting.",
-        "Granite is quicker still if you only dictate in English.",
+        "Whisper covers about 100 languages if yours isn't one of them.",
       ],
-      GRANITE,
+      backup,
     );
   }
 
@@ -247,9 +242,9 @@ export function computeModelRecommendation({
         "About 85 times faster than real time on a recent Mac.",
         largeFits
           ? "Cohere Transcribe 2 makes slightly fewer mistakes, at about a third of the speed."
-          : "Granite is quicker if you want lower latency.",
+          : "Small enough to run well on this computer.",
       ],
-      largeFits ? COHERE_2B : GRANITE,
+      backup,
     );
   }
 
@@ -261,9 +256,9 @@ export function computeModelRecommendation({
       [
         "Fewest mistakes on recorded meetings in our tests.",
         "Detects the language of each meeting by itself.",
-        "Granite is quicker for English-only meetings.",
+        "Keeps up with a call while it writes the live transcript.",
       ],
-      GRANITE,
+      backup,
     );
   }
 

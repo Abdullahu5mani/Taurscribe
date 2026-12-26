@@ -166,7 +166,7 @@ pub(crate) fn transcribe_file_window(
                         ("chunk_audio_bytes", std::mem::size_of_val(raw_chunk)),
                     ],
                 );
-                let _priority = wait_for_background(app, path, cancel)?;
+                let _priority = wait_for_background(app, path, whisper, cancel)?;
                 let mut w = super::lock_engine(&whisper, "Whisper", cancel)?;
                 emit_progress(app, path, 53, FileProgressStatus::Transcribing, None);
                 let started = std::time::Instant::now();
@@ -210,7 +210,7 @@ pub(crate) fn transcribe_file_window(
                     ],
                 );
 
-                let _priority = wait_for_background(app, path, cancel)?;
+                let _priority = wait_for_background(app, path, whisper, cancel)?;
                 emit_progress(app, path, percent, FileProgressStatus::Transcribing, None);
                 let started = std::time::Instant::now();
                 let t = {

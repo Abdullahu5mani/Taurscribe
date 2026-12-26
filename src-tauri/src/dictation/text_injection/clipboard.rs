@@ -46,14 +46,6 @@ impl PasteTiming {
         restore_ms: 600,
         ..Self::REMOTE
     };
-    /// Jump Desktop's Windows viewer also sends the whole clipboard ahead of
-    /// the keystroke, so only the keystroke's trip needs covering here too. A
-    /// little longer than on the Mac: restoring too early pastes the old text.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))] // used on Windows and in tests
-    pub(super) const JUMP_WINDOWS: Self = Self {
-        restore_ms: 1000,
-        ..Self::REMOTE
-    };
 }
 
 /// Whether the restored clipboard must be sent to the remote computer as well.
@@ -85,6 +77,13 @@ fn clipboard_lock() -> std::sync::MutexGuard<'static, ()> {
     super::CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The user copied something from Taurscribe: a paste's restore and its watch
+/// for the transcript coming back must leave it. Call with the clipboard lock held.
+pub(super) fn user_copied() {
+    snapshot::forget_pending();
+    snapshot::stop_echo_watch();
+}
+
 /// Pastes run one at a time, so a second paste saves the user's clipboard
 /// rather than the first paste's transcript.
 static PASTE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -114,7 +113,7 @@ impl<C> RestoreOnDrop<C> {
     }
 
     /// Leaves the target as it is (someone else's newer content is on it).
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))] // used on Windows and in tests
+    #[cfg(test)]
     pub(crate) fn keep(mut self) {
         self.restore = None;
     }
@@ -186,8 +185,7 @@ pub(super) fn paste_clipboard(
     // arboard handle stays open until then: on X11 it serves the transcript.
     RESTORED.store(false, std::sync::atomic::Ordering::SeqCst);
     RESTORE_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
-    #[allow(unused_mut)]
-    let mut clipboard = RestoreOnDrop::new(clipboard, |_: &mut arboard::Clipboard| {
+    let clipboard = RestoreOnDrop::new(clipboard, |_: &mut arboard::Clipboard| {
         let _guard = clipboard_lock();
         let restored = snapshot::restore_pending();
         RESTORED.store(restored, std::sync::atomic::Ordering::SeqCst);
@@ -195,41 +193,53 @@ pub(super) fn paste_clipboard(
     });
     drop(writing);
 
-    // Jump's viewer sends the clipboard only when its window gains focus; the
-    // wait below (remote timing) covers the trip to the remote computer.
     #[cfg(target_os = "windows")]
-    {
-        let front = foreground_executable().unwrap_or_default();
-        log::info!(
-            "[INSERT] Pasting into {} (settle {} ms, restore {} ms{})",
-            front.rsplit(['\\', '/']).next().unwrap_or("unknown app"),
-            timing.settle_ms,
-            timing.restore_ms,
-            if nudge_clipboard { ", Jump clipboard nudge" } else { "" }
-        );
+    log::info!(
+        "[INSERT] Pasting into {} (settle {} ms, restore {} ms{})",
+        foreground_executable()
+            .unwrap_or_default()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("unknown app"),
+        timing.settle_ms,
+        timing.restore_ms,
+        if nudge_clipboard { ", Jump clipboard nudge" } else { "" }
+    );
+
+    let settle = || {
+        // Jump's viewer sends the clipboard only when its window gains focus;
+        // the wait (remote timing) covers the trip to the remote computer.
+        #[cfg(target_os = "windows")]
         if nudge_clipboard {
             nudge_viewer_clipboard_sync();
         }
-    }
-
-    // Give the pasteboard server (pbs) time to propagate the write to other
-    // processes. 10 ms was too tight for heavy apps (Word, Excel, Outlook)
-    // that validate the pasteboard change count before reading on Cmd+V.
-    std::thread::sleep(std::time::Duration::from_millis(timing.settle_ms));
-
-    #[cfg(target_os = "windows")]
-    let still_ours = {
-        let _guard = clipboard_lock();
-        clipboard.get_text().is_ok_and(|value| value == text)
+        // Give the pasteboard server (pbs) time to propagate the write to other
+        // processes. 10 ms was too tight for heavy apps (Word, Excel, Outlook)
+        // that validate the pasteboard change count before reading on Cmd+V.
+        std::thread::sleep(std::time::Duration::from_millis(timing.settle_ms));
     };
+    settle();
+
+    // Another app, or the remote session's clipboard sync, may have replaced
+    // the transcript meanwhile. Put it back; what replaced it is then what the
+    // restore brings back.
     #[cfg(target_os = "windows")]
-    if !still_ours {
-        log::warn!(
-            "[INSERT] The clipboard changed before Ctrl+V (another app, or the remote session's clipboard sync)"
-        );
+    if !keep_transcript(
+        || {
+            let _guard = clipboard_lock();
+            snapshot::holds_transcript()
+        },
+        || {
+            log::info!("[INSERT] The clipboard changed before Ctrl+V; writing the transcript again");
+            let written = {
+                let _guard = clipboard_lock();
+                snapshot::write_transcript(text, timing.remote_client)
+            };
+            written.map(|()| settle())
+        },
+    )? {
+        log::warn!("[INSERT] The clipboard kept changing before Ctrl+V");
         snapshot::forget_pending();
-        clipboard.keep();
-        RESTORE_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         return Err(
             "Another application changed the clipboard before paste. Your transcript is kept in Taurscribe.".into(),
         );
@@ -260,12 +270,30 @@ pub(super) fn paste_clipboard(
         PasteTarget::in_front().0 == target.0,
     ) {
         // Taking focus away releases held keys on the remote computer, so let
-        // a shortcut being typed there finish first.
-        let _ = wait_for_windows_modifiers();
-        nudge_viewer_clipboard_sync();
-        log::info!("[INSERT] Sent the previous clipboard to the remote computer too");
+        // a shortcut being typed there finish first. Keys held longer are the
+        // next dictation's hotkey, whose own paste sends the clipboard.
+        if wait_for_windows_modifiers().is_ok() {
+            nudge_viewer_clipboard_sync();
+            log::info!("[INSERT] Sent the previous clipboard to the remote computer too");
+        }
     }
     Ok(())
+}
+
+/// Whether the transcript is on the clipboard for the keystroke, writing it
+/// again (at most twice) when something replaced it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // used on Windows and in tests
+pub(super) fn keep_transcript(
+    mut holds: impl FnMut() -> bool,
+    mut write_again: impl FnMut() -> Result<(), String>,
+) -> Result<bool, String> {
+    for _ in 0..2 {
+        if holds() {
+            return Ok(true);
+        }
+        write_again()?;
+    }
+    Ok(holds())
 }
 
 /// Puts back the clipboard a paste in progress saved. Exit cleanup calls it so

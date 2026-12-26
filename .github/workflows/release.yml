@@ -20,7 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         # flavor = the GPU build (see src-tauri/src/speech/gpu.rs); features = its Cargo feature.
-        # Each GPU vendor gets its own installer built on that vendor's native stack.
+        # Windows x86_64 has one installer for every PC: CUDA, Vulkan and the CPU, chosen
+        # at startup. Elsewhere each GPU vendor gets its own build.
         include:
           - platform: 'macos-latest'
             name: 'macOS (Apple Silicon)'
@@ -41,26 +42,8 @@ jobs:
           - platform: 'windows-2022'
             name: 'Windows (x86_64)'
             target: 'x86_64-pc-windows-msvc'
-            flavor: 'cpu'
-            features: ''
-            os_name: 'Windows'
-            arch: 'x86_64'
-
-          - platform: 'windows-2022'
-            name: 'Windows (x86_64, NVIDIA: CUDA + Vulkan)'
-            target: 'x86_64-pc-windows-msvc'
             flavor: 'nvidia'
-            # Vulkan too, so Settings can run on the integrated GPU or compare
-            # CUDA with Vulkan; every NVIDIA driver installs vulkan-1.dll.
             features: 'gpu-nvidia,gpu-vulkan'
-            os_name: 'Windows'
-            arch: 'x86_64'
-
-          - platform: 'windows-2022'
-            name: 'Windows (x86_64, Vulkan: AMD / Intel)'
-            target: 'x86_64-pc-windows-msvc'
-            flavor: 'vulkan'
-            features: 'gpu-vulkan'
             os_name: 'Windows'
             arch: 'x86_64'
 
@@ -745,6 +728,13 @@ jobs:
             cpu|apple) SUFFIX="" ;;
             *) SUFFIX="-${{ matrix.flavor }}" ;;
           esac
+          UPDATE_KEYS="$SUFFIX"
+          if [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then
+            # The one x86_64 installer. It also updates PCs that have one of the
+            # earlier separate builds (standard, Vulkan).
+            SUFFIX=""
+            UPDATE_KEYS="none -nvidia -vulkan"
+          fi
           mkdir -p release-assets
 
           # Windows: NSIS installer + portable zip
@@ -759,8 +749,11 @@ jobs:
                   # The updater runs this same installer, checked against its signature.
                   if [ -f "$f.sig" ]; then
                     WARCH=$([ "${{ matrix.arch }}" = "ARM64" ] && echo "aarch64" || echo "x86_64")
-                    python3 scripts/update-manifest.py fragment "windows-${WARCH}${SUFFIX}" "$SETUP" "$f.sig" \
-                      > "release-assets/update-fragment-windows-${WARCH}${SUFFIX}.json"
+                    for KEY in ${UPDATE_KEYS:-none}; do
+                      TARGET="windows-${WARCH}${KEY#none}"
+                      python3 scripts/update-manifest.py fragment "$TARGET" "$SETUP" "$f.sig" \
+                        > "release-assets/update-fragment-${TARGET}.json"
+                    done
                   fi
                   break 2
                 fi
@@ -815,29 +808,17 @@ jobs:
           echo "=== Release assets ==="
           ls -la release-assets/
 
-      # vulkan-1.dll comes with every AMD / Intel / NVIDIA driver, but the hosted
-      # runner has no GPU driver. Install just the loader (LunarG VulkanRT) so the
-      # smoke test starts the app like on a real PC; with no device it must fall
-      # back to the CPU.
-      - name: Install Vulkan runtime for the smoke test (Windows)
-        if: matrix.os_name == 'Windows' && contains(matrix.features, 'gpu-vulkan')
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'VulkanRT.exe'
-          Invoke-WebRequest 'https://sdk.lunarg.com/sdk/download/1.4.309.0/windows/VulkanRT-1.4.309.0-Installer.exe?Human=true' -OutFile $out -UseBasicParsing
-          Start-Process $out -ArgumentList '/S' -Wait
-          if (-not (Test-Path "$env:SystemRoot\System32\vulkan-1.dll")) { throw 'vulkan-1.dll was not installed' }
-
       # ── Smoke test on a GPU-less runner ──
       # Proves the packaged app starts, the CLI answers, the GPU detector runs,
-      # and speech transcribes (on the CPU fallback here). NVIDIA / AMD / Adreno
-      # builds may need their driver just to start, so for them a failure is a
-      # warning that tells us exactly that.
+      # and speech transcribes (on the CPU fallback here). The Windows x86_64
+      # installer is for every PC, so it must pass with no NVIDIA driver and no
+      # vulkan-1.dll. The Linux NVIDIA / AMD builds may need their driver just to
+      # start, so for them a failure is a warning that tells us exactly that.
       # Windows ARM64 is cross-compiled on an x64 runner, so its smoke test runs
       # in the smoke-arm64 job below on a real ARM64 machine.
       - name: Smoke test (no GPU)
         if: matrix.target != 'aarch64-pc-windows-msvc'
-        continue-on-error: ${{ contains(fromJSON('["nvidia", "amd", "adreno"]'), matrix.flavor) }}
+        continue-on-error: ${{ matrix.os_name == 'Linux' && contains(fromJSON('["nvidia", "amd"]'), matrix.flavor) }}
         shell: bash
         run: |
           set -euo pipefail

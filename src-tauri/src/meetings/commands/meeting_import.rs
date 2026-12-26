@@ -1,6 +1,7 @@
 use crate::app::state::AudioState;
 use crate::app::types::ASREngine;
 use crate::meetings::recording_import::{self, RecordingSource};
+use crate::speech::lanes;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, State};
@@ -160,6 +161,7 @@ pub async fn import_meeting_recordings(
     );
     let whisper = state.whisper.clone();
     let gguf = state.gguf_manager(engine);
+    let main_model = lanes::main_model(&state, engine);
     // Fail here, before the job starts, so a missing model is one clear message
     // rather than a "processing failed" card for every file in a batch.
     if let Some(problem) = missing_import_model(engine, model_id.as_deref(), gguf.as_ref())? {
@@ -195,7 +197,9 @@ pub async fn import_meeting_recordings(
             // (audit F5). The model gate stays exclusive until it's loaded.
             _final_pass = transition.take().map(|guard| guard.into_final_pass(&final_passes));
             progress("Loading the selected speech model");
-            load_import_engine(engine, &whisper, gguf.as_ref(), model_id.as_deref(), !use_gpu.unwrap_or(true))?;
+            let lane = lanes::open(lanes::Job::FinalMeeting, engine, model_id.as_deref().or(main_model.as_deref()));
+            let (whisper, gguf) = match &lane { Some(lane) => (lane.whisper(), lane.gguf(engine)), None => (whisper, gguf) };
+            if lane.is_none() { load_import_engine(engine, &whisper, gguf.as_ref(), model_id.as_deref(), !use_gpu.unwrap_or(true))?; } else { _final_pass = None; }
             _shared_models = models.take().map(crate::app::state::ModelOperationGuard::into_shared);
             let actual_model = import_model_id(engine, &whisper, gguf.as_ref());
             let dir = super::meetings::get_meetings_dir()?;
@@ -221,7 +225,7 @@ pub async fn import_meeting_recordings(
                     crate::meetings::meeting_job::check(&cancel)?;
                     progress(if worker.is_some() { "Transcribing audio while GPU speaker labeling runs" } else { "Transcribing audio — text appears as it is ready" });
                     // Between chunks a dictation gets the speech model first.
-                    let turn = crate::speech::asr_priority::shared().meeting_chunk(|| crate::meetings::meeting_job::check(&cancel))?;
+                    let turn = lanes::priority_of(&whisper).meeting_chunk(|| crate::meetings::meeting_job::check(&cancel))?;
                     let part = match engine {
                         ASREngine::Whisper => whisper.lock().map_err(|e| e.to_string())?.transcribe_audio_data_timed_cancellable(&pcm[start..end], names_hint.as_deref(), Some(cancel.clone()))?,
                         _ => gguf.as_ref().ok_or("Speech engine unavailable")?.lock().map_err(|e| e.to_string())?.transcribe_timed_cancellable(&pcm[start..end], &cancel)?,
@@ -419,12 +423,11 @@ pub(crate) fn load_import_engine(
     model_id: Option<&str>,
     force_cpu: bool,
 ) -> Result<(), String> {
-    let device_key = crate::speech::gpu::Target::resolve(force_cpu).key();
     match engine {
         ASREngine::Whisper => {
             let mut model = whisper.lock().map_err(|e| e.to_string())?;
             if import_model_needs_load(model_id, model.get_current_model().map(String::as_str))
-                || model.device_key() != device_key
+                || model.device_key() != model.target(force_cpu).key()
             {
                 model.initialize(model_id, force_cpu)?;
             }
@@ -435,7 +438,7 @@ pub(crate) fn load_import_engine(
                 .lock()
                 .map_err(|e| e.to_string())?;
             if import_model_needs_load(model_id, model.get_status().model_id.as_deref())
-                || model.device_key() != device_key
+                || model.device_key() != model.target(force_cpu).key()
             {
                 model.initialize(model_id, force_cpu)?;
             }
@@ -467,6 +470,7 @@ pub async fn reseparate_meeting_speakers(
     );
     let whisper = state.whisper.clone();
     let gguf = state.gguf_manager(engine);
+    let main_model = lanes::main_model(&state, engine);
     if let Some(problem) = missing_import_model(engine, model_id.as_deref(), gguf.as_ref())? {
         return Err(problem.replace("import again", "re-transcribe"));
     }
@@ -490,7 +494,9 @@ pub async fn reseparate_meeting_speakers(
             let revision = super::meetings::turn_revision(&conn, meeting_id)?;
             let (audio, platform): (Option<String>, String) = conn.query_row("SELECT audio_path, platform FROM meetings WHERE id=?1", rusqlite::params![meeting_id], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
             let audio = audio.filter(|p| Path::new(p).exists()).ok_or("Meeting recording is missing; existing transcript is unchanged")?;
-            load_import_engine(engine, &whisper, gguf.as_ref(), model_id.as_deref(), !use_gpu.unwrap_or(true))?;
+            let lane = lanes::open(lanes::Job::FinalMeeting, engine, model_id.as_deref().or(main_model.as_deref()));
+            let (whisper, gguf) = match &lane { Some(lane) => (lane.whisper(), lane.gguf(engine)), None => (whisper, gguf) };
+            if lane.is_none() { load_import_engine(engine, &whisper, gguf.as_ref(), model_id.as_deref(), !use_gpu.unwrap_or(true))?; } else { _final_pass = None; }
             _shared_models = models.take().map(crate::app::state::ModelOperationGuard::into_shared);
             let dir = super::meetings::get_meetings_dir()?;
             let wav = recording_import::unique_audio_path(&dir.join("audio"));

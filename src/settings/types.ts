@@ -32,7 +32,7 @@ export const MEETING_KEYS = {
     continueMinutes: 'meeting_continue_minutes',
     /** The final transcript model; 'live' keeps the live transcript (capture_plan.rs). */
     transcriptionModel: 'meeting_transcription_model',
-    /** The model a meeting's live transcript runs on (meetings/meetingLive.ts); unset = Granite. */
+    /** The model a meeting's live transcript runs on (meetings/meetingLive.ts); unset = Cohere Transcribe 2 Nano. */
     liveModel: 'meeting_live_model',
     /** Websites whose mic use is never a call (read by meeting_ignore.rs too). */
     ignoredSites: 'meeting_ignored_sites',

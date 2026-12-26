@@ -484,6 +484,7 @@ pub fn take_factory_reset_failure() -> Option<String> {
 /// Unloads loaded models, resets in-memory runtime state, updates the tray/overlay,
 /// and removes CoreML encoder bundles off the async worker thread.
 fn unload_and_reset_runtime(state: &AudioState, app: &tauri::AppHandle) {
+    crate::speech::lanes::unload_idle(std::time::Duration::ZERO);
     if let Ok(mut whisper) = state.whisper.lock() {
         whisper.unload();
     }

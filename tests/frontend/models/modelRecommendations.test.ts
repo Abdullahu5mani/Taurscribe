@@ -6,7 +6,6 @@ import {
   hardwareVerdict,
   ONBOARDING_USE_CASES,
   cohere2bFitsMachine,
-  graniteFitsMachine,
   whisperModelIdFor,
   type GpuReport,
   type SystemInfo,
@@ -76,15 +75,17 @@ describe("computeModelRecommendation", () => {
     }
   });
 
-  test("Cohere Transcribe 2 Nano is the pick for every use on every machine; Granite is the fast English backup", () => {
+  test("Cohere Transcribe 2 Nano is the pick for every use on every machine; the backup is Cohere Transcribe 2 where it fits, else Whisper", () => {
     for (const [, info, apple] of machines) {
       for (const { id: useCase } of ONBOARDING_USE_CASES) {
         const rec = computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase });
         expect(rec.primaryModelId).toBe("cohere-transcribe-2.0-nano");
         expect(rec.primaryEngineLabel).toBe("Cohere Transcribe");
       }
-      expect(computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase: "quick_notes" }).backupModelId).toBe("granite-speech-5");
-      expect(computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase: "meetings" }).backupModelId).toBe("granite-speech-5");
+      const backup = cohere2bFitsMachine(info, apple) ? "cohere-transcribe-2.0" : apple ? "whisper-large-v3-turbo" : "whisper-large-v3-turbo-q5_0";
+      for (const useCase of ["quick_notes", "coding", "meetings"] as const) {
+        expect(computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase }).backupModelId).toBe(backup);
+      }
       expect(computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase: "multilingual" }).backupEngine).toBe("whisper");
     }
   });
@@ -93,7 +94,7 @@ describe("computeModelRecommendation", () => {
     const cuda = sys(32, { gpu_name: "RTX 4090", cuda_available: true, vram_gb: 24, backend_hint: "CUDA" });
     expect(computeModelRecommendation({ sysInfo: cuda, isAppleSilicon: false, useCase: "coding" }).backupModelId).toBe("cohere-transcribe-2.0");
     for (const ram of [4, 8, 16, 32]) {
-      expect(computeModelRecommendation({ sysInfo: sys(ram), isAppleSilicon: false, useCase: "coding" }).backupModelId).toBe("granite-speech-5");
+      expect(computeModelRecommendation({ sysInfo: sys(ram), isAppleSilicon: false, useCase: "coding" }).backupModelId).toBe("whisper-large-v3-turbo-q5_0");
     }
   });
 
@@ -106,11 +107,11 @@ describe("computeModelRecommendation", () => {
     }
   });
 
-  test("no recommendation is the non-commercial Granite build", () => {
+  test("no recommendation is a Granite", () => {
     for (const [, info, apple] of machines) {
       for (const { id: useCase } of ONBOARDING_USE_CASES) {
         const rec = computeModelRecommendation({ sysInfo: info, isAppleSilicon: apple, useCase });
-        expect([rec.primaryModelId, rec.backupModelId]).not.toContain("granite-speech-5-nc");
+        expect([rec.primaryModelId, rec.backupModelId].join(" ")).not.toContain("granite");
       }
     }
   });
@@ -123,11 +124,11 @@ test("Cohere Transcribe 2 (2B) fits a GPU with room for it, and nothing else", (
   expect(cohere2bFitsMachine(null, false)).toBe(false);
 });
 
-test("Granite is offered for live text where a GPU runs it", () => {
-  expect(graniteFitsMachine(sys(32, { gpu_name: "RTX 4090", cuda_available: true, vram_gb: 24, backend_hint: "CUDA" }), false)).toBe(true);
-  expect(graniteFitsMachine(sys(16, { backend_hint: "Metal" }), true)).toBe(true);
-  for (const ram of [4, 8, 16]) expect(graniteFitsMachine(sys(ram), false)).toBe(false);
-  expect(graniteFitsMachine(null, false)).toBe(false);
+test("Granite is no longer offered, but a copy already here stays in the catalog", () => {
+  const catalog = JSON.parse(readFileSync(join(root, "src/models/modelCatalog.json"), "utf8")) as { id: string; type: string; retired?: boolean }[];
+  const granite = catalog.filter(m => m.type === "Granite");
+  expect(granite.map(m => m.id)).toContain("granite-speech-5");
+  expect(granite.every(m => m.retired)).toBe(true);
 });
 
 test("the labels are the plain names Settings uses, without sizes or quantization", () => {
@@ -144,7 +145,7 @@ test("one current build of each speech model per kind of machine, and every reco
     { id: string; type: string; retired?: boolean; appleSiliconOnly?: boolean; notAppleSilicon?: boolean }[];
   const offered = (apple: boolean) => catalog.filter(m => !m.retired && !(m.appleSiliconOnly && !apple) && !(m.notAppleSilicon && apple));
   for (const apple of [true, false]) {
-    for (const type of ["Whisper", "Granite"]) {
+    for (const type of ["Whisper"]) {
       expect(offered(apple).filter(m => m.type === type)).toHaveLength(1);
     }
     // Cohere Transcribe 2 comes in two sizes: Nano and 2B.

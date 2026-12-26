@@ -159,6 +159,13 @@ pub fn recommended_flavor() -> &'static str {
     }
 }
 
+/// Whether another build would be faster than this one. The NVIDIA build with
+/// Vulkan in it already runs AMD and Intel graphics.
+fn better_build(flavor: &str, has_vulkan: bool, recommended: &str) -> bool {
+    let covered = recommended == flavor || (recommended == "vulkan" && has_vulkan);
+    !covered && recommended != "cpu"
+}
+
 /// False when engines should not try the GPU: the GPU would be slower than the
 /// CPU (an Intel Mac with only integrated graphics), or this build's GPU isn't
 /// in the machine (a CUDA build on a PC without NVIDIA). ggml would fall back
@@ -174,6 +181,12 @@ pub fn gpu_worth_using() -> bool {
 }
 
 fn worth_using(flavor: &str, devs: &[GpuDevice]) -> bool {
+    // The one Windows / Linux x64 build has CUDA and Vulkan: a PC without an
+    // NVIDIA card still runs on its AMD or Intel graphics.
+    worth_using_with(flavor, cfg!(feature = "gpu-vulkan"), devs)
+}
+
+fn worth_using_with(flavor: &str, has_vulkan: bool, devs: &[GpuDevice]) -> bool {
     if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         return devs.iter().any(|d| d.discrete);
     }
@@ -182,13 +195,14 @@ fn worth_using(flavor: &str, devs: &[GpuDevice]) -> bool {
         return true;
     }
     let has = |v: Vendor| devs.iter().any(|d| d.vendor == v);
+    // Any real GPU has a Vulkan driver; an unknown integrated adapter is
+    // usually a VM's display device.
+    let vulkan = || devs.iter().any(|d| d.vendor != Vendor::Other || d.discrete);
     match flavor {
-        "nvidia" => has(Vendor::Nvidia),
+        "nvidia" => has(Vendor::Nvidia) || (has_vulkan && vulkan()),
         "amd" => has(Vendor::Amd),
         "adreno" => has(Vendor::Qualcomm),
-        // Any real GPU has a Vulkan driver; an unknown integrated adapter is
-        // usually a VM's display device.
-        "vulkan" => devs.iter().any(|d| d.vendor != Vendor::Other || d.discrete),
+        "vulkan" => vulkan(),
         _ => true,
     }
 }
@@ -491,8 +505,37 @@ fn registry_gpus() -> Vec<transcribe_cpp::Device> {
 /// ahead of the Radeon card in the same PC.
 fn ranked_gpus() -> Vec<transcribe_cpp::Device> {
     let mut gpus = registry_gpus();
-    gpus.sort_by_key(|d| d.device_type == transcribe_cpp::DeviceType::Igpu);
+    gpus.sort_by_key(|d| {
+        let integrated = d.device_type == transcribe_cpp::DeviceType::Igpu;
+        (integrated, d.kind.eq_ignore_ascii_case("vulkan"))
+    });
     gpus
+}
+
+/// Lets the app run on a PC with no Vulkan driver. vulkan-1.dll is loaded only
+/// when first called, and calling it when it's missing would end the app, so
+/// ggml is told to leave Vulkan alone. Runs before anything uses ggml.
+pub fn skip_missing_vulkan() {
+    #[cfg(all(windows, target_env = "msvc", feature = "gpu-vulkan"))]
+    {
+        extern "C" {
+            // ggml reads the C runtime's copy of the environment, which
+            // `std::env::set_var` doesn't change.
+            fn _putenv_s(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryExW(name: *const u16, file: *mut std::ffi::c_void, flags: u32) -> *mut std::ffi::c_void;
+        }
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+        let name: Vec<u16> = "vulkan-1.dll\0".encode_utf16().collect();
+        // SAFETY: both strings are NUL-terminated and outlive the calls.
+        unsafe {
+            if LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32).is_null() {
+                _putenv_s(c"GGML_DISABLE_VULKAN".as_ptr(), c"1".as_ptr());
+            }
+        }
+    }
 }
 
 /// Every device the user can pick: GPUs best first, then the CPU, then NPUs.
@@ -647,6 +690,22 @@ impl Target {
             .map_or(0, |i| i as i32)
     }
 
+    /// (free, total) memory of this GPU now, if it has its own (a separate card).
+    pub fn card_memory(&self) -> Option<(u64, u64)> {
+        let device = self.transcribe_device()?;
+        (device.device_type == transcribe_cpp::DeviceType::Gpu && device.memory_total > 0)
+            .then_some((device.memory_free as u64, device.memory_total as u64))
+    }
+
+    /// Whether models here stay out of the computer's RAM. The processor and
+    /// integrated graphics both keep them in it.
+    pub fn has_own_memory(&self) -> bool {
+        *self != Target::Cpu
+            && self
+                .transcribe_device()
+                .is_none_or(|d| d.device_type != transcribe_cpp::DeviceType::Igpu)
+    }
+
     /// llama.cpp's `main_gpu` for this device, if llama.cpp can use it.
     pub fn llama_main_gpu(&self) -> Option<i32> {
         let id = self.gpu_id()?;
@@ -782,7 +841,7 @@ pub fn report() -> GpuReport {
         build_label: flavor_label(build_flavor()),
         recommended_flavor: rec,
         recommended_label: flavor_label(rec),
-        better_build_available: rec != build_flavor() && rec != "cpu",
+        better_build_available: better_build(build_flavor(), cfg!(feature = "gpu-vulkan"), rec),
         compute_devices: compute_devices(),
         preferred_device: preferred_device(),
     }
@@ -828,7 +887,11 @@ mod tests {
             "nvidia",
             &[dev(Vendor::Intel, false), dev(Vendor::Nvidia, true)]
         ));
-        assert!(!worth_using("nvidia", &[dev(Vendor::Amd, true)]));
+        assert!(!worth_using_with("nvidia", false, &[dev(Vendor::Amd, true)]));
+        // The combined build uses AMD or Intel graphics through Vulkan.
+        assert!(worth_using_with("nvidia", true, &[dev(Vendor::Amd, true)]));
+        assert!(worth_using_with("nvidia", true, &[dev(Vendor::Intel, false)]));
+        assert!(!worth_using_with("nvidia", true, &vm));
         assert!(worth_using("vulkan", &[dev(Vendor::Intel, false)]));
         assert!(worth_using("adreno", &[dev(Vendor::Qualcomm, false)]));
         // A failed probe must not switch the GPU off.
@@ -927,6 +990,19 @@ mod tests {
         assert!(intel_is_discrete("Intel(R) Arc(TM) B580 Graphics"));
         assert!(!intel_is_discrete("Intel(R) UHD Graphics 630"));
         assert!(!intel_is_discrete("Intel(R) Iris(R) Xe Graphics"));
+    }
+
+    #[test]
+    fn the_one_installer_never_sends_anyone_to_another_build() {
+        for recommended in ["nvidia", "vulkan", "cpu"] {
+            assert!(!better_build("nvidia", true, recommended), "{recommended}");
+        }
+        assert!(
+            better_build("nvidia", false, "vulkan"),
+            "a CUDA-only build on a Radeon PC"
+        );
+        assert!(better_build("cpu", false, "nvidia"));
+        assert!(!better_build("cpu", false, "cpu"));
     }
 
     #[test]

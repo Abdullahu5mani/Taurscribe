@@ -33,6 +33,13 @@ const UPDATE_NOTICE_EVERY: Duration = Duration::from_secs(60);
 /// The tray menu's low-memory lines while memory is low, else `None`.
 static NOTICE: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
+/// Whether the watcher's last reading was low.
+static LOW_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_low_now() -> bool {
+    LOW_NOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Lines for the top of the tray menu while memory is low.
 pub fn tray_notice() -> Option<Vec<String>> {
     NOTICE.lock().ok()?.clone()
@@ -132,7 +139,8 @@ fn windows_memory() -> Option<SystemMemory> {
     })
 }
 
-/// Memory a model load needs: the file for a CPU load, part of it for a GPU load.
+/// RAM a model load needs: the file on the processor or integrated graphics
+/// (`on_gpu` false), part of it on a card with its own memory.
 fn needed_for(file_bytes: u64, on_gpu: bool) -> u64 {
     let resident = if on_gpu {
         file_bytes.min(GPU_HOST_SHARE_CAP)
@@ -155,6 +163,11 @@ fn room_error(name: &str, file_bytes: u64, on_gpu: bool, mem: SystemMemory) -> O
             gb(needed),
         )
     })
+}
+
+/// RAM another model could use now, beside everything already running.
+pub fn free_for_models_mb() -> Option<u64> {
+    read().map(|mem| mem.usable().saturating_sub(HEADROOM) / MIB)
 }
 
 /// Refuses a model load that won't fit in memory, so it fails with a clear
@@ -191,6 +204,32 @@ pub fn ensure_room_for_model_freeing(
             Err(message)
         }
     }
+}
+
+/// Refuses a load beside dictation's model that a graphics card can't hold.
+/// Windows would swap the card's memory instead, slowing dictation too.
+pub(crate) fn ensure_room_on_card(
+    name: &str,
+    path: &std::path::Path,
+    target: &crate::speech::gpu::Target,
+    freed_bytes: u64,
+) -> Result<(), String> {
+    let (Ok(file), Some((free, total))) = (std::fs::metadata(path), target.card_memory()) else {
+        return Ok(());
+    };
+    card_error(name, file.len(), free + freed_bytes, total).map_or(Ok(()), Err)
+}
+
+fn card_error(name: &str, file_bytes: u64, free: u64, total: u64) -> Option<String> {
+    let needed = file_bytes + HEADROOM;
+    (free < needed).then(|| {
+        format!(
+            "Not enough free graphics memory to load {name}: {} free of {}, and it needs about {}.",
+            gb(free),
+            gb(total),
+            gb(needed)
+        )
+    })
 }
 
 /// A speech model load refused for lack of memory (another program was using
@@ -297,7 +336,9 @@ pub fn start_watcher(app: tauri::AppHandle) {
             let mut updated_at: Option<Instant> = None;
             loop {
                 if let Some(mem) = read() {
+                    LOW_NOW.store(mem.is_low(), std::sync::atomic::Ordering::Relaxed);
                     if mem.is_low() {
+                        crate::speech::lanes::unload_idle(Duration::ZERO);
                         low_readings += 1;
                     } else {
                         if updated_at.is_some() {
@@ -331,6 +372,27 @@ pub fn start_watcher(app: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_graphics_card_refuses_a_second_model() {
+        // 8 GB card with a game open: 1.5 GB free.
+        assert!(card_error("Cohere 2B", 2_352 * MIB, 1_536 * MIB, 8 * GIB).is_some());
+        // The same card idle, and the small model beside the game.
+        assert!(card_error("Cohere 2B", 2_352 * MIB, 7 * GIB, 8 * GIB).is_none());
+        assert!(card_error("Nano", 528 * MIB, 1_536 * MIB, 8 * GIB).is_none());
+    }
+
+    #[test]
+    fn integrated_graphics_need_the_whole_model_in_ram() {
+        let mem = SystemMemory {
+            total: 8 * GIB,
+            available: 2 * GIB,
+            commit_available: None,
+        };
+        // On its own card a 2.3 GB model streams through; in RAM it can't fit.
+        assert!(room_error("m", 2_352 * MIB, true, mem).is_none());
+        assert!(room_error("m", 2_352 * MIB, false, mem).is_some());
+    }
 
     #[test]
     fn a_refused_load_is_retried_once_when_it_fits_and_not_after_an_unload() {

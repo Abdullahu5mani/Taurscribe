@@ -42,7 +42,7 @@ mock.module("@tauri-apps/plugin-store", () => ({
     Store: { load: async () => ({ get: async (k: string) => saved.get(k), set: async (k: string, v: unknown) => { saved.set(k, v); }, save: async () => {} }) },
 }));
 mock.module("@tauri-apps/plugin-dialog", () => ({ ...realDialog, open: async () => null }));
-const { SetupWizard, primaryUseCase, downloadState, finalPassModels, FLOWSCRIBE_MODEL_ID, ACTION_ITEMS_MODEL_ID, LIVE_MODEL_ID, FINAL_MODEL_ID } = await import("../../../src/setup/SetupWizard");
+const { SetupWizard, primaryUseCase, downloadState, finalPassModels, FLOWSCRIBE_MODEL_ID, ACTION_ITEMS_MODEL_ID, FINAL_MODEL_ID } = await import("../../../src/setup/SetupWizard");
 const { DIARIZATION_MODEL_ID, SPEAKER_MODEL_ID } = await import("../../../src/settings/types");
 const { onMeetingModelChange } = await import("../../../src/meetings/meetingModel");
 
@@ -365,11 +365,10 @@ test("meetings: detection and auto-record are applied and saved; action items do
     expect(saved.get("meeting_action_choices")).toEqual({ group_suggestions: false, own_events: true, maybes: true });
 });
 
-test("meetings: the live transcript can be turned off, Granite offered for it, and the end-of-call pass chosen", async () => {
+test("meetings: the live transcript can be turned off, and the end-of-call pass chosen", async () => {
     props.settingsModels = [
         { id: "whisper-large-v3-turbo", name: "Whisper Large v3 Turbo", type: "Whisper", size: "1.6 GB", downloaded: false },
         { id: "whisper-tiny", name: "Whisper Tiny", type: "Whisper", size: "75 MB", downloaded: false },
-        { id: LIVE_MODEL_ID, name: "Granite Speech 5", type: "Granite", size: "1 GB", downloaded: false },
         { id: FINAL_MODEL_ID, name: "Cohere Transcribe 2 Nano", type: "Cohere", size: "528 MB", downloaded: false },
         { id: "cohere-transcribe-2.0", name: "Cohere Transcribe 2", type: "Cohere", size: "2.35 GB", downloaded: false },
     ];
@@ -384,29 +383,22 @@ test("meetings: the live transcript can be turned off, Granite offered for it, a
     await step.settle();
     expect(calls.filter((c) => c.cmd === "set_meeting_live_default").at(-1)?.args).toEqual({ on: false });
     expect(saved.get("meeting_live_transcript")).toBe(false);
-    // Meetings alone picks Cohere Transcribe 2 Nano for dictation; on a GPU, Granite is offered for faster live text.
+    // Cohere Transcribe 2 Nano writes both the live text and dictation; nothing else is offered for it.
     expect(FINAL_MODEL_ID).toBe("cohere-transcribe-2.0-nano");
     expect(textOf(step.handle.current)).toContain("Cohere Transcribe 2 Nano");
-    byTest(step.handle.current, "wizard-use-granite").props.onClick();
-    await view.settle();
-    expect(downloads).toEqual([LIVE_MODEL_ID]);
-    step = await renderStep(currentStep(view.handle.current));
     expect(byTest(step.handle.current, "wizard-live-granite")).toBeUndefined();
-    expect(textOf(step.handle.current)).toMatch(/Written by\s+Granite Speech 5\s*,/);
+    expect(textOf(step.handle.current)).not.toContain("Granite");
     // Keeping the live transcript is the default; transcribing again suggests Cohere Transcribe 2 Nano.
     expect(byTest(step.handle.current, "wizard-final-keep").props["aria-checked"]).toBe(true);
     byTest(step.handle.current, "wizard-final-redo").props.onClick();
     await view.settle();
     expect(calls.filter((c) => c.cmd === "set_meeting_transcription_model").at(-1)?.args).toEqual({ modelId: FINAL_MODEL_ID });
     expect(saved.get("meeting_transcription_model")).toBe(FINAL_MODEL_ID);
-    expect(downloads).toEqual([LIVE_MODEL_ID, FINAL_MODEL_ID]);
+    expect(downloads).toEqual([FINAL_MODEL_ID]);
     step = await renderStep(currentStep(view.handle.current));
     const select = byTest(step.handle.current, "wizard-final-model");
     expect(select.props.value).toBe(FINAL_MODEL_ID);
-    // Picking the live model itself says the live transcript is kept.
-    select.props.onChange({ target: { value: LIVE_MODEL_ID } });
-    await view.settle();
-    step = await renderStep(currentStep(view.handle.current));
+    // It is the live model too, so the step says the live transcript is kept.
     expect(byTest(step.handle.current, "wizard-final-same")).toBeDefined();
     byTest(step.handle.current, "wizard-final-keep").props.onClick();
     await view.settle();
@@ -415,7 +407,6 @@ test("meetings: the live transcript can be turned off, Granite offered for it, a
 
 test("meetings: a failed final-model change shows an error and skips saving or announcing", async () => {
     props.settingsModels = [
-        { id: LIVE_MODEL_ID, name: "Granite Speech 5", type: "Granite", size: "1 GB", downloaded: false },
         { id: FINAL_MODEL_ID, name: "Cohere Transcribe 2 Nano", type: "Cohere", size: "528 MB", downloaded: false },
     ];
     failCommand = (cmd) => cmd === "set_meeting_transcription_model" ? new Error("model rejected") : null;
@@ -581,9 +572,9 @@ test("the Try step offers Finish and restart once permissions need it, after dow
     expect(restarted).toBe(1);
 });
 
-test("the three speech models download ticked, and the model test comes just before Try", async () => {
+test("the speech models download ticked, without Granite, and the model test comes just before Try", async () => {
     props.settingsModels = [
-        { id: "granite-speech-5", name: "Granite Speech 5", type: "Granite", size: "948 MB", downloaded: false },
+        { id: "granite-speech-5", name: "Granite Speech 5", type: "Granite", size: "948 MB", downloaded: false, retired: true },
         { id: "cohere-transcribe-2.0-nano", name: "Cohere Transcribe 2 Nano", type: "Cohere", size: "528 MB", downloaded: false },
         { id: "cohere-transcribe-2.0", name: "Cohere Transcribe 2", type: "Cohere", size: "2.35 GB", downloaded: false },
     ];
@@ -592,34 +583,39 @@ test("the three speech models download ticked, and the model test comes just bef
     await walk(view, 1);
     let step = await renderStep(currentStep(view.handle.current));
     const primary = currentStep(view.handle.current).props.primary.id;
-    const others = ["granite-speech-5", "cohere-transcribe-2.0-nano", "cohere-transcribe-2.0"].filter(id => id !== primary);
+    const others = ["cohere-transcribe-2.0-nano", "cohere-transcribe-2.0"].filter(id => id !== primary);
+    expect(others).toHaveLength(1);
+    expect(byTest(step.handle.current, "wizard-model-granite-speech-5")).toBeUndefined();
     for (const id of others) {
         expect(textOf(byTest(step.handle.current, `wizard-model-${id}`))).toMatch(/MB|GB/);
         expect(byTest(step.handle.current, `wizard-toggle-model-${id}`).props["aria-checked"]).toBe(true);
     }
-    // Untick one: it is not downloaded and not tested.
-    byTest(step.handle.current, `wizard-toggle-model-${others[0]}`).props.onClick();
-    await view.settle();
-    step = await renderStep(currentStep(view.handle.current));
+    // Unticked, it is not in the picks; ticked again, it is.
+    for (const picked of [false, true]) {
+        byTest(step.handle.current, `wizard-toggle-model-${others[0]}`).props.onClick();
+        await view.settle();
+        step = await renderStep(currentStep(view.handle.current));
+        expect(currentStep(view.handle.current).props.speechPicks.includes(others[0])).toBe(picked);
+    }
     byTest(step.handle.current, "wizard-setup-next-btn").props.onClick();
-    expect(downloads.sort()).toEqual([primary, others[1]].sort());
+    expect(downloads.sort()).toEqual([primary, others[0]].sort());
 
-    props = { ...props, downloadProgress: { [others[1]]: { status: "downloading", bytes: 1, total: 4 } },
+    props = { ...props, downloadProgress: { [others[0]]: { status: "downloading", bytes: 1, total: 4 } },
         settingsModels: props.settingsModels.map((m: any) => m.id === primary ? { ...m, downloaded: true } : m) };
     view.rerender(); await view.settle();
     await walk(view, 2);
     const bench = currentStep(view.handle.current);
     expect(bench.type.name).toBe("StepBenchmark");
-    expect(bench.props.models.map((m: any) => m.id).sort()).toEqual([primary, others[1]].sort());
-    expect(bench.props.pending.map((m: any) => [m.id, m.state.label])).toEqual([[others[1], "25%"]]);
+    expect(bench.props.models.map((m: any) => m.id).sort()).toEqual([primary, others[0]].sort());
+    expect(bench.props.pending.map((m: any) => [m.id, m.state.label])).toEqual([[others[0], "25%"]]);
 
     // "Use these" picks the dictation model setup finishes on.
-    bench.props.onUseDictation(others[1]);
+    bench.props.onUseDictation(others[0]);
     bench.props.onNext();
     await view.settle();
     props = { ...props, downloadProgress: {}, settingsModels: props.settingsModels.map((m: any) => ({ ...m, downloaded: true })) };
     view.rerender(); await view.settle();
     const ready = await renderStep(currentStep(view.handle.current));
     byTest(ready.handle.current, "wizard-ready-launch-btn").props.onClick();
-    expect(results[0].modelId).toBe(others[1]);
+    expect(results[0].modelId).toBe(others[0]);
 });

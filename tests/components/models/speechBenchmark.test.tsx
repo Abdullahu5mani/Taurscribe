@@ -79,7 +79,7 @@ test("results show per model, with the three suggestions and their reasons, and 
     expect(row).toContain("32×");
     const recs = screen.getByTestId("wizard-bench-recommendations").textContent!;
     expect(recs).toContain("DictationCohere Transcribe 2Most accurate that answers in under a second here (0.3 s)");
-    expect(recs).toContain("Live meeting transcriptGranite Speech 5Keeps up with a call easily here (137× real time)");
+    expect(recs).toContain("Live meeting transcriptCohere Transcribe 2 NanoKeeps up with a call easily here (85× real time)");
     expect(recs).toContain("Final meeting transcriptCohere Transcribe 2Redoes an hour-long meeting");
     const saved = backend.settings.speech_benchmark as any;
     expect(saved.results).toEqual(fast);
@@ -100,7 +100,7 @@ test("Use these applies the dictation model and both meeting models", async () =
     fireEvent.click(screen.getByTestId("wizard-bench-use"));
     await waitFor(() => expect(nexts).toBe(1));
     expect(dictation).toEqual(["cohere-transcribe-2.0"]);
-    expect(backend.settings.meeting_live_model).toBe("granite-speech-5");
+    expect(backend.settings.meeting_live_model).toBe("cohere-transcribe-2.0-nano");
     expect(backend.settings.meeting_transcription_model).toBe("cohere-transcribe-2.0");
     expect(backend.called("set_meeting_transcription_model").map(c => c.args)).toEqual([{ modelId: "cohere-transcribe-2.0" }]);
 });

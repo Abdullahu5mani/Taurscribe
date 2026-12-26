@@ -898,10 +898,10 @@ test("a hotkey dictation closes Settings; one started in the app leaves it", asy
 
 const ALL = { granite: ["granite-speech-5-nc", "granite-speech-5"], cohere2: ["cohere-transcribe-2.0-nano", "cohere-transcribe-2.0"], whisper: ["small.en-q5_1"] };
 
-test("a meeting's live transcript defaults to Granite even with Nano and the 2B downloaded", async () => {
+test("a meeting's live transcript defaults to Nano even with Granite and the 2B downloaded", async () => {
     const h = fixture({ ...ALL, engine: "whisper" });
     await h.handle.current.handleStartRecording(false, "dual_channel"); await h.settle();
-    expect(argumentsByCommand.get("start_recording")).toMatchObject({ engine: "granite", modelId: "granite-speech-5" });
+    expect(argumentsByCommand.get("start_recording")).toMatchObject({ engine: "cohere2", modelId: "cohere-transcribe-2.0-nano" });
 });
 
 test("a saved live transcript model is used for meetings", async () => {
@@ -911,11 +911,11 @@ test("a saved live transcript model is used for meetings", async () => {
     expect(argumentsByCommand.get("start_recording")).toMatchObject({ engine: "cohere2", modelId: "cohere-transcribe-2.0-nano" });
 });
 
-test("a saved live transcript model that was deleted falls back to Granite", async () => {
+test("a saved live transcript model that was deleted falls back to Nano", async () => {
     saveLiveModel("cohere-transcribe-2.0");
     const h = fixture({ granite: ["granite-speech-5-nc"], cohere2: ["cohere-transcribe-2.0-nano"], whisper: ["small.en-q5_1"], engine: "whisper" });
     await h.handle.current.handleStartRecording(false, "dual_channel"); await h.settle();
-    expect(argumentsByCommand.get("start_recording")).toMatchObject({ engine: "granite", modelId: "granite-speech-5-nc" });
+    expect(argumentsByCommand.get("start_recording")).toMatchObject({ engine: "cohere2", modelId: "cohere-transcribe-2.0-nano" });
 });
 
 test("dictation keeps the active engine whatever the live meeting model is", async () => {

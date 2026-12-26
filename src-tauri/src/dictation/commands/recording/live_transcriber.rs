@@ -1,6 +1,7 @@
 //! Text while the recording runs.
 
 use super::*;
+use crate::speech::lanes;
 
 /// Live chunk length for each engine. Granite and Cohere cut at pauses instead
 /// (`live_chunks`); for them this is the longest piece, which bounds the buffer.
@@ -132,6 +133,11 @@ pub(super) fn vad_gated_transcribe(
     }
 }
 
+type Engines = (
+    Arc<Mutex<crate::speech::whisper::WhisperManager>>,
+    Option<Arc<Mutex<crate::speech::gguf_asr::GgufAsrManager>>>,
+);
+
 /// Thread 2, the live transcriber: cuts the captured audio into chunks, runs
 /// each through preprocessing + VAD + the active engine, and emits the text.
 pub(super) struct LiveTranscriber {
@@ -156,9 +162,58 @@ pub(super) struct LiveTranscriber {
     pub(super) keep_gpu_ready: bool,
     /// A meeting: report pieces to `meeting_live`, which can pause this.
     pub(super) meeting: bool,
+    /// The lane live meeting text moves to once its model has loaded there.
+    pub(super) lane: Arc<Mutex<Option<Arc<lanes::LaneUse>>>>,
 }
 
 impl LiveTranscriber {
+    /// Loads the live meeting model on its own device, if Settings give it
+    /// one, while dictation's model writes the first text.
+    pub(super) fn open_own_lane(&self, state: &AudioState, stop: &Arc<AtomicBool>) {
+        if !self.meeting {
+            return;
+        }
+        let (state, stop, lane, engine) = (state.clone(), stop.clone(), self.lane.clone(), self.active_engine);
+        std::thread::spawn(move || {
+            if !lanes::is_separate(lanes::Job::LiveMeeting) {
+                return;
+            }
+            // The main model may still be loading: its id says which to use.
+            let model = (0..240).find_map(|_| {
+                if stop.load(Ordering::Relaxed) {
+                    return Some(None);
+                }
+                lanes::main_model(&state, engine).map(Some).or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    None
+                })
+            });
+            let Some(model) = model.flatten() else { return };
+            let opened = lanes::open(lanes::Job::LiveMeeting, engine, Some(&model));
+            if !stop.load(Ordering::Relaxed) {
+                *lane.lock_or_recover() = opened;
+            }
+        });
+    }
+
+    /// The lane in use. Low on RAM, it's let go and dictation's model goes on.
+    fn own_lane(&self) -> Option<Arc<lanes::LaneUse>> {
+        let mut lane = self.lane.lock_or_recover();
+        if lane.as_ref().is_some_and(|l| l.should_leave()) {
+            log::warn!("[LANES] Memory is low; live meeting text shares dictation's model");
+            *lane = None;
+            crate::speech::lanes::unload_idle(std::time::Duration::ZERO);
+        }
+        lane.clone()
+    }
+
+    fn engines(&self) -> Engines {
+        match self.own_lane() {
+            Some(lane) => (lane.whisper(), lane.gguf(self.active_engine)),
+            None => (self.whisper.clone(), self.gguf.clone()),
+        }
+    }
+
     pub(super) fn spawn(
         self,
         whisper_rx: crossbeam_channel::Receiver<Vec<f32>>,
@@ -176,7 +231,8 @@ impl LiveTranscriber {
         transcript: &Arc<Mutex<String>>,
     ) {
         let source_frames = chunk.len() as u64;
-        if let Some(gguf) = &self.gguf {
+        let (whisper, gguf) = self.engines();
+        if let Some(gguf) = &gguf {
             // Lock the engine only for decode, not for the speech gate,
             // denoise and VAD (same as the final pass).
             let mut transcribe = |c: &[f32], sr| {
@@ -209,7 +265,7 @@ impl LiveTranscriber {
                 ],
             );
             let mut transcribe = |c: &[f32], sr| {
-                self.whisper
+                whisper
                     .lock_or_recover()
                     .transcribe_chunk(c, sr)
                     .map_err(|e| e.to_string())
@@ -243,7 +299,8 @@ impl LiveTranscriber {
         let pcm16 =
             audio_preprocess::preprocess_live_transcribe_chunk(tail, self.sample_rate, self.denoise, dg.as_mut());
         drop(dg);
-        let mut wm = self.whisper.lock_or_recover();
+        let (whisper, _) = self.engines();
+        let mut wm = whisper.lock_or_recover();
         if let Ok(text) = wm.transcribe_chunk(&pcm16, 16000) {
             let text = strip_whitelisted_sound_captions(&text);
             if !text.trim().is_empty() {
@@ -272,13 +329,14 @@ impl LiveTranscriber {
             return;
         }
         // Never wait for the model: it may be loading, or finishing a chunk.
-        if let Some(gguf) = &self.gguf {
+        let (whisper, gguf) = self.engines();
+        if let Some(gguf) = &gguf {
             let Ok(mut manager) = gguf.try_lock() else { return };
             if manager.on_gpu() {
                 keep.run(|seconds| manager.keep_ready(seconds, stop));
             }
         } else {
-            let Ok(mut whisper) = self.whisper.try_lock() else {
+            let Ok(mut whisper) = whisper.try_lock() else {
                 return;
             };
             if *whisper.get_backend() != crate::speech::whisper::GpuBackend::Cpu {
@@ -343,7 +401,7 @@ impl LiveTranscriber {
             }
             // Pause only the live preview while earlier recordings own inference.
             // The independent writer keeps every frame, and preview resumes once idle.
-            if self.final_passes.load(Ordering::Acquire) > 0 {
+            if self.final_passes.load(Ordering::Acquire) > 0 && self.own_lane().is_none() {
                 if self.meeting && !skipped_for_final_pass {
                     crate::meetings::meeting_live::note_skipped_from(to_ms(before - buffer.len() as u64));
                     skipped_for_final_pass = true;

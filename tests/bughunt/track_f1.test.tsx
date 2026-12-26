@@ -526,6 +526,7 @@ describe("track_f1 assigned findings", () => {
     // Delete INACTIVE Granite model while Cohere is active and already loaded.
     fireEvent.click(screen.getByTestId("settings-open-btn"));
     fireEvent.click(await waitFor(() => screen.getByTestId("settings-tab-models")));
+    fireEvent.click(await waitFor(() => screen.getByTestId("models-more-toggle")));
     fireEvent.click(await waitFor(() => screen.getByTestId("model-delete-btn-granite-speech-5")));
     fireEvent.click(await waitFor(() => screen.getByTestId("model-confirm-delete-yes-granite-speech-5")));
     await waitFor(() => expect(backend.called("delete_model").length).toBe(1));

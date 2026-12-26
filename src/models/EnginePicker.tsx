@@ -160,7 +160,8 @@ export function EnginePicker(props: EnginePickerProps) {
   }
   for (const e of ENGINES.filter(e => !choices.some(c => c.engine === e))) {
     const installed = installedFor(e);
-    if (choices.length > 0 && installed.length === 0) continue;
+    // Granite is no longer offered, only listed where it is downloaded.
+    if ((choices.length > 0 || e === "granite") && installed.length === 0) continue;
     engineRows.push({ engine: e, title: ENGINE_META[e].label, offer: moreModels.find(m => m.type === typeOf[e]), recommended: false, installed });
   }
   const modelLoaded = (engine: ASREngine, row: { id: string; selected: boolean }) =>

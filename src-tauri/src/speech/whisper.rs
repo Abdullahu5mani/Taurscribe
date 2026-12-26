@@ -135,6 +135,7 @@ pub struct WhisperManager {
     backend: GpuBackend,           // Current hardware being used (CPU/GPU)
     current_model: Option<String>, // Name of the currently loaded model
     device_key: String,            // gpu::Target key the model was loaded for
+    pinned: Option<String>,        // the one device to load on; None follows the setting
     resampler: Option<(u32, usize, Box<SincFixedIn<f32>>)>, // (Sample Rate, Chunk Size, Resampler)
     /// Copy of (model, backend) kept up to date by `initialize` / `unload`, so the
     /// UI can read it without waiting on this manager's lock.
@@ -191,12 +192,23 @@ impl WhisperManager {
             backend: GpuBackend::Cpu,       // Assume CPU until we prove otherwise
             current_model: None,            // No model selected yet
             device_key: String::new(),
+            pinned: None,
             resampler: None,
             snapshot: std::sync::Arc::new(std::sync::Mutex::new(WhisperStatus {
                 model: None,
                 backend: GpuBackend::Cpu.to_string(),
             })),
         }
+    }
+
+    /// Always load on `device`, whatever dictation's device is (lanes.rs).
+    pub(crate) fn pin_to(&mut self, device: &str) {
+        self.pinned = Some(device.to_string());
+    }
+
+    /// Where the next load goes.
+    pub(crate) fn target(&self, force_cpu: bool) -> crate::speech::gpu::Target {
+        crate::speech::gpu::Target::resolve_for(force_cpu, self.pinned.as_deref())
     }
 
     /// Shared, always-current status; readable while the manager is locked.
@@ -337,7 +349,7 @@ impl WhisperManager {
             // Try to load with GPU acceleration first (unless force_cpu). If that fails, fallback to CPU.
             // A build without a whisper GPU backend (the CPU flavor) must not attempt
             // a GPU context: it succeeds on the CPU and is then mislabeled.
-            let requested = crate::speech::gpu::Target::resolve(force_cpu);
+            let requested = self.target(force_cpu);
             let target = if crate::speech::gpu::whisper_gpu_compiled() {
                 requested.clone()
             } else {
@@ -347,8 +359,16 @@ impl WhisperManager {
             crate::app::low_memory::ensure_room_for_model(
                 &format!("Whisper {target_model}"),
                 &absolute_path,
-                target != crate::speech::gpu::Target::Cpu,
+                target.has_own_memory(),
             )?;
+            if self.pinned.is_some() {
+                crate::app::low_memory::ensure_room_on_card(
+                    &format!("Whisper {target_model}"),
+                    &absolute_path,
+                    &target,
+                    0,
+                )?;
+            }
             crate::speech::load_trace::warm_file_cache(&absolute_path);
             let (ctx, backend) = if target == crate::speech::gpu::Target::Cpu {
                 self.try_cpu(&absolute_path)?

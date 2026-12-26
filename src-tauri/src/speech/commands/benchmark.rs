@@ -75,6 +75,8 @@ pub struct SpeedReport {
     pub rounds: usize,
     pub include_flowscribe: bool,
     pub results: Vec<DeviceSpeed>,
+    /// RAM a second model could use, with dictation's model loaded again.
+    pub free_ram_mb: Option<u64>,
     pub restore_error: Option<String>,
 }
 
@@ -388,6 +390,7 @@ pub async fn benchmark_compute_devices(
             rounds: ROUNDS,
             include_flowscribe: include_flow,
             results,
+            free_ram_mb: crate::app::low_memory::free_for_models_mb(),
             restore_error: (!restore_errors.is_empty()).then(|| restore_errors.join("; ")),
         })
     })

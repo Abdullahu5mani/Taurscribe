@@ -6,6 +6,7 @@ pub mod commands;
 pub mod gguf_asr;
 pub mod gpu;
 pub mod gpu_ready;
+pub(crate) mod lanes;
 pub mod librispeech_wer;
 pub mod live_chunks;
 pub(crate) mod llama_devices;

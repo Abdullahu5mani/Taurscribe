@@ -35,27 +35,30 @@ pub static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// clipboard can refuse ("NotAllowedError"), so copies go through here.
 #[tauri::command]
 pub async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        // Don't write in the middle of a paste's save/set/restore.
-        let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Linux keeps one handle open: dropping it would stop serving the copy.
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let copied = with_persistent_clipboard(|clipboard| clipboard.set_text(text)).map_err(|e| match e {
-            Init(e) => format!("The clipboard isn't available: {e}"),
-            Op(e) => format!("Couldn't put the text on the clipboard: {e}"),
-        });
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let copied = arboard::Clipboard::new()
-            .map_err(|e| format!("The clipboard isn't available: {e}"))
-            .and_then(|mut clipboard| {
-                clipboard
-                    .set_text(text)
-                    .map_err(|e| format!("Couldn't put the text on the clipboard: {e}"))
-            });
-        copied
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || copy_text(text))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Copies `text` because the user asked for it (a Copy button, the tray), so a
+/// recent paste neither replaces it with the older clipboard nor takes it for
+/// the transcript a remote desktop sent back.
+pub(crate) fn copy_text(text: String) -> Result<(), String> {
+    // Don't write in the middle of a paste's save/set/restore.
+    let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Linux keeps one handle open: dropping it would stop serving the copy.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    with_persistent_clipboard(|clipboard| clipboard.set_text(text)).map_err(|e| match e {
+        Init(e) => format!("The clipboard isn't available: {e}"),
+        Op(e) => format!("Couldn't put the text on the clipboard: {e}"),
+    })?;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    arboard::Clipboard::new()
+        .map_err(|e| format!("The clipboard isn't available: {e}"))?
+        .set_text(text)
+        .map_err(|e| format!("Couldn't put the text on the clipboard: {e}"))?;
+    clipboard::user_copied();
+    Ok(())
 }
 
 /// Why a [`with_persistent_clipboard`] call failed: opening the handle, or the
@@ -500,6 +503,30 @@ fn windows_row(path: &str) -> AppPaste {
         })
 }
 
+/// Whether the window in front shows another computer (Jump, Remote Desktop…),
+/// which gets the keys pressed here.
+#[cfg(target_os = "windows")]
+pub(crate) fn remote_viewer_in_front() -> bool {
+    is_remote_viewer(&foreground_executable().unwrap_or_default())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_remote_viewer(path: &str) -> bool {
+    windows_row(path).plan == PastePlan::PasteAndWait
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_timing(path: &str) -> clipboard::PasteTiming {
+    if is_remote_viewer(path) {
+        clipboard::PasteTiming::REMOTE
+    } else {
+        clipboard::PasteTiming {
+            restore_ms: 800,
+            ..clipboard::PasteTiming::LOCAL
+        }
+    }
+}
+
 #[cfg(test)]
 fn should_prefer_clipboard_paste(bid: &str) -> bool {
     macos_row(bid).plan == PastePlan::Paste
@@ -593,21 +620,10 @@ fn insert_with_accessibility(app: &AppHandle, text: &str, on_pasted: &dyn Fn()) 
 #[cfg(target_os = "windows")]
 fn insert_windows(text: &str, on_pasted: &dyn Fn()) -> Result<(), String> {
     let front = foreground_executable().unwrap_or_default();
-    let row = windows_row(&front);
-    let timing = if row.nudge_clipboard {
-        clipboard::PasteTiming::JUMP_WINDOWS
-    } else if row.plan == PastePlan::PasteAndWait {
-        clipboard::PasteTiming::REMOTE
-    } else {
-        clipboard::PasteTiming {
-            restore_ms: 800,
-            ..clipboard::PasteTiming::LOCAL
-        }
-    };
     clipboard::paste_clipboard(
         text,
-        timing,
-        row.nudge_clipboard,
+        windows_timing(&front),
+        windows_row(&front).nudge_clipboard,
         Some(on_pasted),
         &clipboard::simulate_windows_ctrl_v,
     )
@@ -831,7 +847,7 @@ mod paste_plan_tests {
 
     #[test]
     fn the_restored_clipboard_is_sent_to_the_remote_computer_only_through_jump_in_front() {
-        use super::clipboard::{sends_restored_clipboard, PasteTiming};
+        use super::clipboard::sends_restored_clipboard;
         assert!(sends_restored_clipboard(true, true, true));
         assert!(!sends_restored_clipboard(false, true, true), "not Jump");
         assert!(!sends_restored_clipboard(true, false, true), "newer content was copied");
@@ -839,9 +855,46 @@ mod paste_plan_tests {
             !sends_restored_clipboard(true, true, false),
             "the user switched windows"
         );
-        let jump = PasteTiming::JUMP_WINDOWS;
-        assert_eq!((jump.settle_ms, jump.restore_ms), (800, 1_000));
-        assert!(jump.remote_client);
+    }
+
+    /// Pasting into Jump gave the old clipboard, or nothing: it was pasted on
+    /// the ordinary timing, before Jump had sent the transcript across.
+    #[test]
+    fn pasting_into_jump_waits_for_the_remote_computer_and_other_apps_do_not() {
+        for jump in ["JumpClient.exe", r"C:\Program Files\Jump Desktop\JumpDesktop.exe"] {
+            let timing = super::windows_timing(jump);
+            assert_eq!((timing.settle_ms, timing.restore_ms), (800, 2_500), "{jump}");
+            assert!(timing.remote_client, "{jump}: Jump must see the transcript");
+            assert!(
+                windows_row(jump).nudge_clipboard,
+                "{jump}: gets the old clipboard back too"
+            );
+        }
+        let notepad = super::windows_timing("notepad.exe");
+        assert_eq!((notepad.settle_ms, notepad.restore_ms), (50, 800));
+        assert!(!notepad.remote_client && !windows_row("notepad.exe").nudge_clipboard);
+    }
+
+    #[test]
+    fn a_transcript_replaced_before_the_keystroke_is_written_again() {
+        use super::clipboard::keep_transcript;
+        let run = |answers: &[bool]| {
+            let mut answers = answers.iter().copied();
+            let mut writes = 0;
+            let kept = keep_transcript(
+                || answers.next().unwrap(),
+                || {
+                    writes += 1;
+                    Ok(())
+                },
+            );
+            (kept.unwrap(), writes)
+        };
+        assert_eq!(run(&[true]), (true, 0));
+        assert_eq!(run(&[false, true]), (true, 1));
+        assert_eq!(run(&[false, false, true]), (true, 2));
+        assert_eq!(run(&[false, false, false]), (false, 2));
+        assert!(keep_transcript(|| false, || Err("busy".into())).is_err());
     }
 
     #[test]

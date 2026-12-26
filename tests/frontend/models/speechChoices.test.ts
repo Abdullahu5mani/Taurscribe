@@ -1,4 +1,4 @@
-// The three speech choices Settings › Models and the engine picker offer:
+// The two speech choices Settings › Models and the engine picker offer:
 // which model each one is on a given computer, which is recommended, and
 // what is left for "More models".
 import { describe, expect, mock, test } from "bun:test";
@@ -17,11 +17,11 @@ const pick = (sysInfo: SystemInfo | null, isAppleSilicon = false, useCase: any =
 const ids = (r: ReturnType<typeof pick>) => Object.fromEntries(r.choices.map(c => [c.id, c.model.id]));
 
 describe("speechChoices", () => {
-    test("every machine gets Fast = Granite, Accurate = Cohere Transcribe 2 Nano, More languages = its Whisper", () => {
+    test("every machine gets Accurate = Cohere Transcribe 2 Nano, More languages = its Whisper", () => {
         for (const [info, apple] of [[cuda, false], [mac, true], [sys(4), false], [sys(16), false], [null, false]] as const) {
             const r = pick(info, apple);
-            expect(ids(r)).toEqual({ fast: "granite-speech-5", accurate: "cohere-transcribe-2.0-nano", languages: apple ? "whisper-large-v3-turbo" : "whisper-large-v3-turbo-q5_0" });
-            expect(r.choices.map(c => c.title)).toEqual(["Fast", "Accurate", "More languages"]);
+            expect(ids(r)).toEqual({ accurate: "cohere-transcribe-2.0-nano", languages: apple ? "whisper-large-v3-turbo" : "whisper-large-v3-turbo-q5_0" });
+            expect(r.choices.map(c => c.title)).toEqual(["Accurate", "More languages"]);
             // The larger Cohere Transcribe 2 waits under More models.
             expect(r.more.map(m => m.id)).toEqual(["cohere-transcribe-2.0"]);
         }
@@ -41,7 +41,7 @@ describe("speechChoices", () => {
             const r = pick(apple ? mac : cuda, apple);
             const all = [...r.choices.map(c => c.model), ...r.more];
             expect(new Set(all.map(m => m.id)).size).toBe(all.length);
-            expect(all.map(m => m.type).sort()).toEqual(["Cohere", "Cohere", "Granite", "Whisper"]);
+            expect(all.map(m => m.type).sort()).toEqual(["Cohere", "Cohere", "Whisper"]);
             for (const m of all) {
                 expect(m.retired).toBeFalsy();
                 expect(offeredOnThisMachine(MODELS, apple)).toContain(m);
@@ -149,10 +149,10 @@ test("Models tab speech choices and More models use the catalog ids, and a finis
     }));
     await tab.settle();
     expect(under(tab.handle.current, "models-speech-choices").map(row => row.props.model.id)).toEqual(expected.choices.map(c => c.model.id));
-    expect(under(tab.handle.current, "models-speech-choices").map(row => row.props.title)).toEqual(["Fast", "Accurate", "More languages"]);
+    expect(under(tab.handle.current, "models-speech-choices").map(row => row.props.title)).toEqual(["Accurate", "More languages"]);
     nodes(tab.handle.current).find(n => n.props?.["data-testid"] === "models-more-toggle").props.onClick();
     await tab.settle();
-    expect(under(tab.handle.current, "models-more").map(row => row.props.model.id)).toEqual(expected.more.map(m => m.id));
+    expect(under(tab.handle.current, "models-more").map(row => row.props.model.id)).toEqual([...expected.more.map(m => m.id), "granite-speech-5"]); // the Granite already here
 
     const renderRow = async (id: string) => {
         const row = nodes(tab.handle.current).find(n => n.type === ModelRow && n.props.model.id === id);

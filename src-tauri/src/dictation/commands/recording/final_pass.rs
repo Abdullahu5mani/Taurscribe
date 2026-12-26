@@ -30,9 +30,10 @@ pub(super) fn transcribe_final_pass(
     audio: Vec<f32>,
     cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<String, String> {
+    let priority = crate::speech::lanes::priority_of(manager);
     transcribe_final_pass_chunks(&audio, cancel.map(Arc::as_ref), |chunk| {
         // Locked per chunk: a meeting lets a dictation in between chunks.
-        let _turn = capture_plan::meeting_turn(cancel)?;
+        let _turn = capture_plan::meeting_turn(&priority, cancel)?;
         let mut manager = manager.lock().map_err(|_| "ASR lock poisoned".to_string())?;
         match cancel {
             Some(cancel) => manager.transcribe_chunk_cancellable(chunk, 16000, cancel),
@@ -134,8 +135,9 @@ pub(super) fn whisper_final_pass_with<W>(
         clean
     };
 
+    let priority = crate::speech::lanes::priority_of(whisper_arc);
     transcribe_final_pass_chunks(&clean, cancel.map(Arc::as_ref), |chunk| {
-        let _turn = capture_plan::meeting_turn(cancel)?;
+        let _turn = capture_plan::meeting_turn(&priority, cancel)?;
         let mut whisper = whisper_arc.lock_or_recover();
         transcribe_chunk(&mut whisper, chunk)
     })

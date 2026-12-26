@@ -19,7 +19,7 @@ export async function setMeetingLiveDefault(on: boolean) {
     await store.save();
 }
 
-/** settings.json key for the model a meeting's live transcript runs on (unset = Granite). */
+/** settings.json key for the model a meeting's live transcript runs on (unset = Cohere Transcribe 2 Nano). */
 export const MEETING_LIVE_MODEL_KEY = MEETING_KEYS.liveModel;
 
 let liveModel: Promise<string | null> | null = null;

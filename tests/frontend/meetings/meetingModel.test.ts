@@ -13,13 +13,16 @@ const cohere2 = [
 const largeWhisper = [...whisper, { id: "large-v3-turbo", display_name: "Whisper Large V3 Turbo", size_mb: 1600 }];
 
 describe("meeting transcription model", () => {
-  it("the live transcript defaults to Granite, even with Cohere downloaded", () => {
+  it("the live transcript defaults to Cohere Nano, or to a Granite already here without it", () => {
     const all = speechModelChoices(whisper, granite, cohere2);
-    expect(defaultLiveModel(all)).toBe("granite-speech-5-nc");
-    expect(defaultLiveModel(speechModelChoices(whisper, [], cohere2))).toBeNull();
+    expect(defaultLiveModel(all)).toBe("cohere-transcribe-2.0-nano");
+    expect(defaultLiveModel(speechModelChoices(whisper, granite, []))).toBe("granite-speech-5-nc");
+    expect(defaultLiveModel(speechModelChoices(whisper, [], [cohere2[1]]))).toBeNull();
+    // Someone who chose Granite keeps it.
+    expect(liveModelFor(all, "granite-speech-5-nc")).toBe("granite-speech-5-nc");
     expect(liveModelFor(all, "cohere-transcribe-2.0-nano")).toBe("cohere-transcribe-2.0-nano");
-    // A saved live model that was deleted falls back to Granite.
-    expect(liveModelFor(all, "large-v3")).toBe("granite-speech-5-nc");
+    // A saved live model that was deleted falls back to the default.
+    expect(liveModelFor(all, "large-v3")).toBe("cohere-transcribe-2.0-nano");
     expect(meetingLiveChoice("small.en-q5_1", whisper, granite, cohere2)).toEqual({ engine: "whisper", id: "small.en-q5_1" });
     expect(meetingLiveChoice(null, whisper, [], [])).toBeNull();
   });

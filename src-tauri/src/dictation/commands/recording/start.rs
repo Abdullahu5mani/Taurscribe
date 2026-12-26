@@ -669,7 +669,7 @@ pub(super) fn start_recording_blocking(
         writer_failure.clone(),
     );
     let active_engine = *state.active_engine.lock_or_recover();
-    let transcriber_thread = LiveTranscriber {
+    let transcriber = LiveTranscriber {
         app: app_handle.clone(),
         active_engine,
         sample_rate,
@@ -693,8 +693,10 @@ pub(super) fn start_recording_blocking(
         // run for hours, and its processing happens in the background anyway.
         keep_gpu_ready: setup.keep_gpu_ready,
         meeting: setup.meeting_preview,
-    }
-    .spawn(whisper_rx, level_stop.clone());
+        lane: Arc::default(),
+    };
+    transcriber.open_own_lane(&state, &level_stop);
+    let transcriber_thread = transcriber.spawn(whisper_rx, level_stop.clone());
     if setup.meeting_preview {
         crate::meetings::meeting_live::begin(&app_handle, path.clone());
     }

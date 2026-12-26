@@ -130,6 +130,16 @@ class TestReleaseWorkflowMatrix(unittest.TestCase):
                 f"Unexpected runner for {entry['name']}: {entry['platform']}",
             )
 
+    def test_windows_x64_is_one_installer_for_every_pc(self):
+        x64 = [entry for entry in self.matrix if entry["target"] == "x86_64-pc-windows-msvc"]
+        self.assertEqual(len(x64), 1)
+        self.assertEqual(x64[0]["features"], "gpu-nvidia,gpu-vulkan")
+        # PCs with one of the earlier separate builds still find their update.
+        self.assertIn('UPDATE_KEYS="none -nvidia -vulkan"', self.raw_release)
+        # It must work with no graphics driver at all.
+        self.assertNotIn("VulkanRT", self.raw_release)
+        self.assertIn("continue-on-error: ${{ matrix.os_name == 'Linux'", self.raw_release)
+
     def test_linux_gpu_flavor_matrix(self):
         linux_entries = [entry for entry in self.matrix if entry["os_name"] == "Linux"]
         self.assertGreaterEqual(len(linux_entries), 1)

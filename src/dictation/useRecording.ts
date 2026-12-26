@@ -414,7 +414,7 @@ export function useRecording({
             }
         }
         // A meeting's live transcript runs on the model picked in Settings ›
-        // Meetings (Granite by default), whichever engine dictation uses. The
+        // Meetings (Cohere Nano by default), whichever engine dictation uses. The
         // next dictation asks for its own engine again.
         let meetingLive: { engine: ASREngine; id: string } | null = null;
         if (isMeeting) {

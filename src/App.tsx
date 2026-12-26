@@ -993,7 +993,8 @@ function App() {
 
   const openModelSettingsForEngine = useCallback((engine: ASREngine) => {
     setSettingsInitialTab('models');
-    setSettingsScrollTarget(engine);
+    // Granite is no longer offered: a link to download it lands on Cohere Transcribe.
+    setSettingsScrollTarget(engine === "granite" && graniteModels.length === 0 ? "cohere2" : engine);
     setIsSettingsOpen(true);
   }, []);
 
@@ -1705,11 +1706,11 @@ function App() {
                 </h2>
                 <p className="empty-state-body">
                   {noAnyAsrModel ? (
-                    <>Download a <strong>Cohere Transcribe</strong>, <strong>Granite</strong> or <strong>Whisper</strong> model to start transcribing. Cohere Transcribe 2 Nano is a good start on most computers.</>
+                    <>Download a <strong>Cohere Transcribe</strong> or <strong>Whisper</strong> model to start transcribing. Cohere Transcribe 2 Nano is a good start on most computers.</>
                   ) : activeEngine === "whisper" ? (
                     <>You're on the <strong>Whisper</strong> engine but haven't downloaded it yet. Download Whisper from Settings, or switch to <strong>Cohere Transcribe</strong> for faster dictation in 14 languages.</>
                   ) : activeEngine === "granite" ? (
-                    <>You're on the <strong>Granite</strong> engine but Granite Speech 5 isn't downloaded yet. Switch to Whisper if you already have a model, or download Granite from Settings.</>
+                    <>You're on the <strong>Granite</strong> engine but its model isn't on this computer. Download <strong>Cohere Transcribe</strong> from Settings, or switch to another model you have.</>
                   ) : (
                     <>You're on the <strong>Cohere Transcribe</strong> engine but its model isn't downloaded yet. Download Cohere Transcribe from Settings or switch to another installed engine.</>
                   )}

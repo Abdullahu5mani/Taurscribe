@@ -44,10 +44,9 @@ pub fn update_tray_model_item(app: &AppHandle, loaded: bool) {
 
 /// Replaces the tray context menu with meeting and recording metadata.
 pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&str, u32)>, is_recording: bool) {
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-    let Some(tray) = app.tray_by_id("main-tray") else {
+    if app.tray_by_id("main-tray").is_none() {
         return;
-    };
+    }
     let state = app.state::<AudioState>();
     let has_downloaded = state.active_engine_has_downloaded_model();
     let (model_action_label, model_action_enabled) = if loaded {
@@ -58,33 +57,30 @@ pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&st
         ("No model found", false)
     };
 
-    let Ok(menu) = Menu::new(app) else {
-        return;
+    let mut entries: Vec<Entry> = Vec::new();
+    let line = |id: &str, label: String, enabled: bool| {
+        Some(MenuLine {
+            id: id.to_string(),
+            label,
+            enabled,
+        })
     };
 
     // What went wrong, while an error-like state is showing; otherwise,
     // when not recording, whether the shortcut can be used yet.
     let status_line =
         super::status::menu_status_line().or_else(|| (!is_recording).then(|| super::status::menu_ready_line(app)));
-    if let Some(line) = status_line {
-        if let Ok(item) = MenuItem::with_id(app, "status_line", line, false, None::<&str>) {
-            let _ = menu.append(&item);
-        }
-        if let Ok(sep) = PredefinedMenuItem::separator(app) {
-            let _ = menu.append(&sep);
-        }
+    if let Some(text) = status_line {
+        entries.push(line("status_line", text.to_string(), false));
+        entries.push(None);
     }
 
     // Memory is low (Windows): what's using it, until it frees up.
     if let Some(lines) = crate::app::low_memory::tray_notice() {
-        for (i, line) in lines.into_iter().enumerate() {
-            if let Ok(item) = MenuItem::with_id(app, format!("low_memory_{i}"), line, false, None::<&str>) {
-                let _ = menu.append(&item);
-            }
+        for (i, text) in lines.into_iter().enumerate() {
+            entries.push(line(&format!("low_memory_{i}"), text.to_string(), false));
         }
-        if let Ok(sep) = PredefinedMenuItem::separator(app) {
-            let _ = menu.append(&sep);
-        }
+        entries.push(None);
     }
 
     if let Some((plat, pid)) = meeting_info {
@@ -94,56 +90,134 @@ pub fn update_tray_menu(app: &AppHandle, loaded: bool, meeting_info: Option<(&st
         } else {
             format!("🟢 Active Call: {} (PID {})", plat, pid)
         };
-        if let Ok(item) = MenuItem::with_id(app, "meeting_status", status_label, false, None::<&str>) {
-            let _ = menu.append(&item);
-        }
+        entries.push(line("meeting_status", status_label, false));
         if !is_recording {
-            if let Ok(item) = MenuItem::with_id(
-                app,
-                "meeting_record",
-                format!("Record {} Call", plat),
-                true,
-                None::<&str>,
-            ) {
-                let _ = menu.append(&item);
-            }
+            entries.push(line("meeting_record", format!("Record {} Call", plat), true));
         }
         // A website that holds the mic without being a call (dictating into
         // ChatGPT): never treat it as one again.
         if let Some(site) = crate::meetings::meeting_ignore::tray_site(pid) {
-            if let Ok(item) = MenuItem::with_id(
-                app,
+            entries.push(line(
                 "meeting_ignore_site",
                 format!("Ignore Meetings from {site}"),
                 true,
-                None::<&str>,
-            ) {
-                let _ = menu.append(&item);
+            ));
+        }
+        entries.push(None);
+    }
+
+    entries.push(line("show", "Show Taurscribe".into(), true));
+    entries.push(line(COPY_LAST_ID, COPY_LAST_LABEL.into(), true));
+    entries.push(line("unload", model_action_label.into(), model_action_enabled));
+    // Separator above Exit, as in the startup menu (it used to trail after Exit).
+    entries.push(None);
+    entries.push(line("quit", "Exit".into(), true));
+
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || show_menu(&handle, entries));
+}
+
+/// One line of the tray menu; `None` is a separator.
+type Entry = Option<MenuLine>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuLine {
+    id: String,
+    label: String,
+    enabled: bool,
+}
+
+/// What the tray menu holds now (main thread only).
+static SHOWN: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+/// A menu that changed while it was open is waiting for it to close.
+static WAITING_FOR_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Puts `entries` in the tray menu. On the main thread. An open menu is left
+/// alone: replacing it made the click on it do nothing (Windows looks the
+/// clicked item up in the new menu), so it is refreshed once it has closed.
+fn show_menu(app: &AppHandle, entries: Vec<Entry>) {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if *shown == entries {
+        return;
+    }
+    if menu_is_open() {
+        if !WAITING_FOR_CLOSE.swap(true, Ordering::SeqCst) {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                WAITING_FOR_CLOSE.store(false, Ordering::SeqCst);
+                super::refresh(&app);
+            });
+        }
+        return;
+    }
+    let Some(tray) = app.tray_by_id("main-tray") else {
+        return;
+    };
+    let Ok(menu) = Menu::new(app) else {
+        return;
+    };
+    for entry in &entries {
+        match entry {
+            Some(line) => {
+                if let Ok(item) = MenuItem::with_id(app, &line.id, &line.label, line.enabled, None::<&str>) {
+                    let _ = menu.append(&item);
+                }
+            }
+            None => {
+                if let Ok(separator) = PredefinedMenuItem::separator(app) {
+                    let _ = menu.append(&separator);
+                }
             }
         }
-        if let Ok(sep) = PredefinedMenuItem::separator(app) {
-            let _ = menu.append(&sep);
-        }
     }
+    if tray.set_menu(Some(menu)).is_ok() {
+        *shown = entries;
+    }
+}
 
-    if let Ok(show_item) = MenuItem::with_id(app, "show", "Show Taurscribe", true, None::<&str>) {
-        let _ = menu.append(&show_item);
+/// Whether a menu of this app is open. On the main thread.
+#[cfg(target_os = "windows")]
+fn menu_is_open() -> bool {
+    #[repr(C)]
+    struct GuiThreadInfo {
+        size: u32,
+        flags: u32,
+        windows: [*mut std::ffi::c_void; 6],
+        caret: [i32; 4],
     }
-    if let Ok(copy_item) = MenuItem::with_id(app, COPY_LAST_ID, COPY_LAST_LABEL, true, None::<&str>) {
-        let _ = menu.append(&copy_item);
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> i32;
     }
-    if let Ok(unload_item) = MenuItem::with_id(app, "unload", model_action_label, model_action_enabled, None::<&str>) {
-        let _ = menu.append(&unload_item);
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
     }
-    // Separator above Exit, as in the startup menu (it used to trail after Exit).
-    if let Ok(separator) = PredefinedMenuItem::separator(app) {
-        let _ = menu.append(&separator);
-    }
-    if let Ok(quit_item) = MenuItem::with_id(app, "quit", "Exit", true, None::<&str>) {
-        let _ = menu.append(&quit_item);
-    }
+    const GUI_INMENUMODE: u32 = 0x4;
+    const GUI_POPUPMENUMODE: u32 = 0x10;
+    let mut info = GuiThreadInfo {
+        size: std::mem::size_of::<GuiThreadInfo>() as u32,
+        flags: 0,
+        windows: [std::ptr::null_mut(); 6],
+        caret: [0; 4],
+    };
+    let read = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) } != 0;
+    read && info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE) != 0
+}
 
-    let _ = tray.set_menu(Some(menu));
+#[cfg(target_os = "macos")]
+fn menu_is_open() -> bool {
+    // AppKit runs the main loop in this mode while a menu is open.
+    objc2_foundation::NSRunLoop::mainRunLoop()
+        .currentMode()
+        .is_some_and(|mode| mode.to_string() == "NSEventTrackingRunLoopMode")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn menu_is_open() -> bool {
+    false
 }
 
 /// After a failed load or switch, align `model_loaded` and tray with whichever engine
@@ -196,21 +270,19 @@ fn copy_last_transcript(app: &tauri::AppHandle) {
         let text = crate::library::commands::history::ensure_history_db()
             .and_then(|conn| crate::library::commands::history::latest_dictation_text(&conn));
         let (title, body) = match text {
-            Ok(Some(text)) => {
-                let _guard = crate::dictation::text_injection::CLIPBOARD_LOCK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.clone())) {
-                    Ok(()) => ("Last transcript copied".to_string(), copied_preview(&text)),
-                    Err(e) => {
-                        log::warn!("[TRAY] Couldn't copy the last transcript: {e}");
-                        (
-                            "Couldn't copy".to_string(),
-                            "The clipboard isn't available right now. Try again.".to_string(),
-                        )
-                    }
+            Ok(Some(text)) => match crate::dictation::text_injection::copy_text(text.clone()) {
+                Ok(()) => {
+                    log::info!("[TRAY] Copied the last transcript");
+                    ("Last transcript copied".to_string(), copied_preview(&text))
                 }
-            }
+                Err(e) => {
+                    log::warn!("[TRAY] Couldn't copy the last transcript: {e}");
+                    (
+                        "Couldn't copy".to_string(),
+                        "The clipboard isn't available right now. Try again.".to_string(),
+                    )
+                }
+            },
             Ok(None) => (
                 "Nothing to copy yet".to_string(),
                 "Your dictations will show up here once you've made one.".to_string(),

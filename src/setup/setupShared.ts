@@ -22,15 +22,13 @@ export interface SetupResult {
 
 export const FLOWSCRIBE_MODEL_ID = 'flowscribe-350m';
 export const ACTION_ITEMS_MODEL_ID = 'taurscribe-actions-4b-q4';
-/** The fastest model for live text; offered for the live transcript when it suits this computer. */
-export const LIVE_MODEL_ID = 'granite-speech-5';
 /** The recommended model for transcribing a meeting again when it ends:
  *  Cohere Transcribe 2 Nano, the fewest meeting mistakes in our tests. */
 export const FINAL_MODEL_ID = 'cohere-transcribe-2.0-nano';
 
-/** The speech models setup offers, all ticked: Granite for live text, Cohere
- *  Transcribe 2 Nano and 2B for accuracy. The test step picks between them. */
-export const SPEECH_MODEL_IDS = ['granite-speech-5', 'cohere-transcribe-2.0-nano', 'cohere-transcribe-2.0'];
+/** The speech models setup offers, all ticked: Cohere Transcribe 2 Nano and 2B.
+ *  The test step picks between them. */
+export const SPEECH_MODEL_IDS = ['cohere-transcribe-2.0-nano', 'cohere-transcribe-2.0'];
 
 /** Speech models a meeting can be transcribed again with: Cohere Transcribe,
  *  Granite and large Whisper, for this platform, the recommended one first. */

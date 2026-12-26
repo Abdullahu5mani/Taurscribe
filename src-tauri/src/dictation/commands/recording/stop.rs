@@ -1,6 +1,7 @@
 //! Stopping: the final transcript, history and the saved meeting.
 
 use super::*;
+use crate::speech::lanes;
 
 /// Length of a WAV in milliseconds (None when unreadable).
 pub(super) fn wav_duration(path: &std::path::Path) -> Option<u64> {
@@ -314,6 +315,7 @@ pub(super) struct StopRequest {
 /// The engine, its manager and model id that a stop's final pass uses.
 pub(super) type PreparedEngine = (
     ASREngine,
+    Arc<std::sync::Mutex<crate::speech::whisper::WhisperManager>>,
     Option<Arc<std::sync::Mutex<crate::speech::gguf_asr::GgufAsrManager>>>,
     Option<String>,
 );
@@ -387,21 +389,25 @@ pub(super) fn stop_recording_blocking(
             flush(&session_transcript);
         }
     };
-    let _final_pass = transition.take().map(|t| t.into_final_pass(final_passes));
+    let mut final_pass = transition.take().map(|t| t.into_final_pass(final_passes));
     // A meeting waits for its turn before its model loads: an earlier meeting
     // (or an import) still processing keeps the engine it is using.
     if let Some(processing) = meeting_processing {
         processing.start(&app)?;
     }
     // The next recording may start from here, so the meeting's model loads now.
-    let (active_engine, gguf, model_id) = match prepare_engine {
+    let (active_engine, whisper_arc, gguf, model_id) = match prepare_engine {
         Some(prepare) => {
             let prepared = prepare();
             log_stop_step(started, "meeting model ready");
             prepared
         }
-        None => (active_engine, gguf, model_id),
+        None => (active_engine, whisper_arc, gguf, model_id),
     };
+    if lanes::is_lane(&whisper_arc) {
+        // Nothing here touches dictation's model: its live text can carry on.
+        drop(final_pass.take());
+    }
     let mut finishing = Finishing {
         warnings: capture_loss.warnings(),
         kind,
@@ -844,11 +850,32 @@ pub async fn stop_recording(
         let unprocessed_title = active_meeting.as_ref().map(|meeting| meeting.title.clone());
         // Load the meeting's model; if it can't load, the preview's model does the pass.
         let restore_whisper = whisper_arc.clone();
-        let prepare_engine: Option<PrepareEngine> = meeting_upgrade.clone().map(|(engine, id)| {
+        // A final transcript set to another device runs there, beside dictation.
+        let separate = is_meeting && !keep_live_model && lanes::is_separate(lanes::Job::FinalMeeting);
+        let own_lane: Arc<std::sync::OnceLock<Arc<lanes::LaneUse>>> = Arc::default();
+        let upgrade = meeting_upgrade.is_some();
+        let wanted = meeting_upgrade.clone().or_else(|| {
+            separate
+                .then(|| model_id.clone().map(|id| (active_engine, id)))
+                .flatten()
+        });
+        let prepare_engine: Option<PrepareEngine> = wanted.map(|(engine, id)| {
+            let own_lane = own_lane.clone();
             let (whisper_arc, gguf) = (whisper_arc.clone(), gguf.clone());
             let model_id = model_id.clone();
             let (preview_gguf, preview_model) = (preview_gguf.clone(), preview_model.clone());
             Box::new(move || {
+                if let Some(lane) = separate
+                    .then(|| lanes::open(lanes::Job::FinalMeeting, engine, Some(&id)))
+                    .flatten()
+                {
+                    let prepared = (engine, lane.whisper(), lane.gguf(engine), Some(id));
+                    let _ = own_lane.set(lane);
+                    return prepared;
+                }
+                if !upgrade {
+                    return (active_engine, whisper_arc, gguf, model_id);
+                }
                 // Runs once this meeting owns its turn. The device the dictation
                 // model runs on (the user's GPU setting) applies to this load too.
                 let force_cpu = loaded_on_cpu(preview_engine, &whisper_arc, preview_gguf.as_ref());
@@ -864,7 +891,7 @@ pub async fn stop_recording(
                     Some(&id),
                     force_cpu,
                 ) {
-                    Ok(()) => (active_engine, gguf, model_id),
+                    Ok(()) => (active_engine, whisper_arc, gguf, model_id),
                     Err(error) => {
                         log::warn!(
                             "[MEETING] Could not load {id} for the meeting; using {}: {error}",
@@ -881,7 +908,7 @@ pub async fn stop_recording(
                         ) {
                             log::warn!("[MEETING] Could not reload the dictation model: {error}");
                         }
-                        (preview_engine, preview_gguf, preview_model)
+                        (preview_engine, whisper_arc, preview_gguf, preview_model)
                     }
                 }
             }) as PrepareEngine
@@ -924,6 +951,7 @@ pub async fn stop_recording(
                 }
             }
         }
+        drop(own_lane);
         // Processing was stopped or failed: put the recording in the library now.
         // It used to come back only when the app next started.
         let kept_as = match (&result, bookmark_path.as_deref()) {

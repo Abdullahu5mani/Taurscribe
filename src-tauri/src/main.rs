@@ -12,6 +12,7 @@ static CHECK_PROCESSOR: extern "C" fn() = taurscribe_lib::app::cpu_features::sto
 fn main() {
     #[cfg(target_arch = "x86_64")]
     taurscribe_lib::app::cpu_features::stop_if_too_old();
+    taurscribe_lib::speech::gpu::skip_missing_vulkan();
     // Worker processes return before the app's own startup does this (audit F23).
     taurscribe_lib::app::platform_tuning::restore_normal_process_priority();
     if std::env::args().nth(1).as_deref() == Some("--_diarization-worker") {

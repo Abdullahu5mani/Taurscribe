@@ -74,6 +74,13 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
 
+    // The same for Vulkan on a PC with no graphics driver
+    // (`gpu::skip_missing_vulkan` keeps ggml from calling it there).
+    if target_os == "windows" && target_arch == "x86_64" && gpu_vulkan {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:vulkan-1.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
+
     // transcribe.cpp's Vulkan backend links vulkan-1.lib (Windows x64 build),
     // which only the Vulkan SDK provides.
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");

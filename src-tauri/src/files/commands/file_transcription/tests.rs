@@ -22,11 +22,13 @@ async fn cancel_waiting_file_exits_before_the_busy_model_is_released() {
     let worker = {
         let state = state.clone();
         let path = path.clone();
-        tokio::spawn(async move { reserve_file_job(&state, &path, Some("waiting".into())).await })
+        tokio::spawn(async move { reserve_file_job(&state, &path, Some("waiting".into()), false).await })
     };
     tokio::task::yield_now().await;
     assert!(cancel_flags().lock().unwrap().contains_key(&path));
-    assert!(reserve_file_job(&state, &path, Some("duplicate".into())).await.is_err());
+    assert!(reserve_file_job(&state, &path, Some("duplicate".into()), false)
+        .await
+        .is_err());
     cancel_file_transcription(path.clone(), Some("waiting".into()))
         .await
         .unwrap();
@@ -37,7 +39,11 @@ async fn cancel_waiting_file_exits_before_the_busy_model_is_released() {
     assert!(matches!(result, Err(ref error) if error == "Transcription cancelled"));
     assert!(!cancel_flags().lock().unwrap().contains_key(&path));
     drop(busy);
-    drop(reserve_file_job(&state, &path, Some("retry".into())).await.unwrap());
+    drop(
+        reserve_file_job(&state, &path, Some("retry".into()), false)
+            .await
+            .unwrap(),
+    );
     assert!(!cancel_flags().lock().unwrap().contains_key(&path));
 }
 
@@ -50,7 +56,7 @@ async fn abandoned_waiting_request_releases_its_registration() {
     let worker = {
         let state = state.clone();
         let path = path.clone();
-        tokio::spawn(async move { reserve_file_job(&state, &path, None).await })
+        tokio::spawn(async move { reserve_file_job(&state, &path, None, false).await })
     };
     tokio::task::yield_now().await;
     assert!(cancel_flags().lock().unwrap().contains_key(&path));
@@ -212,7 +218,7 @@ async fn a_file_waiting_for_its_turn_does_not_hold_the_model_gate() {
     let queued = {
         let state = state.clone();
         let path = path.clone();
-        tokio::spawn(async move { reserve_file_job(&state, &path, Some("queued".into())).await })
+        tokio::spawn(async move { reserve_file_job(&state, &path, Some("queued".into()), false).await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     let switch = state.begin_exclusive_model_operation();
@@ -252,4 +258,27 @@ fn a_waiting_file_takes_the_engine_once_the_recording_lets_go() {
         lock_engine(&engine, "Whisper", &cancelled).unwrap_err(),
         "Transcription cancelled"
     );
+}
+
+/// A file on another device than dictation starts while an earlier recording is
+/// still being transcribed; one sharing dictation's model waits.
+#[tokio::test]
+async fn a_file_on_its_own_device_does_not_wait_for_a_recording() {
+    let _serial = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let state = idle_state();
+    let _finishing = state
+        .begin_recording_transition()
+        .unwrap()
+        .into_final_pass(&state.final_passes);
+    let path = format!("/tmp/own-device-{}", rand::random::<u64>());
+    let wait = std::time::Duration::from_millis(400);
+    drop(
+        tokio::time::timeout(wait, reserve_file_job(&state, &path, None, true))
+            .await
+            .expect("it waited")
+            .unwrap(),
+    );
+    assert!(tokio::time::timeout(wait, reserve_file_job(&state, &path, None, false))
+        .await
+        .is_err());
 }

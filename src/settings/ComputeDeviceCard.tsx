@@ -2,17 +2,22 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
+    JOB_DEVICES,
     KEEP_GPU_READY_KEY,
     deviceChoices,
     deviceLabel,
     fastest,
     loadDeviceReport,
     selectedDeviceId,
+    sizeInMb,
+    suggestLiveDevice,
     type ComputeDevice,
     type DeviceReport,
     type DeviceSpeed,
+    type JobDeviceKey,
     type SpeedReport,
 } from '../models/computeDevices';
+import modelCatalog from '../models/modelCatalog.json';
 import { settingsStore } from "./store";
 import { EVENTS } from "../events";
 import { log } from "../shared/log";
@@ -48,12 +53,19 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
     const [includeFlowScribe, setIncludeFlowScribe] = useState(enableGrammarLM);
     const [flowAvailable, setFlowAvailable] = useState(false);
     const [keepGpuReady, setKeepGpuReady] = useState(false);
+    const [jobDevices, setJobDevices] = useState<Partial<Record<JobDeviceKey, string>>>({});
 
     useEffect(() => {
         let alive = true;
         loadDeviceReport().then((r) => alive && setReport(r));
         settingsStore()
-            .then(async (store) => { const saved = await store.get<boolean>(KEEP_GPU_READY_KEY); if (alive) setKeepGpuReady(saved === true); })
+            .then(async (store) => {
+                const saved = await store.get<boolean>(KEEP_GPU_READY_KEY);
+                const jobs = await Promise.all(JOB_DEVICES.map(async ({ key }) => [key, await store.get<string>(key)] as const));
+                if (!alive) return;
+                setKeepGpuReady(saved === true);
+                setJobDevices(Object.fromEntries(jobs.filter(([, id]) => id)));
+            })
             .catch(() => { });
         const refresh = () => { void invoke<boolean>('check_grammar_llm_available').then((available) => alive && setFlowAvailable(available)).catch(() => {}); };
         refresh();
@@ -75,7 +87,13 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
 
     const cpu: ComputeDevice = report.compute_devices.find((d) => d.kind === 'cpu') ?? { id: 'cpu', name: 'CPU', backend: 'CPU', kind: 'cpu', memory_gb: null, usable: true, note: null };
     const options = [...gpus, cpu];
+    // One entry per chip: a card reached through two drivers is still one card.
+    const chips = options.filter((d, i) => options.findIndex((o) => o.name === d.name) === i);
     const selected = selectedDeviceId(asrBackend, computeDevice, gpus);
+    const modelMb = sizeInMb((modelCatalog as { id: string; size: string }[]).find((m) => m.id === speeds?.model)?.size);
+    const suggested = speeds ? suggestLiveDevice(speeds, chips, selected, modelMb) : null;
+    const suggestedChip = chips.find((d) => d.id === suggested?.device_id);
+    const usesSuggestion = JOB_DEVICES.every(({ key }) => (jobDevices[key] ?? 'same') === (key === 'live_meeting_device' && suggested ? suggested.device_id : 'same'));
     const best = speeds ? fastest(speeds.results) : null;
     const max = Math.max(...(speeds?.results.map((r) => r.realtime) ?? [1]), 1);
     const speedFor = (id: string): DeviceSpeed | undefined => speeds?.results.find((r) => r.device_id === id);
@@ -94,6 +112,23 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
         } catch (e) {
             log.error('Failed to save the keep-GPU-ready setting:', e);
         }
+    };
+
+    const chooseJobDevice = async (key: JobDeviceKey, id: string) => {
+        const before = jobDevices[key];
+        setJobDevices((all) => ({ ...all, [key]: id }));
+        try {
+            const store = await settingsStore();
+            await store.set(key, id);
+            await store.save();
+        } catch (e) {
+            setJobDevices((all) => ({ ...all, [key]: before }));
+            setError(`Could not save the device: ${e}`);
+        }
+    };
+
+    const applySuggestion = async () => {
+        for (const { key } of JOB_DEVICES) await chooseJobDevice(key, key === 'live_meeting_device' && suggested ? suggested.device_id : 'same');
     };
 
     const measure = async () => {
@@ -190,6 +225,35 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
                     />
                     <span className="slider round" />
                 </label>
+            </div>
+            <div className="device-jobs" data-testid="device-jobs">
+                <span className="setting-card-label">Run other work somewhere else</span>
+                <p className="setting-card-desc">
+                    Put meetings or files on another chip and they run at the same time as dictation. Each chip loads its own copy of the model, in its own memory or in RAM. When memory runs low, they share dictation’s model instead.
+                </p>
+                {speeds && measuring === null && chips.length > 1 && (
+                    <div className="device-suggestion" data-testid="device-suggestion">
+                        <span>
+                            {suggested && suggestedChip
+                                ? <><strong>Suggested:</strong> live meeting text on {suggestedChip.kind === 'cpu' ? 'the CPU' : deviceLabel(suggestedChip).split(' · ')[0]} ({formatRealtime(speeds.clip_seconds / suggested.transcribe_s)} faster than speech). Keep files and final transcripts with dictation.</>
+                                : <><strong>Suggested:</strong> keep everything with dictation. No other chip here is fast enough with room for a second model.</>}
+                        </span>
+                        {!usesSuggestion && <button id="use-device-suggestion" data-testid="use-device-suggestion" type="button" className="ghost-btn" onClick={() => void applySuggestion()}>Use this</button>}
+                    </div>
+                )}
+                {JOB_DEVICES.map(({ key, label }) => {
+                    const saved = jobDevices[key] ?? 'same';
+                    const value = chips.some((d) => d.id === saved) ? saved : 'same';
+                    return (
+                        <label key={key} className="device-cleanup-select">
+                            <span>{label}</span>
+                            <select id={`job-device-${key}`} data-testid={`job-device-${key}`} aria-label={`${label} runs on`} value={value} onChange={(e) => void chooseJobDevice(key, e.target.value)}>
+                                <option value="same">Same as dictation</option>
+                                {chips.map((d) => <option key={d.id} value={d.id}>{deviceLabel(d).split(' · ')[0]}{d.kind === 'gpu' ? ' · own memory' : ' · uses RAM'}</option>)}
+                            </select>
+                        </label>
+                    );
+                })}
             </div>
             {onSelectLlmDevice && (
                 <label className="device-cleanup-select">

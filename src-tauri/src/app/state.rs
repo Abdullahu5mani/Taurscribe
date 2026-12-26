@@ -667,6 +667,7 @@ impl AudioState {
     fn unload_asr_managers(&self) -> Result<Vec<&'static str>, String> {
         crate::app::memory::with_platform_pool(crate::meetings::speaker_embedding::release_speaker_session_if_idle);
         let mut unloaded = Vec::new();
+        crate::speech::lanes::unload_idle(std::time::Duration::ZERO);
 
         // A panic during an earlier transcription must not block unloading
         // until restart: the manager is still usable.

@@ -249,10 +249,14 @@ fn b04_linux_clipboard_does_not_drop_ephemeral_arboard_handle_per_write() {
         "B-04: the Linux snapshot module still opens a throwaway arboard::Clipboard somewhere"
     );
     let ti_src = include_str!("../dictation/text_injection.rs");
-    let copy_body = extract_fn_body(ti_src, "pub async fn copy_text_to_clipboard(");
+    let copy_body = extract_fn_body(ti_src, "pub(crate) fn copy_text(");
     assert!(
         copy_body.contains("with_persistent_clipboard"),
-        "B-04: copy_text_to_clipboard on Linux drops its arboard handle right after writing"
+        "B-04: copy_text on Linux drops its arboard handle right after writing"
+    );
+    assert!(
+        extract_fn_body(ti_src, "pub async fn copy_text_to_clipboard(").contains("copy_text("),
+        "B-04: copy_text_to_clipboard no longer goes through copy_text"
     );
 }
 

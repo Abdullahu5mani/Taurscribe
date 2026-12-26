@@ -915,6 +915,7 @@ fn start_auto_unload_watchdog(auto_unload_handle: tauri::AppHandle) {
                 log::info!("[MEMORY] Enough memory is free now: loading the speech model that was refused");
                 let _ = auto_unload_handle.emit(crate::app::events::TRAY_LOAD_MODEL, ());
             }
+            speech::lanes::unload_idle(speech::lanes::IDLE_UNLOAD);
             let timeout = state.auto_unload_seconds.load(std::sync::atomic::Ordering::Relaxed);
             // 0 = never, 1 = immediate (handled synchronously on transcription finish)
             if timeout <= 1 {

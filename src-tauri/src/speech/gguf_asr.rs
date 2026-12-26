@@ -77,6 +77,8 @@ pub struct GgufAsrManager {
     model_id: Option<String>,
     /// `gpu::Target` key the loaded model was loaded for.
     device_key: String,
+    /// The one device this manager loads on (lanes.rs); None follows the setting.
+    pinned: Option<String>,
     /// Copy of `get_status()` kept up to date by `initialize` / `unload`, so the
     /// UI can read it without waiting on this manager's lock (held for a whole
     /// transcription).
@@ -104,6 +106,7 @@ impl GgufAsrManager {
             engine: None,
             model_id: None,
             device_key: String::new(),
+            pinned: None,
             snapshot: Arc::new(std::sync::Mutex::new(GgufStatus {
                 loaded: false,
                 model_id: None,
@@ -152,6 +155,16 @@ impl GgufAsrManager {
     /// The `gpu::Target` key the loaded model was loaded for.
     pub fn device_key(&self) -> &str {
         SpeechEngine::device_key(self)
+    }
+
+    /// Always load on `device`, whatever dictation's device is.
+    pub(crate) fn pin_to(&mut self, device: &str) {
+        self.pinned = Some(device.to_string());
+    }
+
+    /// Where the next load goes.
+    pub(crate) fn target(&self, force_cpu: bool) -> crate::speech::gpu::Target {
+        crate::speech::gpu::Target::resolve_for(force_cpu, self.pinned.as_deref())
     }
 
     /// Stateless per-chunk engine: nothing to reset between recordings.
@@ -211,7 +224,7 @@ impl GgufAsrManager {
             spec.display_name,
             std::fs::metadata(&path).ok().map(|m| m.len()),
         );
-        let target = crate::speech::gpu::Target::resolve(force_cpu);
+        let target = self.target(force_cpu);
         let options = transcribe_cpp::ModelOptions {
             backend: if target == crate::speech::gpu::Target::Cpu {
                 transcribe_cpp::Backend::Cpu
@@ -233,9 +246,12 @@ impl GgufAsrManager {
         crate::app::low_memory::ensure_room_for_model_freeing(
             spec.display_name,
             &path,
-            target != crate::speech::gpu::Target::Cpu,
+            target.has_own_memory(),
             freed,
         )?;
+        if self.pinned.is_some() {
+            crate::app::low_memory::ensure_room_on_card(spec.display_name, &path, &target, freed)?;
+        }
         self.unload();
         crate::speech::load_trace::warm_file_cache(&path);
         let resolved = started.elapsed();

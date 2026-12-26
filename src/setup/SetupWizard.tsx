@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { TitleBar } from '../shared/TitleBar';
 import { Logo } from '../shared/Logo';
 import {
-  computeModelRecommendation, graniteFitsMachine,
+  computeModelRecommendation,
   type SystemInfo,
   type GpuReport,
 } from '../models/modelRecommendations';
@@ -12,7 +12,7 @@ import type { SessionNotice } from '../shared/types/session';
 import './SetupWizard.css';
 import { Check } from './chrome';
 import {
-  ACTION_ITEMS_MODEL_ID, FLOWSCRIBE_MODEL_ID, FINAL_MODEL_ID, LIVE_MODEL_ID, SPEECH_MODEL_IDS,
+  ACTION_ITEMS_MODEL_ID, FLOWSCRIBE_MODEL_ID, FINAL_MODEL_ID, SPEECH_MODEL_IDS,
   downloadState, finalPassModels, persist, primaryUseCase,
   type SetupResult, type SetupUse,
 } from './setupShared';
@@ -27,7 +27,7 @@ import { StepBenchmark } from './StepBenchmark';
 
 export type { SetupResult, SetupUse };
 export {
-  FLOWSCRIBE_MODEL_ID, ACTION_ITEMS_MODEL_ID, LIVE_MODEL_ID, FINAL_MODEL_ID,
+  FLOWSCRIBE_MODEL_ID, ACTION_ITEMS_MODEL_ID, FINAL_MODEL_ID,
   finalPassModels, primaryUseCase, downloadState,
 };
 export { LiveTranscriptDemo } from './LiveTranscriptDemo';
@@ -99,8 +99,6 @@ export function SetupWizard({
   const [visited, setVisited] = useState(0);
   const [forward, setForward] = useState(true);
   const [restartNeeded, setRestartNeeded] = useState(false);
-  /** A model picked on the Meetings step for live text (and so dictation too). */
-  const [liveOverride, setLiveOverride] = useState<{ id: string; label: string } | null>(null);
   /** The dictation model the test step suggested and the user took. */
   const [testedPick, setTestedPick] = useState<{ id: string; label: string } | null>(null);
   /** Speech models ticked on the download step; all by default. */
@@ -111,10 +109,8 @@ export function SetupWizard({
   const recommendation = computeModelRecommendation({ sysInfo, isAppleSilicon, useCase });
   const kept = currentModel && currentModel.id !== recommendation.primaryModelId ? currentModel : null;
   const keeping = kept !== null && keepCurrent;
-  const modelId = testedPick?.id ?? liveOverride?.id ?? (keeping ? kept.id : recommendation.primaryModelId);
-  const modelLabel = testedPick?.label ?? liveOverride?.label ?? (keeping ? kept.name : recommendation.primaryLabel);
-  // Granite, the fastest English model, suits live text where a GPU runs it.
-  const graniteFits = graniteFitsMachine(sysInfo, isAppleSilicon);
+  const modelId = testedPick?.id ?? (keeping ? kept.id : recommendation.primaryModelId);
+  const modelLabel = testedPick?.label ?? (keeping ? kept.name : recommendation.primaryLabel);
 
   const model = (id: string) => settingsModels.find(m => m.id === id);
   // The speech models to test: the ticked ones and the one setup ends on,
@@ -206,8 +202,6 @@ export function SetupWizard({
         <StepMeetings speakerModel={downloaded(SPEAKER_MODEL_ID) ? undefined : { progress: downloadState(downloadProgress[SPEAKER_MODEL_ID]), onDownload: () => { download(DIARIZATION_MODEL_ID); download(SPEAKER_MODEL_ID); } }}
           liveModel={{ id: modelId, label: modelLabel }}
           liveModels={settingsModels.filter(m => downloaded(m.id) || downloadState(downloadProgress[m.id]))}
-          granite={graniteFits && modelId !== LIVE_MODEL_ID && model(LIVE_MODEL_ID) ? model(LIVE_MODEL_ID) : undefined}
-          onUseGranite={() => { setLiveOverride({ id: LIVE_MODEL_ID, label: model(LIVE_MODEL_ID)?.name ?? 'Granite Speech 5' }); download(LIVE_MODEL_ID); }}
           finalModels={finalPassModels(settingsModels, platform, isAppleSilicon)}
           finalModel={finalModel} setFinalModel={(id) => { setFinalModel(id); if (id) download(id); }}
           onNext={next} onBack={back} />

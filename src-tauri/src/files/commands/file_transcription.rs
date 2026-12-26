@@ -4,6 +4,7 @@ use crate::app::lock::Recover as _;
 use crate::app::state::AudioState;
 use crate::app::types::ASREngine;
 use crate::app::utils::clean_transcript;
+use crate::speech::lanes;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -190,13 +191,17 @@ fn lock_engine<'a, T>(
 /// Takes the model gate and the recording-transition gate together, retrying
 /// while either is busy. Nothing is held between attempts, so a waiting file job
 /// never blocks the recording, load or import it is waiting for.
+///
+/// A `separate` job has its own model on another device (lanes.rs), so it
+/// doesn't wait for a recording to finish.
 async fn wait_for_file_slot(
     state: &AudioState,
     cancel: &AtomicBool,
+    separate: bool,
 ) -> Result<
     (
         crate::app::state::ModelOperationGuard,
-        crate::app::state::RecordingTransitionGuard,
+        Option<crate::app::state::RecordingTransitionGuard>,
     ),
     String,
 > {
@@ -211,7 +216,7 @@ async fn wait_for_file_slot(
                     "ASR model is still loading; wait until the engine is ready before transcribing a file".to_string(),
                 );
             }
-            let transition = state.begin_recording_transition()?;
+            let transition = (!separate).then(|| state.begin_recording_transition()).transpose()?;
             Ok((operation, transition))
         });
         match attempt {
@@ -233,10 +238,15 @@ struct FileReservation {
     registration: FileJobRegistration,
     turn: FileTurn,
     operation: crate::app::state::ModelOperationGuard,
-    transition: crate::app::state::RecordingTransitionGuard,
+    transition: Option<crate::app::state::RecordingTransitionGuard>,
 }
 
-async fn reserve_file_job(state: &AudioState, path: &str, job_id: Option<String>) -> Result<FileReservation, String> {
+async fn reserve_file_job(
+    state: &AudioState,
+    path: &str,
+    job_id: Option<String>,
+    separate: bool,
+) -> Result<FileReservation, String> {
     let cancel = register_cancel_flag(path, job_id)?;
     let registration = FileJobRegistration {
         path: path.into(),
@@ -244,7 +254,7 @@ async fn reserve_file_job(state: &AudioState, path: &str, job_id: Option<String>
     };
     // The turn first, holding nothing: the model gate only once it's this file's go.
     let turn = wait_for_file_turn(&cancel, FILE_SLOT_WAIT).await?;
-    let (operation, transition) = wait_for_file_slot(state, &cancel).await?;
+    let (operation, transition) = wait_for_file_slot(state, &cancel, separate).await?;
     Ok(FileReservation {
         cancel,
         registration,
@@ -282,13 +292,16 @@ pub async fn transcribe_file(
     // instead of failing: the Files queue advances the moment one job ends, so
     // failing here would fail every remaining queued file at once. Per-chunk
     // priority then protects the live recording on the shared engine.
+    let separate = tauri::async_runtime::spawn_blocking(|| lanes::is_separate(lanes::Job::Files))
+        .await
+        .map_err(|e| e.to_string())?;
     let FileReservation {
         cancel,
         registration,
         turn,
         operation: model_operation,
         transition,
-    } = reserve_file_job(&state, &path, job_id).await?;
+    } = reserve_file_job(&state, &path, job_id, separate).await?;
     let model_operation = Arc::new(model_operation);
     drop(transition);
     let whisper = state.whisper.clone();
@@ -311,14 +324,33 @@ pub async fn transcribe_file(
         let _operation = worker_operation;
         // Held for the whole job; waiting jobs can still be cancelled.
         let _turn = turn;
+        let model_id = expected_model_id
+            .clone()
+            .or_else(|| lanes::main_model(&state_for_task, active_engine));
+        let lane = separate
+            .then(|| {
+                emit_progress(&app_for_task, &path_for_task, 0, FileProgressStatus::LoadingModel, None);
+                lanes::open(lanes::Job::Files, active_engine, model_id.as_deref())
+            })
+            .flatten();
+        let main = FileEngines {
+            whisper,
+            gguf: state_for_task.gguf_manager(active_engine),
+            lane: None,
+        };
+        let engines = match lane {
+            Some(lane) => FileEngines {
+                whisper: lane.whisper(),
+                gguf: lane.gguf(active_engine),
+                lane: Some((lane, Box::new(main))),
+            },
+            None => main,
+        };
         let result = transcribe_file_blocking(
             &app_for_task,
             &path_for_task,
             active_engine,
-            FileEngines {
-                whisper,
-                gguf: state_for_task.gguf_manager(active_engine),
-            },
+            engines,
             cancel,
             expected_model_id.as_deref(),
             !use_gpu.unwrap_or(true),
@@ -536,12 +568,13 @@ fn record_chunk_timing(app: &AppHandle, path: &str, samples: usize, elapsed: std
 fn wait_for_background(
     app: &AppHandle,
     path: &str,
+    whisper: &Arc<Mutex<crate::speech::whisper::WhisperManager>>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<crate::speech::asr_priority::Background, String> {
     // Says why it waits ("paused" for a recording, "paused by user" for
     // Pause all), again whenever the reason changes.
     let mut reported: Option<bool> = None;
-    let priority = crate::speech::asr_priority::shared();
+    let priority = lanes::priority_of(whisper);
     priority.background(|| {
         ensure_not_cancelled(app, path, cancel)?;
         let by_user = priority.user_paused();
@@ -723,9 +756,36 @@ struct FileEngines {
     whisper: Arc<Mutex<crate::speech::whisper::WhisperManager>>,
     /// The GGUF engine's manager when `active_engine` is not Whisper.
     gguf: Option<Arc<Mutex<crate::speech::gguf_asr::GgufAsrManager>>>,
+    /// The other device these are on (lanes.rs), and dictation's models to go
+    /// back to when RAM runs low.
+    lane: Option<(Arc<lanes::LaneUse>, Box<FileEngines>)>,
 }
 
 impl FileEngines {
+    /// Between windows: back to dictation's models when RAM is low and they
+    /// have this file's model loaded.
+    fn leave_lane_if_low(&mut self, engine: ASREngine, model_id: Option<&str>) {
+        if !self.lane.as_ref().is_some_and(|(lane, _)| lane.should_leave()) {
+            return;
+        }
+        let Some((lane, main)) = self.lane.take() else { return };
+        if model_id.is_some() && main.loaded_model(engine).as_deref() == model_id {
+            log::warn!("[LANES] Memory is low; the file continues on dictation's model");
+            *self = *main;
+            drop(lane);
+            lanes::unload_idle(std::time::Duration::ZERO);
+        } else {
+            self.lane = Some((lane, main));
+        }
+    }
+
+    fn loaded_model(&self, engine: ASREngine) -> Option<String> {
+        match engine {
+            ASREngine::Whisper => self.whisper.lock_or_recover().get_current_model().cloned(),
+            _ => self.gguf.as_ref()?.lock_or_recover().get_status().model_id,
+        }
+    }
+
     fn gguf(&self, engine: ASREngine) -> Result<&Arc<Mutex<crate::speech::gguf_asr::GgufAsrManager>>, String> {
         self.gguf
             .as_ref()
@@ -737,12 +797,11 @@ fn transcribe_file_blocking(
     app: &AppHandle,
     path: &str,
     active_engine: ASREngine,
-    engines: FileEngines,
+    mut engines: FileEngines,
     cancel: Arc<AtomicBool>,
     expected_model_id: Option<&str>,
     force_cpu: bool,
 ) -> Result<FileTranscriptionResult, String> {
-    let whisper = &engines.whisper;
     let transcribe_start = std::time::Instant::now();
     let ext = std::path::Path::new(path)
         .extension()
@@ -767,7 +826,8 @@ fn transcribe_file_blocking(
     // An unloaded selected model is normal after auto-unload; a different
     // resident model still means the queued selection is stale.
     {
-        let _priority = wait_for_background(app, path, &cancel)?;
+        let whisper = &engines.whisper;
+        let _priority = wait_for_background(app, path, whisper, &cancel)?;
         match active_engine {
             ASREngine::Whisper => {
                 let mut model = whisper.lock().map_err(|e| e.to_string())?;
@@ -800,6 +860,7 @@ fn transcribe_file_blocking(
     // Process bounded windows so decoding a long file does not exhaust memory.
     let mut parts = Vec::<String>::new();
     let mut conversion_reported = false;
+    let model_id = engines.loaded_model(active_engine);
     let (decoded_frames, sample_rate) = stream_file_windows(
         Path::new(path),
         16_000 * 120,
@@ -813,6 +874,7 @@ fn transcribe_file_blocking(
         },
         |window, decoded_so_far, expected_frames| {
             ensure_not_cancelled(app, path, &cancel)?;
+            engines.leave_lane_if_low(active_engine, model_id.as_deref());
             let text = transcribe_file_window(app, path, active_engine, &engines, &cancel, window)?;
             if !text.trim().is_empty() {
                 parts.push(text);

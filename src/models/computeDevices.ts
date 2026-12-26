@@ -43,6 +43,17 @@ export interface DeviceSpeed {
 /** settings.json key read by the backend at each recording start (see gpu_ready.rs). */
 export const KEEP_GPU_READY_KEY = "keep_gpu_ready";
 
+/**
+ * Work that can run on another device than dictation, at the same time, and
+ * its settings.json key (read by the backend at each job, see lanes.rs).
+ */
+export const JOB_DEVICES = [
+    { key: "live_meeting_device", label: "Live meeting text" },
+    { key: "final_meeting_device", label: "Final meeting transcript" },
+    { key: "files_device", label: "Files" },
+] as const;
+export type JobDeviceKey = (typeof JOB_DEVICES)[number]["key"];
+
 export interface SpeedReport {
     engine: string;
     model: string;
@@ -50,7 +61,37 @@ export interface SpeedReport {
     results: DeviceSpeed[];
     rounds: number;
     include_flowscribe: boolean;
+    /** RAM a second model could use while dictation's is loaded (null: unknown). */
+    free_ram_mb?: number | null;
     restore_error: string | null;
+}
+
+/**
+ * How much faster than speech a chip must be to write live meeting text: it
+ * transcribes two people's audio, and each stretch more than once.
+ */
+export const LIVE_MIN_REALTIME = 8;
+
+/**
+ * Where live meeting text should run, from the speed test: the fastest chip
+ * dictation doesn't use, if it keeps up and has room for its own copy of the
+ * model. Files and final transcripts always stay with dictation: nobody is
+ * waiting to dictate for most of their run, so the fastest chip finishes first.
+ */
+export function suggestLiveDevice(speeds: SpeedReport, chips: ComputeDevice[], dictation: string, modelMb: number | null): DeviceSpeed | null {
+    const main = chips.find((d) => d.id === dictation)?.name ?? speeds.results.find((r) => r.device_id === dictation)?.name;
+    const fits = (d: ComputeDevice) => d.kind === "gpu" || modelMb === null || speeds.free_ram_mb == null || modelMb <= speeds.free_ram_mb;
+    const candidates = speeds.results.filter((r) => {
+        const chip = chips.find((d) => d.id === r.device_id);
+        return chip && chip.name !== main && fits(chip) && r.transcribe_s > 0 && speeds.clip_seconds / r.transcribe_s >= LIVE_MIN_REALTIME;
+    });
+    return fastest(candidates);
+}
+
+/** A catalog size ("503 MB", "2.2 GB") in MB; null when it isn't one. */
+export function sizeInMb(size: string | undefined): number | null {
+    const m = /^~?([\d.]+)\s*(MB|GB)$/i.exec(size?.trim() ?? "");
+    return m ? parseFloat(m[1]) * (m[2].toUpperCase() === "GB" ? 1024 : 1) : null;
 }
 
 export const COMPUTE_DEVICE_CHANGED_EVENT = "taurscribe:compute-device-changed";

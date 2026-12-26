@@ -8,7 +8,7 @@ export const DEMO_DEVICES = [
     { id: "npu:NPU Compute Accelerator Device", name: "NPU Compute Accelerator Device", backend: "NPU", kind: "npu", memory_gb: null, usable: false, note: "ggml has no backend for this NPU yet" },
 ];
 
-export const DEMO_SPEEDS = { engine: "whisper", model: "base.en-q5_1", clip_seconds: 11, rounds: 3, include_flowscribe: false, restore_error: null, results: [
+export const DEMO_SPEEDS = { engine: "whisper", model: "base.en-q5_1", clip_seconds: 11, rounds: 3, include_flowscribe: false, restore_error: null, free_ram_mb: 9_000, results: [
     { device_id: "cuda:NVIDIA GeForce RTX 5070", name: "NVIDIA GeForce RTX 5070", backend: "CUDA", load_s: 0.4, transcribe_s: 0.31, realtime: 96.8, error: null },
     { device_id: "vulkan:NVIDIA GeForce RTX 5070", name: "NVIDIA GeForce RTX 5070", backend: "Vulkan", load_s: 0.9, transcribe_s: 0.45, realtime: 66.7, error: null },
     { device_id: "vulkan:AMD Radeon(TM) 780M Graphics", name: "AMD Radeon(TM) 780M Graphics", backend: "Vulkan", load_s: 1.1, transcribe_s: 2.6, realtime: 11.5, error: null },

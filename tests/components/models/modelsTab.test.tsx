@@ -1,4 +1,4 @@
-// Settings › Models: one "Speech model" card with up to three choices picked
+// Settings › Models: one "Speech model" card with two choices picked
 // for this computer (one recommended), every other model under "More models",
 // extras as plain rows, Tick listed as built in, and memory/hardware settings
 // under a collapsed "Advanced". Retired models show only when on disk, and a
@@ -36,26 +36,26 @@ const choices = async () => await screen.findByTestId("models-speech-choices");
 const openAdvanced = async () => { fireEvent.click(await screen.findByTestId("models-advanced-toggle")); return await screen.findByTestId("models-advanced"); };
 const openMore = async () => { await choices(); fireEvent.click(screen.getByTestId("models-more-toggle")); return await screen.findByTestId("models-more"); };
 
-test("a new user on a GPU computer sees three plain choices, sized from the catalog, with one recommended", async () => {
+test("a new user on a GPU computer sees two plain choices, sized from the catalog, with one recommended", async () => {
     const { container } = renderTab();
     const card = await choices();
     const rows = Array.from(card.querySelectorAll("[data-testid^='model-row-']"));
     expect(rows.map((r) => r.getAttribute("data-testid"))).toEqual(
-        ["model-row-granite-speech-5", "model-row-cohere-transcribe-2.0-nano", "model-row-whisper-large-v3-turbo-q5_0"]);
-    expect(rows.map((r) => r.querySelector("h3")!.textContent)).toEqual(["Fast", "Accurate", "More languages"]);
-    for (const id of ["granite-speech-5", "cohere-transcribe-2.0-nano", "whisper-large-v3-turbo-q5_0"]) {
+        ["model-row-cohere-transcribe-2.0-nano", "model-row-whisper-large-v3-turbo-q5_0"]);
+    expect(rows.map((r) => r.querySelector("h3")!.textContent)).toEqual(["Accurate", "More languages"]);
+    for (const id of ["cohere-transcribe-2.0-nano", "whisper-large-v3-turbo-q5_0"]) {
         expect(screen.getByTestId(`model-row-${id}`).textContent).toContain(model(id).size);
         expect(screen.getByTestId(`model-download-btn-${id}`)).toBeDefined();
     }
     // The model behind each choice is small print under it.
-    expect(rows.map((r) => r.querySelector(".model-meta-name")!.textContent)).toEqual(["uses Granite Speech 5", "uses Cohere Transcribe 2 Nano", "uses Whisper"]);
+    expect(rows.map((r) => r.querySelector(".model-meta-name")!.textContent)).toEqual(["uses Cohere Transcribe 2 Nano", "uses Whisper"]);
     // Exactly one "Recommended for this computer": Cohere Transcribe 2 Nano, the default.
     expect(container.querySelectorAll("[data-testid^='model-recommended-badge-']")).toHaveLength(1);
     expect(screen.getByTestId("model-recommended-badge-cohere-transcribe-2.0-nano").textContent).toBe("Recommended for this computer");
-    // The fourth model, older models and the technical wording are not on the first screen.
+    // The other model, older models and the technical wording are not on the first screen.
     expect(screen.queryByTestId("model-row-cohere-transcribe-2.0")).toBeNull();
     expect(screen.queryByTestId("models-group-older")).toBeNull();
-    expect(container.textContent).not.toContain(model("granite-speech-5-nc").name);
+    expect(container.textContent).not.toContain("Granite");
     expect(container.textContent).not.toMatch(/GGUF|Q5_0|Q8|F16|Q4_K_M|transcribe\.cpp|CoreML|Experimental/);
     // Nor are the memory and hardware settings.
     expect(screen.queryByTestId("models-advanced")).toBeNull();
@@ -71,12 +71,12 @@ test("the recommendation follows what setup said Taurscribe is used for: Cohere 
     expect(screen.queryByTestId("model-recommended-badge-granite-speech-5")).toBeNull();
 });
 
-test("without a GPU the same three choices are offered, and Cohere Transcribe 2 is under More models", async () => {
+test("without a GPU the same two choices are offered, and Cohere Transcribe 2 is under More models", async () => {
     system = CPU_LAPTOP;
     renderTab();
     const card = await choices();
-    expect(Array.from(card.querySelectorAll("h3")).map((h) => h.textContent)).toEqual(["Fast", "Accurate", "More languages"]);
-    expect(within(card).getByTestId("model-row-granite-speech-5")).toBeDefined();
+    expect(Array.from(card.querySelectorAll("h3")).map((h) => h.textContent)).toEqual(["Accurate", "More languages"]);
+    expect(screen.queryByTestId("model-row-granite-speech-5")).toBeNull();
     expect(screen.getByTestId("model-recommended-badge-cohere-transcribe-2.0-nano")).toBeDefined();
     const more = await openMore();
     expect(within(more).getByTestId("model-row-cohere-transcribe-2.0").querySelector("h3")!.textContent).toBe("Cohere Transcribe 2");
@@ -91,14 +91,15 @@ test("Apple Silicon is offered its own Whisper build, not the other one", async 
     expect(screen.queryByTestId("model-row-whisper-large-v3-turbo-q5_0")).toBeNull();
 });
 
-test("More models holds the fourth model; Download asks for exactly that model", async () => {
+test("More models holds the other model; Download asks for exactly that model", async () => {
     const asked: string[] = [];
     renderTab(withDownloaded(), { onDownload: (id: string) => asked.push(id) });
     const more = await openMore();
     expect(more.textContent).toContain("Cohere Transcribe 2");
     fireEvent.click(within(more).getByTestId("model-download-btn-cohere-transcribe-2.0"));
-    fireEvent.click(screen.getByTestId("model-download-btn-granite-speech-5"));
-    expect(asked).toEqual(["cohere-transcribe-2.0", "granite-speech-5"]);
+    fireEvent.click(screen.getByTestId("model-download-btn-cohere-transcribe-2.0-nano"));
+    expect(asked).toEqual(["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"]);
+    expect(more.textContent).not.toContain("Granite");
     // Closing it again hides the rows.
     fireEvent.click(screen.getByTestId("models-more-toggle"));
     expect(screen.queryByTestId("models-more")).toBeNull();
@@ -242,7 +243,7 @@ test("a link to an engine lands on its choice, once, even with a second model un
     expect(screen.queryByTestId("models-more")).toBeNull();
     await openMore();
     expect(screen.getAllByTestId("models-group-cohere2")).toHaveLength(1);
-    expect(screen.getByTestId("models-group-granite")).toBeDefined();
+    expect(screen.queryByTestId("models-group-granite")).toBeNull();
     expect(screen.getByTestId("models-group-actions")).toBeDefined();
 });
 
@@ -286,4 +287,35 @@ test("Keep GPU ready while recording starts off, and switching it on is saved", 
     fireEvent.click(toggle);
     await waitFor(() => expect(backend.settings.keep_gpu_ready).toBe(true));
     expect(toggle.checked).toBe(true);
+});
+
+test("files can be put on another device than dictation, and the choice is saved", async () => {
+    backend.handlers.set("get_gpu_report", () => report);
+    backend.handlers.set("check_grammar_llm_available", () => false);
+    renderTab(withDownloaded(), { onSelectComputeDevice: async () => {} });
+    await openAdvanced();
+    const files = await screen.findByTestId("job-device-files_device") as HTMLSelectElement;
+    expect(files.value).toBe("same");
+    fireEvent.change(files, { target: { value: "cpu" } });
+    await waitFor(() => expect(backend.settings.files_device).toBe("cpu"));
+    expect((screen.getByTestId("job-device-live_meeting_device") as HTMLSelectElement).value).toBe("same");
+});
+
+test("after the speed test, live meeting text can be moved to the suggested chip", async () => {
+    const speed = (id: string, name: string, transcribe_s: number) => ({ device_id: id, name, backend: "", load_s: 1, transcribe_s, unloaded_total_s: 1, loaded_total_s: transcribe_s, flowscribe_load_s: 0, flowscribe_s: 0, flowscribe_device_id: null, realtime: 11 / transcribe_s, error: null });
+    backend.handlers.set("get_gpu_report", () => report);
+    backend.handlers.set("check_grammar_llm_available", () => false);
+    backend.handlers.set("benchmark_compute_devices", () => ({ ok: true, data: {
+        engine: "cohere", model: "cohere-transcribe-2.0-nano", clip_seconds: 11, rounds: 3, include_flowscribe: false, restore_error: null, free_ram_mb: 8_000,
+        results: [speed("cuda:0", "NVIDIA GeForce RTX 5070", 0.1), speed("cpu", "CPU", 0.9)],
+    } }));
+    renderTab(withDownloaded(), { onSelectComputeDevice: async () => {} });
+    await openAdvanced();
+    expect(screen.queryByTestId("device-suggestion")).toBeNull();
+    fireEvent.click(await screen.findByTestId("device-measure-speed"));
+    expect((await screen.findByTestId("device-suggestion")).textContent).toContain("live meeting text on the CPU");
+    fireEvent.click(screen.getByTestId("use-device-suggestion"));
+    await waitFor(() => expect(backend.settings.live_meeting_device).toBe("cpu"));
+    await waitFor(() => expect(screen.queryByTestId("use-device-suggestion")).toBeNull());
+    expect(backend.settings.files_device).toBe("same");
 });

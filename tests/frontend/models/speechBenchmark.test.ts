@@ -17,11 +17,11 @@ test("the thresholds are the documented ones", () => {
     expect([MAX_WER, DICTATION_MAX_MS, LIVE_MIN_REALTIME, FINAL_MIN_REALTIME]).toEqual([0.25, 1000, 10, 4]);
 });
 
-test("a fast Mac: 2B for dictation and the final pass, Granite live", () => {
+test("a fast Mac: 2B for dictation and the final pass, Nano live", () => {
     const recs = recommend([r("granite-speech-5", 80, 137), r(COHERE_NANO, 110, 85), r(COHERE_2B, 350, 32)]);
-    expect(ids(recs)).toEqual([COHERE_2B, "granite-speech-5", COHERE_2B]);
+    expect(ids(recs)).toEqual([COHERE_2B, COHERE_NANO, COHERE_2B]);
     expect(recs.dictation?.reason).toBe("Most accurate that answers in under a second here (0.3 s)");
-    expect(recs.live?.reason).toBe("Keeps up with a call easily here (137× real time)");
+    expect(recs.live?.reason).toBe("Keeps up with a call easily here (85× real time)");
     expect(recs.final?.reason).toBe("Redoes an hour-long meeting in about 2 min here (32× real time)");
 });
 

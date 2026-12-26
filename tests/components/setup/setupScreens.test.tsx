@@ -101,18 +101,21 @@ test("setup opened again keeps a saved Keep the live transcript", async () => {
     expect(checked("wizard-final-keep")).toBe("true");
 });
 
-test("the step names Granite as the live model when it is coming, and not the dictation model", async () => {
-    await toMeetingsStep(all.map((m) => m.type === "Granite" ? { ...m, downloaded: false } : m),
-        { "granite-speech-5": { status: "downloading", bytes: 1, total: 2 } });
-    expect(writtenBy()?.slice(1)).toEqual(["Granite Speech 5", undefined]);
-    // It already writes the live text: nothing to switch to.
-    expect(screen.queryByTestId("wizard-live-granite") === null).toBe(true);
+test("the step names Cohere Nano as the live model when it is coming, though Granite is here", async () => {
+    await toMeetingsStep(all.map((m) => m.type === "Cohere" ? { ...m, downloaded: false } : m),
+        { "cohere-transcribe-2.0-nano": { status: "downloading", bytes: 1, total: 2 } });
+    expect(writtenBy()?.[1]).toBe("Cohere Transcribe 2 Nano");
 });
 
-test("without Granite the dictation model writes the live transcript, and picking it again is pointed out", async () => {
-    await toMeetingsStep(all.map((m) => m.type === "Granite" ? { ...m, downloaded: false } : m));
+test("a Granite already here writes the live transcript when Nano isn't", async () => {
+    await toMeetingsStep(all.map((m) => m.type === "Cohere" ? { ...m, downloaded: false } : m));
+    expect(writtenBy()?.slice(1)).toEqual(["Granite Speech 5", undefined]);
+});
+
+test("a new user is never offered Granite, and picking the dictation model again is pointed out", async () => {
+    await toMeetingsStep(all.map((m) => m.type === "Granite" ? { ...m, downloaded: false, retired: true } : m));
     expect(writtenBy()?.slice(1)).toEqual(["Cohere Transcribe 2 Nano", ", your dictation model"]);
-    expect(screen.queryByTestId("wizard-live-granite") !== null).toBe(true);
+    expect(document.body.textContent).not.toContain("Granite");
     fireEvent.click(screen.getByTestId("wizard-final-redo"));
     await wait();
     fireEvent.change(screen.getByTestId("wizard-final-model"), { target: { value: "cohere-transcribe-2.0-nano" } });
@@ -129,8 +132,8 @@ test("the note that a final model is also the live one follows the live model", 
         await wait();
         return screen.queryByTestId("wizard-final-same") !== null;
     };
-    expect(await pick("cohere-transcribe-2.0-nano")).toBe(false);
-    expect(await pick("granite-speech-5")).toBe(true);
+    expect(await pick("granite-speech-5")).toBe(false);
+    expect(await pick("cohere-transcribe-2.0-nano")).toBe(true);
 });
 
 test("the step names the live model chosen in Settings", async () => {

@@ -1,5 +1,5 @@
-// The speech models as Settings and the engine picker offer them: up to three
-// plain choices ("Fast", "Accurate", "More languages") picked for this
+// The speech models as Settings and the engine picker offer them: two
+// plain choices ("Accurate", "More languages") picked for this
 // computer, one of them recommended, and every other model under "More models".
 // Names and sizes come from the catalog (src/models/modelCatalog.json).
 import type { DownloadableModel } from "../shared/types/catalog";
@@ -11,10 +11,9 @@ import { COHERE2_DEFAULT_MODEL } from "../shared/types/engine";
 import { getEngineForModelId, whisperCatalogId } from "./engineUtils";
 import type { EngineId } from "../shared/types/engine";
 
-export type SpeechChoiceId = "fast" | "accurate" | "languages";
+export type SpeechChoiceId = "accurate" | "languages";
 
 export const SPEECH_CHOICE_TITLES: Record<SpeechChoiceId, string> = {
-    fast: "Fast",
     accurate: "Accurate",
     languages: "More languages",
 };
@@ -60,7 +59,7 @@ export function catalogModelFor(models: DownloadableModel[], id: string | null |
 }
 
 /**
- * Fast is Granite (English only). Accurate is Cohere Transcribe 2 Nano, the
+ * Accurate is Cohere Transcribe 2 Nano, the
  * default. More languages is this machine's Whisper. The recommended one is
  * the wizard's pick for this computer and use; Accurate when that pick is not
  * one of the choices. Cohere Transcribe 2 (2B) waits under More models.
@@ -70,7 +69,6 @@ export function speechChoices(models: DownloadableModel[], machine: SpeechMachin
     const offered = offeredOnThisMachine(models, isAppleSilicon).filter(isSpeechModel);
     const byId = (id: string) => offered.find(m => m.id === id);
     const picks: [SpeechChoiceId, DownloadableModel | undefined][] = [
-        ["fast", byId("granite-speech-5")],
         ["accurate", byId(COHERE2_DEFAULT_MODEL)],
         ["languages", byId(whisperModelIdFor(isAppleSilicon))],
     ];

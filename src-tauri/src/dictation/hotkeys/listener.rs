@@ -267,8 +267,12 @@ fn masks_menu_key(event: &EventType, config: &HotkeyBinding, combo_was_down: boo
 /// Clicks the do-nothing key once Windows has the menu key down; returns
 /// whether it did. The listener hears a key before the window in front does,
 /// so clicking straight away could land before Alt and not count as "in between".
+///
+/// Never while a remote desktop viewer is in front: it passes the key on, and
+/// the computer at the other end may type something for it.
 #[cfg(any(target_os = "windows", test))]
 fn click_mask_after_menu_key(
+    remote_viewer_in_front: impl Fn() -> bool,
     mut menu_key_is_down: impl FnMut() -> bool,
     mut wait_ms: impl FnMut(u64),
     click: impl FnOnce(),
@@ -278,6 +282,9 @@ fn click_mask_after_menu_key(
         if menu_key_is_down() {
             // A held key repeats: let the repeat we were called for through too.
             wait_ms(5);
+            if remote_viewer_in_front() {
+                return false;
+            }
             click();
             return true;
         }
@@ -286,7 +293,8 @@ fn click_mask_after_menu_key(
     false // Already let go: too late to help.
 }
 
-/// Presses and releases virtual key 0xE8, which no keyboard or program uses.
+/// Presses and releases virtual key 0xE8, which no keyboard or program uses,
+/// unless a remote desktop viewer is in front.
 /// Off the listener's thread: Windows drops a keyboard hook that is slow.
 #[cfg(target_os = "windows")]
 fn press_mask_key() {
@@ -311,6 +319,7 @@ fn press_mask_key() {
             };
             for () in rx {
                 click_mask_after_menu_key(
+                    crate::dictation::text_injection::remote_viewer_in_front,
                     menu_key_is_down,
                     |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
                     || {
@@ -510,6 +519,7 @@ mod tests {
         // Alt arrives 3 ms after the listener heard it.
         let (now, order) = (Cell::new(0), RefCell::new(Vec::new()));
         let clicked = click_mask_after_menu_key(
+            || false,
             || {
                 let down = now.get() >= 3;
                 if down && order.borrow().is_empty() {
@@ -527,10 +537,30 @@ mod tests {
         now.set(0);
         assert!(!click_mask_after_menu_key(
             || false,
+            || false,
             |ms| now.set(now.get() + ms),
             || panic!("clicked with no menu key down"),
         ));
         assert!(now.get() <= 50);
+    }
+
+    /// Dictating into Jump typed an "@" at the other end: the do-nothing key
+    /// went across, and that computer made a character of it.
+    #[test]
+    fn the_do_nothing_key_is_never_sent_to_another_computer() {
+        use crate::dictation::text_injection::is_remote_viewer;
+        let pressed_in = |front: &str| {
+            let mut pressed = false;
+            click_mask_after_menu_key(|| is_remote_viewer(front), || true, |_| {}, || pressed = true);
+            pressed
+        };
+        for viewer in ["JumpClient.exe", "JumpDesktop.exe", "mstsc.exe", "AnyDesk.exe"] {
+            assert!(!pressed_in(viewer), "{viewer}");
+        }
+        // Everywhere else it still keeps Alt from opening the window's menu.
+        for local in ["notepad.exe", "chrome.exe", ""] {
+            assert!(pressed_in(local), "{local}");
+        }
     }
 
     #[test]

@@ -80,13 +80,12 @@ You download only the models you want, from the Models tab. Every download is ch
 | Model | Size | Languages | Notes |
 |---|---|---|---|
 | **Cohere Transcribe 2** Nano / 2B | 528 MB / 2.35 GB | 14 languages, detected automatically | The recommended one. Nano is quick; the 2B makes slightly fewer mistakes but is slower. |
-| **Granite Speech 5** (IBM) | 948 MB | English | The fastest for English dictation. |
 | **Whisper** Large V3 Turbo (OpenAI) | 1.5 GB on Apple Silicon, 547 MB elsewhere | About 100 languages | The widest language coverage. On Apple Silicon it uses the Neural Engine for the encoder. |
 | **FlowScribe** | 366 MB | English | The cleanup model above. Optional. |
 | **Taurscribe Actions** | 2.54 GB | English | Finds action items in meetings. Built on Qwen3.5 4B. [Weights](https://huggingface.co/Abdullahu5mani/Taurscribe-Actions-4B-GGUF). Optional. |
 | Speaker models | 28 MB + 199 MB | Any | Voiceprints (CAM++) and speaker separation (Nemotron 3) for meetings. |
 
-Cohere and Granite run through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), Whisper through [whisper.cpp](https://github.com/ggerganov/whisper.cpp), and FlowScribe and Taurscribe Actions through [llama.cpp](https://github.com/ggml-org/llama.cpp). Not sure which to pick? **Test models on this computer** times the ones you've downloaded and suggests one for dictation and one for meetings.
+Cohere runs through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), Whisper through [whisper.cpp](https://github.com/ggerganov/whisper.cpp), and FlowScribe and Taurscribe Actions through [llama.cpp](https://github.com/ggml-org/llama.cpp). Not sure which to pick? **Test models on this computer** times the ones you've downloaded and suggests one for dictation and one for meetings.
 
 <p align="center">
   <img src="assets/readme/settings-models.png" width="640" alt="The Models tab, with speech models to pick from and optional extras" />

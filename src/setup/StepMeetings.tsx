@@ -6,7 +6,7 @@ import { loadMeetingLiveDefault, loadMeetingLiveModel, setMeetingLiveDefault } f
 import { whisperListId } from '../models/engineUtils';
 import { settingsStore } from '../settings/store';
 import { VoiceEnrollment } from '../meetings/VoiceEnrollment';
-import { FINAL_MODEL_ID, LIVE_MODEL_ID, persist } from './setupShared';
+import { FINAL_MODEL_ID, persist } from './setupShared';
 import { Head, Nav, Switch } from './chrome';
 import { LiveTranscriptDemo } from './LiveTranscriptDemo';
 import './StepMeetings.css';
@@ -23,15 +23,13 @@ function liveWriter(saved: string | null, models: DownloadableModel[]) {
   return choice && models.find(m => storedId(m.id) === choice.id);
 }
 
-export function StepMeetings({ speakerModel, liveModel, liveModels, granite, onUseGranite,
+export function StepMeetings({ speakerModel, liveModel, liveModels,
   finalModels, finalModel, setFinalModel, onNext, onBack }: {
   speakerModel?: { progress: { pct: number; label: string } | null; onDownload: () => void };
   /** The dictation model, which writes the live transcript when no other does. */
   liveModel: { id: string; label: string };
   /** Speech models downloaded or downloading: one of them may write it instead. */
   liveModels: DownloadableModel[];
-  /** Granite, offered for faster live text when it suits this computer and isn't picked yet. */
-  granite?: DownloadableModel; onUseGranite: () => void;
   /** Models a meeting can be transcribed again with; `finalModel` null keeps the live transcript. */
   finalModels: DownloadableModel[]; finalModel: string | null; setFinalModel: (id: string | null) => void;
   onNext: () => void; onBack: () => void;
@@ -147,15 +145,6 @@ export function StepMeetings({ speakerModel, liveModel, liveModels, granite, onU
           </div>
           <Switch id="wizard-toggle-live-transcript" label="Transcribe calls as they go" on={live} onChange={changeLive} />
         </div>
-        {granite && writer.id !== LIVE_MODEL_ID && (
-          <div className="wz-row" data-testid="wizard-live-granite">
-            <div className="wz-row-copy">
-              <span className="wz-row-title">Use Granite for live text <span className="wz-tag">Fastest</span></span>
-              <span className="wz-row-desc">Words show up a second or two after they're said, in English only. It becomes your dictation model too.{sizeOf(granite)}</span>
-            </div>
-            <button id="wizard-use-granite" type="button" className="wz-btn" data-testid="wizard-use-granite" onClick={onUseGranite}>Use Granite</button>
-          </div>
-        )}
       </div>
 
       <h2 className="wz-section">When the call ends</h2>
