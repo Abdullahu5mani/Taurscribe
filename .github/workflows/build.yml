@@ -91,7 +91,7 @@ jobs:
           # --- 4. Windows (ARM64) ---
           # Cross-compilation for Windows on ARM (Snapdragon, Surface Pro X).
           # Speech runs on the CPU; release.yml also makes the Snapdragon build.
-          - platform: 'windows-latest'
+          - platform: 'windows-2022'
             name: 'Windows (ARM64)'
             target: 'aarch64-pc-windows-msvc'
             features: ''

@@ -47,7 +47,7 @@ jobs:
             os_name: 'Windows'
             arch: 'x86_64'
 
-          - platform: 'windows-latest'
+          - platform: 'windows-2022'
             name: 'Windows (ARM64)'
             target: 'aarch64-pc-windows-msvc'
             flavor: 'cpu'
@@ -55,7 +55,7 @@ jobs:
             os_name: 'Windows'
             arch: 'ARM64'
 
-          - platform: 'windows-latest'
+          - platform: 'windows-2022'
             name: 'Windows (ARM64, Snapdragon Adreno)'
             target: 'aarch64-pc-windows-msvc'
             flavor: 'adreno'
