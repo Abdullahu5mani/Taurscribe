@@ -23,8 +23,9 @@ except ImportError:
     venv_py = Path(__file__).resolve().parent / ".venv" / "bin" / "python3"
     if venv_py.exists() and sys.executable != str(venv_py):
         os.execv(str(venv_py), [str(venv_py)] + sys.argv)
-    else:
+    elif __name__ == "__main__":
         sys.exit("websocket-client not installed. Run: pip install websocket-client")
+    websocket = None  # the unit tests import this file without it
 
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 PROFILE_ROOT = Path("/tmp/taurscribe-cdp-guests")
@@ -84,6 +85,8 @@ class CDPPage:
     def __init__(self, port: int):
         self.port = port
         self.ws_url = self._get_ws_url()
+        if websocket is None:
+            raise RuntimeError("websocket-client not installed. Run: pip install websocket-client")
         self.ws = websocket.create_connection(self.ws_url, timeout=10, suppress_origin=True)
         self.id_counter = 0
 

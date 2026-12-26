@@ -24,7 +24,7 @@ except ImportError:
     venv_py = Path(__file__).resolve().parent / ".venv" / "bin" / "python3"
     if venv_py.exists() and sys.executable != str(venv_py):
         os.execv(str(venv_py), [str(venv_py)] + sys.argv)
-    else:
+    elif __name__ == "__main__":
         sys.exit("websocket-client not installed. Run: pip install websocket-client")
 
 from cdp_guest import CDPPage, CHROME_BIN
