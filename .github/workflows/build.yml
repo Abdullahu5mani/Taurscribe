@@ -45,7 +45,7 @@ jobs:
         run: pipx run ruff==0.8.6 check scripts tools training
       # Clippy needs the native build, so it runs in the Apple Silicon build job.
       - name: Setup Rust (rustfmt)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: rustfmt
       - name: Rust format
@@ -293,8 +293,10 @@ jobs:
 
       # --- Rust Setup ---
       # Install the Rust toolchain with the specific target for the matrix job.
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      # Not `stable`: Rust 1.101 moved the build folders, and llama-cpp-sys-2 0.1.157
+      # then copies its libraries to a folder that isn't there.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: ${{ matrix.target }}
 
