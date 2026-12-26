@@ -11,6 +11,7 @@ Usage:
 
 import os
 import stat
+import re
 import unittest
 from pathlib import Path
 
@@ -177,7 +178,11 @@ class TestReleaseWorkflowSteps(unittest.TestCase):
 
     def test_pinned_core_actions_and_draft_release(self):
         self.assertIn("actions/checkout@v4", self.raw_release)
-        self.assertIn("dtolnay/rust-toolchain@stable", self.raw_release)
+        # One fixed Rust everywhere: a new release once broke every build overnight.
+        workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+        versions = {v for f in workflows.glob("*.yml") for v in re.findall(r"dtolnay/rust-toolchain@(\S+)", f.read_text())}
+        self.assertEqual(len(versions), 1, versions)
+        self.assertRegex(versions.pop(), r"^\d+\.\d+\.\d+$")
         self.assertIn("targets: ${{ matrix.target }}", self.raw_release)
         self.assertIn("oven-sh/setup-bun@v2", self.raw_release)
         self.assertIn("actions/upload-artifact@v4", self.raw_release)
