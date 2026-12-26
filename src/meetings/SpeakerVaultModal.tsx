@@ -38,6 +38,8 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
     const { installed: speakerModelInstalled } = useSpeakerModelInstalled(isOpen);
     const [speakers, setSpeakers] = useState<SpeakerVaultRecord[]>([]);
     const [loading, setLoading] = useState(false);
+    // False until the first read finishes, so "No people saved yet" never shows while loading.
+    const [loaded, setLoaded] = useState(false);
     const [loadError, setLoadError] = useState("");
     const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
     const [newName, setNewName] = useState("");
@@ -66,6 +68,7 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
             setLoadError(String(err));
         } finally {
             setLoading(false);
+            setLoaded(true);
         }
     };
 
@@ -188,12 +191,7 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
                 <div className="vault-header">
                     <div className="vault-title-wrap">
                         <IconUsers size={20} style={{ color: "var(--brand)" }} />
-                        <div>
-                            <h2 id="speaker-vault-title">Speaker Voiceprint Vault</h2>
-                            <p className="vault-subtitle">
-                                Recognized meeting participants and custom voice profiles
-                            </p>
-                        </div>
+                        <h2 id="speaker-vault-title">Speaker Vault</h2>
                     </div>
                     <button type="button" id="speaker-vault-close-modal-btn" data-testid="speaker-vault-close-modal-btn" className="vault-close-btn" onClick={onClose} aria-label="Close modal">
                         <IconX size={18} />
@@ -225,8 +223,16 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
                                 </button>
                             )}
                         </div>
-                    ) : loading && speakers.length === 0 ? (
-                        <div className="vault-empty">Loading voiceprints...</div>
+                    ) : (loading || !loaded) && speakers.length === 0 ? (
+                        <div className="vault-skeleton" data-testid="speaker-vault-skeleton" role="status" aria-label="Loading people">
+                            {[0, 1, 2].map(row => (
+                                <div key={row} className="vault-skeleton-row">
+                                    <span className="vault-skeleton-avatar" />
+                                    <span className="vault-skeleton-name" />
+                                    <span className="vault-skeleton-meta" />
+                                </div>
+                            ))}
+                        </div>
                     ) : speakers.length === 0 && loadError ? (
                         <div id="speaker-vault-load-error" data-testid="speaker-vault-load-error" className="vault-empty" role="alert">
                             <p>Couldn't read the people list.</p>
@@ -305,7 +311,7 @@ export const SpeakerVaultModal: React.FC<SpeakerVaultModalProps> = ({
                                                 title="Play 3-second voice snippet"
                                             >
                                                 {isPlaying ? <IconStop size={13} /> : <IconPlay size={13} />}
-                                                <span>{isPlaying ? "Playing" : "3s Clip"}</span>
+                                                <span>{isPlaying ? "Stop" : "Play"}</span>
                                             </button>
                                         )}
 

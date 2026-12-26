@@ -147,7 +147,7 @@ export function MeetingActionDrafts({ meetingId, heading, blocked, useGpu, onOpe
     const selected = drafts.filter(a => !excluded.has(a.id));
     if (!selected.length) return;
     accepting.current = true; setSaving(true); setError("");
-    try { await onAccept(selected); if (alive.current) {setDrafts([]);setNotice("Reviewed drafts added. Existing items and completion checks were kept.");} }
+    try { await onAccept(selected); if (alive.current) {setDrafts([]);setNotice("Added to action items.");} }
     catch (e) {if (alive.current) setError(String(e));}
     finally {accepting.current = false;if (alive.current) setSaving(false);}
   };

@@ -52,6 +52,8 @@ export interface ProcessingFailure {
 interface MeetingLibraryProps {
   meetings: MeetingSummaryRecord[];
   loading: boolean;
+  /** The list has been read at least once; until then a skeleton stands in for it. */
+  loaded?: boolean;
   /** Why the list couldn't be read, or "". */
   loadError?: string;
   onRetry?: () => void;
@@ -116,7 +118,7 @@ const liveTitleOf = (active: MeetingInfo | null) =>
 
 /** Search, filters, archive, cards, processing and import cards, and the live row. */
 export function MeetingLibrary({
-  meetings, loading, loadError, onRetry, selectedId, searchQuery, onSearch, platform, onPlatform, platforms, showArchived, onArchiveView,
+  meetings, loading, loaded = true, loadError, onRetry, selectedId, searchQuery, onSearch, platform, onPlatform, platforms, showArchived, onArchiveView,
   onOpen, onOpenAt, onOpenMenu, onLoadMore, canLoadMore, historyCount, countLabel,
   recording, recordingClock, activeMeeting, liveSelected, onOpenLive,
   processing, onOpenImported, onReadPreview, onReadLiveDraft, onStopProcessing, onDismissStopped, onDismissError,
@@ -182,7 +184,7 @@ export function MeetingLibrary({
       >
         <h3 className="meeting-card-title" title={displayMeetingTitle(m.title) !== m.title ? m.title : undefined}>{displayMeetingTitle(m.title)}</h3>
         <div className="meeting-row-meta">
-          <span className="meeting-row-platform" style={{ "--platform": meta.color } as React.CSSProperties}><i aria-hidden="true" />{meta.label}</span>
+          <span className="meeting-row-platform">{meta.label}</span>
           <span>{when}</span>
           <span>{shortDuration(m.duration_ms)}</span>
           <span>{m.speaker_count} {m.speaker_count === 1 ? "person" : "people"}</span>
@@ -260,7 +262,6 @@ export function MeetingLibrary({
             <div className="meeting-row-meta">
               <span className="meeting-live-row-now"><i aria-hidden="true" />Recording now</span>
               <span>{recordingClock}</span>
-              <span>Live transcript</span>
             </div>
           </button>
         )}
@@ -301,7 +302,7 @@ export function MeetingLibrary({
         {!processing.job && !batchItems && !bulkNaming && !fileNamesHidden && names.available && fileNamedMeetings.length > 0 && (
           <div id="file-named-meetings" data-testid="file-named-meetings" className="meeting-processing-card bulk-names-nudge" role="status">
             <span>{fileNamedMeetings.length === 1 ? "1 meeting is" : `${fileNamedMeetings.length} meetings are`} still named after {fileNamedMeetings.length === 1 ? "its file" : "their files"}.</span>
-            <button id="file-named-suggest-btn" data-testid="file-named-suggest-btn" className="detail-tool-btn" type="button" onClick={() => setBulkNaming(fileNamedMeetings.map(m => ({ id: m.id, title: m.title })))}>✦ Suggest names</button>
+            <button id="file-named-suggest-btn" data-testid="file-named-suggest-btn" className="detail-tool-btn" type="button" onClick={() => setBulkNaming(fileNamedMeetings.map(m => ({ id: m.id, title: m.title })))}>Suggest names</button>
             <button id="file-named-hide-btn" data-testid="file-named-hide-btn" className="accessibility-banner-dismiss" type="button" aria-label="Hide" onClick={() => setFileNamesHidden(true)}>✕</button>
           </div>
         )}
@@ -338,8 +339,10 @@ export function MeetingLibrary({
             </button>
           </div>
         ))}
-        {loading && meetings.length === 0 ? (
-          <div className="meeting-list-empty">Loading recorded meetings...</div>
+        {!loaded && !loadError ? (
+          <div className="meeting-list-skeleton" id="meetings-list-skeleton" data-testid="meetings-list-skeleton" role="status" aria-label="Loading meetings">
+            {[0, 1, 2, 3, 4].map(i => <div key={i} className="meeting-skeleton-row library-skeleton" aria-hidden="true"><span /><span /></div>)}
+          </div>
         ) : loadError && meetings.length === 0 ? (
           <div className="meeting-list-empty" id="meetings-load-error" data-testid="meetings-load-error" role="alert">
             <p>Couldn't load your meetings.</p>
@@ -350,13 +353,9 @@ export function MeetingLibrary({
           <div className="meeting-list-empty">
             <IconVideo size={28} style={{ opacity: 0.3 }} />
             <p>{platform !== "All" || searchQuery ? "No meetings match." : showArchived ? "No archived meetings." : "No meetings yet."}</p>
-            <span style={{ fontSize: "11px" }}>
-              {showArchived && !(platform !== "All" || searchQuery)
-                ? "Archive a meeting from its menu to keep it out of the list without deleting it."
-                : platform !== "All" || searchQuery
-                ? "Try clearing search or platform filters to see other calls."
-                : "When you record or finish calls, they will appear here with the full diarized transcript."}
-            </span>
+            {!(platform !== "All" || searchQuery) && <span style={{ fontSize: "11px" }}>
+              {showArchived ? "Archive a meeting from its menu to hide it here without deleting it." : "Recorded and added meetings appear here."}
+            </span>}
           </div>
         ) : groupByPlatform ? (
           Object.entries(grouped).map(([plat, groupList]) => {
@@ -364,15 +363,16 @@ export function MeetingLibrary({
             const isCollapsed = !!collapsedPlatforms[plat];
             return (
               <div key={plat} className="meeting-platform-group">
-                <div className="meeting-platform-group-header" onClick={() => setCollapsedPlatforms(prev => ({ ...prev, [plat]: !prev[plat] }))}>
-                  <div className="platform-group-title-wrap">
+                <button type="button" className="meeting-platform-group-header" aria-expanded={!isCollapsed}
+                  onClick={() => setCollapsedPlatforms(prev => ({ ...prev, [plat]: !prev[plat] }))}>
+                  <span className="platform-group-title-wrap">
                     <span className="platform-group-chevron">
                       <IconChevronRight size={13} className={`platform-group-chevron-icon${isCollapsed ? "" : " platform-group-chevron-icon--open"}`} />
                     </span>
-                    <span className="platform-group-badge" style={{ backgroundColor: meta.bg, color: meta.color, borderColor: meta.border }}>{meta.label}</span>
-                  </div>
-                  <span className="platform-group-count">{groupList.length} {groupList.length === 1 ? "call" : "calls"}</span>
-                </div>
+                    <span className="platform-group-badge">{meta.label}</span>
+                  </span>
+                  <span className="platform-group-count">{groupList.length}</span>
+                </button>
                 {!isCollapsed && <div className="platform-group-cards">{groupList.map(card)}</div>}
               </div>
             );

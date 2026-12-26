@@ -243,7 +243,7 @@ test("a meeting that can't be opened says so, and can be tried again", async () 
     render(<MeetingsPanel {...props} />);
     await waitFor(() => expect(document.body.textContent).toContain("Couldn't open this meeting"));
     expect(document.body.textContent).toContain("unable to open database file");
-    expect(document.body.textContent).not.toContain("Select a meeting to view transcript");
+    expect(document.body.textContent).not.toContain("Select a meeting");
     expect(!!screen.queryByTestId("meetings-detail-back-btn")).toBe(true);
     backend.handlers.set("get_meeting_detail", readDetail);
     fireEvent.click(screen.getByTestId("meetings-detail-retry"));

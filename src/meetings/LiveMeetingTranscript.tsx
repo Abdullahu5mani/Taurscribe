@@ -154,7 +154,7 @@ export function LiveMeetingTranscript({ variant = "bar", onOpen, className = "" 
                 </span>
                 {status.pieces.length > 0 && (
                     <button id="live-transcript-copy" type="button" className="live-transcript-btn" data-testid="live-transcript-copy" onClick={() => void copy()}
-                        aria-label="Copy the transcript so far" title="Copy the transcript so far, with times, to paste into ChatGPT or anywhere else">
+                        aria-label="Copy the transcript so far" title="Copy the transcript so far, with times">
                         <span className="copy-swap-icon" key={copied ? "done" : "copy"}>{copied ? <IconCheck size={11} /> : <IconCopy size={11} />}</span>{copied ? "Copied" : "Copy"}
                     </button>
                 )}

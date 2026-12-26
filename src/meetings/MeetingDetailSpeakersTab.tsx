@@ -52,12 +52,12 @@ export function MeetingDetailSpeakersTab({
 
   return (
     <section id="meetings-panel-speakers" data-testid="meetings-panel-speakers" className="meeting-speakers-panel" role="tabpanel" aria-labelledby="meetings-tab-speakers" hidden={hidden}>
-      <div className="meeting-panel-intro"><p>{hasAudio ? "Play a sample, rename a speaker, or merge voices that belong to the same person." : "Rename a speaker, or merge speakers who are the same person."}</p>
-        {namingCandidates(meeting.turns, false).length > 0 && (
+      {namingCandidates(meeting.turns, false).length > 0 && (
+        <div className="meeting-panel-intro">
           <button id="meetings-name-speakers-btn" data-testid="meetings-name-speakers-btn" type="button" className="turn-clip-btn" disabled={speakerBusy}
             onClick={onOpenSpeakerNaming}>Name speakers</button>
-        )}
-      </div>
+        </div>
+      )}
       <SpeakerSuggestions meetingId={meeting.id} speakers={meetingSpeakers} onLabelled={onSuggestionLabelled} />
       {meeting.merges?.[0] && (
         <button id="meetings-undo-merge-btn" data-testid="meetings-undo-merge-btn" type="button" className="turn-clip-btn" disabled={speakerBusy}
@@ -74,7 +74,7 @@ export function MeetingDetailSpeakersTab({
           const stat = speakerStats.get(t.speaker_id);
           const isBackground = t.speaker_id === "background";
           return <article className={`meeting-speaker-card${isBackground ? " meeting-speaker-card--background" : ""}`} key={t.speaker_id} data-tone={stat?.tone ?? 0}>
-            {isBackground && <p className="meeting-speaker-background-note" data-testid="speaker-background-note">Background noise: not a person in the meeting. These lines are hidden from the transcript by default and left out of action items.</p>}
+            {isBackground && <p className="meeting-speaker-background-note" data-testid="speaker-background-note">Not a person in the meeting. Hidden from the transcript by default and left out of action items.</p>}
             <div className="meeting-speaker-card-heading"><div className="turn-speaker-avatar">{isYou && !myName ? "YOU" : speakerInitials(who(t.speaker_name))}</div>
               {isRenaming ? (
                 <input id={`meetings-speaker-rename-input-${idx}`} data-testid={`meetings-speaker-rename-input-${idx}`} type="text"
@@ -87,7 +87,7 @@ export function MeetingDetailSpeakersTab({
                 <label className="meeting-speaker-oneoff" htmlFor={`meetings-speaker-oneoff-${idx}`}>
                   <input type="checkbox" id={`meetings-speaker-oneoff-${idx}`} data-testid={`meetings-speaker-oneoff-${idx}`}
                     checked={speakerOneOff} onChange={e => setSpeakerOneOff(e.target.checked)} />
-                  <span>One-off: this meeting only, don't remember their voice</span>
+                  <span>This meeting only: don't remember their voice</span>
                 </label>
               )}
               <span>{segmentLabel(meeting.turns.filter(turn => turn.speaker_id === t.speaker_id).length)}{stat ? ` · ${formatDurationMs(stat.talkMs)}` : ""}</span>

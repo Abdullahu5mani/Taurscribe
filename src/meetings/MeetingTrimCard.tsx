@@ -104,7 +104,7 @@ export function MeetingTrimCard({ meetingId, durationMs, turns, positionMs, disa
     return (
         <div className="meeting-maintenance-card meeting-trim-card" id="meeting-trim-card" data-testid="meeting-trim-card">
             <h3>Trim recording</h3>
-            <p>Left it running after the meeting, or started early? Keep only the part you want; the transcript, bookmarks and action items move with it.</p>
+            <p>Keep only the part you want. The transcript, bookmarks and action items move with it.</p>
             {suggestion !== null && (
                 <button type="button" className="meeting-trim-suggest" id="meeting-trim-suggest" data-testid="meeting-trim-suggest" disabled={disabled || working}
                     onClick={() => { setEndText(clockOf(suggestion)); setConfirming(false); }}>

@@ -31,7 +31,7 @@
 .meetings-panel--workspace .meeting-cards-list { padding:0 8px 12px; gap:0; height:auto; min-height:0; }
 .meetings-panel--workspace .meeting-list-card { padding:14px 12px; border:0; border-bottom:1px solid var(--meeting-border); border-radius:0; background:transparent; box-shadow:none; transition:background var(--motion-quick); transform:none; }
 .meetings-panel--workspace .meeting-list-card:hover { background:var(--bg-tertiary); transform:none; }
-.meetings-panel--workspace .meeting-list-card.selected { background:rgba(var(--ink-rgb), .06); border-color:var(--border-hover); box-shadow:inset 2px 0 var(--meeting-accent); }
+.meetings-panel--workspace .meeting-list-card.selected { background:rgba(var(--ink-rgb), .06); border-color:var(--border-hover); box-shadow:none; }
 .meetings-panel--workspace .meeting-card-title { font-size:14px; line-height:1.45; font-weight:500; margin:0 0 8px; color:var(--meeting-ink); white-space:normal; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; }
 .meetings-panel--workspace .meeting-card-platform-badge { background:none!important; border:0!important; color:var(--meeting-muted)!important; font-size:11px; padding:0; text-transform:none; letter-spacing:0; }
 .meetings-panel--workspace .meeting-history-controls { padding:12px 16px; border-top:1px solid var(--meeting-border); font-size:12px; gap:8px; }
@@ -86,7 +86,7 @@
 .meetings-panel--workspace .detail-turns-section { padding:0; margin:0; }
 .meetings-panel--workspace .turns-conversation-flow { gap:0; padding:0; margin:0; }
 .meetings-panel--workspace .turn-bubble { margin:0; padding:20px 14px; border:0; border-bottom:1px solid var(--border-color); border-radius:0; background:none; box-shadow:none; }
-.meetings-panel--workspace .turn-bubble--spoken { background:rgba(var(--ink-rgb), .035); border-bottom-color:var(--border-hover); box-shadow:inset 3px 0 var(--meeting-accent); }
+.meetings-panel--workspace .turn-bubble--spoken { background:rgba(var(--ink-rgb), .035); border-bottom-color:var(--border-hover); box-shadow:none; }
 .meetings-panel--workspace .turn-header { justify-content:flex-start; gap:8px; margin-bottom:8px; }
 .meetings-panel--workspace .turn-speaker-badge-wrap { gap:12px; }
 .turn-speaker-link { color:var(--text-primary); font-size:14px; font-weight:500; cursor:pointer; padding:0; border:0; background:none; text-align:left; }

@@ -43,10 +43,9 @@ test("settings describe the bundled model honestly and never offer a download", 
   status={supported:true,enabled:true,downloaded:true,model_bytes:1_007_616,languages:["en"]} as any;
   const v=renderHook(() => AlignSettings());await v.settle();
   const text=JSON.stringify(nodes(v.handle.current).map(n => n.props?.children));
-  expect(text).toContain("1.0 MB");expect(text).toContain("English only");
-  // Named as Taurscribe's own model, with its size, in the card's header.
-  expect(JSON.stringify(by(v,"align-tick-badge")?.props.children)).toContain("Tick");
-  expect(text).toContain("Taurscribe’s own word timing model");
+  // The model's name and size are on the About and Models tabs.
+  expect(text).toContain("English only");expect(text).toContain("Runs on this computer");
+  expect(text).toContain("never changes the transcript");
   expect(text).not.toMatch(/Desert ?Ant|Download|[Ll]icens/);
   expect(by(v,"align-download")).toBeUndefined();
   expect(calls.every(c => c.cmd === "get_align_status")).toBe(true);

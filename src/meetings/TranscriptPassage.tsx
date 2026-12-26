@@ -126,7 +126,7 @@ function TranscriptPassageView({
           </select></label>
           {!assign.person && <label>Name<input id={`meetings-assign-name-${idx}`} data-testid={`meetings-assign-name-${idx}`} aria-label="Name" autoFocus value={assign.name} maxLength={200} onChange={e => actions.setAssignName(e.target.value)} placeholder="Person’s name" disabled={speakerBusy} /></label>}
           <label><input id={`meetings-assign-all-${idx}`} data-testid={`meetings-assign-all-${idx}`} aria-label={`Apply to every passage labeled ${speaker}`} type="checkbox" checked={assign.all} onChange={e => actions.setAssignAll(e.target.checked)} disabled={speakerBusy} />Apply to every passage currently labeled {speaker}</label>
-          <p>Otherwise, only this passage changes. Voice samples can be added in Speaker Vault.</p>
+          <p>Otherwise, only this passage changes.</p>
           {assign.hasMerges && <p>Saving a correction clears earlier merge undo history.</p>}
           <button id={`meetings-assign-save-${idx}`} data-testid={`meetings-assign-save-${idx}`} className="turn-clip-btn" type="submit" disabled={speakerBusy || (!assign.person && !assign.name.trim())}>{speakerBusy ? "Saving…" : "Save speaker"}</button>
           <button id={`meetings-assign-cancel-${idx}`} data-testid={`meetings-assign-cancel-${idx}`} className="turn-clip-btn" type="button" disabled={speakerBusy} onClick={actions.cancelAssign}>Cancel</button>

@@ -547,3 +547,17 @@ test("finding in a transcript by your name keeps your passages, as \"you\" still
         expect(await find("you")).toBe(true);
     } finally { await setMyName(""); }
 });
+
+test("before the list is first read a row-shaped skeleton shows, never the empty message", async () => {
+    let answer: (rows: any[]) => void = () => {};
+    backend.handlers.set("list_meetings", () => new Promise(resolve => { answer = resolve; }));
+    render(<MeetingsPanel {...props} />);
+    await act(async () => { await new Promise(r => setTimeout(r, 20)); });
+    expect(screen.getByTestId("meetings-list-skeleton").querySelectorAll(".meeting-skeleton-row").length).toBeGreaterThan(0);
+    expect(document.body.textContent).not.toContain("No meetings yet");
+    expect(document.body.textContent).not.toContain("Select a meeting");
+    expect(document.body.textContent).not.toContain("0 meetings");
+    await act(async () => { answer([]); await new Promise(r => setTimeout(r, 20)); });
+    expect(screen.queryByTestId("meetings-list-skeleton")).toBeNull();
+    expect(document.body.textContent).toContain("No meetings yet");
+});

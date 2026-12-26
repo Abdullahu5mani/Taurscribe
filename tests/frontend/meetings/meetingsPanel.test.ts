@@ -609,7 +609,7 @@ test("Copy Transcript copies speaker-labelled turns; a refused clipboard says so
     await second.settle();
     await byTest(second.handle.current, "meetings-copy-transcript-btn").props.onClick();
     await second.settle();
-    expect(textOf(byTest(second.handle.current, "meetings-copy-transcript-btn"))).toContain("Copy Transcript");
+    expect(textOf(byTest(second.handle.current, "meetings-copy-transcript-btn"))).toContain("Copy transcript");
     expect(textOf(byTest(second.handle.current, "meetings-toolbar-error"))).toContain("Couldn't copy the transcript");
     clipboardFails = false;
 });
@@ -1096,7 +1096,7 @@ test("renaming a speaker refreshes names without unmounting the detail or stoppi
     invokeOverride = cmd => cmd === "rename_speaker" ? Promise.resolve() : cmd === "get_meeting_detail" ? new Promise(resolve => { finish = resolve; }) : undefined;
     const rename = byTest(view.handle.current, "meetings-speaker-rename-input-0").props.onKeyDown({ key: "Enter" });
     await view.settle();
-    expect(textOf(view.handle.current)).not.toContain("Loading meeting transcript");
+    expect(byTest(view.handle.current, "meeting-detail-skeleton")).toBeUndefined();
     expect(byTest(view.handle.current, "meetings-audio-scrubber")).toBeDefined();
     expect(audio.paused).toBe(false);
     finish({ ...detail, turns: detail.turns.map((t: any) => ({ ...t, speaker_id: "person_dana", speaker_name: "Dana" })) });
@@ -1590,7 +1590,7 @@ test("a narrow window does not auto-open the first meeting", async () => {
         const { handle, settle } = render();
         await settle();
         expect(byTest(handle.current, "meetings-detail-title-input")).toBeUndefined();
-        expect(textOf(handle.current)).toContain("Select a meeting to view transcript");
+        expect(textOf(handle.current)).toContain("Select a meeting");
         expect(byTest(handle.current, "meetings-card-1").props.className.split(" ")).not.toContain("selected");
         expect(byTest(handle.current, "meetings-card-2").props.className.split(" ")).not.toContain("selected");
         select(handle.current, 2);
@@ -1738,4 +1738,16 @@ test("clips, excerpts and a copied summary use your name where the screen does",
         expect(copied.at(-1)).toContain("- [ ] Abdullah: Send it");
         view.unmount();
     } finally { resetMyName(""); }
+});
+
+test("an opening meeting shows one placeholder shaped like the page, never an empty message", async () => {
+    let finish!: (value: any) => void;
+    invokeOverride = cmd => cmd === "get_meeting_detail" ? new Promise(resolve => { finish = resolve; }) : undefined;
+    const view = render(); await view.settle();
+    expect(byTest(view.handle.current, "meeting-detail-skeleton")).toBeDefined();
+    expect(textOf(view.handle.current)).not.toContain("Select a meeting");
+    expect(textOf(view.handle.current)).not.toContain("Couldn't open this meeting");
+    finish(detail); await view.settle();
+    expect(byTest(view.handle.current, "meeting-detail-skeleton")).toBeUndefined();
+    expect(byTest(view.handle.current, "meetings-detail-title-input")).toBeDefined();
 });

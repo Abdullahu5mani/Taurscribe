@@ -59,7 +59,6 @@ export function MeetingHeaderPill({
     ? meeting.title
     : `${platformDisplayName} Call`;
 
-  // Short app name for badge
   const shortAppName = meeting.app_name
     .replace(/^Google\s+/i, "")
     .replace(/\.app$/i, "")
@@ -101,10 +100,9 @@ export function MeetingHeaderPill({
         }}
         aria-label={
           isRecordingCall
-            ? `Recording ${platformDisplayName} call. Process ${meeting.app_name}, PID ${meeting.pid}`
-            : `Active call detected: ${platformDisplayName}. Click to start dual-channel recording.`
+            ? `Recording ${platformDisplayName} call in ${meeting.app_name}`
+            : `Call detected: ${platformDisplayName}. Click to record it.`
         }
-        title={isRecordingCall ? undefined : "Click to record call (Dual-Channel)"}
       >
         <span
           className={`meeting-header-pill__dot ${
@@ -116,17 +114,13 @@ export function MeetingHeaderPill({
 
         {isRecordingCall ? (
           <>
-            <span className="meeting-header-pill__name">REC: {platformDisplayName}</span>
-            <span className="meeting-header-pill__proc">Ch1: Mic • Ch2: Call</span>
+            <span className="meeting-header-pill__name">Recording {platformDisplayName}</span>
           </>
         ) : (
           <>
             <IconVideo size={12} className="meeting-header-pill__icon" />
             <span className="meeting-header-pill__name">{platformDisplayName}</span>
-            <span className="meeting-header-pill__proc">
-              {shortAppName} • {meeting.pid}
-            </span>
-            <span className="meeting-header-pill__action-hint">Record Call</span>
+            <span className="meeting-header-pill__action-hint">Record call</span>
           </>
         )}
       </button>
@@ -147,26 +141,16 @@ export function MeetingHeaderPill({
               }`}
             />
             <span className="meeting-tooltip__title">
-              {isRecordingCall
-                ? "Dual-Channel Recording Active"
-                : "Active Meeting Detected"}
+              {isRecordingCall ? "Recording call" : "Call detected"}
             </span>
           </div>
 
           <div className="meeting-tooltip__content">
             <div className="meeting-tooltip__row">
-              <span className="meeting-tooltip__label">Platform:</span>
-              <span className="meeting-tooltip__value meeting-tooltip__platform">
-                {platformDisplayName}
-              </span>
+              <span className="meeting-tooltip__label">App:</span>
+              <span className="meeting-tooltip__value">{shortAppName}</span>
             </div>
-            <div className="meeting-tooltip__row">
-              <span className="meeting-tooltip__label">Process:</span>
-              <span className="meeting-tooltip__value">
-                {meeting.app_name} <code className="meeting-tooltip__code">PID {meeting.pid}</code>
-              </span>
-            </div>
-            {displayTitle && (
+            {meeting.title.trim() && (
               <div className="meeting-tooltip__row">
                 <span className="meeting-tooltip__label">Title:</span>
                 <span className="meeting-tooltip__value meeting-tooltip__truncate">
@@ -174,31 +158,14 @@ export function MeetingHeaderPill({
                 </span>
               </div>
             )}
-            <div className="meeting-tooltip__row">
-              <span className="meeting-tooltip__label">Audio I/O:</span>
-              <span className="meeting-tooltip__value">
-                Mic: {meeting.is_using_mic ? "Active" : "Idle"} • Speakers:{" "}
-                {meeting.is_playing_audio ? "Active" : "Idle"} ({meeting.confidence}% conf)
-              </span>
-            </div>
-            <div className="meeting-tooltip__row">
-              <span className="meeting-tooltip__label">Audio Tap:</span>
-              <span className="meeting-tooltip__value meeting-tooltip__routing">
-                Ch 1 (Left): Your Voice • Ch 2 (Right): Meeting Audio
-              </span>
-            </div>
           </div>
 
           <div className="meeting-tooltip__footer">
-            {isRecordingCall ? (
-              <span className="meeting-tooltip__rec-tip">
-                Recording both speakers into isolated stereo tracks. Click central STOP when finished.
-              </span>
-            ) : (
-              <span className="meeting-tooltip__click-tip">
-                Click to record each side of the call on its own track
-              </span>
-            )}
+            <span className={isRecordingCall ? "meeting-tooltip__rec-tip" : "meeting-tooltip__click-tip"}>
+              {isRecordingCall
+                ? "Your microphone and the call audio are recorded on separate tracks."
+                : "Click to record your microphone and the call audio on separate tracks."}
+            </span>
           </div>
         </div>
       )}

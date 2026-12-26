@@ -48,12 +48,6 @@
     letter-spacing: -0.01em;
 }
 
-.vault-subtitle {
-    font-size: 12px;
-    color: var(--text-secondary);
-    margin: 2px 0 0 0;
-}
-
 .vault-close-btn {
     background: transparent;
     border: none;
@@ -431,3 +425,21 @@
 /* Done is an ordinary closing button, like the rest of the app's dialogs. */
 .vault-done-btn { background: rgba(var(--ink-rgb), 0.08); color: var(--text-primary); border: 1px solid var(--border-color); }
 .vault-done-btn:hover { background: rgba(var(--ink-rgb), 0.12); }
+
+/* Loading: rows shaped like people (avatar, name, details). */
+.vault-skeleton { display: flex; flex-direction: column; gap: 8px; }
+.vault-skeleton-row {
+    display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 6px 12px; align-items: center;
+    padding: 12px 14px; border: 1px solid rgba(var(--ink-rgb), 0.06); border-radius: 5px;
+}
+.vault-skeleton-row span {
+    display: block; height: 11px; border-radius: 4px;
+    background: linear-gradient(90deg, rgba(var(--ink-rgb), 0.05), rgba(var(--ink-rgb), 0.09), rgba(var(--ink-rgb), 0.05));
+    background-size: 200% 100%;
+    animation: vault-skeleton-shimmer 1.2s ease-in-out infinite;
+}
+.vault-skeleton-row .vault-skeleton-avatar { grid-row: span 2; width: 36px; height: 36px; border-radius: 50%; }
+.vault-skeleton-row .vault-skeleton-name { width: 120px; height: 13px; }
+.vault-skeleton-row .vault-skeleton-meta { width: 200px; max-width: 80%; }
+@keyframes vault-skeleton-shimmer { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .vault-skeleton-row span { animation: none; } }

@@ -81,7 +81,7 @@ export function MeetingToolsTab({
 
       <div className="meeting-maintenance-card">
         <h3>Re-transcribe recording</h3>
-        <p>Use the original recording to rebuild the transcript and speaker labels, with any speech model you've downloaded.</p>
+        <p>Rebuild the transcript and speaker labels from the original recording.</p>
         {speechModels.length > 0 && (
           <label className="meeting-model-pick">Transcribe with
             <select aria-label="Transcribe with" id="meetings-model-select" data-testid="meetings-model-select" value={meetingModelId ?? ""} disabled={busy}
@@ -105,10 +105,10 @@ export function MeetingToolsTab({
           </button>
           <button id="meetings-reprocess-btn" data-testid="meetings-reprocess-btn" type="button" className="turn-clip-btn" disabled={rerunDisabled}
             onClick={() => ask("reprocess_meeting")}>
-            {confirmPipeline ? "Confirm full reprocessing" : "Clean audio and rerun pipeline"}
+            {confirmPipeline ? "Confirm full reprocessing" : "Clean audio and re-transcribe"}
           </button>
-          {confirmPipeline && <><span>Rebuilds the transcript from cleaned audio. Separate mic/caller tracks allow echo cleanup; mixed recordings get noise cleanup. Manual turn labels and merge undo are replaced after success. Original audio, notes and tags are kept.</span><button id="meetings-reprocess-cancel-btn" data-testid="meetings-reprocess-cancel-btn" type="button" className="turn-clip-btn" onClick={() => onConfirmRerun(null)}>Cancel</button></>}
-          {confirmReseparate && <><span>Transcribes the recording again and rebuilds speaker turns; manual labels and merge undo are replaced after success. Notes and original recording are kept.</span><button id="meetings-reseparate-cancel-btn" data-testid="meetings-reseparate-cancel-btn" type="button" className="turn-clip-btn" onClick={() => onConfirmRerun(null)}>Cancel</button></>}
+          {confirmPipeline && <><span>Removes echo and noise, then rebuilds the transcript. Speaker labels you set by hand and merge undo are replaced. Original audio, notes and tags are kept.</span><button id="meetings-reprocess-cancel-btn" data-testid="meetings-reprocess-cancel-btn" type="button" className="turn-clip-btn" onClick={() => onConfirmRerun(null)}>Cancel</button></>}
+          {confirmReseparate && <><span>Speaker labels you set by hand and merge undo are replaced. Notes and the original recording are kept.</span><button id="meetings-reseparate-cancel-btn" data-testid="meetings-reseparate-cancel-btn" type="button" className="turn-clip-btn" onClick={() => onConfirmRerun(null)}>Cancel</button></>}
         </div>
       </div>
 

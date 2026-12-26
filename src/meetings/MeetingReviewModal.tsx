@@ -2,7 +2,7 @@ import { createPortal } from "react-dom";
 import React, { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { MeetingDetailRecord, ActionItem } from "../shared/types/meetings";
-import { IconX, IconCheck, IconPlay, IconStop, IconUsers, IconListCheck, IconTag, IconVideo } from "../shared/Icons";
+import { IconX, IconCheck, IconPlay, IconStop, IconUsers, IconListCheck, IconTag } from "../shared/Icons";
 import { useDialogFocus } from "../shared/useDialogFocus";
 import { useSpeakerModelInstalled } from "./useSpeakerModelInstalled";
 import { toggleSnippetPlayback } from "./snippetPlayback";
@@ -203,15 +203,9 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
             <div id="meeting-review-modal" data-testid="meeting-review-modal" ref={dialog} className="meeting-review-modal" role="dialog" aria-modal="true" aria-label="Edit meeting details" onClick={(e) => e.stopPropagation()}>
                 <div className="review-header">
                     <div style={{ flex: 1, minWidth: 0 }}>
-                        <div className="review-badge-row">
-                            <span className="review-platform-badge">
-                                <IconVideo size={12} />
-                                {getPlatformMeta(meeting.platform || "Call").label}
-                            </span>
-                            <span className="review-time-badge">
-                                {formatDurationMs(meeting.duration_ms)}
-                            </span>
-                        </div>
+                        <p className="review-meta">
+                            {getPlatformMeta(meeting.platform || "Call").label} · {formatDurationMs(meeting.duration_ms)}
+                        </p>
                         <input
                             aria-label="Meeting title"
                             id="meeting-review-title-input"
@@ -220,7 +214,7 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
                             className="review-title-input"
                             value={title}
                             onChange={(e) => setTitle(e.target.value)}
-                            placeholder="Meeting Title"
+                            placeholder="Meeting title"
                         />
                     </div>
                     <button type="button" id="meeting-review-close-modal-btn" data-testid="meeting-review-close-modal-btn" className="review-close-btn" onClick={requestDismiss} aria-label="Close modal" disabled={isSaving}>
@@ -299,7 +293,7 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
                                                     title="Listen to 3-second sample to verify who spoke"
                                                 >
                                                     {isPlaying ? <IconStop size={12} /> : <IconPlay size={12} />}
-                                                    <span>{isPlaying ? "Playing..." : "3s Clip"}</span>
+                                                    <span>{isPlaying ? "Stop" : "Play"}</span>
                                                 </button>
                                             )}
                                         </div>
@@ -313,7 +307,7 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
                         <div className="review-section">
                             <span className="review-section-title">
                                 <IconListCheck size={13} />
-                                Action Items Detected ({actionItems.filter((a) => a.status === "done").length}/{actionItems.length})
+                                Action items · {actionItems.filter((a) => a.status === "done").length} of {actionItems.length} done
                             </span>
                             <div className="review-actions-list">
                                 {actionItems.map((item, idx) => {
@@ -355,7 +349,7 @@ export const MeetingReviewModal: React.FC<MeetingReviewModalProps> = ({
                     </div>
                     <button id="meeting-review-save-btn" data-testid="meeting-review-save-btn" type="button" className="review-save-btn" onClick={handleSaveAndConfirm} disabled={isSaving}>
                         <IconCheck size={15} />
-                        <span>{isSaving ? "Saving…" : "Save & View Notes"}</span>
+                        <span>{isSaving ? "Saving…" : "Save and open"}</span>
                     </button>
                 </div>
             </div>

@@ -47,11 +47,13 @@ export function ImportBatchList({ items, percent, stage, onOpen }: {
                 // over a moving bar, rather than sitting at 0% or 100%.
                 const step = processing && !transcribing ? shortImportStage(stage) ?? (percent != null ? "Finishing…" : null) : null;
                 const live = transcribing || step != null;
+                const opens = item.status === "done" && item.meetingId != null;
                 return (
-                    <li key={index} className={`import-batch-row import-batch-row--${item.status}`} data-testid={`import-batch-row-${index}`}>
+                    <li key={index} className={`import-batch-row import-batch-row--${item.status}${opens ? " import-batch-row--opens" : ""}`} data-testid={`import-batch-row-${index}`}
+                        onClick={opens ? e => { if (!(e.target as HTMLElement).closest("button")) onOpen(item.meetingId!); } : undefined}>
                         <span className="import-batch-mark" aria-hidden="true" />
                         <span className="import-batch-title" title={item.error ? `${item.title}\n${item.error}` : item.title}>
-                            {item.status === "done" && item.meetingId != null ? (
+                            {opens ? (
                                 <button type="button" className="import-batch-open" id={`import-batch-open-${index}`} data-testid={`import-batch-open-${index}`}
                                     onClick={() => onOpen(item.meetingId!)}>{item.title}</button>
                             ) : item.title}

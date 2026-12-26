@@ -55,7 +55,7 @@ export function MeetingHistoryControls({ count, label = counted(count, "meeting"
 
         {error && <p id="meeting-history-error" data-testid="meeting-history-error" role="alert">{error}</p>}
         {report && <div id="meeting-history-duplicate-report" data-testid="meeting-history-duplicate-report" role="status"><p>{report.groups.length ? counted(report.groups.length, "duplicate candidate") : "No duplicate candidates found"} · {counted(report.checked_meetings, "meeting")} checked. {report.unavailable_audio > 0 ? `${counted(report.unavailable_audio, "recording")} unavailable; ${report.unavailable_audio === 1 ? "its transcript was" : "transcripts were"} still checked.` : ""}</p>
-            {report.groups.map((group, index) => <div key={index}><span>{group.kind === "identical_recording" ? "Identical recording" : "Matching transcript and duration — review to confirm"}: </span>
+            {report.groups.map((group, index) => <div key={index}><span>{group.kind === "identical_recording" ? "Identical recording" : "Same transcript and length, check before deleting"}: </span>
                 {group.meeting_ids.map(id => <button id={`meeting-history-open-${index}-${id}`} data-testid={`meeting-history-open-${index}-${id}`} type="button" key={id} className="turn-clip-btn" aria-label={`Open meeting ${id}`} onClick={() => onSelect(id)}>Open meeting #{id}</button>)}
             </div>)}
         </div>}

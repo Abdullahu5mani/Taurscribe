@@ -34,3 +34,14 @@ test("ticking a task saves only that task", async () => {
   expect(calls.find(c => c.cmd === "set_action_item_status")?.args).toEqual({ meetingId: 4, itemId: "a", status: "done" });
   expect(by(v, "my-task-4-a")).toBeUndefined();
 });
+
+test("a click anywhere on a task row opens its meeting, but not a click on its checkbox", async () => {
+  let opened: any = null;
+  const v = renderHook(() => MyTasks({ onOpen: (id, ms) => { opened = [id, ms]; }, onClose: () => {} })); await v.settle();
+  const at = (tag: string) => ({ target: { closest: (sel: string) => sel.split(",").some(s => s.trim() === tag) ? {} : null } });
+  by(v, "my-task-4-a").props.onClick(at("p"));
+  expect(opened).toEqual([4, 65000]);
+  opened = null;
+  by(v, "my-task-4-a").props.onClick(at("input"));
+  expect(opened).toBeNull();
+});

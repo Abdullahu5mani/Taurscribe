@@ -12,6 +12,7 @@ import { EXIT_MS, usePresence } from "../shared/usePresence";
 import { ignorableSite, ignoreSite } from "./ignoredSites";
 import { log } from "../shared/log";
 import type { MeetingInfo } from "./MeetingHeaderPill";
+import { IconVideo } from "../shared/Icons";
 
 export type { MeetingInfo };
 
@@ -275,19 +276,20 @@ export function MeetingBanner({ meeting, isRecording, isDictating = false, isPro
         >
             <div className="meeting-banner-left">
                 <div className="meeting-banner-icon-badge">
-                    <span style={{ fontSize: 16 }}>📹</span>
+                    <IconVideo size={15} aria-hidden="true" />
                     <span className="meeting-banner-pulse" />
                 </div>
                 <div className="meeting-banner-text">
                     <div className="meeting-banner-title">
-                        <span className="meeting-platform-tag">{platformDisplayName}</span>
                         <span className="meeting-title-label">{displayTitle}</span>
+                        {/* Without a window title the title already names the platform. */}
+                        {titleStr && <span className="meeting-platform-tag">{platformDisplayName}</span>}
                     </div>
                     <div className="meeting-banner-sub">
                         {isProcessing ? "Finishing the previous recording…"
                             : discarding
                             ? (isRecording ? (waiting ? WAITING_TEXT : `Recording this call • press ✕ within ${autoRecordCountdown}s to discard it`) : "Starting to record this call…")
-                            : "Active Call Detected • Ready for Dual-Channel Recording (Mic + Call Audio)"}
+                            : "Call detected"}
                     </div>
                 </div>
             </div>
@@ -305,9 +307,9 @@ export function MeetingBanner({ meeting, isRecording, isDictating = false, isPro
                         cancelAutoRecord();
                         onStartDualRecording();
                     }}
-                    title="Record your voice on Channel 1 and call participants on Channel 2"
+                    title="Records your microphone and the call audio on separate tracks"
                 >
-                    <span>Record Call</span>
+                    <span>Record call</span>
                 </button>}
 
                 {site && <button

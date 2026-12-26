@@ -272,11 +272,6 @@ export function MeetingDetail(props: MeetingDetailProps) {
   const myName = useMyName();
   const who = (speaker: string) => shownName(speaker, myName);
   const meetingSpeakers = useMemo(() => Array.from(new Map((record?.turns ?? []).map(turn => [turn.speaker_id, turn])).values()), [record?.turns]);
-  // Real speakers only, as in the legend and the Speakers tab: "Background noise" is not a speaker.
-  // The stored count (until the turns load) still includes it.
-  const realSpeakerCount = record?.turns?.length
-    ? meetingSpeakers.filter(person => person.speaker_id !== "background").length
-    : record?.speaker_count ?? 0;
   const speakerStats = useMemo(() => {
     const stats = new Map<string, SpeakerStat>();
     let next = 0, total = 0;
@@ -578,20 +573,29 @@ export function MeetingDetail(props: MeetingDetailProps) {
           </button>
         </div>}
         {toolbarError && <p id="meetings-toolbar-error" data-testid="meetings-toolbar-error" className="detail-toolbar-error" role="alert">{toolbarError}</p>}
-        <div className="meeting-detail-empty">
-          {loadingDetail && isVisible ? "Loading meeting transcript..." : failed ? <>
+        {failed ? (
+          <div className="meeting-detail-empty">
             <IconVideo size={36} style={{ opacity: 0.2 }} />
             <h4>Couldn't open this meeting</h4>
             <p id="meeting-detail-load-error" data-testid="meeting-detail-load-error" role="alert" style={{ fontSize: "12px", maxWidth: "260px" }}>{loadError}</p>
             <button id="meetings-detail-retry" data-testid="meetings-detail-retry" type="button" className="turn-clip-btn" onClick={() => void loadMeetingDetail()}>Try again</button>
-          </> : <>
-            <IconVideo size={36} style={{ opacity: 0.2 }} />
-            <h4>Select a meeting to view transcript</h4>
-            <p style={{ fontSize: "12px", maxWidth: "260px" }}>
-              Review the full speaker-diarized transcript, listen to call audio, and compare speaker previews.
-            </p>
-          </>}
-        </div>
+          </div>
+        ) : (
+          // Until the meeting is read: one placeholder shaped like the page, never an empty message.
+          <div className="meeting-detail-skeleton" data-testid="meeting-detail-skeleton" role="status" aria-label="Loading meeting">
+            <span className="meeting-skeleton-title" />
+            <span className="meeting-skeleton-meta" />
+            <span className="meeting-skeleton-tabs" />
+            {[0, 1, 2].map(row => (
+              <span key={row} className="meeting-skeleton-passage">
+                <span className="meeting-skeleton-avatar" />
+                <span className="meeting-skeleton-name" />
+                <span className="meeting-skeleton-line" />
+                <span className="meeting-skeleton-line meeting-skeleton-line--short" />
+              </span>
+            ))}
+          </div>
+        )}
       </div>
     );
   }
@@ -647,7 +651,7 @@ export function MeetingDetail(props: MeetingDetailProps) {
               )}
               <button id="meetings-copy-transcript-btn" data-testid="meetings-copy-transcript-btn" type="button" className="detail-tool-btn" onClick={() => onCopyTranscript(selected)} title="Copy full meeting transcript to clipboard">
                 <span className="copy-swap-icon" key={copiedTranscript ? "done" : "copy"}>{copiedTranscript ? <IconCheck size={12} /> : <IconCopy size={12} />}</span>
-                <span>{copiedTranscript ? "Copied" : "Copy Transcript"}</span>
+                <span>{copiedTranscript ? "Copied" : "Copy transcript"}</span>
               </button>
               <button id="meetings-export-markdown-btn" data-testid="meetings-export-markdown-btn" type="button" className="detail-tool-btn" onClick={() => onExport("markdown", selected)} title="Export transcript as Markdown">
                 {exportedNotes ? <IconCheck size={12} /> : <IconDownloadFile size={13} />}
@@ -695,7 +699,6 @@ export function MeetingDetail(props: MeetingDetailProps) {
             <span className="detail-meta-item">{new Date(selected.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" })}, {new Date(selected.created_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}</span>
             <span className="detail-meta-item">{formatDurationMs(selected.duration_ms)}</span>
             <DeviceChip origin={selected.origin_device} className="detail-meta-item" />
-            <span className="detail-meta-item">{realSpeakerCount} {realSpeakerCount === 1 ? "speaker" : "speakers"}</span>
             {transcriptionLabel(selected)}
             <MeetingTags key={`tags-${selected.id}`} meetingId={selected.id} onChanged={() => { void onMeetingsChanged(); }} />
           </div>
@@ -719,8 +722,8 @@ export function MeetingDetail(props: MeetingDetailProps) {
         {(selected.audio_missing || audioFailed || (selected.clips_missing ?? 0) > 0) && (
           <div id="meeting-audio-missing" data-testid="meeting-audio-missing" className="meeting-audio-missing" role="status">
             {(selected.audio_missing || audioFailed)
-              ? "Audio file missing — the recording was deleted or moved. The transcript is complete."
-              : `${selected.clips_missing} speaker clip${selected.clips_missing === 1 ? " is" : "s are"} missing — the transcript is complete.`}
+              ? "Audio file missing: the recording was deleted or moved. The transcript is complete."
+              : `${selected.clips_missing} speaker clip${selected.clips_missing === 1 ? " is" : "s are"} missing. The transcript is complete.`}
           </div>
         )}
         <div ref={detailTabsRef} id="meetings-detail-tablist" data-testid="meetings-detail-tablist" className={`meeting-detail-tabs${tabIndicator.ready ? " meeting-detail-tabs--sliding" : ""}`} role="tablist" aria-label="Meeting view" onKeyDown={e => {

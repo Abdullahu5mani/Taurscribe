@@ -5,6 +5,7 @@ import { renderHook } from "../hookHarness";
 // sample-cycling failures are shown, and cycling updates the shown clip.
 let vault: any[];
 let failures: Record<string, string>;
+let pendingList: Promise<any[]> | null = null;
 const calls: { cmd: string; args: any }[] = [];
 const realCore = { ...(await import("@tauri-apps/api/core")) };
 mock.module("@tauri-apps/api/core", () => ({
@@ -15,7 +16,7 @@ mock.module("@tauri-apps/api/core", () => ({
         if (failures[cmd]) throw failures[cmd];
         switch (cmd) {
             case "get_download_status": return [{ id: "speaker-ecapa", downloaded: true }, ...args.modelIds.map((id: string) => ({ id, downloaded: true }))];
-            case "list_speaker_vault": return vault;
+            case "list_speaker_vault": return pendingList ?? vault;
             case "delete_speaker_from_vault": vault = vault.filter((s) => s.id !== args.speakerId); return null;
             case "rename_vault_speaker": vault = vault.map((s) => s.id === args.speakerId ? { ...s, name: args.newName } : s); return null;
             case "cycle_vault_speaker_snippet": return ["/clips/alice-2.wav", 1];
@@ -44,6 +45,7 @@ let updates: number;
 beforeEach(() => {
     calls.length = 0;
     failures = {};
+    pendingList = null;
     updates = 0;
     vault = [
         { id: "p1", name: "Alice", meeting_count: 3, last_seen: "2026-10-01T00:00:00Z", snippet_path: "/clips/alice-1.wav", candidate_snippets: ["/clips/alice-1.wav", "/clips/alice-2.wav"] },
@@ -163,13 +165,14 @@ test("closing the vault stops the clip it is playing", async () => {
         await view.settle();
         byTest(view.handle.current, "speaker-vault-play-p1").props.onClick();
         await view.settle();
-        expect(textOf(byTest(view.handle.current, "speaker-vault-play-p1"))).toContain("Playing");
+        expect(textOf(byTest(view.handle.current, "speaker-vault-play-p1"))).toContain("Stop");
         expect(clips[0].src).toBe("/clips/alice-1.wav");
         expect(clips[0].paused).toBe(false);
         byTest(view.handle.current, "speaker-vault-play-p1").props.onClick();
         await view.settle();
         expect(clips[0].paused).toBe(true);
-        expect(textOf(byTest(view.handle.current, "speaker-vault-play-p1"))).toContain("3s Clip");
+        expect(textOf(byTest(view.handle.current, "speaker-vault-play-p1"))).toContain("Play");
+        expect(textOf(byTest(view.handle.current, "speaker-vault-play-p1"))).not.toContain("Stop");
         byTest(view.handle.current, "speaker-vault-play-p1").props.onClick();
         await view.settle();
         const pauses = clips.at(-1)!.pauses;
@@ -214,7 +217,7 @@ test("switching clips while one plays goes on to play the next one", async () =>
         await byTest(view.handle.current, "speaker-vault-cycle-sample-p1").props.onClick();
         await view.settle();
         expect(clips.map(clip => [clip.src, clip.paused])).toEqual([["/clips/alice-1.wav", true], ["/clips/alice-2.wav", false]]);
-        expect(textOf(byTest(view.handle.current, "speaker-vault-play-p1"))).toContain("Playing");
+        expect(textOf(byTest(view.handle.current, "speaker-vault-play-p1"))).toContain("Stop");
         // Nothing playing: the next clip is only picked, not started.
         byTest(view.handle.current, "speaker-vault-play-p1").props.onClick();
         await view.settle();
@@ -238,4 +241,16 @@ test("a people list that can't be read says so, not that nobody is saved", async
     await view.settle();
     expect(textOf(view.handle.current)).toContain("Alice");
     expect(textOf(view.handle.current)).not.toContain("Couldn't read the people list");
+});
+
+test("while the list loads it shows placeholder rows, never \"No people saved yet\"", async () => {
+    let finish!: (list: any[]) => void;
+    pendingList = new Promise(resolve => { finish = resolve; });
+    const view = await open();
+    expect(byTest(view.handle.current, "speaker-vault-skeleton")).toBeDefined();
+    expect(textOf(view.handle.current)).not.toContain("No people saved yet");
+    finish([]);
+    await view.settle();
+    expect(byTest(view.handle.current, "speaker-vault-skeleton")).toBeUndefined();
+    expect(textOf(view.handle.current)).toContain("No people saved yet");
 });

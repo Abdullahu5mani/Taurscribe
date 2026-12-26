@@ -147,8 +147,8 @@ test("a Discord call asks the recording to wait for others first, and says so wh
     backend.handlers.set("get_meeting_waiting", () => true);
     await view.update({ isRecording: true });
     expect(subline()).toBe(WAITING_TEXT);
-    expect(screen.getByText("Discord")).toBeTruthy();
-    expect(screen.getByText("Discord Call")).toBeTruthy(); // no window title
+    expect(screen.getByText("Discord Call")).toBeTruthy(); // no window title, so the title names the platform
+    expect(screen.queryByText("Discord")).toBeNull();
     // Someone talks: the backend says so and the usual discard line returns.
     await act(async () => { backend.emit("meeting-waiting", false); });
     expect(subline()).toMatch(/press ✕ within \ds to discard it/);
@@ -189,7 +189,7 @@ test("a dismissed browser call stays dismissed for 30 s after it disappears, the
     await advance(CALL_RESTART_GRACE_MS + 10);
     await view.update({ meeting: meetTab });
     expect(banner()).not.toBeNull();
-    expect(subline()).toContain("Active Call Detected");
+    expect(subline()).toBe("Call detected");
 });
 
 test("a desktop app's call is known by its process, so a dismissal ends with that call", async () => {

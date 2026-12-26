@@ -18,15 +18,13 @@
 .venroll-passage {
   margin: 0;
   padding: 12px 14px;
-  border-left: 2px solid var(--border-hover, rgba(var(--ink-rgb), 0.2));
-  border-radius: 0 var(--radius-md, 10px) var(--radius-md, 10px) 0;
+  border-radius: var(--radius-md, 10px);
   background: rgba(var(--ink-rgb), 0.03);
   font-size: 14.5px;
   line-height: 1.7;
   color: var(--text-primary);
 }
 .venroll--live .venroll-passage {
-  border-left-color: var(--brand, var(--brand));
   background: rgba(var(--brand-rgb, 240, 160, 80), 0.05);
 }
 /* While reading, the words not reached yet are dimmer. */

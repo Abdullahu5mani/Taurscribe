@@ -226,7 +226,7 @@ export function SpeakerNamingDialog({ meetingId, speakers, turns, audioUrl, know
                 <label className="speaker-naming-oneoff" htmlFor="speaker-naming-oneoff">
                     <input type="checkbox" id="speaker-naming-oneoff" data-testid="speaker-naming-oneoff" checked={oneOff} disabled={saving}
                         onChange={e => setOneOff(e.target.checked)} />
-                    <span>One-off speaker: name them in this meeting only, and don't remember their voice</span>
+                    <span>This meeting only: don't remember their voice</span>
                 </label>
                 {onMerge && others.length > 0 && (
                     <div className="speaker-naming-group" data-testid="speaker-naming-same-as">

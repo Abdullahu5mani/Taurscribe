@@ -235,7 +235,7 @@ export function InPersonPanel({
                             <span className="inperson-meter-fill" style={{ width: `${Math.round(Math.min(1, level) * 100)}%` }} />
                         </span>
                         <span className="inperson-meter-hint">
-                            {isPaused ? "Paused" : quiet ? "Quiet — move the microphone closer to whoever's talking" : "Hearing the room"}
+                            {isPaused ? "Paused" : quiet ? "Quiet: move the microphone closer to whoever's talking" : "Hearing the room"}
                         </span>
                     </div>
                 )}
@@ -253,8 +253,8 @@ export function InPersonPanel({
                 ) : (
                     <p className="inperson-intro">
                         {onePerson
-                            ? "Records one person on this computer's microphone, such as a talk, a lecture or a voice memo. When you stop, the whole recording is kept as one speaker and appears below."
-                            : "Records everyone in the room on this computer's microphone; put it where everyone can be heard. When you stop, Taurscribe works out who said what (up to about 5 people work best) and the meeting appears below."}
+                            ? "Records one person on this computer's microphone, such as a talk or a voice memo, kept as one speaker."
+                            : "Records the room on this computer's microphone; put it where everyone can be heard. When you stop, Taurscribe works out who said what (best with up to 5 people)."}
                     </p>
                 )}
             </div>

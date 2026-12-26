@@ -140,7 +140,7 @@ export function MeetingDetailSummaryTab({
       )}
       {meeting.summary.length > 0 ? (
         <ul className="meeting-summary-list">{meeting.summary.map((point, i) => <li key={i}>{point}</li>)}</ul>
-      ) : <p className="meeting-summary-empty">No summary was made for this meeting. The full conversation is in Transcript.</p>}
+      ) : <p className="meeting-summary-empty">No summary yet.</p>}
       <MeetingActionDrafts key={`action-drafts-${meeting.id}`} meetingId={meeting.id} useGpu={useGpu}
         heading={<>Action items{actionItems.length > 0 && <span> · {actionItems.filter(item => item.status === "done").length} of {actionItems.length} done</span>}</>}
         blocked={isRecording || importBlocked || speakerBusy} onOpenModels={onOpenModels}
@@ -156,7 +156,7 @@ export function MeetingDetailSummaryTab({
               <label>
                 <input aria-label={`Mark action item complete: ${item.task}`} type="checkbox" id={`meetings-action-${item.id || i}`} data-testid={`meetings-action-${item.id || i}`}
                   checked={item.status === "done"} onChange={() => void toggleActionItem(i)} />
-                <span>{item.assignee && item.assignee !== "Unassigned" && <strong>{who(item.assignee)} — </strong>}{item.task}
+                <span>{item.assignee && item.assignee !== "Unassigned" && <strong>{who(item.assignee)}: </strong>}{item.task}
                   {item.evidence?.deadline && <small className="meeting-action-timing"> · {item.evidence.deadline}</small>}
                 </span>
               </label>

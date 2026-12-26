@@ -198,6 +198,8 @@ export function MeetingsPanel({
   const [meetings, setMeetings] = useState<MeetingSummaryRecord[]>([]);
   const [selectedMeetingId, setSelectedMeetingId] = useState<number | null>(null);
   const [loadingList, setLoadingList] = useState(false);
+  // False until the list is first read, so "No meetings yet" never shows before it is.
+  const [listLoaded, setListLoaded] = useState(false);
   const [listError, setListError] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedPlatform, setSelectedPlatform] = useState("All");
@@ -346,7 +348,7 @@ export function MeetingsPanel({
       log.error("Failed to load meetings list:", err);
       if (request === listRequestRef.current) setListError(String(err));
     } finally {
-      if (request === listRequestRef.current) setLoadingList(false);
+      if (request === listRequestRef.current) { setLoadingList(false); setListLoaded(true); }
     }
   }, [selectMeeting]);
 
@@ -418,6 +420,7 @@ export function MeetingsPanel({
       ++listRequestRef.current;
       setMeetings([]);
       setLoadingList(false);
+      setListLoaded(false);
     }
   }, [searchQuery, selectedPlatform, showArchived, historyPages, isVisible, loadMeetings]);
   const focusHandled = useRef(onFocusHandled);
@@ -692,8 +695,6 @@ export function MeetingsPanel({
   };
   const runMenu = (action: () => void) => () => { setMoreOpen(false); action(); };
   const waitingForOthers = useMeetingWaiting(isRecordingCall) && isRecordingCall;
-  // Not "0 meetings": nobody knows how many there are.
-  const unreadable = !!listError && meetings.length === 0;
   // The backend counts the library; a search, filter or the archive counts what is listed.
   const narrowed = !!searchQuery.trim() || selectedPlatform !== "All";
   const canLoadMore = meetings.length >= historyPages * 100;
@@ -729,7 +730,6 @@ export function MeetingsPanel({
       <div className="meeting-workspace-header">
         <div className="meeting-workspace-title">
           <h1>Meetings</h1>
-          <p>{unreadable ? "Your meetings can't be read right now" : `${countLabel} · ${formatTotalDuration(listedMs)}`}</p>
         </div>
         <div className="meeting-workspace-actions">
           {isRecording && onBookmarkRecording && (
@@ -787,7 +787,7 @@ export function MeetingsPanel({
         <div id="meetings-no-model" data-testid="meetings-no-model" className="meeting-processing-card meeting-no-model-card" role="status">
           <div className="meeting-processing-body">
             <span className="meeting-processing-label">No speech model downloaded</span>
-            <span className="meeting-processing-detail">Meetings need one to transcribe imports and recordings. Cohere Transcribe 2 Nano suits most computers. This goes away once one is installed.</span>
+            <span className="meeting-processing-detail">Meetings need one to transcribe recordings and imports. Cohere Transcribe 2 Nano suits most computers.</span>
           </div>
           {onOpenModelSettings && <button id="meetings-no-model-open" data-testid="meetings-no-model-open" className="detail-tool-btn" type="button" onClick={onOpenModelSettings}>Get a model</button>}
         </div>
@@ -800,11 +800,10 @@ export function MeetingsPanel({
             <div className="meeting-live-meta">
               <div className="meeting-live-title-row">
                 <span className="meeting-live-title">{activeMeeting?.title.trim() || (activeMeeting ? `${activeMeeting.platform} Call` : "Call recording")}</span>
-                <span className="meeting-card-platform-badge">{activeMeeting?.platform.toUpperCase() || "CALL"}</span>
               </div>
               <span className="meeting-live-sub">
                 {isRecordingCall && <span aria-label="Recording duration" style={{ fontVariantNumeric: "tabular-nums" }}>{recordingClock} · </span>}
-                {isRecordingCall ? (callEnded ? "Call no longer detected · recording continues" : waitingForOthers ? WAITING_TEXT : "Dual-channel recording in progress...") : "Live meeting detected"}
+                {isRecordingCall ? (callEnded ? "Call no longer detected · recording continues" : waitingForOthers ? WAITING_TEXT : "Recording your mic and the call") : "Live meeting detected"}
                 {" • "}
                 {activeMeeting?.app_name || "System audio"}
               </span>
@@ -814,11 +813,12 @@ export function MeetingsPanel({
           <div>
             {isRecordingCall ? (
               <button id="meetings-stop-recording-btn" data-testid="meetings-stop-recording-btn" type="button" className="meeting-live-btn meeting-live-btn--stop" onClick={onStopRecording}>
-                <IconStop size={14} /><span>Stop & Transcribe Call</span>
+                <IconStop size={14} /><span>Stop and transcribe</span>
               </button>
             ) : (
-              <button id="meetings-record-call-btn" data-testid="meetings-record-call-btn" type="button" className="meeting-live-btn meeting-live-btn--record" onClick={onStartDualRecording}>
-                <IconRecord size={14} /><span>Record Call (Mic + Audio)</span>
+              <button id="meetings-record-call-btn" data-testid="meetings-record-call-btn" type="button" className="meeting-live-btn meeting-live-btn--record" onClick={onStartDualRecording}
+                title="Records your microphone and the call audio on separate tracks">
+                <IconRecord size={14} /><span>Record call</span>
               </button>
             )}
           </div>
@@ -829,10 +829,10 @@ export function MeetingsPanel({
         onOpen={liveInPane && liveOpen ? undefined : openLive} />}
 
       <div className={`meeting-catalog-layout ${selectedMeetingId || showImportPreview || liveDraft || (liveInPane && liveOpen) ? "has-selected-meeting" : ""}`}>
-        <MeetingLibrary meetings={meetings} loading={loadingList} loadError={listError} onRetry={() => void loadMeetings()} selectedId={selectedMeetingId} searchQuery={searchQuery} onSearch={setSearchQuery}
+        <MeetingLibrary meetings={meetings} loading={loadingList} loaded={listLoaded} loadError={listError} onRetry={() => void loadMeetings()} selectedId={selectedMeetingId} searchQuery={searchQuery} onSearch={setSearchQuery}
           platform={selectedPlatform} onPlatform={setSelectedPlatform} platforms={availablePlatforms} showArchived={showArchived} onArchiveView={switchArchiveView}
           onOpen={selectMeeting} onOpenAt={openMeetingAt} onOpenMenu={openMeetingMenuAt} onLoadMore={() => setHistoryPages(pages => pages + 1)}
-          canLoadMore={canLoadMore} historyCount={total("count") + total("archived")} countLabel={countLabel}
+          canLoadMore={canLoadMore} historyCount={total("count") + total("archived")} countLabel={listLoaded ? `${countLabel} · ${formatTotalDuration(listedMs)}` : "\u00a0"}
           recording={isRecordingCall} recordingClock={recordingClock} activeMeeting={activeMeeting} liveSelected={!selectedMeetingId && !showImportPreview} onOpenLive={openLive}
           processing={libraryProcessing} onOpenImported={id => { setSelectedPlatform("All"); setSearchQuery(""); selectMeeting(id); }}
           onReadPreview={openImportPreview} onReadLiveDraft={jobId => void openLiveDraft(jobId)} onStopProcessing={() => void stopProcessing()} onDismissStopped={() => setProcessingStopped(false)} onDismissError={id => setFailures(current => current.filter(failure => id == null ? !failure.imported : failure.id !== id))}
@@ -885,11 +885,11 @@ export function MeetingsPanel({
           </div>
         ) : (
           <div className="meeting-detail-card">
-            <div className="meeting-detail-empty">
+            {/* Blank until the list answers: it usually opens a meeting. */}
+            {listLoaded && <div className="meeting-detail-empty">
               <IconVideo size={36} style={{ opacity: 0.2 }} />
-              <h4>Select a meeting to view transcript</h4>
-              <p style={{ fontSize: "12px", maxWidth: "260px" }}>Review the full speaker-diarized transcript, listen to call audio, and compare speaker previews.</p>
-            </div>
+              <h4>Select a meeting</h4>
+            </div>}
           </div>
         )}
       </div>

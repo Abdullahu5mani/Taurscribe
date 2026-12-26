@@ -37,7 +37,9 @@ export function MyTasks({ onOpen, onClose, onChanged }: { onOpen: (meetingId: nu
   const open = (items ?? []).filter(o => o.item.status !== "done"), done = (items ?? []).filter(o => o.item.status === "done");
   const row = (o: OwedItem) => {
     const ev = o.item.evidence, deadline = ev?.deadline?.trim();
-    return <li key={`${o.meeting_id}:${o.item.id}`} className={`my-task${o.item.status === "done" ? " my-task--done" : ""}`} data-testid={`my-task-${o.meeting_id}-${o.item.id}`}>
+    return <li key={`${o.meeting_id}:${o.item.id}`} className={`my-task${o.item.status === "done" ? " my-task--done" : ""}`} data-testid={`my-task-${o.meeting_id}-${o.item.id}`}
+      // The whole row opens the meeting; the checkbox and the link keep their own clicks.
+      onClick={e => { if (!(e.target as HTMLElement).closest("input, button")) onOpen(o.meeting_id, ev?.start_ms); }}>
       <input type="checkbox" className="meeting-action-draft-check" id={`my-task-check-${o.meeting_id}-${o.item.id}`} data-testid={`my-task-check-${o.meeting_id}-${o.item.id}`}
         aria-label={`Done: ${o.item.task}`} checked={o.item.status === "done"} disabled={busy !== null} onChange={() => void toggle(o)} />
       <div className="my-task-body">
@@ -54,13 +56,15 @@ export function MyTasks({ onOpen, onClose, onChanged }: { onOpen: (meetingId: nu
   return <section className={`meeting-processing-card my-tasks${leavingClass(leaving)}`} id="my-tasks" data-testid="my-tasks" aria-label="Your action items">
     <div className="meeting-processing-body">
       <div className="meeting-processing-top-row">
-        <span className="meeting-processing-label">What you owe</span>
+        <span className="meeting-processing-label">My tasks</span>
         <span className="meeting-processing-elapsed">{items && !unread ? `${open.length} open` : ""}</span>
         <button type="button" className="accessibility-banner-dismiss" id="my-tasks-close" data-testid="my-tasks-close" aria-label="Close" onClick={onClose}>✕</button>
       </div>
-      {items === null ? <p className="bulk-names-muted">Loading…</p>
+      {items === null ? <div className="my-tasks-skeleton" data-testid="my-tasks-skeleton" role="status" aria-label="Loading your tasks">
+          {[0, 1, 2].map(i => <div key={i} className="my-task-skeleton library-skeleton" aria-hidden="true"><span /><span /></div>)}
+        </div>
         : unread ? <p className="bulk-names-muted">Couldn't read your action items. Close this and open it again to retry.</p>
-        : !items.length ? <p className="bulk-names-muted">Nothing is assigned to you yet. Add action items in a meeting, or name yourself "You" (the Me button) or set Your name in Settings so tasks find you.</p>
+        : !items.length ? <p className="bulk-names-muted">Nothing is assigned to you yet. Tasks find you by your name in Settings, or when you are named "You" in a meeting.</p>
         : <>
           {open.length ? <ul className="my-tasks-list">{open.map(row)}</ul> : <p className="bulk-names-muted">All done.</p>}
           {done.length > 0 && <button type="button" className="meeting-action-draft-link my-tasks-done-toggle" id="my-tasks-show-done" data-testid="my-tasks-show-done" onClick={() => setShowDone(v => !v)}>{showDone ? "Hide" : "Show"} {done.length} done</button>}

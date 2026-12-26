@@ -51,7 +51,7 @@ const panel = async () => {
     await waitFor(() => expect(!!document.getElementById("meetings-card-1")).toBe(true));
     return view;
 };
-const header = () => document.querySelector(".meeting-workspace-title p")!.textContent!;
+const footerCount = () => document.querySelector(".meeting-history-count")!.textContent!;
 
 test("dictating during a call applies replacements, cleanup and snippets, and keeps that text", async () => {
     backend.handlers.set("stop_meeting_dictation", () => ({ text: "tell jon brb", history_id: 7 }));
@@ -95,7 +95,7 @@ test("Edit details shows readable values, leaves out background noise and works 
     await waitFor(() => expect(!!document.querySelector(".meeting-review-modal")).toBe(true));
     await settle();
     const modal = document.querySelector<HTMLElement>(".meeting-review-modal")!;
-    const badges = document.querySelector(".review-badge-row")!.textContent!;
+    const badges = document.querySelector(".review-meta")!.textContent!;
     expect(badges).toContain("Google Meet");
     expect(badges).not.toContain("1860s");
     expect([...modal.querySelectorAll("input")].map(i => i.value)).not.toContain("Background noise");
@@ -154,14 +154,14 @@ test("the filter menu closes on Escape from its button and on a click elsewhere"
     expect(open()).toBe("true");
 });
 
-test("the header counts what a search found, not the whole library", async () => {
+test("the list's count says what a search found, not the whole library, and only once", async () => {
     backend.handlers.set("get_meeting_platform_counts", () => [{ platform: "meet", count: 2 }]);
     backend.handlers.set("list_meetings", (args) => JSON.stringify(args).includes("pricing") ? [list[1]] : list);
     await panel();
-    await waitFor(() => expect(header()).toBe("2 meetings · 49 min"));
+    await waitFor(() => expect(footerCount()).toBe("2 meetings · 49 min"));
     fireEvent.change(screen.getByTestId("meetings-search-input"), { target: { value: "pricing" } });
-    await waitFor(() => expect(header()).toBe("1 match · 18 min"));
-    expect(document.querySelector(".meeting-history-count")!.textContent).toBe("1 match");
+    await waitFor(() => expect(footerCount()).toBe("1 match · 18 min"));
+    expect(document.querySelector(".meeting-workspace-title")!.textContent).toBe("Meetings");
 });
 
 test("a failed meeting's message stays when the next one starts and finishes", async () => {

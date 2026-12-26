@@ -333,7 +333,7 @@ function ExcerptToolbar({ excerptMode, excerptRange, blocks, audioUnavailable, c
   const status = !excerptRange
     ? "Pick the first passage, then the last."
     : count === 1
-      ? `1 passage · ${formatSeconds(blocks[lo].start_ms / 1000)} — pick the last one to extend`
+      ? `1 passage · ${formatSeconds(blocks[lo].start_ms / 1000)}. Pick the last one to extend.`
       : `${count} passages · ${formatSeconds(blocks[lo].start_ms / 1000)}–${formatSeconds(blocks[hi].end_ms / 1000)}`;
   return (
     <div className={`excerpt-toolbar${excerptMode ? " excerpt-toolbar--active" : ""}`}>

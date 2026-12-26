@@ -44,15 +44,10 @@
   border: 0; border-radius: 5px;
   transition: background var(--motion-quick);
 }
-.meetings-panel--workspace .meeting-list-card::before {
-  content: ""; position: absolute; left: 4px; top: 12px; bottom: 12px; width: 2px; border-radius: 2px;
-  background: transparent; transition: background var(--motion-quick);
-}
 .meetings-panel--workspace .meeting-list-card:hover { background: var(--studio-row-hover); }
 .meetings-panel--workspace .meeting-list-card.selected {
   background: rgba(var(--ink-rgb), 0.06); box-shadow: none; border: 0;
 }
-.meetings-panel--workspace .meeting-list-card.selected::before { background: var(--brand); }
 .meetings-panel--workspace .meeting-card-title { margin: 0 0 6px; font-size: 14px; font-weight: 500; line-height: 1.35; }
 
 /* ── Processing card ──────────────────────────────────── */
@@ -72,7 +67,7 @@
 .import-batch-row--processing { background: rgba(var(--ink-rgb), 0.035); color: var(--text-primary); }
 .import-batch-mark { width: 7px; height: 7px; margin-left: 3px; border-radius: 50%; border: 1.5px solid var(--text-muted); box-sizing: border-box; }
 .import-batch-row--processing .import-batch-mark { border: 0; background: var(--brand); animation: importBatchPulse 1.4s ease-in-out infinite; }
-.import-batch-row--done .import-batch-mark { border: 0; background: var(--success); }
+.import-batch-row--done .import-batch-mark { border: 0; background: var(--text-muted); }
 .import-batch-row--failed .import-batch-mark { border: 0; background: var(--error-light); }
 .import-batch-row--stopped .import-batch-mark { border-style: dashed; }
 .import-batch-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -81,6 +76,8 @@
 .import-batch-open:hover { color: var(--text-primary); text-decoration-color: currentColor; }
 .import-batch-open:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 3px; }
 .import-batch-status { font-variant-numeric: tabular-nums; color: var(--text-muted); white-space: nowrap; }
+.import-batch-row--opens { cursor: pointer; }
+.import-batch-row--opens:hover { background: rgba(var(--ink-rgb), 0.04); }
 .import-batch-row--processing .import-batch-status { color: var(--text-primary); }
 .import-batch-bar { grid-column: 2 / -1; height: 3px; margin-top: 5px; border-radius: 3px; background: rgba(var(--ink-rgb), 0.08); overflow: hidden; }
 .import-batch-bar > span { display: block; height: 100%; background: var(--brand); transition: width 0.4s var(--ease-smooth, ease); }
@@ -170,7 +167,7 @@ html .meeting-detail-tabs > .meeting-tab-indicator { width: 100px; transform-ori
 .meetings-panel--workspace .turn-bubble:hover { background: var(--studio-row-hover); }
 .meetings-panel--workspace .turn-bubble--spoken {
   background: color-mix(in srgb, var(--tone) 9%, transparent);
-  box-shadow: inset 2px 0 var(--tone);
+  box-shadow: none;
   border-bottom: 0;
 }
 .meetings-panel--workspace .turn-header .turn-speaker-avatar {
@@ -398,15 +395,12 @@ html .meeting-detail-tabs > .meeting-tab-indicator { width: 100px; transform-ori
 .meeting-row-meta > span + span::before { content: "·"; margin: 0 6px; }
 /* A narrow list wraps the meta line between fields instead of cutting one off. */
 .meetings-panel--workspace .meeting-row-meta { white-space: normal; overflow: visible; flex-wrap: wrap; row-gap: 2px; }
-.meeting-row-platform { display: inline-flex; align-items: center; gap: 5px; }
-.meeting-row-platform > i { width: 6px; height: 6px; border-radius: 50%; background: var(--platform, var(--text-muted)); }
 /* The call being recorded, as a row (a <button>, so it needs the row's look back). */
 .meeting-live-row { width: 100%; margin-bottom: 6px; text-align: left; font: inherit; color: inherit; background: rgba(var(--recording-rgb, 220, 38, 38), 0.06); }
 .meeting-live-row:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
 .meeting-live-row-now { display: inline-flex; align-items: center; gap: 5px; color: var(--recording); font-weight: 600; }
 .meeting-live-row-now > i { width: 6px; height: 6px; border-radius: 50%; background: var(--recording); animation: live-transcript-beat 1.4s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .meeting-live-row-now > i { animation: none; } }
-.meetings-panel--workspace .meeting-list-card.selected::before { background: var(--text-primary); }
 
 /* ── ⋯ menu ───────────────────────────────────────────── */
 .meeting-more { position: relative; }
@@ -574,6 +568,13 @@ html .meeting-detail-tabs > .meeting-tab-indicator { width: 100px; transform-ori
 .my-tasks-list { list-style:none; margin:8px 0 0; padding:0; }
 .my-task { display:grid; grid-template-columns:18px minmax(0,1fr); gap:10px; padding:9px 2px; border-top:1px solid var(--border-color,var(--surface-raised)); animation:bulk-names-in .25s ease-out both; }
 .my-task:first-child { border-top:0; }
+.my-task { cursor:pointer; margin:0 -6px; padding-left:8px; padding-right:8px; border-radius:4px; transition:background var(--motion-quick); }
+.my-task:hover { background:rgba(var(--ink-rgb), .04); }
+.my-tasks-skeleton { display:flex; flex-direction:column; gap:14px; margin-top:10px; }
+.my-task-skeleton.library-skeleton { gap:7px; padding-left:28px; }
+.my-task-skeleton.library-skeleton span { height:11px; width:78%; }
+.my-task-skeleton.library-skeleton span:nth-child(2) { height:9px; width:46%; }
+@media (prefers-reduced-motion: reduce) { .my-task-skeleton.library-skeleton span { animation:none; } }
 .my-task-text { margin:0; font-size:13px; font-weight:500; line-height:1.45; color:var(--text-primary); overflow-wrap:anywhere; transition:color .2s; }
 .my-task--done .my-task-text { color:var(--text-muted); text-decoration:line-through; }
 .my-task-meta { display:flex; flex-wrap:wrap; gap:4px 10px; margin-top:3px; font-size:12px; color:var(--text-secondary); }

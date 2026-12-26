@@ -183,20 +183,19 @@ export function VoiceBankPanel({ personId, personName, mode, onChanged, onClose 
             </div>
             {mode === "find" && (
                 <p className="voicebank-hint">
-                    Speakers from other meetings who sound like {personName}, closest first. Listen, then add the ones that are
-                    really them: each one becomes another sample of their voice. "Not them" is remembered.
+                    Closest first. Add the ones that are really {personName}; &quot;Not them&quot; is remembered.
                 </p>
             )}
 
             {mode === "samples" && <div className="voicebank-new-sample">
-                <p className="voicebank-hint">Generate a new clip from this person's saved meeting speech, or choose a 5–60 second recording. Listen and confirm it contains only {personName} before adding it to their bank.</p>
+                <p className="voicebank-hint">A 5 to 60 second clip with only {personName} speaking.</p>
                 <button id="voicebank-generate-sample" data-testid="voicebank-generate-sample" type="button" className="vault-action-btn" disabled={busy !== null || candidates.length >= 3} onClick={() => prepareSample(true)}>{candidates.length ? "Generate another sample" : "Generate sample"}</button>
                 <button id="voicebank-choose-sample" data-testid="voicebank-choose-sample" type="button" className="vault-action-btn" disabled={busy !== null || candidates.length >= 3} onClick={() => prepareSample(false)}>Choose recording</button>
                 {candidates.map((candidate, index) => <div id={`voicebank-candidate-${index}`} data-testid={`voicebank-candidate-${index}`} key={candidate} className="voicebank-candidate" role="group" aria-label={`Preview sample ${index + 1}`}>
                     <strong>Sample {index + 1} · not added yet</strong>
                     <div className="voicebank-candidate-actions">
                     <button id={`voicebank-preview-sample-${index}`} data-testid="voicebank-preview-sample" type="button" className="vault-action-btn" onClick={() => player.toggle(`candidate:${candidate}`, candidate)}>{player.playing === `candidate:${candidate}` ? "Stop preview" : "Listen"}</button>
-                    <button id={`voicebank-confirm-sample-${index}`} data-testid="voicebank-confirm-sample" type="button" className="vault-action-btn" disabled={busy !== null} onClick={() => addSample(candidate)}>This is {personName} — add sample</button>
+                    <button id={`voicebank-confirm-sample-${index}`} data-testid="voicebank-confirm-sample" type="button" className="vault-action-btn" disabled={busy !== null} onClick={() => addSample(candidate)}>This is {personName}: add sample</button>
                     <button id={`voicebank-discard-sample-${index}`} data-testid={`voicebank-discard-sample-${index}`} type="button" className="vault-action-btn" disabled={busy !== null} onClick={() => { player.stop(); discardPreview(candidate); setCandidates(previous => previous.filter(path => path !== candidate)); }}>Discard</button>
                     </div>
                 </div>)}
