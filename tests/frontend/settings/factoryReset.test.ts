@@ -114,7 +114,7 @@ test("a refused reset (recording running) is shown and the button works again", 
     expect(storeCleared).toBe(false);
 });
 
-test("a restart that never happens tells the user the reset will retry on next launch", async () => {
+test("a restart that never happens says to reopen the app, and that using it first cancels the reset", async () => {
     const { handle, settle } = await open();
     await byTest(handle.current, "factory-reset-btn").props.onClick();
     await settle();
@@ -123,7 +123,7 @@ test("a restart that never happens tells the user the reset will retry on next l
     expect(timers).toHaveLength(1);
     timers[0]();
     await settle();
-    expect(textOf(handle.current)).toContain("the pending reset will retry on next launch");
+    expect(textOf(handle.current)).toContain("Quit and reopen it now to finish. If you keep using it first, the reset is cancelled");
     expect(byTest(handle.current, "factory-reset-btn")).toBeDefined();
 });
 

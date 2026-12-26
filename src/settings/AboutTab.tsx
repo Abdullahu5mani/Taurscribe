@@ -172,11 +172,11 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
             window.setTimeout(() => {
                 setResetting(false);
                 setConfirmReset(false);
-                setResetError('Restart did not complete. Reopen Taurscribe manually; the pending reset will retry on next launch.');
+                setResetError('Taurscribe didn’t restart, so the reset isn’t finished. Quit and reopen it now to finish. If you keep using it first, the reset is cancelled so new work isn’t deleted.');
             }, 8000);
         } catch (err) {
             setResetting(false);
-            setResetError(String(err));
+            setResetError(`Reset failed: ${err}`);
         }
     };
 
@@ -381,7 +381,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
 
             <div className="setting-card" style={{ marginTop: '12px' }}>
                 <h4 className="setting-card-label-plain">Factory reset</h4>
-                <p className="setting-card-desc">Deletes settings, all history, speaker banks and app-managed recordings/models, including those in custom Storage folders, then restarts into setup. Original imported files and unrelated files are kept.</p>
+                <p className="setting-card-desc">Deletes settings, all history, speaker banks and app-managed recordings/models, including those in custom Storage folders, then restarts into setup. Kept: files you imported or exported, meeting copies in a sync folder and on your other computers, the start-at-login setting and system permissions.</p>
                 <div className="about-reset-actions">
                     <button
                         type="button"
@@ -417,7 +417,7 @@ export function AboutTab({ onRunSetup, runSetupBlockedReason }: AboutTabProps = 
                 )}
                 {resetError && (
                     <p className="setting-card-error" style={{ marginTop: '10px' }}>
-                        Reset failed: {resetError}
+                        {resetError}
                     </p>
                 )}
             </div>
