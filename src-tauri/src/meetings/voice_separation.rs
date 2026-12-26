@@ -14,8 +14,9 @@
 //! before cross-fading them together.
 //!
 //! The separated audio is a listening aid and an input to the overlap-aware
-//! meeting path. It never replaces the original recording or transcript and
-//! never enrolls an inferred identity automatically.
+//! meeting path, which rewrites the transcript of those moments (see
+//! `overlap_separation`). It never replaces the original recording and never
+//! enrolls an inferred identity automatically.
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::path::Path;
 use std::sync::Arc;

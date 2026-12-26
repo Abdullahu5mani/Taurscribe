@@ -100,7 +100,7 @@ export function ModelExtrasSection({
                     <li data-testid="models-builtin-voice-isolation" aria-label="Overlapping voice isolation, built in">
                         <span className="builtin-name">Duet</span>
                         <span className="builtin-what">
-                            Splits moments where two people talk at once into two voices for voice previews. Never changes the recording or transcript. Based on SEAL-small: <a href="https://github.com/Xiang-Lin75/SEAL" target="_blank" rel="noreferrer">model and credits (MIT)</a>
+                            Splits moments where two people talk at once into two voices, so a meeting transcript can give each person their own line, and for voice previews. Never changes the recording. Based on SEAL-small: <a href="https://github.com/Xiang-Lin75/SEAL" target="_blank" rel="noreferrer">model and credits (MIT)</a>
                         </span>
                         <span className="builtin-size">2.8 MB</span>
                     </li>
