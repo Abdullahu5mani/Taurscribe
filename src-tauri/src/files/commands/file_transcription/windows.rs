@@ -167,7 +167,7 @@ pub(crate) fn transcribe_file_window(
                     ],
                 );
                 let _priority = wait_for_background(app, path, whisper, cancel)?;
-                let mut w = super::lock_engine(&whisper, "Whisper", cancel)?;
+                let mut w = super::lock_engine(whisper, "Whisper", cancel)?;
                 emit_progress(app, path, 53, FileProgressStatus::Transcribing, None);
                 let started = std::time::Instant::now();
                 let t = w.transcribe_audio_data(raw_chunk, dynamic_prompt.as_deref())?;

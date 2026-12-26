@@ -341,7 +341,7 @@ impl Intake {
                 .fetch_add(mono_len as u64, Ordering::Relaxed);
             let dropped = self.sinks.dropped_callbacks.fetch_add(1, Ordering::Relaxed) + 1;
             self.sinks.dropped_samples.fetch_add(mono_len as u64, Ordering::Relaxed);
-            if dropped == 1 || dropped % 100 == 0 {
+            if dropped == 1 || dropped.is_multiple_of(100) {
                 log::warn!(
                     "[AUDIO_DROP] Transcriber queue dropped {} callback(s); latest={} samples",
                     dropped,

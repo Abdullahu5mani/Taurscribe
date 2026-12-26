@@ -278,7 +278,8 @@ mod tests {
     #[test]
     fn jobs_land_where_simulated_computers_allow() {
         // (hardware present, best first; dictation's device; the job's choice; its own device)
-        let cases: &[(&str, &[&str], &str, &str, Option<&str>)] = &[
+        type Case<'a> = (&'a str, &'a [&'a str], &'a str, &'a str, Option<&'a str>);
+        let cases: &[Case] = &[
             (
                 "NVIDIA laptop, files on the AMD chip",
                 &["cuda:rtx", "vulkan:780m"],

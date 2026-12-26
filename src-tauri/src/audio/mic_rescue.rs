@@ -140,12 +140,14 @@ impl Watch {
     }
 }
 
+type AudioSink = Box<dyn FnMut(&[f32]) + Send>;
+
 /// Where a microphone's audio goes.
 enum Tap {
     /// Kept here, newest `KEEP_SECS`.
     Listening(Vec<f32>),
     /// Straight to the recording it took over.
-    Recording(Box<dyn FnMut(&[f32]) + Send>),
+    Recording(AudioSink),
 }
 
 struct Listener {
