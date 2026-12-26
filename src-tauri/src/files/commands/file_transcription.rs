@@ -11,6 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, State};
 
+/// Audio and video files the app can read (the same list as `MEDIA_EXTS` in src/shared/mediaFiles.ts).
+const MEDIA_EXTS: [&str; 11] = [
+    "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "webm", "mkv", "mp4", "mov",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileProgressStatus {
     #[serde(rename = "loading model")]
@@ -600,12 +605,7 @@ pub async fn reveal_file_source(app: AppHandle, path: String) -> Result<(), Stri
         .and_then(|e| e.to_str())
         .map(str::to_lowercase)
         .unwrap_or_default();
-    // Files' sources plus the formats meeting recordings are kept in.
-    if ![
-        "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "webm", "mkv", "mp4", "mov",
-    ]
-    .contains(&ext.as_str())
-    {
+    if !MEDIA_EXTS.contains(&ext.as_str()) {
         return Err("Only audio files can be shown".into());
     }
     let owned = file.to_path_buf();
@@ -750,10 +750,10 @@ fn transcribe_file_blocking(
         .map(|e| e.to_lowercase())
         .unwrap_or_default();
 
-    let supported = ["wav", "mp3", "m4a", "aac", "flac", "ogg", "mp4", "mov"];
-    if !supported.contains(&ext.as_str()) {
+    if !MEDIA_EXTS.contains(&ext.as_str()) {
         return Err(format!(
-            "Unsupported format: .{ext}. Supported: WAV, MP3, M4A, FLAC, OGG"
+            "Unsupported format: .{ext}. Supported: {}",
+            MEDIA_EXTS.join(", ").to_uppercase()
         ));
     }
 

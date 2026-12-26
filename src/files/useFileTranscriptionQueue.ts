@@ -9,9 +9,8 @@ import { EVENTS } from "../events";
 import { log } from "../shared/log";
 import { copyText as copyToClipboard } from "../shared/clipboard";
 import { useHoldViews } from "../shared/useWindowParked";
+import { MEDIA_EXTS } from "../shared/mediaFiles";
 import type { FileItem, FileTranscriptionPanelProps, FileTranscriptionResult, ProgressPayload } from "./fileTypes";
-
-const AUDIO_EXTS = ["wav", "mp3", "m4a", "aac", "flac", "ogg", "mp4", "mov"];
 
 export function useFileTranscriptionQueue({
     activeEngine, currentModel, currentGraniteModel, currentCohere2Model,
@@ -87,7 +86,7 @@ export function useFileTranscriptionQueue({
 
     const addPaths = useCallback((paths: string[], importMethod: FileImportMethod) => {
         if (inputBlockedRef.current) return;
-        const audio = paths.filter(p => AUDIO_EXTS.includes(getExt(p)));
+        const audio = paths.filter(p => MEDIA_EXTS.includes(getExt(p)));
         if (audio.length === 0) return;
         const model = activeModelIdRef.current;
         const engine = activeEngineRef.current;
@@ -438,7 +437,7 @@ export function useFileTranscriptionQueue({
         try {
             const selected = await open({
                 multiple: true,
-                filters: [{ name: "Audio", extensions: ["wav", "mp3", "m4a", "aac", "flac", "ogg", "mp4", "mov"] }],
+                filters: [{ name: "Audio", extensions: MEDIA_EXTS }],
             });
             if (mountedRef.current && selected) {
                 const paths = Array.isArray(selected) ? selected : [selected];

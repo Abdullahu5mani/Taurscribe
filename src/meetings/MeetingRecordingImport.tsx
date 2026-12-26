@@ -1,3 +1,4 @@
+import { MEDIA_EXTS } from "../shared/mediaFiles";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -189,7 +190,7 @@ export function MeetingRecordingImport({ compact = false, isVisible = true, bloc
   const browse = async () => {
     if (busy.current || blockedRef.current) return;
     try {
-      const selected = await open({ multiple: true, filters: [{ name: "Meeting recordings", extensions: ["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "mp4", "mov", "mkv", "webm"] }] });
+      const selected = await open({ multiple: true, filters: [{ name: "Meeting recordings", extensions: MEDIA_EXTS }] });
       if (selected && mounted.current) addPaths(Array.isArray(selected) ? selected : [selected]);
     } catch (reason) { if (mounted.current) setError(String(reason)); }
   };

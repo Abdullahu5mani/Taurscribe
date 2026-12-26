@@ -616,6 +616,20 @@ mod tests {
     }
 
     #[test]
+    fn opus_files_and_the_sound_of_webm_and_mkv_videos_decode() {
+        // Two seconds of a 440 Hz tone; the two videos also have a picture track.
+        for name in ["tone.opus", "video-opus.webm", "video-aac.mkv"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+            check_readable(&path).unwrap();
+            let audio = decode_audio_mono_16k(&path).unwrap();
+            let seconds = audio.len() as f32 / 16_000.0;
+            assert!((seconds - 2.0).abs() < 0.1, "{name}: {seconds} s");
+            let crossings = audio.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32;
+            assert!((crossings / seconds - 440.0).abs() < 10.0, "{name}: {crossings} cycles");
+        }
+    }
+
+    #[test]
     fn ogg_opus_applies_header_gain() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let (base, _) = decode_audio_mono_f32(&fixtures.join("opus-1ch.ogg")).unwrap();

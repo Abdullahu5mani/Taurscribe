@@ -195,7 +195,7 @@ function FileTranscriptionPanelComponent({ libraryRefreshKey = 0, onProcessAsMee
                         </svg>
                     </div>
                     <p className="file-drop-title">Drop audio files here</p>
-                    <p className="file-drop-hint">One or more files · WAV, MP3, M4A, FLAC, OGG, MP4. Transcripts are saved here; the audio stays where it is.</p>
+                    <p className="file-drop-hint">One or more files · WAV, MP3, M4A, FLAC, OGG, Opus, MP4, MOV, WebM, MKV. Transcripts are saved here; the audio stays where it is.</p>
                 </div>
             ) : (
                 <div className="files-shell">

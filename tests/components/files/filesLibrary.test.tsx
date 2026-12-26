@@ -142,14 +142,8 @@ const dropped = async (path: string) => {
     return backend.called("transcribe_file").map((c) => c.args.path);
 };
 
-for (const ext of ["aac", "mov", "m4a", "MP4"]) {
+for (const ext of ["aac", "mov", "m4a", "MP4", "opus", "webm", "mkv"]) {
     test(`a dropped .${ext} file is transcribed`, async () => {
-        expect(await dropped(`/audio/clip.${ext}`)).toEqual([`/audio/clip.${ext}`]);
-    });
-}
-
-for (const ext of ["opus", "webm", "mkv"]) {
-    test.skip(`BUG: a dropped .${ext} file is transcribed — FileTranscriptionPanel's AUDIO_EXTS and transcribe_file_blocking (file_transcription.rs) leave out opus/webm/mkv although audio_decode.rs decodes them`, async () => {
         expect(await dropped(`/audio/clip.${ext}`)).toEqual([`/audio/clip.${ext}`]);
     });
 }
