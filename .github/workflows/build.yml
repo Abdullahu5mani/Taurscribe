@@ -299,6 +299,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: ${{ matrix.target }}
+          components: clippy
 
       # Cache Cargo registry and target directory to speed up future builds.
       - name: Rust cache
