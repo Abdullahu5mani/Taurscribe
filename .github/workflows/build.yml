@@ -39,6 +39,8 @@ jobs:
         run: python3 run_unit_tests.py
       - name: Release workflow matrix tests
         run: python3 -m unittest tools/checks/test_ci_release_matrix.py
+      - name: Update manifest tests
+        run: python3 -m unittest tools/checks/test_update_manifest.py
       - name: Python lint
         run: pipx run ruff==0.8.6 check scripts tools training
       # Clippy needs the native build, so it runs in the Apple Silicon build job.
