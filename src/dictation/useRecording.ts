@@ -181,10 +181,9 @@ export function useRecording({
     const totalPausedMsRef = useRef(0);
 
     const getEffectiveRecordingMs = () => {
-        const pauseMs = isPausedRef.current && pausedAtRef.current
-            ? Date.now() - pausedAtRef.current
-            : 0;
-        return Date.now() - recordingStartTimeRef.current - totalPausedMsRef.current - pauseMs;
+        // One end time: reading the clock twice could be a millisecond off.
+        const end = isPausedRef.current && pausedAtRef.current ? pausedAtRef.current : Date.now();
+        return end - recordingStartTimeRef.current - totalPausedMsRef.current;
     };
 
     const settlePauseWindow = () => {
