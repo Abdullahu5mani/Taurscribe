@@ -11,7 +11,6 @@ other tensor (norms, convs, A_log, MTP, vision) stays exactly as shipped.
 """
 
 import glob
-import json
 import shutil
 import sys
 from pathlib import Path

@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from asr_quality import word_error_rate
 from kit_support import Evidence, profile_paths, assert_profile, AppSession, clone_file
@@ -139,6 +140,7 @@ class ProfileTests(unittest.TestCase):
         for name in ['../Taurscribe','/tmp/x','', 'normal/profile','Taurscribe']:
             with self.assertRaises(ValueError): profile_paths(name)
 
+    @patch('kit_support.sys.platform', 'darwin')  # the live lab is Mac only; this check is not
     def test_health_must_prove_current_process_and_all_profile_paths(self):
         data,settings=profile_paths('run-test')
         valid=dict(profile='taurscribe.harness.run-test',pid=99,data_dir=str(data),settings_dir=str(settings),diagnostics_read_only=True)
