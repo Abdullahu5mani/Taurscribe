@@ -254,6 +254,7 @@ pub async fn benchmark_speech_models(
                 &job,
                 &exe,
                 MODEL_TIMEOUT,
+                None,
                 &mut |stage| emit(&app, model_id, stage, index, total, None),
             )
             .unwrap_or_else(|e| failed(model_id, e));
@@ -327,6 +328,7 @@ mod tests {
             &job,
             std::path::Path::new("/usr/bin/false"),
             MODEL_TIMEOUT,
+            None,
             &mut |_| {},
         )
         .unwrap_err();

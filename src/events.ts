@@ -8,6 +8,7 @@ export const EVENTS = {
   audioFallback: "audio-fallback",
   audioLevel: "audio-level",
   autoRecordMeetingsChanged: "auto-record-meetings-changed",
+  chipRehearsalProgress: "chip-rehearsal-progress",
   computeBenchmarkProgress: "compute-benchmark-progress",
   updateStatus: "update-status",
   speechBenchmarkProgress: "speech-benchmark-progress",

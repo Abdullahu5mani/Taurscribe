@@ -216,7 +216,7 @@ test("Advanced is closed until asked for, and holds memory, the speech device an
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(within(advanced).getByTestId("model-memory-retention-options")).toBeDefined();
     expect(within(advanced).getByTestId("whisper-spoken-language-select")).toBeDefined();
-    expect(await within(advanced).findByTestId("device-list")).toBeDefined();
+    expect(await within(advanced).findByTestId("chip-board")).toBeDefined();
     fireEvent.click(toggle);
     expect(screen.queryByTestId("models-advanced")).toBeNull();
 });
@@ -269,13 +269,12 @@ test("Load model when Taurscribe starts is saved, and locked off while the model
     expect(backend.settings.load_model_on_launch).toBe(true);
 });
 
-const report = {
-    build_flavor: "cuda",
-    compute_devices: [
-        { id: "cuda:0", name: "NVIDIA GeForce RTX 5070", backend: "CUDA", kind: "gpu", memory_gb: 12, usable: true, note: null },
-        { id: "cpu", name: "CPU", backend: "CPU", kind: "cpu", memory_gb: null, usable: true, note: null },
-    ],
-};
+// Read once and kept by the app, so every test here has the same computer.
+const report = { build_flavor: "vulkan", compute_devices: [
+    { id: "vulkan:NVIDIA GeForce RTX 5070", name: "NVIDIA GeForce RTX 5070", backend: "Vulkan", kind: "gpu", memory_gb: 12, usable: true, note: null },
+    { id: "vulkan:AMD Radeon 780M", name: "AMD Radeon 780M", backend: "Vulkan", kind: "igpu", memory_gb: 2, usable: true, note: null },
+    { id: "cpu", name: "CPU", backend: "CPU", kind: "cpu", memory_gb: null, usable: true, note: null },
+] };
 
 test("Keep GPU ready while recording starts off, and switching it on is saved", async () => {
     backend.handlers.set("get_gpu_report", () => report);
@@ -289,33 +288,110 @@ test("Keep GPU ready while recording starts off, and switching it on is saved", 
     expect(toggle.checked).toBe(true);
 });
 
-test("files can be put on another device than dictation, and the choice is saved", async () => {
+const CARD = report.compute_devices[0].id, RADEON = report.compute_devices[1].id;
+/** The chip a job's tag is on. */
+const chipOf = (job: string) => screen.getByTestId(`tag-${job}`).closest("[data-chip]")!.getAttribute("data-chip");
+
+async function openBoard(props: Record<string, unknown> = {}) {
     backend.handlers.set("get_gpu_report", () => report);
     backend.handlers.set("check_grammar_llm_available", () => false);
-    renderTab(withDownloaded(), { onSelectComputeDevice: async () => {} });
+    renderTab(withDownloaded(), { onSelectComputeDevice: async () => {}, ...props });
     await openAdvanced();
-    const files = await screen.findByTestId("job-device-files_device") as HTMLSelectElement;
-    expect(files.value).toBe("same");
-    fireEvent.change(files, { target: { value: "cpu" } });
+    await screen.findByTestId("chip-board");
+}
+
+test("pressing a tag and then a chip moves that work there, and it is saved", async () => {
+    await openBoard();
+    expect(chipOf("files_device")).toBe(CARD);
+    fireEvent.click(screen.getByTestId("tag-files_device"));
+    fireEvent.click(screen.getByTestId("take-cpu"));
     await waitFor(() => expect(backend.settings.files_device).toBe("cpu"));
-    expect((screen.getByTestId("job-device-live_meeting_device") as HTMLSelectElement).value).toBe("same");
+    expect(chipOf("files_device")).toBe("cpu");
+    expect(chipOf("live_meeting_device")).toBe(CARD);
+    // Back on dictation's chip it follows dictation again.
+    fireEvent.keyDown(screen.getByTestId("tag-files_device"), { key: "ArrowLeft" });
+    await waitFor(() => expect(backend.settings.files_device).toBe(RADEON));
+    fireEvent.keyDown(screen.getByTestId("tag-files_device"), { key: "ArrowLeft" });
+    await waitFor(() => expect(backend.settings.files_device).toBe("same"));
 });
 
-test("after the speed test, live meeting text can be moved to the suggested chip", async () => {
-    const speed = (id: string, name: string, transcribe_s: number) => ({ device_id: id, name, backend: "", load_s: 1, transcribe_s, unloaded_total_s: 1, loaded_total_s: transcribe_s, flowscribe_load_s: 0, flowscribe_s: 0, flowscribe_device_id: null, realtime: 11 / transcribe_s, error: null });
-    backend.handlers.set("get_gpu_report", () => report);
-    backend.handlers.set("check_grammar_llm_available", () => false);
-    backend.handlers.set("benchmark_compute_devices", () => ({ ok: true, data: {
-        engine: "cohere", model: "cohere-transcribe-2.0-nano", clip_seconds: 11, rounds: 3, include_flowscribe: false, restore_error: null, free_ram_mb: 8_000,
-        results: [speed("cuda:0", "NVIDIA GeForce RTX 5070", 0.1), speed("cpu", "CPU", 0.9)],
+test("dragging a tag drops it on the chip under the pointer", async () => {
+    await openBoard();
+    const at: Record<string, number> = { [CARD]: 0, [RADEON]: 200, cpu: 400 };
+    document.querySelectorAll<HTMLElement>("[data-chip]").forEach((el) => {
+        const left = at[el.dataset.chip!];
+        el.getBoundingClientRect = () => ({ left, right: left + 180, top: 0, bottom: 200, width: 180, height: 200, x: left, y: 0, toJSON: () => ({}) });
+    });
+    const tag = screen.getByTestId("tag-live_meeting_device");
+    fireEvent.pointerDown(tag, { button: 0, clientX: 50, clientY: 50, pointerId: 1 });
+    fireEvent.pointerMove(tag, { clientX: 250, clientY: 60, pointerId: 1 });
+    expect(screen.getByTestId(`chip-${RADEON}`).className).toContain("chip--target");
+    fireEvent.pointerUp(tag, { clientX: 250, clientY: 60, pointerId: 1 });
+    await waitFor(() => expect(backend.settings.live_meeting_device).toBe(RADEON));
+    expect(chipOf("live_meeting_device")).toBe(RADEON);
+    // Let go outside every chip: nothing moves.
+    const files = screen.getByTestId("tag-files_device");
+    fireEvent.pointerDown(files, { button: 0, clientX: 50, clientY: 50, pointerId: 1 });
+    fireEvent.pointerMove(files, { clientX: 900, clientY: 900, pointerId: 1 });
+    fireEvent.pointerUp(files, { clientX: 900, clientY: 900, pointerId: 1 });
+    expect(chipOf("files_device")).toBe(CARD);
+    expect(backend.settings.files_device).toBeUndefined();
+});
+
+test("a tag glides only as far as it moved on the board, even after scrolling", async () => {
+    await openBoard();
+    let scrolled = 0;
+    const box = (left: number, top: number) => ({ left, top, right: left, bottom: top, width: 0, height: 0, x: left, y: top, toJSON: () => ({}) });
+    const real = { rect: HTMLElement.prototype.getBoundingClientRect, animate: HTMLElement.prototype.animate };
+    const glides: string[] = [];
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+        const chip = this.closest<HTMLElement>("[data-chip]")?.dataset.chip;
+        return box(chip === "cpu" ? 400 : 0, 100 - scrolled);
+    };
+    HTMLElement.prototype.animate = function (this: HTMLElement, frames: { transform: string }[]) { glides.push(`${this.dataset.job} ${frames[0].transform}`); return {} as Animation; } as typeof real.animate;
+    try {
+        fireEvent.click(screen.getByTestId("tag-files_device"));
+        fireEvent.click(screen.getByTestId("take-cpu"));
+        await waitFor(() => expect(chipOf("files_device")).toBe("cpu"));
+        glides.length = 0;
+        scrolled = 900;
+        fireEvent.click(screen.getByTestId("tag-files_device"));
+        fireEvent.click(screen.getByTestId(`take-${CARD}`));
+        await waitFor(() => expect(chipOf("files_device")).toBe(CARD));
+        expect(glides).toEqual(["files_device translate(400px, 0px)"]);
+    } finally {
+        HTMLElement.prototype.getBoundingClientRect = real.rect;
+        HTMLElement.prototype.animate = real.animate;
+    }
+});
+
+test("moving dictation leaves the other work on the chip where it is shown", async () => {
+    const chosen: unknown[] = [];
+    await openBoard({ onSelectComputeDevice: async (...args: unknown[]) => { chosen.push(args.slice(0, 2)); } });
+    fireEvent.click(screen.getByTestId("tag-dictation"));
+    fireEvent.click(screen.getByTestId("take-cpu"));
+    await waitFor(() => expect(chosen).toEqual([["cpu", undefined]]));
+    expect(backend.settings.live_meeting_device).toBe(CARD);
+    expect(backend.settings.files_device).toBe(CARD);
+});
+
+test("the best setup from the test can be used with one press, and is remembered", async () => {
+    const tried = (live: string, files: string, file_realtime: number) => ({ dictation: CARD, live, files, dictation_wait_s: 0.1, worst_dictation_wait_s: 0.2, live_behind_s: 0.1, worst_live_behind_s: 0.2, file_realtime });
+    backend.handlers.set("rehearse_chips", () => ({ ok: true, data: {
+        engine: "cohere", model: "cohere-transcribe-2.0-nano", final_audio_s: 66, restore_error: null,
+        chips: [{ device_id: CARD, name: "", realtime: 130, load_s: 1, error: null }, { device_id: RADEON, name: "", realtime: 78, load_s: 1, error: null }],
+        arrangements: [tried(CARD, CARD, 0), tried(CARD, RADEON, 70), tried(RADEON, CARD, 0), tried(RADEON, RADEON, 50)],
+        finals: [{ device_id: CARD, seconds: 1, dictation_wait_s: 0.1 }, { device_id: RADEON, seconds: 2, dictation_wait_s: 0.1 }],
     } }));
-    renderTab(withDownloaded(), { onSelectComputeDevice: async () => {} });
-    await openAdvanced();
-    expect(screen.queryByTestId("device-suggestion")).toBeNull();
-    fireEvent.click(await screen.findByTestId("device-measure-speed"));
-    expect((await screen.findByTestId("device-suggestion")).textContent).toContain("live meeting text on the CPU");
+    await openBoard();
+    expect(screen.queryByTestId("rehearsal-verdict")).toBeNull();
+    fireEvent.click(screen.getByTestId("start-rehearsal"));
+    expect((await screen.findByTestId("rehearsal-verdict")).textContent).toContain("Files on Radeon 780M");
+    expect(screen.getByTestId("ghost-files_device")).toBeDefined();
     fireEvent.click(screen.getByTestId("use-device-suggestion"));
-    await waitFor(() => expect(backend.settings.live_meeting_device).toBe("cpu"));
+    await waitFor(() => expect(backend.settings.files_device).toBe(RADEON));
     await waitFor(() => expect(screen.queryByTestId("use-device-suggestion")).toBeNull());
-    expect(backend.settings.files_device).toBe("same");
+    expect(backend.settings.live_meeting_device).toBe("same");
+    expect(chipOf("files_device")).toBe(RADEON);
+    expect(backend.settings.chip_rehearsal).toBeDefined();
 });

@@ -11,7 +11,7 @@ import "../shared/TitleBar.css";
 import { SettingsModal, type Tab } from "../settings/SettingsModal";
 import { SetupWizard } from "../setup/SetupWizard";
 import { MODELS } from "../settings/types";
-import { DEMO_DEVICES, DEMO_SPEEDS } from "./deviceFixtures";
+import { DEMO_DEVICES, DEMO_REHEARSAL, DEMO_SPEEDS } from "./deviceFixtures";
 // Last, as in App.tsx: the paper-and-ink layer sits over every component style.
 import "../identity.css";
 // The motion tokens (--motion-in, …) component sheets use, and Reduce Motion.
@@ -28,6 +28,7 @@ function settingsTab(segment: string): Tab {
 }
 
 const FAKE: Record<string, unknown> = {
+  rehearse_chips: { ok: true, data: DEMO_REHEARSAL },
   benchmark_compute_devices: { ok: true, data: DEMO_SPEEDS },
   // Our M-series numbers, for the model test's results.
   benchmark_speech_models: { ok: true, error: null, data: [

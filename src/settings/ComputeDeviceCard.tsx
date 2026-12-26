@@ -4,20 +4,25 @@ import { listen } from '@tauri-apps/api/event';
 import {
     JOB_DEVICES,
     KEEP_GPU_READY_KEY,
+    REHEARSAL_KEY,
+    chipName,
     deviceChoices,
     deviceLabel,
     fastest,
     loadDeviceReport,
+    presentDevice,
+    recommendChips,
     selectedDeviceId,
-    sizeInMb,
-    suggestLiveDevice,
+    type Arrangement,
     type ComputeDevice,
     type DeviceReport,
-    type DeviceSpeed,
     type JobDeviceKey,
+    type Rehearsal,
+    type RehearsalStep,
     type SpeedReport,
 } from '../models/computeDevices';
-import modelCatalog from '../models/modelCatalog.json';
+import { engineShortName, formatModelDisplay } from '../models/modelDisplay';
+import { ChipBoard, type BoardJob } from './ChipBoard';
 import { settingsStore } from "./store";
 import { EVENTS } from "../events";
 import { log } from "../shared/log";
@@ -41,9 +46,19 @@ function formatRealtime(x: number) {
     return x >= 10 ? `${Math.round(x)}×` : `${x.toFixed(1)}×`;
 }
 
+function seconds(s: number) {
+    return `${s.toFixed(s < 0.095 ? 2 : 1)} s`;
+}
+
+/** How a file did during the mock meeting. */
+function fileSpeed(a: Arrangement) {
+    return a.file_realtime > 0 ? formatRealtime(a.file_realtime) : 'waits';
+}
+
 /**
- * Settings → Models: which device the speech models run on, and a speed test
- * across them. Hidden where there is nothing to choose (Macs, CPU builds).
+ * Settings → Models: a board of this computer's chips, where each kind of work
+ * is a tag you drag to the chip that should do it, and tests that say which
+ * chip is best at what. Hidden where there is nothing to choose (Macs, CPU builds).
  */
 export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked, llmBackend = 'gpu', llmComputeDevice = 'same', onSelectLlmDevice, enableGrammarLM = false, transcriptionStyle = 'Clean' }: Props) {
     const [report, setReport] = useState<DeviceReport | null>(null);
@@ -53,6 +68,9 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
     const [includeFlowScribe, setIncludeFlowScribe] = useState(enableGrammarLM);
     const [flowAvailable, setFlowAvailable] = useState(false);
     const [keepGpuReady, setKeepGpuReady] = useState(false);
+    const [rehearsal, setRehearsal] = useState<Rehearsal | null>(null);
+    const [step, setStep] = useState<RehearsalStep | null>(null);
+    const [rehearsing, setRehearsing] = useState(false);
     const [jobDevices, setJobDevices] = useState<Partial<Record<JobDeviceKey, string>>>({});
 
     useEffect(() => {
@@ -62,7 +80,9 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
             .then(async (store) => {
                 const saved = await store.get<boolean>(KEEP_GPU_READY_KEY);
                 const jobs = await Promise.all(JOB_DEVICES.map(async ({ key }) => [key, await store.get<string>(key)] as const));
+                const last = await store.get<Rehearsal>(REHEARSAL_KEY);
                 if (!alive) return;
+                if (last?.arrangements?.length) setRehearsal(last);
                 setKeepGpuReady(saved === true);
                 setJobDevices(Object.fromEntries(jobs.filter(([, id]) => id)));
             })
@@ -81,6 +101,12 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
         return () => { off.then((f) => f()); };
     }, [measuring !== null]); // eslint-disable-line react-hooks/exhaustive-deps -- subscribes when a measurement starts or stops, not as its text changes
 
+    useEffect(() => {
+        if (!rehearsing) return;
+        const off = listen<RehearsalStep>(EVENTS.chipRehearsalProgress, (e) => setStep(e.payload));
+        return () => { off.then((f) => f()); };
+    }, [rehearsing]);
+
     if (!report || report.build_flavor === 'apple') return null;
     const { gpus, npus } = deviceChoices(report);
     if (gpus.length === 0) return null;
@@ -90,18 +116,49 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
     // One entry per chip: a card reached through two drivers is still one card.
     const chips = options.filter((d, i) => options.findIndex((o) => o.name === d.name) === i);
     const selected = selectedDeviceId(asrBackend, computeDevice, gpus);
-    const modelMb = sizeInMb((modelCatalog as { id: string; size: string }[]).find((m) => m.id === speeds?.model)?.size);
-    const suggested = speeds ? suggestLiveDevice(speeds, chips, selected, modelMb) : null;
-    const suggestedChip = chips.find((d) => d.id === suggested?.device_id);
-    const usesSuggestion = JOB_DEVICES.every(({ key }) => (jobDevices[key] ?? 'same') === (key === 'live_meeting_device' && suggested ? suggested.device_id : 'same'));
-    const best = speeds ? fastest(speeds.results) : null;
-    const max = Math.max(...(speeds?.results.map((r) => r.realtime) ?? [1]), 1);
-    const speedFor = (id: string): DeviceSpeed | undefined => speeds?.results.find((r) => r.device_id === id);
-
-    const choose = (d: ComputeDevice) => {
-        if (blocked || d.id === selected) return;
-        void onSelect(d.kind === 'cpu' ? 'cpu' : 'gpu', d.kind === 'cpu' ? undefined : d.id, deviceLabel(d));
+    const main = chips.find((d) => d.name === options.find((o) => o.id === selected)?.name)?.id ?? selected;
+    const jobOn = (key: JobDeviceKey) => presentDevice(jobDevices[key], chips) ?? main;
+    const cleanupOn = llmBackend === 'cpu' || llmComputeDevice === 'cpu' ? 'cpu' : presentDevice(llmComputeDevice, chips) ?? main;
+    const saved: Partial<Record<BoardJob, string>> = {
+        dictation: main,
+        live_meeting_device: jobOn('live_meeting_device'),
+        final_meeting_device: jobOn('final_meeting_device'),
+        files_device: jobOn('files_device'),
+        ...(onSelectLlmDevice && enableGrammarLM ? { cleanup: cleanupOn } : {}),
     };
+    // While it rehearses, the board shows the arrangement being tried.
+    const placed = !step ? saved : {
+        ...saved,
+        dictation: step.dictation,
+        ...(step.stage === 'together' ? { live_meeting_device: step.live, files_device: step.files } : {}),
+        ...(step.stage === 'final' ? { final_meeting_device: step.live } : {}),
+    };
+    const busyChips = !step ? [] : [step.dictation, step.live, step.files].filter(Boolean);
+    // Results from chips this computer no longer has say nothing about it now.
+    const results = rehearsal && rehearsal.arrangements.every((r) => [r.dictation, r.live, r.files].every((id) => chips.some((d) => d.id === id))) ? rehearsal : null;
+    const advice = results ? recommendChips(results) : null;
+    const suggested: Partial<Record<BoardJob, string>> | undefined = advice ? {
+        dictation: advice.best.dictation,
+        live_meeting_device: advice.best.live,
+        final_meeting_device: advice.final,
+        files_device: advice.best.files,
+    } : undefined;
+    const follows = suggested && (Object.keys(suggested) as BoardJob[]).every((job) => suggested[job] === saved[job]);
+    const now = results?.arrangements.find((r) => r.dictation === saved.dictation && r.live === saved.live_meeting_device && r.files === saved.files_device);
+    const finalNow = results?.finals.find((f) => f.device_id === saved.final_meeting_device);
+    const notes: Partial<Record<BoardJob, string>> = step || !now ? {} : {
+        dictation: `${seconds(now.dictation_wait_s)} wait`,
+        live_meeting_device: `${seconds(now.live_behind_s)} behind`,
+        files_device: fileSpeed(now),
+        ...(finalNow && results ? { final_meeting_device: formatRealtime(results.final_audio_s / finalNow.seconds) } : {}),
+    };
+    const chipSpeeds = Object.fromEntries([
+        ...(results?.chips.map((c) => [c.device_id, c.realtime] as const) ?? []),
+        ...(speeds?.results.filter((r) => !r.error).map((r) => [r.device_id, r.realtime] as const) ?? []),
+    ]);
+    const nameOf = (id: string) => { const chip = chips.find((d) => d.id === id); return chip ? chipName(chip) : id; };
+    const best = speeds ? fastest(speeds.results) : null;
+    const locked = blocked || measuring !== null || rehearsing;
 
     const handleKeepGpuReady = async (enabled: boolean) => {
         setKeepGpuReady(enabled);
@@ -127,8 +184,50 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
         }
     };
 
+    const chooseDictation = async (id: string) => {
+        const chip = chips.find((d) => d.id === id);
+        if (!chip) return;
+        // The other tags stay where the board shows them.
+        for (const { key } of JOB_DEVICES) if (jobOn(key) === main) await chooseJobDevice(key, main);
+        if (saved.cleanup && llmBackend === 'gpu' && llmComputeDevice === 'same') onSelectLlmDevice?.(main);
+        await onSelect(chip.kind === 'cpu' ? 'cpu' : 'gpu', chip.kind === 'cpu' ? undefined : chip.id, deviceLabel(chip));
+    };
+
+    const moveJob = (job: BoardJob, id: string) => {
+        setError(null);
+        if (job === 'dictation') void chooseDictation(id).catch((e) => setError(String(e)));
+        else if (job === 'cleanup') onSelectLlmDevice?.(id !== 'cpu' && id === main ? 'same' : id);
+        else void chooseJobDevice(job, id === main ? 'same' : id);
+    };
+
     const applySuggestion = async () => {
-        for (const { key } of JOB_DEVICES) await chooseJobDevice(key, key === 'live_meeting_device' && suggested ? suggested.device_id : 'same');
+        if (!suggested) return;
+        setError(null);
+        try {
+            if (suggested.dictation !== main) await chooseDictation(suggested.dictation!);
+            for (const { key } of JOB_DEVICES) await chooseJobDevice(key, suggested[key] === suggested.dictation ? 'same' : suggested[key]!);
+        } catch (e) {
+            setError(String(e));
+        }
+    };
+
+    const rehearse = async () => {
+        setError(null);
+        setRehearsing(true);
+        try {
+            const res = await invoke<CommandResult<Rehearsal>>('rehearse_chips');
+            if (!res.ok || !res.data) { setError(res.error?.message ?? 'The test failed'); return; }
+            setRehearsal(res.data);
+            if (res.data.restore_error) setError(`Test finished, but the previous model could not be restored: ${res.data.restore_error}`);
+            const store = await settingsStore();
+            await store.set(REHEARSAL_KEY, res.data);
+            await store.save();
+        } catch (e) {
+            if (!String(e).includes('cancelled')) setError(String(e));
+        } finally {
+            setRehearsing(false);
+            setStep(null);
+        }
     };
 
     const measure = async () => {
@@ -150,66 +249,77 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
         }
     };
 
+    const tried = Math.min(chips.length, 3);
+    const minutes = Math.max(1, Math.round((chips.length * 8 + tried * tried * 17 + tried * 5) / 60));
+    const doing = !step ? 'Getting the chips ready…'
+        : step.stage === 'alone' ? `Timing ${nameOf(step.dictation)} on its own`
+        : step.stage === 'final' ? `Finishing the meeting on ${nameOf(step.live)} while you dictate`
+        : `A meeting on ${nameOf(step.live)}, a file on ${nameOf(step.files)}, you dictating on ${nameOf(step.dictation)}`;
+
     return (
         <div className="setting-card device-card" id="models-compute-device" data-testid="models-compute-device">
             <div className="setting-card-header">
-                <span className="setting-card-label">Speech runs on</span>
+                <span className="setting-card-label">What each chip does</span>
             </div>
-            <div id="device-list" data-testid="device-list" className="device-list" role="radiogroup" aria-label="Speech model device">
-                {options.map((d) => {
-                    const speed = speedFor(d.id);
-                    const isBest = best?.device_id === d.id && (speeds?.results.length ?? 0) > 1;
-                    return (
-                        <button id={`device-row-${d.kind === 'cpu' ? 'cpu' : d.id}`} data-testid={`device-row-${d.kind === 'cpu' ? 'cpu' : d.id}`}
-                            key={d.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={d.id === selected}
-                            className={`device-row${d.id === selected ? ' device-row--active' : ''}`}
+            <p className="setting-card-desc">
+                Drag a tag to the chip that should do that work, or select it and then the chip. Work on different chips runs at the same time. Each chip loads its own copy of the model: a graphics card keeps it in its own memory, the others in RAM. When memory runs low, everything shares dictation’s copy.
+            </p>
+            <ChipBoard chips={chips} placed={placed} onMove={moveJob} disabled={locked} rehearsing={rehearsing} busy={busyChips} speeds={chipSpeeds} notes={notes} suggested={rehearsing || follows ? undefined : suggested} />
+            {npus.length > 0 && <p className="setting-card-desc" data-testid="npu-note">{npus.map((d) => d.name).join(', ')}: the speech models can’t use this chip yet.</p>}
 
-                            onClick={() => choose(d)}
-                            disabled={blocked || measuring !== null}
-                        >
-                            <span className="device-radio" aria-hidden />
-                            <span className="device-name">
-                                {d.kind === 'cpu' ? 'CPU' : d.name}
-                                <span className="device-meta">
-                                    {d.kind === 'cpu' ? 'Works everywhere, slowest' : `${d.backend}${d.kind === 'igpu' ? ' · integrated' : ''}${d.memory_gb ? ` · ${d.memory_gb.toFixed(0)} GB` : ''}`}
-                                </span>
-                            </span>
-                            {speed && (
-                                speed.error
-                                    ? <span className="device-speed device-speed--error" title={speed.error}>Failed</span>
-                                    : <span className="device-speed">
-                                        <span className="storage-bar-track"><span className="storage-bar-fill" style={{ width: `${Math.max(3, (speed.realtime / max) * 100)}%` }} /></span>
-                                        <span className="storage-bar-value">{formatRealtime(speed.realtime)}</span>
-                                        <span className="device-timing">Unloaded {speed.unloaded_total_s.toFixed(2)} s · Loaded {speed.loaded_total_s.toFixed(2)} s</span>
-                                        <span className="device-timing">Speech load {speed.load_s.toFixed(2)} s · Transcribe {speed.transcribe_s.toFixed(2)} s</span>
-                                        {(speed.after_idle_s ?? 0) > 0 && (speed.kept_ready_s ?? 0) > 0 && (
-                                            <span className="device-timing" data-testid={`device-idle-vs-ready-${d.kind === 'cpu' ? 'cpu' : d.id}`}>After idle {speed.after_idle_s!.toFixed(2)} s · Kept ready {speed.kept_ready_s!.toFixed(2)} s</span>
-                                        )}
-                                        {speeds?.include_flowscribe && <span className="device-timing">Cleanup load {speed.flowscribe_load_s.toFixed(2)} s · Clean up {speed.flowscribe_s.toFixed(2)} s</span>}
-                                        {isBest && <span className="device-best">Fastest</span>}
-                                    </span>
-                            )}
-                        </button>
-                    );
-                })}
-                {npus.map((d) => (
-                    <div key={d.id} className="device-row device-row--unavailable" title={d.note ?? undefined}>
-                        <span className="device-radio" aria-hidden />
-                        <span className="device-name">
-                            {d.name}
-                            <span className="device-meta">NPU · not supported by the speech models yet</span>
-                        </span>
+            {chips.length > 1 && (
+                <div className="rehearsal" data-testid="chip-rehearsal">
+                    <div className="rehearsal-bar">
+                        {rehearsing ? (
+                            <>
+                                <div id="rehearsal-now" data-testid="rehearsal-now" className="rehearsal-now" role="status">
+                                    {doing}{step ? ` (${step.step} of ${step.steps})` : ''}
+                                    <div className="rehearsal-track"><span style={{ width: `${step ? (step.step / step.steps) * 100 : 0}%` }} /></div>
+                                </div>
+                                <button id="stop-rehearsal" data-testid="stop-rehearsal" type="button" className="ghost-btn" onClick={() => { void invoke('stop_chip_rehearsal').catch(() => {}); }}>Stop</button>
+                            </>
+                        ) : (
+                            <>
+                                <button id="start-rehearsal" data-testid="start-rehearsal" type="button" className="ghost-btn storage-primary" onClick={() => void rehearse()} disabled={locked}>{results ? 'Test again' : 'Find the best setup'}</button>
+                                <span className="storage-hint">Plays a mock meeting while it dictates and transcribes a file, on every combination of chips. About {minutes} {minutes === 1 ? 'minute' : 'minutes'}; it doesn’t record you or play sound.</span>
+                            </>
+                        )}
                     </div>
-                ))}
-            </div>
+                    {!rehearsing && advice && results && (
+                        <div className="rehearsal-verdict" data-testid="rehearsal-verdict">
+                            <h4>{follows ? 'You’re using the best setup it found' : 'Best setup it found'}</h4>
+                            <ul>
+                                <li>Dictation on {nameOf(advice.best.dictation)}: text {seconds(advice.best.dictation_wait_s)} after you stop, with everything else running.</li>
+                                <li>Live meeting text on {nameOf(advice.best.live)}: {seconds(advice.best.live_behind_s)} behind the speech.</li>
+                                <li>Files on {nameOf(advice.best.files)}: {advice.best.file_realtime > 0 ? <>{Math.round(advice.best.file_realtime)} minutes of audio a minute, even during a meeting.{advice.together && advice.together.file_realtime === 0 && advice.best.files !== advice.best.dictation ? ' With dictation, a file would wait until the meeting ends.' : ''}</> : 'they wait until the meeting ends.'}</li>
+                                <li>Final transcripts on {nameOf(advice.final)}: an hour takes about {Math.max(1, Math.round((results.finals.find((f) => f.device_id === advice.final)?.seconds ?? 0) / results.final_audio_s * 3600 / 60))} min, plus working out who spoke.</li>
+                            </ul>
+                            {!follows && <button id="use-device-suggestion" data-testid="use-device-suggestion" type="button" className="ghost-btn" onClick={() => void applySuggestion()} disabled={locked}>Use this setup</button>}
+                            <details className="rehearsal-all">
+                                <summary>All {results.arrangements.length} combinations, tested with {engineShortName(results.model) ?? 'Whisper'} {formatModelDisplay(results.model)}</summary>
+                                <div className="rehearsal-scroll">
+                                    <table>
+                                        <thead><tr><th>Live text on</th><th>File on</th><th>Dictation wait</th><th>Live text behind</th><th>File speed</th></tr></thead>
+                                        <tbody>
+                                            {results.arrangements.map((r) => (
+                                                <tr key={`${r.live}|${r.files}`} data-best={r === advice.best}>
+                                                    <td>{nameOf(r.live)}</td><td>{nameOf(r.files)}</td><td>{seconds(r.dictation_wait_s)}</td><td>{seconds(r.live_behind_s)}</td><td>{fileSpeed(r)}</td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                                {results.chips.filter((c) => c.error).map((c) => <p key={c.device_id} className="storage-hint">{c.name} wasn’t tried: {c.error}</p>)}
+                            </details>
+                        </div>
+                    )}
+                </div>
+            )}
             <div className="model-memory-launch">
                 <div className="model-memory-launch-text">
                     <span className="setting-card-label">Keep GPU ready while recording</span>
                     <p className="setting-card-desc">
-                        After a couple of seconds idle, a graphics card drops to power saving, which adds a few hundred milliseconds when you stop. This keeps it busy while you talk so text arrives faster. <strong>Uses more power while recording</strong> (on a laptop GPU, about 4 W more with Granite and up to 20 W with larger models) and drains a laptop battery faster. Measure speed shows the difference on this PC.
+                        After a couple of seconds idle, a graphics card drops to power saving, which adds a few hundred milliseconds when you stop. This keeps it busy while you talk so text arrives faster. <strong>Uses more power while recording</strong> (on a laptop GPU, about 4 W more with Granite and up to 20 W with larger models) and drains a laptop battery faster. “Time each chip alone” shows the difference on this PC.
                     </p>
                 </div>
                 <label className="switch" htmlFor="keep-gpu-ready-toggle">
@@ -226,55 +336,37 @@ export function ComputeDeviceCard({ asrBackend, computeDevice, onSelect, blocked
                     <span className="slider round" />
                 </label>
             </div>
-            <div className="device-jobs" data-testid="device-jobs">
-                <span className="setting-card-label">Run other work somewhere else</span>
-                <p className="setting-card-desc">
-                    Put meetings or files on another chip and they run at the same time as dictation. Each chip loads its own copy of the model, in its own memory or in RAM. When memory runs low, they share dictation’s model instead.
-                </p>
-                {speeds && measuring === null && chips.length > 1 && (
-                    <div className="device-suggestion" data-testid="device-suggestion">
-                        <span>
-                            {suggested && suggestedChip
-                                ? <><strong>Suggested:</strong> live meeting text on {suggestedChip.kind === 'cpu' ? 'the CPU' : deviceLabel(suggestedChip).split(' · ')[0]} ({formatRealtime(speeds.clip_seconds / suggested.transcribe_s)} faster than speech). Keep files and final transcripts with dictation.</>
-                                : <><strong>Suggested:</strong> keep everything with dictation. No other chip here is fast enough with room for a second model.</>}
-                        </span>
-                        {!usesSuggestion && <button id="use-device-suggestion" data-testid="use-device-suggestion" type="button" className="ghost-btn" onClick={() => void applySuggestion()}>Use this</button>}
-                    </div>
-                )}
-                {JOB_DEVICES.map(({ key, label }) => {
-                    const saved = jobDevices[key] ?? 'same';
-                    const value = chips.some((d) => d.id === saved) ? saved : 'same';
-                    return (
-                        <label key={key} className="device-cleanup-select">
-                            <span>{label}</span>
-                            <select id={`job-device-${key}`} data-testid={`job-device-${key}`} aria-label={`${label} runs on`} value={value} onChange={(e) => void chooseJobDevice(key, e.target.value)}>
-                                <option value="same">Same as dictation</option>
-                                {chips.map((d) => <option key={d.id} value={d.id}>{deviceLabel(d).split(' · ')[0]}{d.kind === 'gpu' ? ' · own memory' : ' · uses RAM'}</option>)}
-                            </select>
-                        </label>
-                    );
-                })}
-            </div>
-            {onSelectLlmDevice && (
-                <label className="device-cleanup-select">
-                    <span>Word cleanup runs on</span>
-                    <select id="flowscribe-compute-device" data-testid="flowscribe-compute-device" aria-label="Word cleanup runs on" value={llmBackend === 'cpu' ? 'cpu' : llmComputeDevice === 'cpu' ? 'same' : llmComputeDevice} onChange={(e) => { onSelectLlmDevice(e.target.value); setSpeeds(null); }} disabled={blocked || measuring !== null}>
-                        <option value="same">Follow speech GPU</option>
-                        {gpus.map((d) => <option key={d.id} value={d.id}>{deviceLabel(d)}{d.kind === 'igpu' ? ' · integrated' : ''}</option>)}
-                        <option value="cpu">CPU</option>
-                    </select>
-                    <span className="storage-hint">FlowScribe can use the same GPU, another GPU, or the CPU.</span>
-                </label>
-            )}
             <div className="storage-speed-block">
                 <label className="device-benchmark-toggle">
-                    <input id="benchmark-include-flowscribe" data-testid="benchmark-include-flowscribe" aria-label="Include FlowScribe cleanup" type="checkbox" checked={includeFlowScribe} onChange={(e) => { setIncludeFlowScribe(e.target.checked); setSpeeds(null); }} disabled={blocked || measuring !== null || (!flowAvailable && !includeFlowScribe)} />
+                    <input id="benchmark-include-flowscribe" data-testid="benchmark-include-flowscribe" aria-label="Include FlowScribe cleanup" type="checkbox" checked={includeFlowScribe} onChange={(e) => { setIncludeFlowScribe(e.target.checked); setSpeeds(null); }} disabled={locked || (!flowAvailable && !includeFlowScribe)} />
                     Include FlowScribe cleanup
                 </label>
                 {!flowAvailable && <span className="storage-hint">Download FlowScribe in Models to include cleanup.</span>}
-                <button id="device-measure-speed" data-testid="device-measure-speed" type="button" className="ghost-btn" onClick={measure} disabled={blocked || measuring !== null}>
-                    {measuring !== null ? <><span className="storage-spinner" /> {measuring}</> : 'Measure speed'}
+                <button id="device-measure-speed" data-testid="device-measure-speed" type="button" className="ghost-btn" onClick={measure} disabled={locked}>
+                    {measuring !== null ? <><span className="storage-spinner" /> {measuring}</> : 'Time each chip alone'}
                 </button>
+                {speeds && measuring === null && (
+                    <div className="rehearsal-all rehearsal-scroll" data-testid="device-speeds">
+                        <table>
+                            <thead><tr><th>Chip</th><th>Speed</th><th>Load</th><th>Transcribe</th><th>After idle</th><th>Kept ready</th>{speeds.include_flowscribe && <th>Cleanup</th>}</tr></thead>
+                            <tbody>
+                                {speeds.results.map((r) => {
+                                    const d = options.find((o) => o.id === r.device_id);
+                                    return (
+                                        <tr key={r.device_id} data-best={best?.device_id === r.device_id && speeds.results.length > 1} data-testid={`device-speed-${r.device_id}`}>
+                                            <td>{d ? (chips.includes(d) ? chipName(d) : deviceLabel(d)) : r.name}</td>
+                                            {r.error ? <td colSpan={speeds.include_flowscribe ? 6 : 5} className="device-error" title={r.error}>Failed</td> : <>
+                                                <td>{formatRealtime(r.realtime)}</td><td>{seconds(r.load_s)}</td><td>{seconds(r.transcribe_s)}</td>
+                                                <td>{(r.after_idle_s ?? 0) > 0 ? seconds(r.after_idle_s!) : '–'}</td><td>{(r.kept_ready_s ?? 0) > 0 ? seconds(r.kept_ready_s!) : '–'}</td>
+                                                {speeds.include_flowscribe && <td>{seconds(r.flowscribe_s)}</td>}
+                                            </>}
+                                        </tr>
+                                    );
+                                })}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
                 {speeds && measuring === null && (
                     <span className="storage-hint">
                         {speeds.model} · {speeds.clip_seconds} s of speech · median of {speeds.rounds} runs · FlowScribe {speeds.include_flowscribe ? 'included' : 'off'}. Loaded totals include {speeds.include_flowscribe ? 'speech and cleanup' : 'speech recognition'}. Unloaded totals also include model loading. Disk caches are not cleared.

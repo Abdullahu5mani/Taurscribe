@@ -385,6 +385,8 @@ pub fn run() {
             meetings::commands::align::refine_meeting_word_timing,
             speech::commands::benchmark::benchmark_compute_devices,
             speech::commands::speech_benchmark::benchmark_speech_models,
+            speech::commands::rehearsal::rehearse_chips,
+            speech::commands::rehearsal::stop_chip_rehearsal,
             audio::commands::devices::list_input_devices,
             audio::commands::devices::get_active_input_device,
             audio::commands::devices::mute_system_audio,

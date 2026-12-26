@@ -66,32 +66,86 @@ export interface SpeedReport {
     restore_error: string | null;
 }
 
-/**
- * How much faster than speech a chip must be to write live meeting text: it
- * transcribes two people's audio, and each stretch more than once.
- */
-export const LIVE_MIN_REALTIME = 8;
-
-/**
- * Where live meeting text should run, from the speed test: the fastest chip
- * dictation doesn't use, if it keeps up and has room for its own copy of the
- * model. Files and final transcripts always stay with dictation: nobody is
- * waiting to dictate for most of their run, so the fastest chip finishes first.
- */
-export function suggestLiveDevice(speeds: SpeedReport, chips: ComputeDevice[], dictation: string, modelMb: number | null): DeviceSpeed | null {
-    const main = chips.find((d) => d.id === dictation)?.name ?? speeds.results.find((r) => r.device_id === dictation)?.name;
-    const fits = (d: ComputeDevice) => d.kind === "gpu" || modelMb === null || speeds.free_ram_mb == null || modelMb <= speeds.free_ram_mb;
-    const candidates = speeds.results.filter((r) => {
-        const chip = chips.find((d) => d.id === r.device_id);
-        return chip && chip.name !== main && fits(chip) && r.transcribe_s > 0 && speeds.clip_seconds / r.transcribe_s >= LIVE_MIN_REALTIME;
-    });
-    return fastest(candidates);
+/** A chip the rehearsal tried (see rehearsal.rs). */
+export interface RehearsalChip {
+    device_id: string;
+    name: string;
+    /** Seconds of speech per second, working alone. */
+    realtime: number;
+    load_s: number;
+    error: string | null;
 }
 
-/** A catalog size ("503 MB", "2.2 GB") in MB; null when it isn't one. */
-export function sizeInMb(size: string | undefined): number | null {
-    const m = /^~?([\d.]+)\s*(MB|GB)$/i.exec(size?.trim() ?? "");
-    return m ? parseFloat(m[1]) * (m[2].toUpperCase() === "GB" ? 1024 : 1) : null;
+/** One way of sharing the work, and how it did. */
+export interface Arrangement {
+    dictation: string;
+    live: string;
+    files: string;
+    dictation_wait_s: number;
+    worst_dictation_wait_s: number;
+    live_behind_s: number;
+    worst_live_behind_s: number;
+    /** 0: the file waited for the meeting to end. */
+    file_realtime: number;
+}
+
+/** What `rehearse_chips` returns. */
+export interface Rehearsal {
+    model: string;
+    chips: RehearsalChip[];
+    arrangements: Arrangement[];
+    finals: { device_id: string; seconds: number; dictation_wait_s: number }[];
+    final_audio_s: number;
+    restore_error?: string | null;
+}
+
+export interface RehearsalStep {
+    step: number;
+    steps: number;
+    stage: "alone" | "together" | "final";
+    dictation: string;
+    live: string;
+    files: string;
+}
+
+/** settings.json key: the last rehearsal's results, so they are still there next time. */
+export const REHEARSAL_KEY = "chip_rehearsal";
+
+/** Live text further behind than this at its worst is no longer live. */
+const TOO_FAR_BEHIND_S = 6;
+
+/**
+ * What an arrangement costs you, in seconds of annoyance. Your own dictation
+ * counts most, then live text falling behind, then a slow or waiting file.
+ * Each extra chip costs a little: another copy of the model, more power.
+ */
+export function arrangementCost(a: Arrangement): number {
+    const file = a.file_realtime > 0 ? Math.min(2, 20 / a.file_realtime) : 2;
+    const chips = new Set([a.dictation, a.live, a.files]).size;
+    const late = a.worst_live_behind_s > TOO_FAR_BEHIND_S ? 100 : 0;
+    return a.dictation_wait_s * 3 + a.live_behind_s + file + (chips - 1) * 0.1 + late;
+}
+
+export interface ChipRecommendation {
+    best: Arrangement;
+    /** Everything on dictation's chip, to compare with. */
+    together: Arrangement | undefined;
+    final: string;
+}
+
+/** The arrangement that did best in the rehearsal, and where final transcripts finish soonest. */
+export function recommendChips(r: Rehearsal): ChipRecommendation | null {
+    const best = r.arrangements.reduce<Arrangement | null>((b, a) => (!b || arrangementCost(a) < arrangementCost(b) ? a : b), null);
+    if (!best) return null;
+    const cost = (f: Rehearsal["finals"][number]) => f.seconds + f.dictation_wait_s * 3;
+    const own = r.finals.find((f) => f.device_id === best.dictation);
+    // Dictation's chip already has the model: another must be clearly quicker.
+    const final = r.finals.reduce((b, f) => (!b || cost(f) < cost(b) * 0.9 ? f : b), own);
+    return {
+        best,
+        together: r.arrangements.find((a) => a.live === a.dictation && a.files === a.dictation),
+        final: final?.device_id ?? best.dictation,
+    };
 }
 
 export const COMPUTE_DEVICE_CHANGED_EVENT = "taurscribe:compute-device-changed";
@@ -125,7 +179,14 @@ export function deviceChoices(report: DeviceReport | null): DeviceChoices {
 /** The device id the UI shows as selected. "auto" means ggml's first GPU. */
 export function selectedDeviceId(asrBackend: "gpu" | "cpu", computeDevice: string, gpus: ComputeDevice[]): string {
     if (asrBackend === "cpu" || gpus.length === 0) return "cpu";
-    return gpus.some((g) => g.id === computeDevice) ? computeDevice : gpus[0].id;
+    return presentDevice(computeDevice, gpus) ?? gpus[0].id;
+}
+
+/** The device with this id, or the same card through another driver (CUDA in older versions, Vulkan now). */
+export function presentDevice(id: string | undefined, devices: ComputeDevice[]): string | undefined {
+    if (!id) return undefined;
+    const card = id.slice(id.indexOf(":") + 1);
+    return (devices.find((d) => d.id === id) ?? devices.find((d) => id.includes(":") && d.name === card))?.id;
 }
 
 /** "RTX 5070 · CUDA", or "CPU". */
@@ -133,6 +194,11 @@ export function deviceLabel(d: Pick<ComputeDevice, "name" | "backend" | "kind">)
     if (d.kind === "cpu") return "CPU";
     const name = d.name.replace(/^(NVIDIA|AMD|Intel\(R\)|Intel)\s+/i, "").replace(/\((TM|R)\)/g, "").replace(/\s+/g, " ").trim();
     return `${name} · ${d.backend}`;
+}
+
+/** "RTX 5070", or "CPU": the chip alone, without its driver. */
+export function chipName(d: Pick<ComputeDevice, "name" | "backend" | "kind">): string {
+    return deviceLabel(d).split(" · ")[0].replace(/^GeForce\s+/i, "").replace(/\s+(Laptop GPU|Graphics)$/i, "");
 }
 
 /** The fastest result, by real-time factor; null when none succeeded. */

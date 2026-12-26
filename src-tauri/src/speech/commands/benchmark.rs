@@ -279,12 +279,6 @@ pub async fn benchmark_compute_devices(
             "Download FlowScribe from Models before including it in the speed test",
         ));
     }
-    if state.recording_handle.lock_or_recover().is_some() {
-        return Ok(CommandResult::err("already_recording", "Stop recording first"));
-    }
-    if crate::files::commands::file_transcription::file_job_active() {
-        return Ok(CommandResult::err("busy", "Wait for the file transcription to finish"));
-    }
     let available = gpu::compute_devices();
     if let Some(ids) = &device_ids {
         if ids.is_empty()
@@ -302,53 +296,17 @@ pub async fn benchmark_compute_devices(
         .into_iter()
         .filter(|device| device.usable && device_ids.as_ref().is_none_or(|ids| ids.contains(&device.id)))
         .collect();
-    let operation = state.begin_exclusive_model_operation()?;
-    if state
-        .engine_loading
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        return Ok(CommandResult::err(
-            "engine_loading",
-            "A model is already loading — please wait",
-        ));
-    }
-    let loading = ClearLoading(state.engine_loading.clone());
-    let engine = *state.active_engine.lock_or_recover();
-    let model = match engine {
-        ASREngine::Whisper => state.whisper_snapshot().model,
-        other => state.gguf_snapshot(other).filter(|s| s.loaded).and_then(|s| s.model_id),
-    };
-    let Some(model) = model else {
-        return Ok(CommandResult::err("model_missing", "Load a speech model first"));
-    };
-    let state = (*state).clone();
     let worker_app = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || -> AppResult<_> {
-        // Cancellation of the IPC caller must not release model exclusivity
-        // while this native worker is still unloading/loading/inferencing.
-        let _operation = operation;
-        let _loading = loading;
-        let saved = gpu::preferred_device();
-        let _restore = RestoreDevice(saved.clone());
-        let whisper = &state.whisper;
-        let gguf = state.gguf_manager(engine);
-        let loaded_on = match &gguf {
-            None => whisper.lock()?.device_key().to_string(),
-            Some(g) => g.lock()?.device_key().to_string(),
-        };
-        unload_asr(whisper, gguf.as_ref())?;
+    let vocab = crate::dictation::context::load_custom_vocabulary_from_settings().0;
+    let ran = while_models_are_free(&state, &app, move |engine, model| {
         let clip_seconds = 11.0; // Original WAV duration; VAD removes silence.
         let request = FlowRequest {
             engine: engine.flowscribe_tag().into(),
             level: crate::dictation::llm::level_for_style(style.as_deref()).into(),
             app: "generic".into(),
-            vocab: crate::dictation::context::load_custom_vocabulary_from_settings().0,
+            vocab,
             prev: None,
         };
-        let original_flow = state.llm.lock()?.take();
-        let flow_loaded_on = original_flow.as_ref().map(|f| f.device_key().to_string());
-        drop(original_flow); // Do not keep an extra GPU copy during measurements.
         let mut results = Vec::new();
         for (i, d) in devices.iter().enumerate() {
             let job = BenchmarkJob {
@@ -370,19 +328,6 @@ pub async fn benchmark_compute_devices(
             });
             results.push(measured.unwrap_or_else(|error| failed_device(&job, error)));
         }
-        let mut restore_errors = Vec::new();
-        if let Err(e) = load_asr(engine, whisper, gguf.as_ref(), &model, &loaded_on) {
-            restore_errors.push(format!("Speech model: {e}"));
-        }
-        if let Some(device) = flow_loaded_on {
-            match LLMEngine::new_on(device != gpu::CPU_DEVICE, Some(&device)) {
-                Ok(flow) => {
-                    *state.llm.lock()? = Some(flow);
-                }
-                Err(e) => restore_errors.push(format!("FlowScribe: {e}")),
-            }
-        }
-        crate::app::tray::reconcile_model_loaded_tray(&worker_app, &state);
         Ok(SpeedReport {
             engine,
             model,
@@ -390,12 +335,91 @@ pub async fn benchmark_compute_devices(
             rounds: ROUNDS,
             include_flowscribe: include_flow,
             results,
-            free_ram_mb: crate::app::low_memory::free_for_models_mb(),
-            restore_error: (!restore_errors.is_empty()).then(|| restore_errors.join("; ")),
+            free_ram_mb: None,
+            restore_error: None,
         })
     })
     .await?;
-    result.map(CommandResult::ok)
+    Ok(match (ran.data, ran.error) {
+        (Some((mut report, restore_error)), _) => {
+            report.free_ram_mb = crate::app::low_memory::free_for_models_mb();
+            report.restore_error = restore_error;
+            CommandResult::ok(report)
+        }
+        (None, Some(error)) => CommandResult::err(&error.code, &error.message),
+        (None, None) => CommandResult::err("failed", "The speed test failed"),
+    })
+}
+
+/// Runs `test` with the app's own models unloaded, so it has the memory to
+/// itself, then loads them again on their devices, even when the test fails.
+/// Gives `test` the engine and model in use; returns what couldn't be restored too.
+pub(crate) async fn while_models_are_free<T: Serialize + Send + 'static>(
+    state: &AudioState,
+    app: &tauri::AppHandle,
+    test: impl FnOnce(ASREngine, String) -> AppResult<T> + Send + 'static,
+) -> AppResult<CommandResult<(T, Option<String>)>> {
+    if state.recording_handle.lock_or_recover().is_some() {
+        return Ok(CommandResult::err("already_recording", "Stop recording first"));
+    }
+    if crate::files::commands::file_transcription::file_job_active() {
+        return Ok(CommandResult::err("busy", "Wait for the file transcription to finish"));
+    }
+    let operation = state.begin_exclusive_model_operation()?;
+    if state
+        .engine_loading
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return Ok(CommandResult::err(
+            "engine_loading",
+            "A model is already loading — please wait",
+        ));
+    }
+    let loading = ClearLoading(state.engine_loading.clone());
+    let engine = *state.active_engine.lock_or_recover();
+    let model = match engine {
+        ASREngine::Whisper => state.whisper_snapshot().model,
+        other => state.gguf_snapshot(other).filter(|s| s.loaded).and_then(|s| s.model_id),
+    };
+    let Some(model) = model else {
+        return Ok(CommandResult::err("model_missing", "Load a speech model first"));
+    };
+    let state = state.clone();
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<_> {
+        // Cancellation of the IPC caller must not release model exclusivity
+        // while this native worker is still unloading/loading/inferencing.
+        let _operation = operation;
+        let _loading = loading;
+        let _restore = RestoreDevice(gpu::preferred_device());
+        let whisper = &state.whisper;
+        let gguf = state.gguf_manager(engine);
+        let loaded_on = match &gguf {
+            None => whisper.lock()?.device_key().to_string(),
+            Some(g) => g.lock()?.device_key().to_string(),
+        };
+        crate::speech::lanes::unload_idle(std::time::Duration::ZERO);
+        unload_asr(whisper, gguf.as_ref())?;
+        let original_flow = state.llm.lock()?.take();
+        let flow_loaded_on = original_flow.as_ref().map(|f| f.device_key().to_string());
+        drop(original_flow); // Do not keep an extra GPU copy during measurements.
+        let result = test(engine, model.clone());
+        let mut restore_errors = Vec::new();
+        if let Err(e) = load_asr(engine, whisper, gguf.as_ref(), &model, &loaded_on) {
+            restore_errors.push(format!("Speech model: {e}"));
+        }
+        if let Some(device) = flow_loaded_on {
+            match LLMEngine::new_on(device != gpu::CPU_DEVICE, Some(&device)) {
+                Ok(flow) => *state.llm.lock()? = Some(flow),
+                Err(e) => restore_errors.push(format!("FlowScribe: {e}")),
+            }
+        }
+        crate::app::tray::reconcile_model_loaded_tray(&app, &state);
+        let restore_error = (!restore_errors.is_empty()).then(|| restore_errors.join("; "));
+        Ok(CommandResult::ok((result?, restore_error)))
+    })
+    .await?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -556,6 +580,7 @@ fn isolated_trial_with(
         job,
         executable,
         std::time::Duration::from_secs(20 * 60),
+        None,
         &mut |text| {
             if let Ok(round) = text.parse::<usize>() {
                 progress(round);
@@ -567,11 +592,13 @@ fn isolated_trial_with(
 /// Runs `job` in a child copy of the app, started with `flag` (see main.rs), and
 /// reads back its result. A native crash or a stuck model ends only the child.
 /// The child writes its progress as text to a file; `progress` hears each change.
+/// Setting `stop` ends it early with a "cancelled" error.
 pub(crate) fn run_in_child<J: Serialize, R: serde::de::DeserializeOwned>(
     flag: &str,
     job: &J,
     executable: &std::path::Path,
     timeout: std::time::Duration,
+    stop: Option<&AtomicBool>,
     progress: &mut dyn FnMut(&str),
 ) -> AppResult<R> {
     use std::process::{Command, Stdio};
@@ -619,6 +646,12 @@ pub(crate) fn run_in_child<J: Serialize, R: serde::de::DeserializeOwned>(
                 let _ = child.wait();
                 return Err(error.into());
             }
+        }
+        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("cancelled".into());
         }
         if started.elapsed() > timeout {
             let _ = child.kill();
@@ -692,6 +725,34 @@ mod tests {
         assert!(!clip.is_empty() && clip.len() <= 11 * 16_000);
         assert_eq!(clip, test_clip().unwrap());
         assert!(clip.iter().any(|s| s.abs() > 0.1));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_test_ends_its_worker_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let worker = std::env::temp_dir().join(format!("taurscribe-worker-{}.sh", std::process::id()));
+        // Writes its own pid as the progress, then works "forever".
+        std::fs::write(&worker, "#!/bin/sh\necho $$ > \"$4\"\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (stop, mut pid) = (AtomicBool::new(false), String::new());
+        let began = Instant::now();
+        let error = run_in_child::<_, ()>(
+            "--_test",
+            &(),
+            &worker,
+            std::time::Duration::from_secs(30),
+            Some(&stop),
+            &mut |text| {
+                pid = text.to_string();
+                stop.store(true, Ordering::Release);
+            },
+        )
+        .unwrap_err();
+        let _ = std::fs::remove_file(&worker);
+        assert_eq!(error.to_string(), "cancelled");
+        assert!(began.elapsed().as_secs() < 20);
+        let alive = std::process::Command::new("kill").args(["-0", &pid]).status().unwrap();
+        assert!(!alive.success(), "worker {pid} is still running");
     }
     #[test]
     fn typical_time_uses_all_runs_instead_of_the_fastest_outlier() {

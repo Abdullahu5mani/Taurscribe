@@ -11,6 +11,10 @@ struct Activity {
     /// an earlier meeting's transcription.
     dictations: usize,
     background: bool,
+    /// Meeting pieces waiting for their turn. The next free turn is theirs:
+    /// a file on the same device asks again the moment its chunk ends and
+    /// would otherwise keep winning.
+    meetings_waiting: usize,
     holds: Arc<Holds>,
 }
 
@@ -28,6 +32,7 @@ impl Activity {
     fn file_must_wait(&self) -> bool {
         self.foreground > 0
             || self.background
+            || self.meetings_waiting > 0
             || self.holds.user_paused.load(Ordering::Acquire)
             || self.holds.pressure.load(Ordering::Acquire)
     }
@@ -77,6 +82,8 @@ impl Priority {
         self: &Arc<Self>,
         while_waiting: impl FnMut() -> Result<(), String>,
     ) -> Result<Background, String> {
+        self.activity.lock().unwrap_or_else(|e| e.into_inner()).meetings_waiting += 1;
+        let _waiting = MeetingWaiting(self);
         self.take_turn(Activity::meeting_must_wait, while_waiting)
     }
     fn take_turn(
@@ -184,6 +191,18 @@ impl Foreground {
                 .0;
         }
         true
+    }
+}
+/// Counts a meeting piece as waiting until it has its turn or gives up.
+struct MeetingWaiting<'a>(&'a Priority);
+impl Drop for MeetingWaiting<'_> {
+    fn drop(&mut self) {
+        self.0
+            .activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .meetings_waiting -= 1;
+        self.0.changed.notify_all();
     }
 }
 impl Drop for Foreground {
@@ -299,6 +318,28 @@ mod tests {
         tx.send(()).unwrap();
         worker.join().unwrap();
         assert!(priority.background(|| panic!("failure must release priority")).is_ok());
+    }
+    #[test]
+    fn a_waiting_meeting_piece_goes_before_a_files_next_chunk() {
+        let priority = Arc::new(Priority::default());
+        let first = priority.background(|| Ok(())).unwrap();
+        let meeting = {
+            let priority = priority.clone();
+            std::thread::spawn(move || drop(priority.meeting_chunk(|| Ok(())).unwrap()))
+        };
+        while priority.activity.lock().unwrap().meetings_waiting == 0 {
+            std::thread::yield_now();
+        }
+        drop(first);
+        // The file asks again at once, as its loop does.
+        let next = priority.background(|| Ok(())).unwrap();
+        meeting.join().unwrap();
+        drop(next);
+        // One that gives up no longer holds the file.
+        let running = priority.background(|| Ok(())).unwrap();
+        assert!(priority.meeting_chunk(|| Err("cancelled".into())).is_err());
+        drop(running);
+        assert!(priority.background(|| panic!("nothing is waiting")).is_ok());
     }
     #[test]
     fn a_meeting_waits_for_dictation_but_not_for_a_files_pause() {

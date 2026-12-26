@@ -4,4 +4,5 @@ pub mod benchmark;
 pub mod downloader;
 pub mod model_registry;
 pub mod models;
+pub mod rehearsal;
 pub mod speech_benchmark;

@@ -11,7 +11,9 @@
 
 // Served by the Vite dev server from the project folder (the preview is dev-only).
 const playbackSample = "/tools/harness/audio/meeting_1_dual_channel.wav";
-import { DEMO_DEVICES, DEMO_SPEEDS } from "./deviceFixtures";
+import { DEMO_DEVICES, DEMO_SPEEDS, demoRehearsal } from "./deviceFixtures";
+
+let demoRehearsalStopped = false;
 import type { RecordingSource } from "../meetings/meetingImport";
 import type { FileHistoryRecord } from "../shared/types/fileHistory";
 import demoCatalog from "../models/modelCatalog.json";
@@ -1076,6 +1078,13 @@ const demoSettings: Record<string, DemoCommand> = {
                 }, 100);
             });
         }
+    },
+    "rehearse_chips": (_input) => {
+        demoRehearsalStopped = false;
+        return demoRehearsal(emitDemo, () => demoRehearsalStopped);
+    },
+    "stop_chip_rehearsal": (_input) => {
+        demoRehearsalStopped = true; return null;
     },
     "benchmark_compute_devices": (input) => {
         const args = demoRecord(input);

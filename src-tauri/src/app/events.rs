@@ -9,6 +9,8 @@ pub const AUDIO_DISCONNECTED: &str = "audio-disconnected";
 pub const AUDIO_FALLBACK: &str = "audio-fallback";
 pub const AUDIO_LEVEL: &str = "audio-level";
 pub const AUTO_RECORD_MEETINGS_CHANGED: &str = "auto-record-meetings-changed";
+/// One step of the chip rehearsal: `{ step, steps, stage, dictation, live, files }`.
+pub const CHIP_REHEARSAL_PROGRESS: &str = "chip-rehearsal-progress";
 pub const COMPUTE_BENCHMARK_PROGRESS: &str = "compute-benchmark-progress";
 /// One model of "Test the models on this computer": `{ model_id, stage, index, total, error }`.
 /// The updater's state, `crate::app::updater::UpdateStatus`.
