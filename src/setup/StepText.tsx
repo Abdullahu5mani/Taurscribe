@@ -1,26 +1,14 @@
 import type { DownloadableModel } from '../settings/types';
 import { ACTION_CHOICE_ROWS, useActionChoices } from '../meetings/actionChoices';
 import { Head, Nav, Switch } from './chrome';
+import { ActionsDemo, CleanupDemo } from './demos';
 import './StepText.css';
 
 const STYLES: Array<{ id: string; title: string; body: string }> = [
-  { id: 'Verbatim', title: 'Verbatim', body: 'Every word kept. Only punctuation, casing and numbers.' },
-  { id: 'Clean', title: 'Clean', body: 'Fillers, repeats and corrections removed. Your wording kept.' },
-  { id: 'Formatted', title: 'Formatted', body: 'Clean, plus the layout of the app you type into.' },
+  { id: 'Verbatim', title: 'Verbatim', body: 'Every word, with punctuation.' },
+  { id: 'Clean', title: 'Clean', body: 'No fillers or repeats.' },
+  { id: 'Formatted', title: 'Formatted', body: 'Clean, laid out for the app.' },
 ];
-
-/** The example dictation: `cut` words are gone from the cleaned text, `written` ones are written differently. */
-const SAID: Array<{ text: string; as?: 'cut' | 'written' }> = [
-  { text: 'um so', as: 'cut' }, { text: 'can we' }, { text: 'uh', as: 'cut' }, { text: 'move the launch to' },
-  { text: 'thursday no wait', as: 'cut' }, { text: 'friday' }, { text: 'and', as: 'cut' }, { text: 'and tell the team the budget is' },
-  { text: 'twelve hundred dollars', as: 'written' },
-];
-// What FlowScribe makes of it, before and after the figure.
-const VERBATIM = 'Um, so can we, uh, move the launch to Thursday, no wait, Friday, and and tell the team the budget is ';
-const CLEANED = 'Can we move the launch to Friday and tell the team the budget is ';
-
-/** What Taurscribe Actions finds in the example meeting, and the words it quotes for it. */
-const TASK = { task: 'Send the new pricing to the Acme team', who: 'Priya', when: 'by Thursday', at: '12:06', quote: 'I’ll send it to them by Thursday.' };
 
 /** The model that does a job, from the catalog, so a new one shows up here by itself. */
 function ModelLine({ id, model, on }: { id: string; model?: DownloadableModel; on: boolean }) {
@@ -34,7 +22,7 @@ function ModelLine({ id, model, on }: { id: string; model?: DownloadableModel; o
 }
 
 /** After transcription: how dictation is cleaned up and how a meeting's action
- *  items are found, each with an example, its steps, its model and its switch. */
+ *  items are found, each with an example, its model and its switch. */
 export function StepText({ meetings, flowScribe, setFlowScribe, flowScribeModel, transcriptionStyle, setTranscriptionStyle,
   actionItems, actionModel, onActionItems, onCancelActionItems, onNext, onBack }: {
   meetings: boolean;
@@ -49,9 +37,7 @@ export function StepText({ meetings, flowScribe, setFlowScribe, flowScribeModel,
   return (
     <>
       <Head title={meetings ? 'Clean-up and action items' : 'Cleaning up your text'}
-        sub={meetings
-          ? 'Two more models can work on your words once they are transcribed.'
-          : 'One more model can tidy your words before they are typed.'} />
+        sub={`Optional. ${meetings ? 'Both run' : 'It runs'} on this computer.`} />
 
       <section className="wz-job" aria-labelledby="wizard-cleanup-title">
         <div className="wz-job-head">
@@ -61,27 +47,7 @@ export function StepText({ meetings, flowScribe, setFlowScribe, flowScribeModel,
           </div>
           <Switch id="wizard-toggle-flowscribe" label="Clean up what I dictate" on={flowScribe} onChange={setFlowScribe} />
         </div>
-        <div className="wz-flow">
-          <figure className="wz-flow-box">
-            <figcaption>You say</figcaption>
-            <p data-testid="wizard-cleanup-said">
-              {SAID.map(({ text, as }, i) => (
-                <span key={i}>{as === 'written' ? <mark>{text}</mark> : as && !verbatim ? <del>{text}</del> : text}{' '}</span>
-              ))}
-            </p>
-          </figure>
-          <span className="wz-flow-arrow" aria-hidden="true">→</span>
-          <figure className="wz-flow-box wz-flow-box--out">
-            <figcaption>It types</figcaption>
-            <p key={transcriptionStyle} data-testid="wizard-cleanup-typed">{verbatim ? VERBATIM : CLEANED}<mark>$1,200</mark>{verbatim ? '.' : '?'}</p>
-          </figure>
-        </div>
-        <ol className="wz-job-steps">
-          <li>{verbatim
-            ? 'The clean-up model adds punctuation, capitals and figures, and keeps every word.'
-            : 'The clean-up model takes out fillers, repeats and words you took back, and adds punctuation and figures.'}</li>
-          <li>Taurscribe checks the result. If it has a number you didn’t say, or runs on, your own words are typed instead.</li>
-        </ol>
+        <CleanupDemo verbatim={verbatim} />
         {flowScribe ? (
           <div id="wizard-text-styles" data-testid="wizard-text-styles" className="wz-styles" role="radiogroup" aria-label="How much is cleaned up">
             {STYLES.map(s => (
@@ -93,7 +59,8 @@ export function StepText({ meetings, flowScribe, setFlowScribe, flowScribeModel,
               </button>
             ))}
           </div>
-        ) : <p className="wz-hint">Off: text is typed the way the speech model wrote it.</p>}
+        ) : null}
+        <p className="wz-hint">If it writes a number you didn’t say, your own words are typed instead.</p>
       </section>
 
       {meetings && (
@@ -106,29 +73,11 @@ export function StepText({ meetings, flowScribe, setFlowScribe, flowScribeModel,
             <Switch id="wizard-toggle-action-items" label="Download the action items model" on={actionItems}
               onChange={on => on ? onActionItems() : onCancelActionItems()} disabled={actionModel?.downloaded === true} />
           </div>
-          <div className="wz-flow">
-            <figure className="wz-flow-box">
-              <figcaption>They say</figcaption>
-              <p><b>Marcus</b> The Acme team liked the demo, but they still don’t have the new pricing.</p>
-              <p><b>{TASK.who}</b> <mark>{TASK.quote}</mark></p>
-            </figure>
-            <span className="wz-flow-arrow" aria-hidden="true">→</span>
-            <figure className="wz-flow-box wz-flow-box--out">
-              <figcaption>It drafts</figcaption>
-              <p className="wz-flow-task">{TASK.task}</p>
-              <p className="wz-flow-meta">{TASK.who} · {TASK.when}</p>
-              <p className="wz-flow-quote">{TASK.at} <q>{TASK.quote}</q></p>
-            </figure>
-          </div>
-          <ol className="wz-job-steps">
-            <li>After the call, open the meeting and press “Find action items”.</li>
-            <li>Every task has to quote the transcript word for word. Any that doesn’t is left out.</li>
-            <li>You choose which ones to keep. Nothing is added until you do.</li>
-          </ol>
+          <ActionsDemo />
+          <p className="wz-hint">After a call, press “Find action items” and keep the ones you want. It can suggest a title and summary too.</p>
           {actionItems && (
             <div className="wz-choices" data-testid="wizard-action-choices">
-              <h3 className="wz-choices-title">What should it look for?</h3>
-              <p className="wz-hint">It always finds what people agreed or were asked to do.</p>
+              <h3 className="wz-choices-title">Also look for</h3>
               <div className="wz-card">
                 {ACTION_CHOICE_ROWS.map(({ key, id, title, body }) => (
                   <div className="wz-row" key={key}>
@@ -139,7 +88,6 @@ export function StepText({ meetings, flowScribe, setFlowScribe, flowScribeModel,
               </div>
             </div>
           )}
-          <p className="wz-hint">The same model can suggest a title and a summary for a meeting.</p>
         </section>
       )}
       <Nav id="text" onBack={onBack} onNext={onNext} />

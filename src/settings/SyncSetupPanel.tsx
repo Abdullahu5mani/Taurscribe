@@ -63,9 +63,9 @@ interface Enable {
     /** What it ended with when it worked, for whichever panel is open then. */
     result: SetupStatus | null;
 }
-const enableTask = createTask<Enable>({ running: false, progress: null, error: '', result: null }, s => s.running);
+export const enableTask = createTask<Enable>({ running: false, progress: null, error: '', result: null }, s => s.running);
 
-async function enableSync() {
+export async function enableSync() {
     if (enableTask.get().running) return;
     enableTask.set({ running: true, progress: null, error: '', result: null });
     let stop: (() => void) | undefined;
@@ -80,6 +80,10 @@ async function enableSync() {
         enableTask.set({ running: false, progress: null });
     }
 }
+
+/** What the button says meanwhile. */
+export const enableProgress = ({ progress }: Pick<Enable, 'progress'>) => progress && progress[1]
+    ? `Downloading Syncthing · ${Math.round(progress[0] / MB)} of ${Math.round(progress[1] / MB)} MB` : 'Setting up…';
 
 /**
  * One-click syncing: Taurscribe installs and runs Syncthing, finds your other
@@ -188,7 +192,7 @@ export function SyncSetupPanel({ syncOn, onEnabled, onChooseFolder, latest }: {
                 {setup.available && (
                     <>
                         <button type="button" id="sync-setup-enable" data-testid="sync-setup-enable" className="ghost-btn storage-primary" disabled={busy} onClick={() => { setError(''); void enableSync(); }}>
-                            {busy ? <><span className="storage-spinner" /> {progress && progress[1] ? `Downloading Syncthing · ${Math.round(progress[0] / MB)} of ${Math.round(progress[1] / MB)} MB` : 'Setting up…'}</> : 'Set up syncing'}
+                            {busy ? <><span className="storage-spinner" /> {enableProgress({ progress })}</> : 'Set up syncing'}
                         </button>
                         <span className="storage-hint">
                             Installs Syncthing for Taurscribe ({setup.installed ? 'already downloaded' : 'about 15 MB'}), syncs <code>{setup.folder}</code>, and finds your other computers on this network.

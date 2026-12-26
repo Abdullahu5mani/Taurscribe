@@ -1,4 +1,4 @@
-/* ── Clean-up and action items: what goes in, what comes out ── */
+/* ── Clean-up and action items ── */
 .wz-job { border-top: 1px solid var(--border-color); padding: 18px 0 24px; }
 .wz-job-head { display: flex; align-items: center; gap: 14px; }
 .wz-job-copy { flex: 1; min-width: 0; }
@@ -6,29 +6,7 @@
 .wz-job-title .wz-tag { font-family: var(--font-sans); }
 .wz-job-model { margin: 4px 0 0; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--text-muted); }
 
-.wz-flow { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: stretch; gap: 10px; margin-top: 14px; }
-.wz-flow-box { margin: 0; padding: 11px 14px 13px; border: 1px solid var(--border-color); border-radius: var(--radius-md); }
-.wz-flow-box--out { border-color: var(--border-hover); background: var(--bg-tertiary); }
-.wz-flow-box figcaption { margin-bottom: 6px; font-size: 11.5px; color: var(--text-muted); }
-.wz-flow-box p { margin: 0; font-size: 13.5px; line-height: 1.6; color: var(--text-secondary); }
-.wz-flow-box p + p { margin-top: 7px; }
-.wz-flow-box--out p, .wz-flow-box b { color: var(--text-primary); }
-.wz-flow-box b { margin-right: 3px; font-weight: 600; }
-.wz-flow-box del { color: var(--text-muted); text-decoration-color: var(--brand); }
-.wz-flow-box mark { padding: 0 2px; border-radius: 2px; background: rgba(var(--brand-rgb), 0.14); color: inherit; }
-.wz-flow-arrow { align-self: center; color: var(--text-muted); }
-.wz-flow-box .wz-flow-task { font-weight: 500; }
-.wz-flow-box--out .wz-flow-meta, .wz-flow-box--out .wz-flow-quote { margin-top: 3px; font-size: 12.5px; color: var(--text-secondary); }
-
-.wz-job-steps { margin: 14px 0 0; padding: 0; list-style: none; counter-reset: wz-job; display: flex; flex-direction: column; gap: 6px; }
-.wz-job-steps li { counter-increment: wz-job; display: flex; gap: 10px; font-size: 13px; line-height: 1.5; color: var(--text-secondary); }
-.wz-job-steps li::before { content: counter(wz-job); flex: none; width: 12px; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; line-height: 19.5px; color: var(--text-muted); }
 .wz-job .wz-styles { margin-top: 16px; }
 .wz-choices { margin-top: 18px; }
 .wz-choices-title { margin: 0; font-size: 13.5px; font-weight: 600; }
 .wz-choices .wz-card { margin: 10px 0 14px; }
-
-@media (max-width: 760px) {
-  .wz-flow { grid-template-columns: minmax(0, 1fr); }
-  .wz-flow-arrow { justify-self: center; transform: rotate(90deg); }
-}

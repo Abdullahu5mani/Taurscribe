@@ -22,6 +22,7 @@ import { StepPermissions } from './StepPermissions';
 import { StepDictation } from './StepDictation';
 import { StepMeetings } from './StepMeetings';
 import { StepText } from './StepText';
+import { StepSync } from './StepSync';
 import { StepTry } from './StepTry';
 import { StepBenchmark } from './StepBenchmark';
 
@@ -57,7 +58,7 @@ interface Props {
   onTryModel?: (modelId: string) => void;
 }
 
-type StepId = 'uses' | 'setup' | 'permissions' | 'dictation' | 'meetings' | 'text' | 'benchmark' | 'try';
+type StepId = 'uses' | 'setup' | 'permissions' | 'dictation' | 'meetings' | 'text' | 'sync' | 'benchmark' | 'try';
 const STEP_TITLES: Record<StepId, string> = {
   uses: 'What it’s for',
   setup: 'Models & storage',
@@ -65,6 +66,7 @@ const STEP_TITLES: Record<StepId, string> = {
   dictation: 'Dictation',
   meetings: 'Meetings',
   text: 'Clean-up & action items',
+  sync: 'Sync',
   benchmark: 'Test the models',
   try: 'Try it',
 };
@@ -118,7 +120,7 @@ export function SetupWizard({
   const speechOffered = SPEECH_MODEL_IDS.filter(id => model(id) && !model(id)?.retired);
   const testable = [...new Set([modelId, ...speechPicks.filter(id => speechOffered.includes(id))])]
     .filter(id => model(id) && ['Whisper', 'Granite', 'Cohere'].includes(model(id)!.type));
-  const steps: StepId[] = ['uses', 'setup', ...(isMac ? ['permissions' as const] : []), 'dictation', ...(meetings ? ['meetings' as const] : []), 'text',
+  const steps: StepId[] = ['uses', 'setup', ...(isMac ? ['permissions' as const] : []), 'dictation', ...(meetings ? ['meetings' as const] : []), 'text', 'sync',
     ...(testable.some(id => speechOffered.includes(id)) ? ['benchmark' as const] : []), 'try'];
   const step = steps[Math.min(index, steps.length - 1)];
 
@@ -215,6 +217,7 @@ export function SetupWizard({
           onCancelActionItems={() => handleCancelDownload(ACTION_ITEMS_MODEL_ID)}
           onNext={next} onBack={back} />
       );
+      case 'sync': return <StepSync onNext={next} onBack={back} />;
       case 'benchmark': {
         // Downloaded or still downloading; a failed download drops out.
         const models = testable.filter(id => downloaded(id) || downloadState(downloadProgress[id]))

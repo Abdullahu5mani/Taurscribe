@@ -7,6 +7,7 @@ import {
 import { onWindowLeft } from '../shared/windowFocus';
 import { persist } from './setupShared';
 import { Head, Nav, Switch, keyLabel } from './chrome';
+import { HotkeyDemo } from './demos';
 
 export function StepDictation(props: {
   enableDenoise: boolean; setEnableDenoise: (v: boolean) => void;
@@ -82,7 +83,8 @@ export function StepDictation(props: {
 
   return (
     <>
-      <Head title="Your hotkey" sub="Dictate into any app without switching windows." />
+      <Head title="Your hotkey" sub="It works in any app." />
+      <HotkeyDemo binding={binding} />
 
       <div className="wz-card">
         <div className="wz-row">

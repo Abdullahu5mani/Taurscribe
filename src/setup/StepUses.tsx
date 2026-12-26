@@ -4,10 +4,10 @@ import './StepUses.css';
 
 const USES: Array<{ id: SetupUse; title: string; body: string; note: string }> = [
   { id: 'dictation', title: 'Dictation', body: 'Type with your voice in any app.', note: 'hotkey, writing style' },
-  { id: 'meetings', title: 'Meetings', body: 'Record calls, tell speakers apart, get notes and action items.', note: 'speaker ID, notes' },
-  { id: 'files', title: 'Audio files', body: 'Transcribe recordings and voice memos you already have.', note: 'import' },
-  { id: 'coding', title: 'Coding', body: 'Technical terms, names and casing that matter.', note: 'vocabulary, casing' },
-  { id: 'languages', title: 'Several languages', body: 'You speak more than English or switch between languages.', note: 'multilingual model' },
+  { id: 'meetings', title: 'Meetings', body: 'Record calls and get notes.', note: 'speaker ID, notes' },
+  { id: 'files', title: 'Audio files', body: 'Transcribe recordings you already have.', note: 'import' },
+  { id: 'coding', title: 'Coding', body: 'Technical terms and casing.', note: 'vocabulary, casing' },
+  { id: 'languages', title: 'Several languages', body: 'Not just English.', note: 'multilingual model' },
 ];
 
 export function StepUses({ uses, setUses, onNext }: { uses: SetupUse[]; setUses: React.Dispatch<React.SetStateAction<SetupUse[]>>; onNext: () => void }) {
@@ -15,7 +15,7 @@ export function StepUses({ uses, setUses, onNext }: { uses: SetupUse[]; setUses:
   return (
     <>
       <Head title="What will you use it for?"
-        sub="This decides which models to download. You can change all of it later in Settings." />
+        sub="This picks your models. You can change it later." />
       <div id="wizard-uses" data-testid="wizard-uses" className="wz-uses" role="group" aria-label="What you will use Taurscribe for">
         {USES.map(u => {
           const on = uses.includes(u.id);

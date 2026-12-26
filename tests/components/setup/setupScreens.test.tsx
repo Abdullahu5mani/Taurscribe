@@ -63,7 +63,7 @@ async function toMeetingsStep(models = all, downloadProgress: Record<string, any
 const leaveStep = async () => { fireEvent.click(screen.getByTestId("wizard-meetings-next-btn")); await wait(); };
 const checked = (id: string) => screen.getByTestId(id).getAttribute("aria-checked");
 const onMeetingsStep = () => screen.queryByTestId("wizard-meetings-next-btn") !== null;
-const writtenBy = () => /Written by (.*?)(, your dictation model)?\. Off/.exec(document.body.textContent!.replace(/\s+/g, " "));
+const writtenBy = () => /Written by (.*?)(, your dictation model)?\. Turn it off/.exec(document.body.textContent!.replace(/\s+/g, " "));
 
 test("Keep the live transcript, shown as chosen, is saved when the step is left", async () => {
     await toMeetingsStep();

@@ -9,6 +9,7 @@ import { VoiceEnrollment } from '../meetings/VoiceEnrollment';
 import { FINAL_MODEL_ID, persist } from './setupShared';
 import { Head, Nav, Switch } from './chrome';
 import { LiveTranscriptDemo } from './LiveTranscriptDemo';
+import { CallDemo } from './demos';
 import './StepMeetings.css';
 
 /** The id the backend and Settings know a catalog model by. */
@@ -121,14 +122,15 @@ export function StepMeetings({ speakerModel, liveModel, liveModels,
   return (
     <>
       <Head title="Record calls without a bot"
-        sub="Taurscribe notices Zoom, Meet, Teams, Slack, Discord and Webex calls on this computer and records both sides. Nothing joins the call." />
+        sub="Works with Zoom, Meet, Teams, Slack, Discord and Webex. Nothing joins the call." />
+      {detect && <CallDemo auto={autoRecord} />}
       <div className="wz-card">
         <div className="wz-row">
-          <div className="wz-row-copy"><span className="wz-row-title">Notice calls</span><span className="wz-row-desc">Shows a banner when a call starts, with a record button.</span></div>
+          <div className="wz-row-copy"><span className="wz-row-title">Notice calls</span><span className="wz-row-desc">A banner offers to record.</span></div>
           <Switch id="wizard-toggle-meeting-detection" label="Notice calls" on={detect} onChange={changeDetect} />
         </div>
         <div className="wz-row">
-          <div className="wz-row-copy"><span className="wz-row-title">Record automatically</span><span className="wz-row-desc">Starts recording when you join. You get a few seconds to cancel.</span></div>
+          <div className="wz-row-copy"><span className="wz-row-title">Record automatically</span><span className="wz-row-desc">You get a few seconds to cancel.</span></div>
           <Switch id="wizard-toggle-auto-record" label="Record calls automatically" on={autoRecord} onChange={changeAutoRecord} disabled={!detect} />
         </div>
       </div>
@@ -140,7 +142,7 @@ export function StepMeetings({ speakerModel, liveModel, liveModels,
             <span className="wz-row-title">Transcribe as the call goes</span>
             <span className="wz-row-desc">
               Written by {writer.label}{writer.id === liveModel.id ? ', your dictation model' : ''}.
-              {' '}Off saves power: the transcript is then made when the call ends.
+              {' '}Turn it off to save power.
             </span>
           </div>
           <Switch id="wizard-toggle-live-transcript" label="Transcribe calls as they go" on={live} onChange={changeLive} />
@@ -152,12 +154,12 @@ export function StepMeetings({ speakerModel, liveModel, liveModels,
         <button id="wizard-final-keep" type="button" role="radio" aria-checked={finalModel === null} data-testid="wizard-final-keep"
           className={`wz-style${finalModel === null ? ' wz-style--on' : ''}`} onClick={() => chooseFinal(null)}>
           <span className="wz-style-title">Keep the live transcript</span>
-          <span className="wz-style-body">Ready a few seconds after the call, with speakers named.</span>
+          <span className="wz-style-body">Ready in seconds.</span>
         </button>
         <button id="wizard-final-redo" type="button" role="radio" aria-checked={finalModel !== null} data-testid="wizard-final-redo" disabled={!redoModel}
           className={`wz-style${finalModel !== null ? ' wz-style--on' : ''}`} onClick={() => redoModel && chooseFinal(redoModel)}>
           <span className="wz-style-title">Transcribe it again</span>
-          <span className="wz-style-body">The whole recording, with a model you pick. A few minutes per meeting, and it can catch what the live pass missed.</span>
+          <span className="wz-style-body">Takes a few minutes. Can catch missed words.</span>
         </button>
       </div>
       {finalModel !== null && finalModels.length > 0 && (

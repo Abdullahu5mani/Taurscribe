@@ -10,7 +10,7 @@ export function StepBenchmark({ models, pending, onUseDictation, onNext }: {
   return (
     <>
       <Head title="Test the models on this computer"
-        sub="Speed depends on the computer. A short test picks a model for dictation, live meeting text and the final meeting transcript." />
+        sub="A short test finds the best one for each job here." />
       <SpeechBenchmark idPrefix="wizard" wizard models={models} pending={pending}
         onUseDictation={onUseDictation} onDone={onNext} onSkip={onNext} />
     </>
