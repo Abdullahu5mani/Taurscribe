@@ -13,6 +13,9 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_NET_RETRY: 10   # a short network error should not fail a build
+
 jobs:
   # ── Build all platforms ───────────────────────────────────────────────────
   build:

@@ -157,6 +157,19 @@ async function check(name: string, body: () => unknown, stop = false) {
   console.log(`${error ? "FAIL" : "ok  "} ${name} (${seconds} s)${error ? `\n     ${error}` : ""}`);
   if (error && stop) throw new Error(`stopped after: ${name}`);
 }
+/** A forced quit during a save can leave an empty settings file, so wait until it has stopped changing. */
+async function settingsSaved() {
+  if (!existsSync(settingsFile)) return;
+  let before = "";
+  await until("the settings to be saved", 30, async () => {
+    const now = readFileSync(settingsFile, "utf8");
+    JSON.parse(now);
+    const same = now === before;
+    before = now;
+    if (!same) await sleep(1500);
+    return same;
+  });
+}
 const wizardStep = () => page!.js<string | null>("return document.querySelector('.wz-panel')?.dataset.testid ?? null;");
 
 async function checks() {
@@ -191,7 +204,7 @@ async function checks() {
     // Before the forced quit below: setup closes a moment before this is on disk.
     await check("finishing setup is remembered", () => until("setup_complete in the settings file", 10, () => JSON.parse(readFileSync(settingsFile, "utf8")).setup_complete === true));
   } else await check("a picture of the first screen", () => shot("first-screen"));
-  await check("the app quits", () => quit(true), true);
+  await check("the app quits", async () => { await settingsSaved(); await quit(true); }, true);
 
   // A small speech model and the speaker models, so the rest doesn't wait for the big downloads.
   cpSync(models, join(data, "models"), { recursive: true });

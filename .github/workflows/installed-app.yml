@@ -5,6 +5,11 @@ name: Installed app
 #
 # build.yml calls this after its builds. On its own (nightly, by hand, or when
 # only the test changed) it uses the newest installers build.yml made.
+#
+# GitHub's Windows x64 machines sometimes stop answering when a browser window
+# opens right after an install, also with plain Edge and Taurscribe closed. A
+# machine that never reports a result is replaced once. A failed check is not
+# tried again.
 
 on:
   workflow_call:
@@ -32,19 +37,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: 'Windows x64', platform: 'windows-2022', artifact: 'taurscribe-windows-x86_64-setup' }
-          - { name: 'Windows ARM', platform: 'windows-11-arm', artifact: 'taurscribe-windows-ARM64-setup' }
-          - { name: 'Linux', platform: 'ubuntu-24.04', artifact: 'taurscribe-linux-deb' }
-          - { name: 'macOS Apple Silicon', platform: 'macos-latest', artifact: 'taurscribe-macos-ARM64' }
+          - { name: 'Windows x64', platform: 'windows-2022', artifact: 'taurscribe-windows-x86_64-setup', freezes: true }
+          - { name: 'Windows ARM', platform: 'windows-11-arm', artifact: 'taurscribe-windows-ARM64-setup', freezes: false }
+          - { name: 'Linux', platform: 'ubuntu-24.04', artifact: 'taurscribe-linux-deb', freezes: false }
+          - { name: 'macOS Apple Silicon', platform: 'macos-latest', artifact: 'taurscribe-macos-ARM64', freezes: false }
     runs-on: ${{ matrix.platform }}
-    timeout-minutes: 30
+    timeout-minutes: 12
+    continue-on-error: ${{ matrix.freezes }}
+    outputs:
+      windows_x64: ${{ steps.result.outputs.windows_x64 }}
     defaults:
       run:
         shell: bash
     env:
       APP_NAME: ${{ matrix.name }}
       GH_TOKEN: ${{ github.token }}
-    steps:
+    steps: &steps
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
 
@@ -112,6 +120,7 @@ jobs:
           sudo apt-get install -y xvfb dbus-x11 webkit2gtk-driver
 
       - name: Install, use and uninstall
+        id: test
         run: |
           installer=$(find installer -type f | head -1)
           test="bun tools/checks/installed_app.ts"
@@ -121,11 +130,43 @@ jobs:
             $test "$installer" test-models report
           fi
 
+      - name: Note the Windows x64 result
+        id: result
+        if: ${{ !cancelled() && matrix.freezes && steps.test.outcome != 'skipped' }}
+        run: echo "windows_x64=${{ steps.test.outcome }}" >> "$GITHUB_OUTPUT"
+
       - name: Keep the screenshots and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: installed-app-report-${{ matrix.artifact }}
+          overwrite: true
           path: report
           if-no-files-found: ignore
           retention-days: 14
+
+  windows-x64-result:
+    name: Windows x64 result
+    needs: use
+    if: ${{ !cancelled() && needs.use.outputs.windows_x64 == 'failure' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "::error::A check failed on Windows x64. See its job and report."; exit 1
+
+  use-again:
+    name: Use (${{ matrix.name }}, second machine)
+    needs: use
+    if: ${{ !cancelled() && needs.use.outputs.windows_x64 == '' }}
+    strategy:
+      matrix:
+        include:
+          - { name: 'Windows x64', platform: 'windows-2022', artifact: 'taurscribe-windows-x86_64-setup', freezes: false }
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    env:
+      APP_NAME: ${{ matrix.name }} (the first machine gave no result)
+      GH_TOKEN: ${{ github.token }}
+    steps: *steps

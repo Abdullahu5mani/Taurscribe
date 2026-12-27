@@ -14,6 +14,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_NET_RETRY: 10   # a short network error should not fail a build
+
 jobs:
   # Fast checks on one Linux runner before the platform builds: type check,
   # lint, Rust formatting, the frontend and build-script tests, and the

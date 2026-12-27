@@ -1,133 +1,90 @@
 name: Install hang
-# A machine only goes silent once the updated app is opened. Does it need the
-# update ("reopened" has it, "again" does not), and does it need Taurscribe
-# ("edge" opens a plain Edge window after the update instead)?
+# Temporary: does a machine that never reports a result get replaced, and only then?
 on:
   push:
-    paths:
-      - '.github/workflows/install-hang.yml'
-
-permissions:
-  contents: read
-  actions: read
-
+    paths: ['.github/workflows/install-hang.yml']
 jobs:
-  look:
-    name: ${{ matrix.kind }} ${{ matrix.copy }}
+  passes:
     strategy:
       fail-fast: false
       matrix:
-        kind: [reopened, again, edge]
-        copy: [1, 2, 3, 4, 5, 6]
-    runs-on: windows-2022
-    timeout-minutes: 12
-    defaults:
-      run:
-        shell: pwsh
+        include:
+          - { name: other, freezes: false }
+          - { name: win, freezes: true }
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    continue-on-error: ${{ matrix.freezes }}
+    outputs:
+      win: ${{ steps.result.outputs.win }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/download-artifact@v4
-        with:
-          name: taurscribe-windows-x86_64-setup
-          path: installer
-          run-id: 52057279717
-          github-token: ${{ github.token }}
-      - uses: actions/cache/restore@v4
-        with:
-          path: test-models
-          key: installed-app-models-1-gguf
-          enableCrossOsArchive: true
-          fail-on-cache-miss: true
-      - name: Turn off the installer's file compression, which saves time
-        run: |
-          $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\compact.exe'
-          New-Item $key -Force | Out-Null
-          Set-ItemProperty $key Debugger 'cmd.exe /c rem'
-      - name: Prepare the report after a restart
-        run: |
-          New-Item -ItemType Directory C:\after | Out-Null
-          Set-Location C:\after
-          npm init -y | Out-Null
-          npm install --silent --ignore-scripts @actions/artifact@2.3.2
-          @'
-          import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync } from "node:fs";
-          import { execFileSync } from "node:child_process";
-          Object.assign(process.env, JSON.parse(readFileSync("env.json", "utf8")));
-          const { DefaultArtifactClient } = await import("@actions/artifact");
-          const run = (cmd, args) => { try { return execFileSync(cmd, args, { encoding: "utf8", timeout: 20000, maxBuffer: 1 << 26 }); } catch (e) { return `failed: ${e.message}`; } };
-          mkdirSync("out", { recursive: true });
-          writeFileSync("out/restarted.txt", new Date().toISOString());
-          writeFileSync("out/crash.txt", run("wevtutil", ["qe", "System", "/q:*[System[(EventID=41 or EventID=1001 or EventID=6008 or EventID=1074 or EventID=6005)]]", "/c:12", "/rd:true", "/f:text"]));
-          writeFileSync("out/events.txt", run("wevtutil", ["qe", "System", "/c:60", "/rd:true", "/f:text"]));
-          writeFileSync("out/dumps.txt", run("cmd.exe", ["/c", "dir C:\\Windows\\Minidump C:\\Windows\\MEMORY.DMP 2>&1"]));
-          for (const f of ["test.txt", "beat.txt", "lost.txt"]) if (existsSync(f)) copyFileSync(f, `out/${f}`);
-          const files = ["restarted", "crash", "events", "dumps", "test", "beat", "lost"].map(f => `out/${f}.txt`).filter(existsSync);
-          for (let n = 1; n < 30; n++) {
-            try { await new DefaultArtifactClient().uploadArtifact(`after-${process.argv[2]}-try${process.env.GITHUB_RUN_ATTEMPT}`, files, "out", { retentionDays: 3 }); break; }
-            catch (e) { console.log(new Date().toISOString(), e.message); await new Promise(done => setTimeout(done, 5000)); }
-          }
-          '@ | Set-Content after.mjs
-          @'
-          $failing = $null
-          while ($true) {
-            $ok = $false; $c = [Net.Sockets.TcpClient]::new()
-            try { $ok = $c.ConnectAsync('api.github.com', 443).Wait(3000) -and $c.Connected } catch { } finally { $c.Dispose() }
-            $now = Get-Date; "$($now.ToUniversalTime().ToString('HH:mm:ss')) network $ok" | Add-Content C:\after\beat.txt
-            if ($ok) { $failing = $null } elseif (-not $failing) { $failing = $now }
-            if ($failing -and ($now - $failing).TotalSeconds -gt 45) {
-              & { "lost since $failing"; ipconfig; Get-NetAdapter | Out-String; Get-Service | Sort-Object Status, Name | Format-Table Status, Name -AutoSize | Out-String; tasklist } *>&1 | Set-Content C:\after\lost.txt
-              Start-Sleep 3; shutdown /r /f /t 0; break
-            }
-            Start-Sleep 3
-          }
-          '@ | Set-Content beat.ps1
-          "@echo off`r`ncd /d C:\after`r`n`"$((Get-Command node).Source)`" after.mjs ${{ matrix.kind }}-${{ matrix.copy }} > after.log 2>&1" | Set-Content after.cmd -Encoding ascii
-          Register-ScheduledTask -TaskName after -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -AtStartup) -Action (New-ScheduledTaskAction -Execute cmd.exe -Argument '/c C:\after\after.cmd') | Out-Null
-          Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl | Format-List AutoReboot, CrashDumpEnabled
-      # What the report needs to be saved to this run; it never leaves the machine.
-      - uses: actions/github-script@v7
-        with:
-          script: |
-            const keep = {};
-            for (const k of ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_RESULTS_URL', 'GITHUB_SERVER_URL', 'GITHUB_RUN_ATTEMPT', 'GITHUB_REPOSITORY', 'GITHUB_RUN_ID', 'GITHUB_WORKSPACE', 'RUNNER_TEMP']) keep[k] = process.env[k];
-            require('fs').writeFileSync('C:/after/env.json', JSON.stringify(keep));
-      - name: Start it on its own
-        run: |
-          $bun = (Get-Command bun).Source; $pwsh = (Get-Command pwsh).Source
-          $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
-          $line = if ('${{ matrix.kind }}' -eq 'report') { "schtasks /run /tn after & ping -n 60 127.0.0.1 >nul & type C:\after\after.log" } else { "`"$bun`" tools\checks\installed_app.ts `"$installer`" test-models report > C:\after\test.txt 2>&1" }
-          $file = "$PWD\tools\checks\installed_app.ts"; $text = [IO.File]::ReadAllText($file)
-          $mark = "  let error: string | undefined;`n  try { await body();"
-          if (-not $text.Contains($mark)) { throw 'the test changed' }
-          $stop = "console.log(new Date().toISOString(), `"waiting`"); await sleep(45_000); return;"
-          $shot = '    await shot("after-reinstall");'
-          $over = "    await install();`n    await open();"
-          foreach ($part in $shot, $over) { if (-not $text.Contains($part)) { throw 'the test changed' } }
-          $wait = "    console.log(new Date().toISOString(), `"waiting`"); await sleep(45_000); process.exit(0);"
-          $edge = @'
-              const edge = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
-              if (!existsSync(edge)) throw new Error("no Edge here");
-              spawn(edge, ["--no-first-run", "--remote-debugging-port=9444", "--user-data-dir=C:/after/edge", "https://example.com"], { detached: true, stdio: "ignore" }).unref();
-              await until("the Edge window", 60, async () => (await (await fetch("http://127.0.0.1:9444/json")).json()).some((t: any) => t.type === "page"));
-              console.log("Edge is open");
-          '@
-          $text = switch ('${{ matrix.kind }}') {
-            'reopened' { $text.Replace($shot, "$shot`n$wait") }
-            'again' { $text.Replace($over, "    await sleep(6000);`n    await open();").Replace($shot, "$shot`n$wait") }
-            default { $text.Replace($over, "    await install();`n$edge`n$wait") }
-          }
-          [IO.File]::WriteAllText($file, $text.Replace($mark, "  console.log(new Date().toISOString(), `"start:`", name);`n$mark"))
-          "@echo off`r`nset CI=true`r`ncd /d `"$PWD`"`r`n$line`r`necho exit %errorlevel% > ended.txt" | Set-Content run.cmd -Encoding ascii
-          foreach ($do in "`"$pwsh`" -NoProfile -File C:\after\beat.ps1", "cmd.exe /c `"$PWD\run.cmd`"") {
-            $made = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $do; CurrentDirectory = "$PWD" }
-            if ($made.ReturnValue -ne 0) { throw 'could not start it' }
-          }
-      - name: Wait for the test to end
-        run: |
-          $end = (Get-Date).AddSeconds(240)
-          while ((Get-Date) -lt $end -and -not (Test-Path ended.txt)) { Start-Sleep 2; Get-Date -Format T }
-          Get-Content C:\after\test.txt
-          Get-Content C:\after\beat.txt | Select-Object -Last 3
-          if (-not (Test-Path ended.txt)) { throw 'the test never ended' }
-          if ((Get-Content ended.txt) -notmatch 'exit 0') { throw 'it failed' }
+      - id: test
+        run: "[ ${{ matrix.name }} = other ] || true"
+      - id: result
+        if: ${{ !cancelled() && matrix.freezes && steps.test.outcome != 'skipped' }}
+        run: echo "win=${{ steps.test.outcome }}" >> "$GITHUB_OUTPUT"
+  passes-failed:
+    needs: passes
+    if: ${{ !cancelled() && needs.passes.outputs.win == 'failure' }}
+    runs-on: ubuntu-latest
+    steps: [{ run: "echo a check failed" }]
+  passes-again:
+    needs: passes
+    if: ${{ !cancelled() && needs.passes.outputs.win == '' }}
+    runs-on: ubuntu-latest
+    steps: [{ run: "echo result was '${{ needs.passes.result }}'" }]
+  fails:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: other, freezes: false }
+          - { name: win, freezes: true }
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    continue-on-error: ${{ matrix.freezes }}
+    outputs:
+      win: ${{ steps.result.outputs.win }}
+    steps:
+      - id: test
+        run: "[ ${{ matrix.name }} = other ] || false"
+      - id: result
+        if: ${{ !cancelled() && matrix.freezes && steps.test.outcome != 'skipped' }}
+        run: echo "win=${{ steps.test.outcome }}" >> "$GITHUB_OUTPUT"
+  fails-failed:
+    needs: fails
+    if: ${{ !cancelled() && needs.fails.outputs.win == 'failure' }}
+    runs-on: ubuntu-latest
+    steps: [{ run: "echo a check failed" }]
+  fails-again:
+    needs: fails
+    if: ${{ !cancelled() && needs.fails.outputs.win == '' }}
+    runs-on: ubuntu-latest
+    steps: [{ run: "echo result was '${{ needs.fails.result }}'" }]
+  freezes:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: other, freezes: false }
+          - { name: win, freezes: true }
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    continue-on-error: ${{ matrix.freezes }}
+    outputs:
+      win: ${{ steps.result.outputs.win }}
+    steps:
+      - id: test
+        run: "[ ${{ matrix.name }} = other ] || sleep 400"
+      - id: result
+        if: ${{ !cancelled() && matrix.freezes && steps.test.outcome != 'skipped' }}
+        run: echo "win=${{ steps.test.outcome }}" >> "$GITHUB_OUTPUT"
+  freezes-failed:
+    needs: freezes
+    if: ${{ !cancelled() && needs.freezes.outputs.win == 'failure' }}
+    runs-on: ubuntu-latest
+    steps: [{ run: "echo a check failed" }]
+  freezes-again:
+    needs: freezes
+    if: ${{ !cancelled() && needs.freezes.outputs.win == '' }}
+    runs-on: ubuntu-latest
+    steps: [{ run: "echo result was '${{ needs.freezes.result }}'" }]
