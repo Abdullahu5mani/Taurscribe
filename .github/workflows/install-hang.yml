@@ -17,16 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         only: [full]
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-        include:
-          - { only: reinstall, copy: 1 }
-          - { only: reinstall, copy: 2 }
-          - { only: reinstall, copy: 3 }
-          - { only: reinstall, copy: 4 }
-          - { only: remove, copy: 1 }
-          - { only: remove, copy: 2 }
-          - { only: remove, copy: 3 }
-          - { only: remove, copy: 4 }
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
     runs-on: windows-2022
     timeout-minutes: 12
     defaults:
@@ -117,7 +108,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-1
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-1
           path: look/1
       - name: Look 2
         id: look2
@@ -126,7 +117,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-2
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-2
           path: look/2
       - name: Look 3
         id: look3
@@ -135,7 +126,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-3
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-3
           path: look/3
       - name: Look 4
         id: look4
@@ -144,7 +135,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-4
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-4
           path: look/4
       - name: Look 5
         id: look5
@@ -153,7 +144,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-5
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-5
           path: look/5
       - name: Look 6
         id: look6
@@ -162,7 +153,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-6
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-6
           path: look/6
       - name: Look 7
         id: look7
@@ -171,7 +162,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-7
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-7
           path: look/7
       - name: Look 8
         id: look8
@@ -180,7 +171,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-8
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-8
           path: look/8
       - name: Look 9
         id: look9
@@ -189,7 +180,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-9
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-9
           path: look/9
       - name: Look 10
         id: look10
@@ -198,7 +189,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-10
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-10
           path: look/10
       - name: Look 11
         id: look11
@@ -207,7 +198,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-11
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-11
           path: look/11
       - name: Look 12
         id: look12
@@ -216,7 +207,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-12
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-12
           path: look/12
       - name: Look 13
         id: look13
@@ -225,7 +216,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-13
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-13
           path: look/13
       - name: Look 14
         id: look14
@@ -234,7 +225,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-14
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-14
           path: look/14
       - name: Look 15
         id: look15
@@ -243,7 +234,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-15
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-15
           path: look/15
       - name: Look 16
         id: look16
@@ -252,7 +243,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-16
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-16
           path: look/16
       - name: Look 17
         id: look17
@@ -261,7 +252,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-17
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-17
           path: look/17
       - name: Look 18
         id: look18
@@ -270,7 +261,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-18
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-18
           path: look/18
       - name: Look 19
         id: look19
@@ -279,7 +270,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-19
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-19
           path: look/19
       - name: Look 20
         id: look20
@@ -288,7 +279,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-20
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-20
           path: look/20
       - name: Look 21
         id: look21
@@ -297,7 +288,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-21
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-21
           path: look/21
       - name: Look 22
         id: look22
@@ -306,7 +297,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-22
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-22
           path: look/22
       - name: Look 23
         id: look23
@@ -315,7 +306,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-23
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-23
           path: look/23
       - name: Look 24
         id: look24
@@ -324,7 +315,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-24
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-24
           path: look/24
       - name: Look 25
         id: look25
@@ -333,7 +324,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-25
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-25
           path: look/25
       - name: Look 26
         id: look26
@@ -342,7 +333,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-26
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-26
           path: look/26
       - name: Look 27
         id: look27
@@ -351,7 +342,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-27
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-27
           path: look/27
       - name: Look 28
         id: look28
@@ -360,7 +351,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-28
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-28
           path: look/28
       - name: Look 29
         id: look29
@@ -369,7 +360,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.only }}-${{ matrix.copy }}-29
+          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-29
           path: look/29
       - name: It ended by itself
         run: if (-not (Test-Path ended.txt)) { throw 'the test never ended' } else { Get-Content ended.txt }
