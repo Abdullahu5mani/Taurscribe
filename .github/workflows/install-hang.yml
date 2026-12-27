@@ -1,6 +1,6 @@
 name: Install hang
-# Does a Windows machine go silent under a short full processor load without
-# Taurscribe (maths), and does the full test do it on Windows Server 2025 (newer)?
+# Which use of the app makes a Windows machine go silent: transcribing a file,
+# or transcribing one and then importing a recording?
 on:
   push:
     paths:
@@ -16,17 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [maths]
-        os: [windows-2022]
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-        include:
-          - { kind: newer, os: windows-2025, copy: 1 }
-          - { kind: newer, os: windows-2025, copy: 2 }
-          - { kind: newer, os: windows-2025, copy: 3 }
-          - { kind: newer, os: windows-2025, copy: 4 }
-          - { kind: newer, os: windows-2025, copy: 5 }
-          - { kind: newer, os: windows-2025, copy: 6 }
-    runs-on: ${{ matrix.os }}
+        kind: [words, both]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    runs-on: windows-2022
     timeout-minutes: 8
     defaults:
       run:
@@ -54,26 +46,20 @@ jobs:
       - name: Start it on its own
         run: |
           $bun = (Get-Command bun).Source
-          if ('${{ matrix.kind }}' -eq 'maths') {
-            python -m pip install --quiet numpy
-            @'
-          import time, datetime, os, numpy as np
-          say = lambda *a: print(datetime.datetime.now(datetime.timezone.utc).isoformat(), *a, flush=True)
-          def burn(seconds):
-              a = np.random.rand(1500, 1500).astype(np.float32); end = time.time() + seconds; n = 0
-              while time.time() < end: a @ a; n += 1
-              return n
-          say(os.cpu_count(), "processors"); time.sleep(25)
-          for n in range(4):
-              say("short burst"); say(burn(2.5)); time.sleep(0.3)
-              say("long burst"); say(burn(8)); time.sleep(8)
-          say("done")
-          '@ | Set-Content maths.py
-            $line = "`"$((Get-Command python).Source)`" maths.py"
-          } else {
-            $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
-            $line = "`"$bun`" tools\checks\installed_app.ts `"$installer`" test-models report"
-          }
+          $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
+          $line = "`"$bun`" tools\checks\installed_app.ts `"$installer`" test-models report"
+          $file = "$PWD\tools\checks\installed_app.ts"; $text = [IO.File]::ReadAllText($file)
+          $mark = "  if (hasWindowControl) {`n    await check(`"setup does not come back`""
+          if (-not $text.Contains($mark)) { throw 'the test changed' }
+          $loop = @'
+            const end = Date.now() + 50_000;
+            for (let n = 1; Date.now() < end; n++) {
+              console.log(new Date().toISOString(), "transcribe", n); cli("transcribe", sample);
+              if ("KIND" === "both") { console.log(new Date().toISOString(), "import", n); cli("import-meeting", sample, "--title", "again " + n, "--json"); }
+            }
+            console.log("the loop ended"); return;
+          '@.Replace('KIND', '${{ matrix.kind }}')
+          [IO.File]::WriteAllText($file, $text.Replace($mark, "$loop`n$mark"))
           @"
           @echo off
           set CI=true
@@ -85,7 +71,7 @@ jobs:
           if ($made.ReturnValue -ne 0) { throw 'could not start it' }
       - name: Wait for the test to end
         run: |
-          $end = (Get-Date).AddSeconds(240)
+          $end = (Get-Date).AddSeconds(150)
           while ((Get-Date) -lt $end -and -not (Test-Path ended.txt)) { Start-Sleep 2; Get-Date -Format T }
           Get-Content test.txt
           if (-not (Test-Path ended.txt)) { throw 'the test never ended' }
