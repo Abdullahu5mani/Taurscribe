@@ -66,22 +66,42 @@ jobs:
           run-id: ${{ steps.from.outputs.run }}
           github-token: ${{ github.token }}
 
-      - name: Cache the small speech model
-        id: model
+      # The smallest Whisper, and the two speaker models an imported meeting
+      # needs, as model_registry.rs pins them.
+      - name: Cache the models
+        id: models
         uses: actions/cache@v4
         with:
-          path: test-model
-          key: ggml-tiny-be07e048e1e5
+          path: test-models
+          key: installed-app-models-1-${{ matrix.platform == 'macos-latest' && 'mlx' || 'gguf' }}
           enableCrossOsArchive: true
-      - name: Download the small speech model
-        if: steps.model.outputs.cache-hit != 'true'
+      - name: Download the models
+        if: steps.models.outputs.cache-hit != 'true'
         run: |
-          mkdir -p test-model
-          curl -fsSL --retry 3 -o test-model/ggml-tiny.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
-      - name: Check the small speech model
+          hub=https://huggingface.co
+          get() { mkdir -p "$(dirname "test-models/$1")"; curl -fsSL --retry 3 -o "test-models/$1" "$hub/$2"; }
+          get ggml-tiny.bin ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
+          speaker=3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
+          get speaker/$speaker csukuangfj/speaker-embedding-models/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/$speaker
+          if [ "$RUNNER_OS" = macOS ]; then
+            get diarization-nemotron3/model.safetensors mlx-community/Nemotron-3-Diarization/resolve/59ed2dbfc1346dcea9d423c71306a3a2499c568f/model.safetensors
+          else
+            get diarization-nemotron3/Nemotron-3-Diarization-BF16.gguf handy-computer/Nemotron-3-Diarization-gguf/resolve/dfb4385f5adcd8a108821404b787dbf3835b4590/Nemotron-3-Diarization-BF16.gguf
+          fi
+      - name: Check the models
         run: |
-          sum=$(sha256sum test-model/ggml-tiny.bin 2>/dev/null || shasum -a 256 test-model/ggml-tiny.bin)
-          [ "${sum:0:64}" = be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21 ]
+          check() {
+            sum=$(sha256sum "$1" 2>/dev/null || shasum -a 256 "$1")
+            sum=${sum#\\}
+            [ "${sum:0:64}" = "$2" ] || { echo "$1 is not the expected file"; exit 1; }
+          }
+          check test-models/ggml-tiny.bin be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21
+          check test-models/speaker/*.onnx 357a834f702b80161e5b981182c038e18553c1f2ca752ed6cec2052365d4129b
+          if [ "$RUNNER_OS" = macOS ]; then
+            check test-models/diarization-nemotron3/model.safetensors 21e8427d1795c9c46c5800f56b16061734ffd0dcadd71d9bcf0b4d6ef7261da5
+          else
+            check test-models/diarization-nemotron3/*.gguf 652f1355abeaca953a126f4241828f60ca45d07c6b4648228e571faffc358c6d
+          fi
 
       # Only what drives and shows the window. What the app itself needs must
       # come from its own .deb.
@@ -96,9 +116,9 @@ jobs:
           installer=$(find installer -type f | head -1)
           test="bun tools/checks/installed_app.ts"
           if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- $test "$installer" test-model/ggml-tiny.bin report
+            xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- $test "$installer" test-models report
           else
-            $test "$installer" test-model/ggml-tiny.bin report
+            $test "$installer" test-models report
           fi
 
       - name: Keep the screenshots and logs

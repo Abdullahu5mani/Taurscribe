@@ -1,6 +1,6 @@
 // Installs Taurscribe the way a user does, uses it, and uninstalls it again.
 //
-//   bun tools/checks/installed_app.ts <installer .exe|.deb|.dmg> <ggml-tiny.bin> [output folder]
+//   bun tools/checks/installed_app.ts <installer .exe|.deb|.dmg> <models folder> [output folder]
 //
 // Only for a throwaway machine: it uses the app's real folders. It refuses to
 // run outside CI, or where Taurscribe already has data. Screenshots, the app's
@@ -9,13 +9,13 @@
 // Windows drives the window through WebView2's debugging port and Linux through
 // WebKitWebDriver. macOS has neither, so there it checks the command line only.
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 const [installerArg, modelArg, outArg = "installed-app-report"] = process.argv.slice(2);
-if (!installerArg || !modelArg) throw new Error("usage: installed_app.ts <installer> <ggml-tiny.bin> [output folder]");
-const installer = resolve(installerArg), model = resolve(modelArg), out = resolve(outArg);
+if (!installerArg || !modelArg) throw new Error("usage: installed_app.ts <installer> <models folder> [output folder]");
+const installer = resolve(installerArg), models = resolve(modelArg), out = resolve(outArg);
 const os = process.platform as "win32" | "linux" | "darwin";
 const sample = resolve(import.meta.dirname, "../../taurscribe-runtime/samples/jfk.wav");
 const local = os === "win32" ? process.env.LOCALAPPDATA! : os === "darwin" ? join(homedir(), "Library/Application Support") : join(homedir(), ".local/share");
@@ -71,7 +71,7 @@ async function uninstall() {
 // ── The running app ─────────────────────────────────────────────────────────
 type Window = { js<T>(body: string): Promise<T>; png(): Promise<Buffer>; close(force: boolean): Promise<void> };
 let page: Window | null = null;
-const cli = (...args: string[]) => run(exe, args, 240);
+const cli = (...args: string[]) => run(exe, args, 400);
 const status = () => JSON.parse(cli("status", "--json")) as { running: boolean; ui_ready?: boolean };
 
 async function openWindows(): Promise<Window> {
@@ -191,9 +191,8 @@ async function checks() {
   } else await check("a picture of the first screen", () => shot("first-screen"));
   await check("the app quits", () => quit(true), true);
 
-  // A small speech model, so the rest doesn't depend on the big downloads.
-  mkdirSync(join(data, "models"), { recursive: true });
-  copyFileSync(model, join(data, "models", "ggml-tiny.bin"));
+  // A small speech model and the speaker models, so the rest doesn't wait for the big downloads.
+  cpSync(models, join(data, "models"), { recursive: true });
   const settings = existsSync(settingsFile) ? JSON.parse(readFileSync(settingsFile, "utf8")) : {};
   if (hasWindowControl) await check("finishing setup is remembered", () => { if (settings.setup_complete !== true) throw new Error("setup_complete is not saved"); });
   mkdirSync(join(settingsFile, ".."), { recursive: true });
@@ -216,17 +215,25 @@ async function checks() {
       await click("#settings-close-btn");
     });
   }
-  const said = /country can do for you/i;
+  const said = /country can do for you/i, title = "Install test recording";
+  const meetings = () => cli("history", "--kind", "meeting");
   await check("an audio file is transcribed", () => { const heard = cli("transcribe", sample); console.log(`     ${heard.trim().slice(0, 160)}`); if (!said.test(heard)) throw new Error("wrong words"); });
-  await check("it is in the history", () => { if (!/country/i.test(cli("history"))) throw new Error("not in the history"); });
-  await check("the command line finds it", () => { if (!/country/i.test(cli("search", "country"))) throw new Error("search found nothing"); });
+  // `transcribe` only prints the words; an imported recording is saved.
+  await check("a recording is imported as a meeting", () => {
+    const { meeting_id: id } = JSON.parse(cli("import-meeting", sample, "--title", title, "--json").trim().split("\n").at(-1)!);
+    const meeting = cli("meeting", String(id));
+    console.log(`     ${meeting.trim().replace(/\s+/g, " ").slice(0, 300)}`);
+    if (!said.test(meeting.replace(/\s+/g, " "))) throw new Error("wrong words");
+  });
+  await check("it is in the list of meetings", () => { if (!meetings().includes(title)) throw new Error("not in the list"); });
+  await check("the command line finds it", () => { if (!/for your country/i.test(cli("search", "country"))) throw new Error("search found nothing"); });
   if (hasWindowControl) await check("search in the window finds it", async () => {
     await click("[data-testid=library-search-open]");
     await until("the search box", 15, () => page!.js("return !!document.querySelector('#library-query');"));
     await page!.js(`const box = document.querySelector('#library-query');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(box, 'country');
       box.dispatchEvent(new Event('input', { bubbles: true })); return true;`);
-    await until("a result", 20, () => page!.js("return /your country/i.test(document.querySelector('#library-search-dialog')?.innerText ?? '');"));
+    await until("a result", 20, () => page!.js("return /for your country/i.test(document.querySelector('#library-search-dialog')?.innerText ?? '');"));
     await shot("search");
   });
   await check("closing the window quits the app", () => quit(), true);
@@ -235,7 +242,7 @@ async function checks() {
     await install();
     await open();
     if (hasWindowControl && await wizardStep()) throw new Error("setup came back");
-    if (!/country/i.test(cli("history"))) throw new Error("the history is gone");
+    if (!meetings().includes(title)) throw new Error("the meeting is gone");
     await shot("after-reinstall");
     await quit();
   });
