@@ -1,0 +1,149 @@
+name: Install hang
+# Finds out why the Windows x64 install test sometimes never ends. The test runs
+# on its own, and what it is doing is saved off the machine while it runs.
+on:
+  push:
+    paths:
+      - '.github/workflows/install-hang.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  look:
+    name: Copy ${{ matrix.copy }}
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    runs-on: windows-2022
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: taurscribe-windows-x86_64-setup
+          path: installer
+          run-id: 52057279717
+          github-token: ${{ github.token }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: test-models
+          key: installed-app-models-1-gguf
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - name: Start the test on its own
+        run: |
+          $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
+          $bun = (Get-Command bun).Source
+          @"
+          @echo off
+          set CI=true
+          cd /d "$PWD"
+          "$bun" tools\checks\installed_app.ts "$installer" test-models report > test.txt 2>&1
+          echo exit %errorlevel% > ended.txt
+          "@ | Set-Content run.cmd -Encoding ascii
+          @'
+          param($n, $seconds)
+          $end = (Get-Date).AddSeconds($seconds)
+          while ((Get-Date) -lt $end -and -not (Test-Path ended.txt)) { Start-Sleep 1 }
+          $to = "look/$n"; New-Item -ItemType Directory -Force $to | Out-Null
+          Get-Date -Format o | Set-Content "$to/when.txt"
+          foreach ($f in 'test.txt', 'ended.txt') { if (Test-Path $f) { Copy-Item $f $to } }
+          Copy-Item "$env:LOCALAPPDATA/Taurscribe/logs" "$to/logs" -Recurse -ErrorAction SilentlyContinue
+          Copy-Item report "$to/report" -Recurse -ErrorAction SilentlyContinue
+          Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, Priority, ThreadCount, WorkingSetSize, KernelModeTime, UserModeTime, CommandLine | Export-Csv "$to/programs.csv"
+          Get-CimInstance Win32_OperatingSystem | Select-Object FreePhysicalMemory, FreeVirtualMemory | Export-Csv "$to/memory.csv"
+          Get-Content "$to/test.txt" -ErrorAction SilentlyContinue
+          Import-Csv "$to/programs.csv" | Where-Object { $_.Name -match 'taurscribe|webview|syncthing|bun|uninst|setup|WerFault' } | Format-Table ProcessId, ParentProcessId, Name, ThreadCount, UserModeTime -AutoSize
+          '@ | Set-Content look.ps1
+          $made = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "cmd.exe /c `"$PWD\run.cmd`""; CurrentDirectory = "$PWD" }
+          if ($made.ReturnValue -ne 0) { throw "could not start: $($made.ReturnValue)" }
+      - name: Look 1
+        id: look1
+        timeout-minutes: 3
+        run: ./look.ps1 1 12
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.copy }}-1
+          path: look/1
+      - name: Look 2
+        id: look2
+        timeout-minutes: 3
+        run: ./look.ps1 2 10
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.copy }}-2
+          path: look/2
+      - name: Look 3
+        id: look3
+        timeout-minutes: 3
+        run: ./look.ps1 3 10
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.copy }}-3
+          path: look/3
+      - name: Look 4
+        id: look4
+        timeout-minutes: 3
+        run: ./look.ps1 4 10
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.copy }}-4
+          path: look/4
+      - name: Look 5
+        id: look5
+        timeout-minutes: 3
+        run: ./look.ps1 5 10
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.copy }}-5
+          path: look/5
+      - name: Look 6
+        id: look6
+        timeout-minutes: 3
+        run: ./look.ps1 6 12
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.copy }}-6
+          path: look/6
+      - name: Look 7
+        id: look7
+        timeout-minutes: 3
+        run: ./look.ps1 7 15
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.copy }}-7
+          path: look/7
+      - name: Look 8
+        id: look8
+        timeout-minutes: 3
+        run: ./look.ps1 8 20
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.copy }}-8
+          path: look/8
+      - name: Look 9
+        id: look9
+        timeout-minutes: 3
+        run: ./look.ps1 9 90
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.copy }}-9
+          path: look/9
+      - name: It ended by itself
+        run: if (-not (Test-Path ended.txt)) { throw 'the test never ended' } else { Get-Content ended.txt }
