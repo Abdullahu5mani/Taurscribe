@@ -12,11 +12,12 @@ permissions:
 
 jobs:
   look:
-    name: Copy ${{ matrix.copy }}
+    name: ${{ matrix.only }} ${{ matrix.copy }}
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        only: [nothing, open, transcribe, import, settings, restart]
+        copy: [1, 2, 3]
     runs-on: windows-2022
     timeout-minutes: 12
     defaults:
@@ -37,6 +38,37 @@ jobs:
           key: installed-app-models-1-gguf
           enableCrossOsArchive: true
           fail-on-cache-miss: true
+      - name: Repeat one thing instead of the whole test
+        shell: bash
+        env:
+          ONLY: ${{ matrix.only }}
+        run: |
+          cat > change.ts <<'END'
+          import { readFileSync, writeFileSync } from "node:fs";
+          const only = process.env.ONLY, file = "tools/checks/installed_app.ts";
+          let text = readFileSync(file, "utf8");
+          const put = (mark, extra) => { if (text.split(mark).length !== 2) throw new Error(mark); text = text.replace(mark, () => extra + mark); };
+          const loop = `
+            const end = Date.now() + 200_000;
+            for (let n = 1; Date.now() < end; n++) {
+              console.log(new Date().toISOString(), ONLY, n);
+              if (ONLY === "transcribe") cli("transcribe", sample);
+              else if (ONLY === "import") cli("import-meeting", sample, "--title", "again " + n, "--json");
+              else if (ONLY === "restart") { await quit(); console.log(new Date().toISOString(), "closed"); await open(); }
+              else if (ONLY === "settings") {
+                await click("#settings-open-btn"); await sleep(500);
+                const count = await page!.js<number>("return document.querySelectorAll('.settings-nav-btn').length;");
+                for (let i = 0; i < count; i++) { await page!.js("document.querySelectorAll('.settings-nav-btn')[" + i + "].click(); return true;"); await sleep(500); await page!.png(); console.log(new Date().toISOString(), "page", i); }
+                await click("#settings-close-btn");
+              } else await sleep(5000);
+            }
+            console.log("the loop ended"); return;
+          `.replaceAll("ONLY", JSON.stringify(only));
+          if (only === "nothing") put('  await check("the installer installs the app"', loop);
+          else put('  if (hasWindowControl) {\n    await check("setup does not come back"', loop);
+          writeFileSync(file, text);
+          END
+          bun change.ts && grep -c 'the loop ended' tools/checks/installed_app.ts
       - name: Start the test on its own
         run: |
           $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
@@ -54,6 +86,7 @@ jobs:
           while ((Get-Date) -lt $end -and -not (Test-Path ended.txt)) { Start-Sleep 1 }
           $to = "look/$n"; New-Item -ItemType Directory -Force $to | Out-Null
           Get-Date -Format o | Set-Content "$to/when.txt"
+          (Get-CimInstance Win32_Processor | Select-Object -First 1).Name | Set-Content "$to/cpu.txt"
           foreach ($f in 'test.txt', 'ended.txt') { if (Test-Path $f) { Copy-Item $f $to } }
           Copy-Item "$env:LOCALAPPDATA/Taurscribe/logs" "$to/logs" -Recurse -ErrorAction SilentlyContinue
           Copy-Item report "$to/report" -Recurse -ErrorAction SilentlyContinue
@@ -67,83 +100,200 @@ jobs:
       - name: Look 1
         id: look1
         timeout-minutes: 3
-        run: ./look.ps1 1 12
+        run: ./look.ps1 1 7
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.copy }}-1
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-1
           path: look/1
       - name: Look 2
         id: look2
         timeout-minutes: 3
-        run: ./look.ps1 2 10
+        run: ./look.ps1 2 7
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.copy }}-2
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-2
           path: look/2
       - name: Look 3
         id: look3
         timeout-minutes: 3
-        run: ./look.ps1 3 10
+        run: ./look.ps1 3 7
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.copy }}-3
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-3
           path: look/3
       - name: Look 4
         id: look4
         timeout-minutes: 3
-        run: ./look.ps1 4 10
+        run: ./look.ps1 4 7
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.copy }}-4
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-4
           path: look/4
       - name: Look 5
         id: look5
         timeout-minutes: 3
-        run: ./look.ps1 5 10
+        run: ./look.ps1 5 7
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.copy }}-5
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-5
           path: look/5
       - name: Look 6
         id: look6
         timeout-minutes: 3
-        run: ./look.ps1 6 12
+        run: ./look.ps1 6 7
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.copy }}-6
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-6
           path: look/6
       - name: Look 7
         id: look7
         timeout-minutes: 3
-        run: ./look.ps1 7 15
+        run: ./look.ps1 7 7
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.copy }}-7
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-7
           path: look/7
       - name: Look 8
         id: look8
         timeout-minutes: 3
-        run: ./look.ps1 8 20
+        run: ./look.ps1 8 7
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.copy }}-8
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-8
           path: look/8
       - name: Look 9
         id: look9
         timeout-minutes: 3
-        run: ./look.ps1 9 90
+        run: ./look.ps1 9 7
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
-          name: hang-${{ matrix.copy }}-9
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-9
           path: look/9
+      - name: Look 10
+        id: look10
+        timeout-minutes: 3
+        run: ./look.ps1 10 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-10
+          path: look/10
+      - name: Look 11
+        id: look11
+        timeout-minutes: 3
+        run: ./look.ps1 11 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-11
+          path: look/11
+      - name: Look 12
+        id: look12
+        timeout-minutes: 3
+        run: ./look.ps1 12 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-12
+          path: look/12
+      - name: Look 13
+        id: look13
+        timeout-minutes: 3
+        run: ./look.ps1 13 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-13
+          path: look/13
+      - name: Look 14
+        id: look14
+        timeout-minutes: 3
+        run: ./look.ps1 14 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-14
+          path: look/14
+      - name: Look 15
+        id: look15
+        timeout-minutes: 3
+        run: ./look.ps1 15 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-15
+          path: look/15
+      - name: Look 16
+        id: look16
+        timeout-minutes: 3
+        run: ./look.ps1 16 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-16
+          path: look/16
+      - name: Look 17
+        id: look17
+        timeout-minutes: 3
+        run: ./look.ps1 17 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-17
+          path: look/17
+      - name: Look 18
+        id: look18
+        timeout-minutes: 3
+        run: ./look.ps1 18 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-18
+          path: look/18
+      - name: Look 19
+        id: look19
+        timeout-minutes: 3
+        run: ./look.ps1 19 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-19
+          path: look/19
+      - name: Look 20
+        id: look20
+        timeout-minutes: 3
+        run: ./look.ps1 20 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-20
+          path: look/20
+      - name: Look 21
+        id: look21
+        timeout-minutes: 3
+        run: ./look.ps1 21 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-21
+          path: look/21
+      - name: Look 22
+        id: look22
+        timeout-minutes: 3
+        run: ./look.ps1 22 7
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: hang-${{ matrix.only }}-${{ matrix.copy }}-22
+          path: look/22
       - name: It ended by itself
         run: if (-not (Test-Path ended.txt)) { throw 'the test never ended' } else { Get-Content ended.txt }
