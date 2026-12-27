@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        only: [full]
+        only: [fresh]
         copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
     runs-on: windows-2022
     timeout-minutes: 12
@@ -49,11 +49,12 @@ jobs:
           let text = readFileSync(file, "utf8");
           const put = (mark, extra) => { if (text.split(mark).length !== 2) throw new Error(mark); text = text.replace(mark, () => extra + mark); };
           const loop = `
-            const end = Date.now() + 100_000;
+            const end = Date.now() + 170_000;
             for (let n = 1; Date.now() < end; n++) {
               console.log(new Date().toISOString(), ONLY, n);
               if (ONLY === "transcribe") cli("transcribe", sample);
               else if (ONLY === "import") cli("import-meeting", sample, "--title", "again " + n, "--json");
+              else if (ONLY === "fresh") { cli("import-meeting", sample, "--title", "again " + n, "--json"); console.log(new Date().toISOString(), "imported"); await quit(); await open(); }
               else if (ONLY === "reinstall") { await quit(); console.log(new Date().toISOString(), "closed"); await install(); console.log(new Date().toISOString(), "installed"); await open(); }
               else if (ONLY === "remove") { await quit(); await uninstall(); console.log(new Date().toISOString(), "removed"); await install(); console.log(new Date().toISOString(), "installed"); await open(); }
               else if (ONLY === "restart") { await quit(); console.log(new Date().toISOString(), "closed"); await open(); }
@@ -86,6 +87,8 @@ jobs:
           "@ | Set-Content run.cmd -Encoding ascii
           @'
           param($n, $seconds)
+          Get-Process -Id $PID | ForEach-Object { $_.PriorityClass = 'High' }
+          Get-Process Runner.Listener, Runner.Worker, hosted-compute-agent, provjobd* -ErrorAction SilentlyContinue | ForEach-Object { try { $_.PriorityClass = 'High' } catch {} }
           $end = (Get-Date).AddSeconds($seconds)
           while ((Get-Date) -lt $end -and -not (Test-Path ended.txt)) { Start-Sleep 1 }
           $to = "look/$n"; New-Item -ItemType Directory -Force $to | Out-Null
@@ -96,6 +99,14 @@ jobs:
           Copy-Item report "$to/report" -Recurse -ErrorAction SilentlyContinue
           Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, Priority, ThreadCount, WorkingSetSize, KernelModeTime, UserModeTime, CommandLine | Export-Csv "$to/programs.csv"
           Get-CimInstance Win32_OperatingSystem | Select-Object FreePhysicalMemory, FreeVirtualMemory | Export-Csv "$to/memory.csv"
+          Get-Process taurscribe -ErrorAction SilentlyContinue | ForEach-Object { $app = $_.Id; $_.Threads | Select-Object @{n='App';e={$app}}, Id, ThreadState, WaitReason, CurrentPriority, TotalProcessorTime } | Export-Csv "$to/threads.csv"
+          $quiet = if ((Test-Path test.txt) -and -not (Test-Path ended.txt)) { ((Get-Date) - (Get-Item test.txt).LastWriteTime).TotalSeconds } else { 0 }
+          "quiet for $quiet s"
+          if ($quiet -gt 30) {
+            $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+            "debugger here: $(Test-Path $cdb)" | Set-Content "$to/stuck.txt"
+            Get-Process taurscribe | ForEach-Object { & $cdb -pv -p $_.Id -c '!runaway 7; ~*kc 40; lm; q' 2>&1 | Add-Content "$to/stuck.txt" }
+          }
           Get-Content "$to/test.txt" -ErrorAction SilentlyContinue
           Import-Csv "$to/programs.csv" | Where-Object { $_.Name -match 'taurscribe|webview|syncthing|bun|uninst|setup|WerFault' } | Format-Table ProcessId, ParentProcessId, Name, ThreadCount, UserModeTime -AutoSize
           '@ | Set-Content look.ps1
@@ -104,7 +115,7 @@ jobs:
       - name: Look 1
         id: look1
         timeout-minutes: 3
-        run: ./look.ps1 1 2
+        run: ./look.ps1 1 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -113,7 +124,7 @@ jobs:
       - name: Look 2
         id: look2
         timeout-minutes: 3
-        run: ./look.ps1 2 2
+        run: ./look.ps1 2 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -122,7 +133,7 @@ jobs:
       - name: Look 3
         id: look3
         timeout-minutes: 3
-        run: ./look.ps1 3 2
+        run: ./look.ps1 3 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -131,7 +142,7 @@ jobs:
       - name: Look 4
         id: look4
         timeout-minutes: 3
-        run: ./look.ps1 4 2
+        run: ./look.ps1 4 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -140,7 +151,7 @@ jobs:
       - name: Look 5
         id: look5
         timeout-minutes: 3
-        run: ./look.ps1 5 2
+        run: ./look.ps1 5 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -149,7 +160,7 @@ jobs:
       - name: Look 6
         id: look6
         timeout-minutes: 3
-        run: ./look.ps1 6 2
+        run: ./look.ps1 6 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -158,7 +169,7 @@ jobs:
       - name: Look 7
         id: look7
         timeout-minutes: 3
-        run: ./look.ps1 7 2
+        run: ./look.ps1 7 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -167,7 +178,7 @@ jobs:
       - name: Look 8
         id: look8
         timeout-minutes: 3
-        run: ./look.ps1 8 2
+        run: ./look.ps1 8 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -176,7 +187,7 @@ jobs:
       - name: Look 9
         id: look9
         timeout-minutes: 3
-        run: ./look.ps1 9 2
+        run: ./look.ps1 9 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -185,7 +196,7 @@ jobs:
       - name: Look 10
         id: look10
         timeout-minutes: 3
-        run: ./look.ps1 10 2
+        run: ./look.ps1 10 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -194,7 +205,7 @@ jobs:
       - name: Look 11
         id: look11
         timeout-minutes: 3
-        run: ./look.ps1 11 2
+        run: ./look.ps1 11 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -203,7 +214,7 @@ jobs:
       - name: Look 12
         id: look12
         timeout-minutes: 3
-        run: ./look.ps1 12 2
+        run: ./look.ps1 12 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -212,7 +223,7 @@ jobs:
       - name: Look 13
         id: look13
         timeout-minutes: 3
-        run: ./look.ps1 13 2
+        run: ./look.ps1 13 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -221,7 +232,7 @@ jobs:
       - name: Look 14
         id: look14
         timeout-minutes: 3
-        run: ./look.ps1 14 2
+        run: ./look.ps1 14 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -230,7 +241,7 @@ jobs:
       - name: Look 15
         id: look15
         timeout-minutes: 3
-        run: ./look.ps1 15 2
+        run: ./look.ps1 15 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -239,7 +250,7 @@ jobs:
       - name: Look 16
         id: look16
         timeout-minutes: 3
-        run: ./look.ps1 16 2
+        run: ./look.ps1 16 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -248,7 +259,7 @@ jobs:
       - name: Look 17
         id: look17
         timeout-minutes: 3
-        run: ./look.ps1 17 2
+        run: ./look.ps1 17 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -257,7 +268,7 @@ jobs:
       - name: Look 18
         id: look18
         timeout-minutes: 3
-        run: ./look.ps1 18 2
+        run: ./look.ps1 18 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -266,7 +277,7 @@ jobs:
       - name: Look 19
         id: look19
         timeout-minutes: 3
-        run: ./look.ps1 19 2
+        run: ./look.ps1 19 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -275,7 +286,7 @@ jobs:
       - name: Look 20
         id: look20
         timeout-minutes: 3
-        run: ./look.ps1 20 2
+        run: ./look.ps1 20 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -284,7 +295,7 @@ jobs:
       - name: Look 21
         id: look21
         timeout-minutes: 3
-        run: ./look.ps1 21 2
+        run: ./look.ps1 21 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -293,7 +304,7 @@ jobs:
       - name: Look 22
         id: look22
         timeout-minutes: 3
-        run: ./look.ps1 22 2
+        run: ./look.ps1 22 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -302,7 +313,7 @@ jobs:
       - name: Look 23
         id: look23
         timeout-minutes: 3
-        run: ./look.ps1 23 2
+        run: ./look.ps1 23 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -311,7 +322,7 @@ jobs:
       - name: Look 24
         id: look24
         timeout-minutes: 3
-        run: ./look.ps1 24 2
+        run: ./look.ps1 24 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -320,7 +331,7 @@ jobs:
       - name: Look 25
         id: look25
         timeout-minutes: 3
-        run: ./look.ps1 25 2
+        run: ./look.ps1 25 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -329,7 +340,7 @@ jobs:
       - name: Look 26
         id: look26
         timeout-minutes: 3
-        run: ./look.ps1 26 2
+        run: ./look.ps1 26 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -338,7 +349,7 @@ jobs:
       - name: Look 27
         id: look27
         timeout-minutes: 3
-        run: ./look.ps1 27 2
+        run: ./look.ps1 27 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
@@ -347,7 +358,7 @@ jobs:
       - name: Look 28
         id: look28
         timeout-minutes: 3
-        run: ./look.ps1 28 2
+        run: ./look.ps1 28 5
       - uses: actions/upload-artifact@v4
         timeout-minutes: 3
         with:
