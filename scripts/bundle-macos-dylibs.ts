@@ -9,7 +9,7 @@
  * macOS: dylibbundler finds libllama/libggml dylibs, copies to macos-dylibs/,
  *        rewrites @rpath → @executable_path/../Frameworks in the binary.
  * Linux: patchelf finds libllama/libggml/libonnxruntime .so files, copies to
- *        linux-libs/, rewrites RPATH → $ORIGIN/../share/taurscribe in the binary.
+ *        linux-libs/, rewrites RPATH → $ORIGIN/../lib/Taurscribe/linux-libs in the binary.
  * Windows: handled by scripts/build-windows.ts (not beforeBundleCommand).
  */
 import { platform } from "os";

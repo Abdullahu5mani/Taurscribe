@@ -4,7 +4,7 @@
     "resources": ["linux-libs/*"],
     "linux": {
       "deb": {
-        "depends": ["libgtk-3-0", "libwebkit2gtk-4.1-0", "libssl3", "libayatana-appindicator3-1"]
+        "depends": ["libgtk-3-0", "libwebkit2gtk-4.1-0", "libssl3", "libayatana-appindicator3-1", "libvulkan1", "libasound2t64 | libasound2", "libxtst6"]
       },
       "rpm": {
         "depends": ["gtk3", "webkit2gtk4.1", "openssl", "libappindicator-gtk3"]

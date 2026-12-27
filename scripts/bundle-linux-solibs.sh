@@ -13,10 +13,9 @@
 # 1. Locate .so files built by Cargo (llama-cpp-sys-2 and ort-sys build outputs)
 # 2. Copy them to src-tauri/linux-libs/
 # 3. patchelf rewrites the binary's RPATH so it finds the libs at the installed path:
-#      $ORIGIN/../share/taurscribe   →  /usr/share/taurscribe/ (.deb / .rpm)
-#      $ORIGIN/../share/taurscribe   →  AppDir/usr/share/taurscribe/ (AppImage)
+#      $ORIGIN/../lib/Taurscribe/linux-libs  →  /usr/lib/Taurscribe/linux-libs/
 # 4. tauri.linux.conf.json lists linux-libs/* as resources; Tauri copies them
-#    into usr/share/taurscribe/ when creating the package
+#    into usr/lib/Taurscribe/linux-libs/ when creating the package
 #
 # REQUIREMENTS:
 #   patchelf — sudo apt install patchelf  OR  sudo dnf install patchelf
@@ -191,8 +190,8 @@ ls -lh "$LIBS_DIR"/*.so "$LIBS_DIR"/*.so.* 2>/dev/null || true
 
 # ---- Patch binary RPATH -----------------------------------------------------
 # After patchelf, the binary looks for bundled .so files at:
-#   $ORIGIN/../share/taurscribe   → /usr/share/taurscribe/     (.deb / .rpm)
-#                                 → AppDir/usr/share/taurscribe/ (AppImage)
+#   $ORIGIN/../lib/Taurscribe/linux-libs  → /usr/lib/Taurscribe/linux-libs/ (.deb / .rpm)
+#                                         → the same below AppDir (AppImage)
 # $ORIGIN is the directory containing the taurscribe binary at runtime.
 # GPU_FLAVOR=amd links ROCm (libamdhip64, hipBLAS, rocBLAS) from the system
 # install, which lives in /opt/rocm/lib and is not always on the linker path.
@@ -203,7 +202,7 @@ if [ "${GPU_FLAVOR:-}" = "amd" ]; then
 fi
 
 echo "bundle-linux-solibs: Patching RPATH on $BINARY ..."
-patchelf --set-rpath "\$ORIGIN/../share/taurscribe:\$ORIGIN${ROCM_RPATH}" "$BINARY"
+patchelf --set-rpath "\$ORIGIN/../lib/Taurscribe/linux-libs:\$ORIGIN${ROCM_RPATH}" "$BINARY"
 
 # RUNPATH is not inherited, so libggml-cuda.so etc. need their own to find
 # the runtime libs bundled next to them.
