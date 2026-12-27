@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        only: [nothing, full]
+        only: [plain, full]
         copy: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     runs-on: windows-2022
     timeout-minutes: 12
@@ -68,12 +68,20 @@ jobs:
             console.log("the loop ended"); return;
           `.replaceAll("ONLY", JSON.stringify(only));
           put('  let error: string | undefined;\n  try { await body();', '  console.log(new Date().toISOString(), "start:", name);\n');
-          if (only === "full") {}
+          if (only === "full" || only === "plain") {}
           else if (only === "nothing") put('  await check("the installer installs the app"', loop);
           else put('  if (hasWindowControl) {\n    await check("setup does not come back"', loop);
           writeFileSync(file, text);
           END
           bun change.ts && grep -c 'start:' tools/checks/installed_app.ts
+      - name: Turn off the installer's file compression
+        if: matrix.only == 'plain'
+        run: |
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\compact.exe'
+          New-Item $key -Force | Out-Null
+          Set-ItemProperty $key Debugger 'cmd.exe /c rem'
+          compact.exe /C /EXE:LZX README.md
+          "ended with $LASTEXITCODE, and should have said nothing"
       - name: Start the test on its own
         run: |
           $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
