@@ -1,0 +1,111 @@
+name: Installed app
+# Installs the built app on a clean machine the way a user does, uses it, and
+# uninstalls it (tools/checks/installed_app.ts). Screenshots, the app's log and
+# the results are in the run's artifacts.
+#
+# build.yml calls this after its builds. On its own (nightly, by hand, or when
+# only the test changed) it uses the newest installers build.yml made.
+
+on:
+  workflow_call:
+    inputs:
+      run-id:
+        description: The run whose installers to test
+        type: string
+        required: true
+  workflow_dispatch:
+  schedule:
+    - cron: '0 8 * * *'
+  push:
+    paths:
+      - 'tools/checks/installed_app.ts'
+      - '.github/workflows/installed-app.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  use:
+    name: Use (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 'Windows x64', platform: 'windows-2022', artifact: 'taurscribe-windows-x86_64-setup' }
+          - { name: 'Windows ARM', platform: 'windows-11-arm', artifact: 'taurscribe-windows-ARM64-setup' }
+          - { name: 'Linux', platform: 'ubuntu-24.04', artifact: 'taurscribe-linux-deb' }
+          - { name: 'macOS Apple Silicon', platform: 'macos-latest', artifact: 'taurscribe-macos-ARM64' }
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      APP_NAME: ${{ matrix.name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Find the installers
+        id: from
+        run: |
+          run="${{ inputs.run-id }}"
+          if [ -z "$run" ]; then
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=${{ matrix.artifact }}&per_page=20" \
+              --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty')
+          fi
+          [ -n "$run" ] || { echo "No built installer called ${{ matrix.artifact }}"; exit 1; }
+          echo "Installers from https://github.com/$GITHUB_REPOSITORY/actions/runs/$run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: installer
+          run-id: ${{ steps.from.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - name: Cache the small speech model
+        id: model
+        uses: actions/cache@v4
+        with:
+          path: test-model
+          key: ggml-tiny-be07e048e1e5
+          enableCrossOsArchive: true
+      - name: Download the small speech model
+        if: steps.model.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p test-model
+          curl -fsSL --retry 3 -o test-model/ggml-tiny.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
+      - name: Check the small speech model
+        run: |
+          sum=$(sha256sum test-model/ggml-tiny.bin 2>/dev/null || shasum -a 256 test-model/ggml-tiny.bin)
+          [ "${sum:0:64}" = be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21 ]
+
+      # Only what drives and shows the window. What the app itself needs must
+      # come from its own .deb.
+      - name: Install a screen and the window driver (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb dbus-x11 webkit2gtk-driver
+
+      - name: Install, use and uninstall
+        run: |
+          installer=$(find installer -type f | head -1)
+          test="bun tools/checks/installed_app.ts"
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- $test "$installer" test-model/ggml-tiny.bin report
+          else
+            $test "$installer" test-model/ggml-tiny.bin report
+          fi
+
+      - name: Keep the screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installed-app-report-${{ matrix.artifact }}
+          path: report
+          if-no-files-found: ignore
+          retention-days: 14

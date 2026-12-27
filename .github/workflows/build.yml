@@ -751,3 +751,14 @@ jobs:
           name: taurscribe-linux-tarball
           path: linux-portable-tarball/*.tar.gz
           if-no-files-found: warn
+
+  # Install each app on a clean machine, use it and uninstall it.
+  installed-app:
+    needs: build
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/installed-app.yml
+    with:
+      run-id: ${{ github.run_id }}
