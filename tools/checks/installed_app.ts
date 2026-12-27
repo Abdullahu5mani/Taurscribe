@@ -47,7 +47,7 @@ function run(command: string, args: string[], seconds = 120) {
 let exe = "";
 function findExe() {
   if (os === "win32") return readdirSync(data).filter(f => f.toLowerCase() === "taurscribe.exe").map(f => join(data, f))[0] ?? "";
-  if (os === "darwin") return "/Applications/Taurscribe.app/Contents/MacOS/Taurscribe";
+  if (os === "darwin") return "/Applications/Taurscribe.app/Contents/MacOS/taurscribe";
   return run("dpkg", ["-L", "taurscribe"]).split("\n").find(f => /^\/usr\/bin\/.+/.test(f)) ?? "";
 }
 async function install() {
@@ -69,15 +69,17 @@ async function uninstall() {
 }
 
 // ── The running app ─────────────────────────────────────────────────────────
-type Window = { js<T>(body: string): Promise<T>; png(): Promise<Buffer>; close(): Promise<void> };
+type Window = { js<T>(body: string): Promise<T>; png(): Promise<Buffer>; close(force: boolean): Promise<void> };
 let page: Window | null = null;
 const cli = (...args: string[]) => run(exe, args, 240);
 const status = () => JSON.parse(cli("status", "--json")) as { running: boolean; ui_ready?: boolean };
 
 async function openWindows(): Promise<Window> {
-  const port = 9333;
+  const port = 9333, browserArgs = `--remote-debugging-port=${port} --remote-allow-origins=*`;
+  // Windows on ARM ignores the environment variable, so set WebView2's policy as well.
+  run("reg", ["add", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments", "/v", "taurscribe.exe", "/t", "REG_SZ", "/d", browserArgs, "/f"]);
   spawn(exe, [], { detached: true, stdio: "ignore",
-    env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --remote-allow-origins=*` } }).unref();
+    env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: browserArgs } }).unref();
   const target = await until("the app's window", 90, async () => {
     const list = await (await fetch(`http://127.0.0.1:${port}/json`)).json() as Array<{ type: string; url: string; webSocketDebuggerUrl: string }>;
     return list.find(t => t.type === "page" && !/overlay|about:blank/.test(t.url));
@@ -98,7 +100,7 @@ async function openWindows(): Promise<Window> {
       return result.result.value;
     },
     png: async () => Buffer.from((await send("Page.captureScreenshot", { format: "png" })).result.data, "base64"),
-    close: async () => { socket.close(); spawnSync("taskkill", ["/IM", "taurscribe.exe"]); },
+    close: async force => { socket.close(); spawnSync("taskkill", ["/IM", "taurscribe.exe", ...(force ? ["/F"] : [])]); },
   };
 }
 
@@ -125,8 +127,9 @@ async function open() {
   else run("open", ["-a", "/Applications/Taurscribe.app"]);
   await until("the window to be ready", 120, () => status().ui_ready);
 }
-async function quit() {
-  if (page) await page.close(); else spawnSync("pkill", ["-TERM", "-x", "Taurscribe"]);
+/** `force`: closing the window only hides it in the tray until close_behavior is "quit". */
+async function quit(force = false) {
+  if (page) await page.close(force); else spawnSync("pkill", ["-TERM", "-f", exe]);
   page = null;
   await until("the app to quit", 30, () => !status().running);
 }
@@ -176,7 +179,8 @@ async function checks() {
         await noCrashScreen(step);
         await shot(step);
         if (step.endsWith("-try")) break;
-        if (!await click(".wz-nav .wz-btn--primary")) throw new Error(`${step} has no working Continue button`);
+        // The model test's main button runs it, which needs the big downloads.
+        if (!await click(step.endsWith("-benchmark") ? "#wizard-bench-skip" : ".wz-nav .wz-btn--primary")) throw new Error(`${step} has no working Continue button`);
         await until(`the step after ${step}`, 20, async () => (await wizardStep()) !== step);
       }
       console.log(`     steps: ${seen.join(", ")}`);
@@ -185,7 +189,7 @@ async function checks() {
       await until("setup to close", 20, async () => !(await wizardStep()));
     });
   } else await check("a picture of the first screen", () => shot("first-screen"));
-  await check("the app quits", quit, true);
+  await check("the app quits", () => quit(true), true);
 
   // A small speech model, so the rest doesn't depend on the big downloads.
   mkdirSync(join(data, "models"), { recursive: true });
@@ -225,7 +229,7 @@ async function checks() {
     await until("a result", 20, () => page!.js("return /your country/i.test(document.querySelector('#library-search-dialog')?.innerText ?? '');"));
     await shot("search");
   });
-  await check("the app quits after use", quit, true);
+  await check("closing the window quits the app", () => quit(), true);
 
   await check("installing over the top keeps everything", async () => {
     await install();
