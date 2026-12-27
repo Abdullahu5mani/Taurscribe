@@ -24,6 +24,26 @@ pub fn sort_audio_devices_by_priority(devices: &mut [String]) {
     });
 }
 
+/// The microphones' names. On macOS cpal opens each device to see whether it
+/// records, which makes macOS ask for the microphone as soon as the app starts,
+/// so there the names are read without opening anything.
+fn input_device_names() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::audio::mic_transport::microphones()
+            .into_iter()
+            .map(|mic| mic.name)
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cpal::default_host()
+            .input_devices()
+            .map(|devices| devices.filter_map(|d| d.name().ok()).collect())
+            .unwrap_or_default()
+    }
+}
+
 /// Lists available microphone devices.
 ///
 /// macOS fix: Async with spawn_blocking because cpal device enumeration
@@ -31,12 +51,8 @@ pub fn sort_audio_devices_by_priority(devices: &mut [String]) {
 #[tauri::command]
 pub async fn list_input_devices() -> Vec<String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let host = cpal::default_host();
         #[allow(unused_mut)]
-        let mut list: Vec<String> = host
-            .input_devices()
-            .map(|devices| devices.filter_map(|d| d.name().ok()).collect())
-            .unwrap_or_default();
+        let mut list = input_device_names();
 
         #[cfg(target_os = "linux")]
         {
@@ -55,19 +71,11 @@ pub async fn list_input_devices() -> Vec<String> {
 pub async fn get_active_input_device(state: tauri::State<'_, crate::app::state::AudioState>) -> Result<String, String> {
     let preferred = state.selected_input_device.lock_or_recover().clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        use cpal::traits::{DeviceTrait, HostTrait};
-        let host = cpal::default_host();
-        if let Some(name) = preferred {
-            // Verify the preferred device still exists
-            if let Ok(devices) = host.input_devices() {
-                if devices
-                    .into_iter()
-                    .any(|d| d.name().ok().as_deref() == Some(name.as_str()))
-                {
-                    return Ok(name);
-                }
-            }
+        // Verify the preferred device still exists
+        if let Some(name) = preferred.filter(|name| input_device_names().contains(name)) {
+            return Ok(name);
         }
+        let host = cpal::default_host();
 
         #[cfg(target_os = "linux")]
         {
