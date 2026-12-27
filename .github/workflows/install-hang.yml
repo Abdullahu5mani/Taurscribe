@@ -1,6 +1,6 @@
 name: Install hang
-# The installer force-closes whatever has taurscribe.exe open. After the app is
-# used and closed, which programs or Windows services is that?
+# Taurscribe runs on for up to 4 seconds after it says it has quit. Does a machine
+# only go silent when the installer starts in that time?
 on:
   push:
     paths:
@@ -16,8 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [who]
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        kind: [atonce, waits]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     runs-on: windows-2022
     timeout-minutes: 8
     defaults:
@@ -49,45 +49,19 @@ jobs:
           $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
           $line = "`"$bun`" tools\checks\installed_app.ts `"$installer`" test-models report"
           $file = "$PWD\tools\checks\installed_app.ts"; $text = [IO.File]::ReadAllText($file)
-          @'
-          Add-Type @"
-          using System; using System.Text; using System.Runtime.InteropServices;
-          public static class Rm {
-            [StructLayout(LayoutKind.Sequential)] public struct Unique { public int Pid; public System.Runtime.InteropServices.ComTypes.FILETIME Start; }
-            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Info { public Unique P; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string App; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string Service; public int Type; public uint Status; public uint Session; [MarshalAs(UnmanagedType.Bool)] public bool Restartable; }
-            [DllImport("rstrtmgr", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint h, int f, StringBuilder k);
-            [DllImport("rstrtmgr")] static extern int RmEndSession(uint h);
-            [DllImport("rstrtmgr", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint h, uint n, string[] f, uint a, IntPtr b, uint c, string[] d);
-            [DllImport("rstrtmgr")] static extern int RmGetList(uint h, out uint need, ref uint n, [In, Out] Info[] i, out uint why);
-            public static string Who(string file) {
-              uint h, need, n = 30, why; int r = RmStartSession(out h, 0, new StringBuilder(33)); if (r != 0) return "start " + r;
-              try {
-                r = RmRegisterResources(h, 1, new[] { file }, 0, IntPtr.Zero, 0, null); if (r != 0) return "register " + r;
-                var list = new Info[30]; r = RmGetList(h, out need, ref n, list, out why); if (r != 0) return "list " + r;
-                var s = ""; for (int i = 0; i < n; i++) s += list[i].P.Pid + " type" + list[i].Type + " [" + list[i].App + "] service[" + list[i].Service + "]; "; return n + " holders, reason " + why + ": " + s;
-              } finally { RmEndSession(h); }
-            }
-          }
-          "@
-          $exe = "$env:LOCALAPPDATA\Taurscribe\taurscribe.exe"; $before = ''; $end = (Get-Date).AddSeconds(22)
-          while ((Get-Date) -lt $end) {
-            $now = [Rm]::Who($exe)
-            if ($now -ne $before) {
-              "$((Get-Date).ToUniversalTime().ToString('HH:mm:ss.fff')) $now"; $before = $now
-              foreach ($m in [regex]::Matches($now, '(\d+) type')) { $id = $m.Groups[1].Value; $sv = (Get-CimInstance Win32_Service -Filter "ProcessId=$id" | ForEach-Object Name) -join ','; if ($sv) { "    $id runs the services: $sv" } }
-            }
-            Start-Sleep -Milliseconds 40
-          }
-          '@ | Set-Content who.ps1
-          $mark = '  await check("closing the window quits the app"'
+          $skip = '    await check("every settings page opens"'
+          $mark = '  if (os === "win32") run(installer, ["/S"], 300);'
           $new = @'
-            const who = spawn("pwsh", ["-NoProfile", "-File", "who.ps1"], { stdio: ["ignore", "inherit", "inherit"] });
-            await sleep(5000); console.log(new Date().toISOString(), "closing the app"); await quit(); console.log(new Date().toISOString(), "closed");
-            await new Promise(done => who.on("exit", done)); return;
-
-          '@ + $mark
-          if (-not $text.Contains($mark)) { throw 'the test changed' }
-          [IO.File]::WriteAllText($file, $text.Replace($mark, $new))
+            if (os === "win32") {
+              const left = () => /taurscribe\.exe/i.test(run("tasklist", ["/FO", "CSV", "/NH"]));
+              const start = Date.now(), was = left();
+              if ("KIND" === "waits") { await until("Taurscribe to be gone", 60, () => !left()); await sleep(1000); }
+              console.log(new Date().toISOString(), "installer starts; Taurscribe was still running:", was, "waited", Date.now() - start);
+              run(installer, ["/S"], 300);
+            }
+          '@.Replace('KIND', '${{ matrix.kind }}')
+          if (-not $text.Contains($mark) -or -not $text.Contains($skip)) { throw 'the test changed' }
+          [IO.File]::WriteAllText($file, $text.Replace($mark, $new).Replace($skip, '    if (false) await check("every settings page opens"'))
           @"
           @echo off
           set CI=true
