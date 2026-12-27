@@ -29,6 +29,12 @@ test("an explicitly empty encoded flag list does not create an empty rustc argum
     .split("\x1f")).toEqual(["-L", "native=/lib"]);
 });
 
+test("Windows and Linux builds do not depend on the building machine's processor", () => {
+  for (const target of ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]) {
+    expect(cmakeDefines(["gpu-vulkan"], target)).toContain("-DGGML_NATIVE=OFF");
+  }
+});
+
 function fakeBuild(profile: string, hash: string, linkSearches: string[]) {
   const build = join(profile, "build", `whisper-rs-sys-${hash}`);
   mkdirSync(join(build, "out"), { recursive: true });

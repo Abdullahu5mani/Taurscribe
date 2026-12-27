@@ -120,7 +120,11 @@ export function cmakeDefines(features: string[], target: string): string[] {
       `-DCMAKE_PROJECT_ggml_INCLUDE=${join(root, "scripts", "ggml-macos.cmake")}`,
     );
   }
-  // Same escape hatch transcribe-cpp-sys honours (CI passes -DGGML_NATIVE=OFF).
+  // By default ggml uses every instruction the building machine has. An
+  // installer built on a CPU with AVX-512 then crashes, as soon as it loads a
+  // model, on the many PCs without it. OFF is ggml's portable AVX2 baseline.
+  if (!target.endsWith("apple-darwin")) d.push("-DGGML_NATIVE=OFF");
+  // Same escape hatch transcribe-cpp-sys honours; later options win.
   for (const extra of [process.env.TRANSCRIBE_CMAKE_ARGS, process.env.CMAKE_ARGS]) {
     if (extra) d.push(...extra.split(/\s+/).filter(Boolean));
   }

@@ -251,6 +251,12 @@ async function checks() {
     const left = readdirSync(data);
     if (!left.some(f => f.endsWith(".db"))) throw new Error(`the history file is gone; left: ${left.join(", ")}`);
   });
+  // Test machines often have AVX-512 themselves, so a build that needs it can pass here and crash on other PCs.
+  await check("the speech engine does not need a newer processor", () => {
+    const logs = join(data, "logs");
+    const text = readdirSync(logs).filter(f => statSync(join(logs, f)).isFile()).map(f => readFileSync(join(logs, f), "utf8")).join("\n");
+    if (/AVX512\w* = 1/.test(text)) throw new Error("it was built with AVX-512");
+  });
   await check("the app's log has no crash", () => {
     const logs = join(data, "logs");
     const bad = readdirSync(logs).filter(f => statSync(join(logs, f)).isFile() && /panicked at/.test(readFileSync(join(logs, f), "utf8")));
