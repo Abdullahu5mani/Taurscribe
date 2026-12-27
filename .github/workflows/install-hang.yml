@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        only: [plain, full]
+        only: [used, visited]
         copy: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     runs-on: windows-2022
     timeout-minutes: 12
@@ -49,12 +49,22 @@ jobs:
           let text = readFileSync(file, "utf8");
           const put = (mark, extra) => { if (text.split(mark).length !== 2) throw new Error(mark); text = text.replace(mark, () => extra + mark); };
           const loop = `
-            const end = Date.now() + 110_000;
+            const end = Date.now() + 130_000;
             for (let n = 1; Date.now() < end; n++) {
               console.log(new Date().toISOString(), ONLY, n);
               if (ONLY === "transcribe") cli("transcribe", sample);
               else if (ONLY === "import") cli("import-meeting", sample, "--title", "again " + n, "--json");
               else if (ONLY === "fresh") { cli("import-meeting", sample, "--title", "again " + n, "--json"); console.log(new Date().toISOString(), "imported"); await quit(); await open(); }
+              else if (ONLY === "used" || ONLY === "visited") {
+                if (ONLY === "visited") {
+                  await click("#settings-open-btn"); await sleep(500);
+                  const count = await page!.js<number>("return document.querySelectorAll('.settings-nav-btn').length;");
+                  for (let i = 0; i < count; i++) { await page!.js("document.querySelectorAll('.settings-nav-btn')[" + i + "].click(); return true;"); await sleep(400); }
+                  await click("#settings-close-btn");
+                }
+                cli("transcribe", sample); cli("import-meeting", sample, "--title", "again " + n, "--json"); console.log(new Date().toISOString(), "imported");
+                await quit(); console.log(new Date().toISOString(), "closed"); await install(); console.log(new Date().toISOString(), "installed"); await open();
+              }
               else if (ONLY === "reinstall") { await quit(); console.log(new Date().toISOString(), "closed"); await install(); console.log(new Date().toISOString(), "installed"); await open(); }
               else if (ONLY === "remove") { await quit(); await uninstall(); console.log(new Date().toISOString(), "removed"); await install(); console.log(new Date().toISOString(), "installed"); await open(); }
               else if (ONLY === "restart") { await quit(); console.log(new Date().toISOString(), "closed"); await open(); }
@@ -75,7 +85,7 @@ jobs:
           END
           bun change.ts && grep -c 'start:' tools/checks/installed_app.ts
       - name: Turn off the installer's file compression
-        if: matrix.only == 'plain'
+        if: matrix.only != 'full'
         run: |
           $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\compact.exe'
           New-Item $key -Force | Out-Null
