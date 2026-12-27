@@ -188,13 +188,14 @@ async function checks() {
       await click("#wizard-ready-skip-btn");
       await until("setup to close", 20, async () => !(await wizardStep()));
     });
+    // Before the forced quit below: setup closes a moment before this is on disk.
+    await check("finishing setup is remembered", () => until("setup_complete in the settings file", 10, () => JSON.parse(readFileSync(settingsFile, "utf8")).setup_complete === true));
   } else await check("a picture of the first screen", () => shot("first-screen"));
   await check("the app quits", () => quit(true), true);
 
   // A small speech model and the speaker models, so the rest doesn't wait for the big downloads.
   cpSync(models, join(data, "models"), { recursive: true });
   const settings = existsSync(settingsFile) ? JSON.parse(readFileSync(settingsFile, "utf8")) : {};
-  if (hasWindowControl) await check("finishing setup is remembered", () => { if (settings.setup_complete !== true) throw new Error("setup_complete is not saved"); });
   mkdirSync(join(settingsFile, ".."), { recursive: true });
   writeFileSync(settingsFile, JSON.stringify({ ...settings, setup_complete: true, active_engine: "whisper", whisper_model: "tiny",
     load_model_on_launch: false, meeting_detection_enabled: false, auto_record_meetings: false, close_behavior: "quit", start_hidden: false }));
