@@ -1,7 +1,7 @@
 name: Install hang
-# After which step does a machine go silent? The test stops after opening the
-# updated app, after closing it again, or after removing it, then waits 45
-# seconds in case the trouble comes late.
+# A machine only goes silent once the updated app is opened. Does it need the
+# update ("reopened" has it, "again" does not), and does it need Taurscribe
+# ("edge" opens a plain Edge window after the update instead)?
 on:
   push:
     paths:
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [reopened, reclosed, removed]
+        kind: [reopened, again, edge]
         copy: [1, 2, 3, 4, 5, 6]
     runs-on: windows-2022
     timeout-minutes: 12
@@ -102,13 +102,20 @@ jobs:
           if (-not $text.Contains($mark)) { throw 'the test changed' }
           $stop = "console.log(new Date().toISOString(), `"waiting`"); await sleep(45_000); return;"
           $shot = '    await shot("after-reinstall");'
-          $gone = '  await check("uninstalling removes the app and keeps the transcripts"'
-          $engine = '  // Test machines often have AVX-512 themselves'
-          foreach ($part in $shot, $gone, $engine) { if (-not $text.Contains($part)) { throw 'the test changed' } }
+          $over = "    await install();`n    await open();"
+          foreach ($part in $shot, $over) { if (-not $text.Contains($part)) { throw 'the test changed' } }
+          $wait = "    console.log(new Date().toISOString(), `"waiting`"); await sleep(45_000); process.exit(0);"
+          $edge = @'
+              const edge = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
+              if (!existsSync(edge)) throw new Error("no Edge here");
+              spawn(edge, ["--no-first-run", "--remote-debugging-port=9444", "--user-data-dir=C:/after/edge", "https://example.com"], { detached: true, stdio: "ignore" }).unref();
+              await until("the Edge window", 60, async () => (await (await fetch("http://127.0.0.1:9444/json")).json()).some((t: any) => t.type === "page"));
+              console.log("Edge is open");
+          '@
           $text = switch ('${{ matrix.kind }}') {
-            'reopened' { $text.Replace($shot, "$shot`n    console.log(new Date().toISOString(), `"waiting`"); await sleep(45_000); process.exit(0);") }
-            'reclosed' { $text.Replace($gone, "  $stop`n$gone") }
-            default { $text.Replace($engine, "  $stop`n$engine") }
+            'reopened' { $text.Replace($shot, "$shot`n$wait") }
+            'again' { $text.Replace($over, "    await sleep(6000);`n    await open();").Replace($shot, "$shot`n$wait") }
+            default { $text.Replace($over, "    await install();`n$edge`n$wait") }
           }
           [IO.File]::WriteAllText($file, $text.Replace($mark, "  console.log(new Date().toISOString(), `"start:`", name);`n$mark"))
           "@echo off`r`nset CI=true`r`ncd /d `"$PWD`"`r`n$line`r`necho exit %errorlevel% > ended.txt" | Set-Content run.cmd -Encoding ascii
