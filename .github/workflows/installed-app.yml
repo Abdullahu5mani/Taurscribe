@@ -9,7 +9,7 @@ name: Installed app
 # GitHub's Windows x64 machines sometimes stop answering when a browser window
 # opens right after an install, also with plain Edge and Taurscribe closed. A
 # machine that never reports a result is replaced once. A failed check is not
-# tried again.
+# tried again. GitHub then calls the run "cancelled" even if the second one passes.
 
 on:
   workflow_call:
