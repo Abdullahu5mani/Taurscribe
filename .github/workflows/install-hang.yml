@@ -1,7 +1,7 @@
 name: Install hang
-# When a machine goes silent, did Windows crash and restart, did only the network
-# stop, or did everything freeze? A report is sent after a restart. One machine
-# restarts on purpose, to prove that such a report arrives.
+# After which step does a machine go silent? The test stops before closing the
+# app, after closing it, or after installing over it, then waits 45 seconds in
+# case the trouble comes late. "report" checks the report without a restart.
 on:
   push:
     paths:
@@ -17,10 +17,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [full]
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        kind: [open, closed, installed]
+        copy: [1, 2, 3, 4, 5, 6]
         include:
-          - kind: restart
+          - kind: report
             copy: 1
     runs-on: windows-2022
     timeout-minutes: 12
@@ -99,10 +99,14 @@ jobs:
         run: |
           $bun = (Get-Command bun).Source; $pwsh = (Get-Command pwsh).Source
           $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
-          $line = if ('${{ matrix.kind }}' -eq 'restart') { "ping -n 20 127.0.0.1 >nul & shutdown /r /f /t 0" } else { "`"$bun`" tools\checks\installed_app.ts `"$installer`" test-models report > C:\after\test.txt 2>&1" }
+          $line = if ('${{ matrix.kind }}' -eq 'report') { "schtasks /run /tn after & ping -n 60 127.0.0.1 >nul & type C:\after\after.log" } else { "`"$bun`" tools\checks\installed_app.ts `"$installer`" test-models report > C:\after\test.txt 2>&1" }
           $file = "$PWD\tools\checks\installed_app.ts"; $text = [IO.File]::ReadAllText($file)
           $mark = "  let error: string | undefined;`n  try { await body();"
           if (-not $text.Contains($mark)) { throw 'the test changed' }
+          $stop = "console.log(new Date().toISOString(), `"waiting`"); await sleep(45_000); return;"
+          $close = '  await check("closing the window quits the app", () => quit(), true);'
+          if (-not $text.Contains($close)) { throw 'the test changed' }
+          $text = $text.Replace($close, $(switch ('${{ matrix.kind }}') { 'open' { "  $stop" } 'closed' { "$close`n  $stop" } default { "$close`n  await check(`"installing over the top`", () => install());`n  $stop" } }))
           [IO.File]::WriteAllText($file, $text.Replace($mark, "  console.log(new Date().toISOString(), `"start:`", name);`n$mark"))
           "@echo off`r`nset CI=true`r`ncd /d `"$PWD`"`r`n$line`r`necho exit %errorlevel% > ended.txt" | Set-Content run.cmd -Encoding ascii
           foreach ($do in "`"$pwsh`" -NoProfile -File C:\after\beat.ps1", "cmd.exe /c `"$PWD\run.cmd`"") {
