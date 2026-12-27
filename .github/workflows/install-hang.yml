@@ -1,7 +1,7 @@
 name: Install hang
-# After which step does a machine go silent? The test stops before closing the
-# app, after closing it, or after installing over it, then waits 45 seconds in
-# case the trouble comes late. "report" checks the report without a restart.
+# After which step does a machine go silent? The test stops after opening the
+# updated app, after closing it again, or after removing it, then waits 45
+# seconds in case the trouble comes late.
 on:
   push:
     paths:
@@ -17,11 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [open, closed, installed]
+        kind: [reopened, reclosed, removed]
         copy: [1, 2, 3, 4, 5, 6]
-        include:
-          - kind: report
-            copy: 1
     runs-on: windows-2022
     timeout-minutes: 12
     defaults:
@@ -104,9 +101,15 @@ jobs:
           $mark = "  let error: string | undefined;`n  try { await body();"
           if (-not $text.Contains($mark)) { throw 'the test changed' }
           $stop = "console.log(new Date().toISOString(), `"waiting`"); await sleep(45_000); return;"
-          $close = '  await check("closing the window quits the app", () => quit(), true);'
-          if (-not $text.Contains($close)) { throw 'the test changed' }
-          $text = $text.Replace($close, $(switch ('${{ matrix.kind }}') { 'open' { "  $stop" } 'closed' { "$close`n  $stop" } default { "$close`n  await check(`"installing over the top`", () => install());`n  $stop" } }))
+          $shot = '    await shot("after-reinstall");'
+          $gone = '  await check("uninstalling removes the app and keeps the transcripts"'
+          $engine = '  // Test machines often have AVX-512 themselves'
+          foreach ($part in $shot, $gone, $engine) { if (-not $text.Contains($part)) { throw 'the test changed' } }
+          $text = switch ('${{ matrix.kind }}') {
+            'reopened' { $text.Replace($shot, "$shot`n    console.log(new Date().toISOString(), `"waiting`"); await sleep(45_000); process.exit(0);") }
+            'reclosed' { $text.Replace($gone, "  $stop`n$gone") }
+            default { $text.Replace($engine, "  $stop`n$engine") }
+          }
           [IO.File]::WriteAllText($file, $text.Replace($mark, "  console.log(new Date().toISOString(), `"start:`", name);`n$mark"))
           "@echo off`r`nset CI=true`r`ncd /d `"$PWD`"`r`n$line`r`necho exit %errorlevel% > ended.txt" | Set-Content run.cmd -Encoding ascii
           foreach ($do in "`"$pwsh`" -NoProfile -File C:\after\beat.ps1", "cmd.exe /c `"$PWD\run.cmd`"") {
