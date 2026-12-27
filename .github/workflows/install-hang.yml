@@ -16,8 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        only: [full]
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        only: [nothing, full]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     runs-on: windows-2022
     timeout-minutes: 12
     defaults:
@@ -49,7 +49,7 @@ jobs:
           let text = readFileSync(file, "utf8");
           const put = (mark, extra) => { if (text.split(mark).length !== 2) throw new Error(mark); text = text.replace(mark, () => extra + mark); };
           const loop = `
-            const end = Date.now() + 170_000;
+            const end = Date.now() + 110_000;
             for (let n = 1; Date.now() < end; n++) {
               console.log(new Date().toISOString(), ONLY, n);
               if (ONLY === "transcribe") cli("transcribe", sample);
