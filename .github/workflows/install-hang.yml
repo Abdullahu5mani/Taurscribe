@@ -1,6 +1,6 @@
 name: Install hang
-# Which use of the app makes a Windows machine go silent: transcribing a file,
-# or transcribing one and then importing a recording?
+# Which part of the full test makes a Windows machine go silent: without the
+# settings pages, or without closing and reinstalling the app?
 on:
   push:
     paths:
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [words, both]
+        kind: [nosettings, noclose]
         copy: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     runs-on: windows-2022
     timeout-minutes: 8
@@ -49,17 +49,10 @@ jobs:
           $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
           $line = "`"$bun`" tools\checks\installed_app.ts `"$installer`" test-models report"
           $file = "$PWD\tools\checks\installed_app.ts"; $text = [IO.File]::ReadAllText($file)
-          $mark = "  if (hasWindowControl) {`n    await check(`"setup does not come back`""
-          if (-not $text.Contains($mark)) { throw 'the test changed' }
-          $loop = @'
-            const end = Date.now() + 50_000;
-            for (let n = 1; Date.now() < end; n++) {
-              console.log(new Date().toISOString(), "transcribe", n); cli("transcribe", sample);
-              if ("KIND" === "both") { console.log(new Date().toISOString(), "import", n); cli("import-meeting", sample, "--title", "again " + n, "--json"); }
-            }
-            console.log("the loop ended"); return;
-          '@.Replace('KIND', '${{ matrix.kind }}')
-          [IO.File]::WriteAllText($file, $text.Replace($mark, "$loop`n$mark"))
+          $mark, $new = if ('${{ matrix.kind }}' -eq 'nosettings') { '    await check("every settings page opens"', '    if (false) await check("every settings page opens"' }
+            else { '  await check("closing the window quits the app"', "  console.log(`"stopping here`"); return;`n  await check(`"closing the window quits the app`"" }
+          if ($text.Split($mark).Count -lt 2 -or -not $text.Contains($mark)) { throw 'the test changed' }
+          [IO.File]::WriteAllText($file, $text.Replace($mark, $new))
           @"
           @echo off
           set CI=true
@@ -71,7 +64,7 @@ jobs:
           if ($made.ReturnValue -ne 0) { throw 'could not start it' }
       - name: Wait for the test to end
         run: |
-          $end = (Get-Date).AddSeconds(150)
+          $end = (Get-Date).AddSeconds(170)
           while ((Get-Date) -lt $end -and -not (Test-Path ended.txt)) { Start-Sleep 2; Get-Date -Format T }
           Get-Content test.txt
           if (-not (Test-Path ended.txt)) { throw 'the test never ended' }
