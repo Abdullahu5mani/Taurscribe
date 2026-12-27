@@ -793,10 +793,28 @@ mod tests {
         std::fs::copy("/bin/sleep", &bin).unwrap();
         let mut leftover = Command::new(&bin).arg("30").spawn().unwrap();
         let mut other = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        // A busy machine can take a while to start a program, or to end one.
+        let within_10_s = |done: &mut dyn FnMut() -> bool| {
+            (0..200).any(|_| {
+                done() || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    false
+                }
+            })
+        };
+        let pid = sysinfo::Pid::from_u32(leftover.id());
+        let mut sys = sysinfo::System::new().unwrap();
+        let refresh = sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always);
+        assert!(
+            within_10_s(&mut || {
+                sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]), true, refresh);
+                is_our_helper(sys.process(pid).and_then(|p| p.exe()), &bin)
+            }),
+            "the leftover helper should be running"
+        );
         stop_leftovers(&bin);
         assert!(
-            leftover.try_wait().unwrap().is_some(),
+            within_10_s(&mut || leftover.try_wait().unwrap().is_some()),
             "the leftover helper should be stopped"
         );
         assert!(other.try_wait().unwrap().is_none(), "other processes are left alone");
