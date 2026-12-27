@@ -1,7 +1,6 @@
 name: Install hang
-# Finds out why the Windows x64 install test sometimes goes silent. The test and
-# a reporter both run apart from GitHub's agent, so the reports go on if only
-# the agent stops.
+# Does a Windows machine go silent under a short full processor load without
+# Taurscribe (maths), and does the full test do it on Windows Server 2025 (newer)?
 on:
   push:
     paths:
@@ -13,12 +12,21 @@ permissions:
 
 jobs:
   look:
-    name: full ${{ matrix.copy }}
+    name: ${{ matrix.kind }} ${{ matrix.copy }}
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
-    runs-on: windows-2022
+        kind: [maths]
+        os: [windows-2022]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        include:
+          - { kind: newer, os: windows-2025, copy: 1 }
+          - { kind: newer, os: windows-2025, copy: 2 }
+          - { kind: newer, os: windows-2025, copy: 3 }
+          - { kind: newer, os: windows-2025, copy: 4 }
+          - { kind: newer, os: windows-2025, copy: 5 }
+          - { kind: newer, os: windows-2025, copy: 6 }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     defaults:
       run:
@@ -43,71 +51,42 @@ jobs:
           $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\compact.exe'
           New-Item $key -Force | Out-Null
           Set-ItemProperty $key Debugger 'cmd.exe /c rem'
-      - name: Prepare the reporter
+      - name: Start it on its own
         run: |
-          New-Item -ItemType Directory "$env:RUNNER_TEMP\reporter" | Out-Null
-          Set-Location "$env:RUNNER_TEMP\reporter"
-          npm init -y | Out-Null
-          npm install --silent --ignore-scripts @actions/artifact@2.3.2
-          @'
-          import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readdirSync } from "node:fs";
-          import { execFileSync } from "node:child_process";
-          Object.assign(process.env, JSON.parse(readFileSync("env.json", "utf8")));
-          const { DefaultArtifactClient } = await import("@actions/artifact");
-          const client = new DefaultArtifactClient(), [, , work, copy] = process.argv;
-          const run = (cmd, args) => { try { return execFileSync(cmd, args, { encoding: "utf8", timeout: 8000, maxBuffer: 1 << 26 }); } catch (e) { return `failed: ${e.message}`; } };
-          const end = Date.now() + 360_000;
-          for (let n = 1; Date.now() < end; n++) {
-            const dir = `out/${n}`; mkdirSync(dir, { recursive: true });
-            const programs = run("tasklist", ["/FO", "CSV", "/NH"]);
-            writeFileSync(`${dir}/when.txt`, new Date().toISOString());
-            writeFileSync(`${dir}/programs.csv`, programs);
-            if (n % 3 === 0) writeFileSync(`${dir}/events.txt`, run("wevtutil", ["qe", "System", "/c:25", "/rd:true", "/f:text"]) + run("wevtutil", ["qe", "Application", "/c:15", "/rd:true", "/f:text"]));
-            for (const f of ["test.txt", "ended.txt"]) if (existsSync(`${work}/${f}`)) copyFileSync(`${work}/${f}`, `${dir}/${f}`);
-            const diag = "C:/actions-runner/cached/_diag";
-            for (const base of [diag, "C:/actions-runner/_diag"]) if (existsSync(base)) for (const f of readdirSync(base).filter(f => f.startsWith("Runner_"))) try { writeFileSync(`${dir}/${f}`, readFileSync(`${base}/${f}`, "utf8").split("\n").slice(-60).join("\n")); } catch {}
-            try { await client.uploadArtifact(`alive-try${process.env.GITHUB_RUN_ATTEMPT}-${copy}-${String(n).padStart(2, "0")}`, readdirSync(dir).map(f => `${dir}/${f}`), dir, { retentionDays: 3 }); }
-            catch (e) { console.log(new Date().toISOString(), "upload failed", e.message); }
-            if (existsSync(`${work}/ended.txt`)) break;
-            await new Promise(done => setTimeout(done, 5000));
+          $bun = (Get-Command bun).Source
+          if ('${{ matrix.kind }}' -eq 'maths') {
+            python -m pip install --quiet numpy
+            @'
+          import time, datetime, os, numpy as np
+          say = lambda *a: print(datetime.datetime.now(datetime.timezone.utc).isoformat(), *a, flush=True)
+          def burn(seconds):
+              a = np.random.rand(1500, 1500).astype(np.float32); end = time.time() + seconds; n = 0
+              while time.time() < end: a @ a; n += 1
+              return n
+          say(os.cpu_count(), "processors"); time.sleep(25)
+          for n in range(4):
+              say("short burst"); say(burn(2.5)); time.sleep(0.3)
+              say("long burst"); say(burn(8)); time.sleep(8)
+          say("done")
+          '@ | Set-Content maths.py
+            $line = "`"$((Get-Command python).Source)`" maths.py"
+          } else {
+            $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
+            $line = "`"$bun`" tools\checks\installed_app.ts `"$installer`" test-models report"
           }
-          '@ | Set-Content reporter.mjs
-      # What the reporter needs to save files to this run; it never leaves the machine.
-      - uses: actions/github-script@v7
-        with:
-          script: |
-            const keep = {};
-            for (const k of ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_RESULTS_URL', 'GITHUB_SERVER_URL', 'GITHUB_RUN_ATTEMPT', 'GITHUB_REPOSITORY', 'GITHUB_RUN_ID', 'GITHUB_WORKSPACE', 'RUNNER_TEMP']) keep[k] = process.env[k];
-            require('fs').writeFileSync(`${process.env.RUNNER_TEMP}/reporter/env.json`, JSON.stringify(keep));
-      - name: Start the reporter and the test on their own
-        run: |
-          $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
-          $bun = (Get-Command bun).Source; $node = (Get-Command node).Source; $reporter = "$env:RUNNER_TEMP\reporter"
           @"
           @echo off
           set CI=true
           cd /d "$PWD"
-          "$bun" tools\checks\installed_app.ts "$installer" test-models report > test.txt 2>&1
+          $line > test.txt 2>&1
           echo exit %errorlevel% > ended.txt
           "@ | Set-Content run.cmd -Encoding ascii
-          @"
-          @echo off
-          cd /d "$reporter"
-          "$node" reporter.mjs "$PWD" ${{ matrix.copy }} > reporter.log 2>&1
-          "@ | Set-Content report.cmd -Encoding ascii
-          $text = Get-Content tools\checks\installed_app.ts -Raw
-          $mark = "  let error: string | undefined;`n  try { await body();"
-          if (-not $text.Contains($mark)) { throw 'the test changed' }
-          $text.Replace($mark, "  console.log(new Date().toISOString(), `"start:`", name);`n$mark") | Set-Content tools\checks\installed_app.ts -NoNewline
-          foreach ($file in 'report.cmd', 'run.cmd') {
-            $made = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "cmd.exe /c `"$PWD\$file`""; CurrentDirectory = "$PWD" }
-            if ($made.ReturnValue -ne 0) { throw "could not start $file" }
-          }
+          $made = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "cmd.exe /c `"$PWD\run.cmd`""; CurrentDirectory = "$PWD" }
+          if ($made.ReturnValue -ne 0) { throw 'could not start it' }
       - name: Wait for the test to end
         run: |
           $end = (Get-Date).AddSeconds(240)
           while ((Get-Date) -lt $end -and -not (Test-Path ended.txt)) { Start-Sleep 2; Get-Date -Format T }
-          Start-Sleep 12
           Get-Content test.txt
-          Get-Content "$env:RUNNER_TEMP\reporter\reporter.log" | Select-Object -Last 6
           if (-not (Test-Path ended.txt)) { throw 'the test never ended' }
+          if ((Get-Content ended.txt) -notmatch 'exit 0') { throw 'it failed' }
