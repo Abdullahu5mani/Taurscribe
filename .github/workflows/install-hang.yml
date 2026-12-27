@@ -1,6 +1,7 @@
 name: Install hang
-# Finds out why the Windows x64 install test sometimes never ends. The test runs
-# on its own, and what it is doing is saved off the machine while it runs.
+# Finds out why the Windows x64 install test sometimes goes silent. The test and
+# a reporter both run apart from GitHub's agent, so the reports go on if only
+# the agent stops.
 on:
   push:
     paths:
@@ -12,14 +13,13 @@ permissions:
 
 jobs:
   look:
-    name: ${{ matrix.only }} ${{ matrix.copy }}
+    name: full ${{ matrix.copy }}
     strategy:
       fail-fast: false
       matrix:
-        only: [used, visited]
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 8
     defaults:
       run:
         shell: pwsh
@@ -38,64 +38,51 @@ jobs:
           key: installed-app-models-1-gguf
           enableCrossOsArchive: true
           fail-on-cache-miss: true
-      - name: Repeat one thing instead of the whole test
-        shell: bash
-        env:
-          ONLY: ${{ matrix.only }}
-        run: |
-          cat > change.ts <<'END'
-          import { readFileSync, writeFileSync } from "node:fs";
-          const only = process.env.ONLY, file = "tools/checks/installed_app.ts";
-          let text = readFileSync(file, "utf8");
-          const put = (mark, extra) => { if (text.split(mark).length !== 2) throw new Error(mark); text = text.replace(mark, () => extra + mark); };
-          const loop = `
-            const end = Date.now() + 130_000;
-            for (let n = 1; Date.now() < end; n++) {
-              console.log(new Date().toISOString(), ONLY, n);
-              if (ONLY === "transcribe") cli("transcribe", sample);
-              else if (ONLY === "import") cli("import-meeting", sample, "--title", "again " + n, "--json");
-              else if (ONLY === "fresh") { cli("import-meeting", sample, "--title", "again " + n, "--json"); console.log(new Date().toISOString(), "imported"); await quit(); await open(); }
-              else if (ONLY === "used" || ONLY === "visited") {
-                if (ONLY === "visited") {
-                  await click("#settings-open-btn"); await sleep(500);
-                  const count = await page!.js<number>("return document.querySelectorAll('.settings-nav-btn').length;");
-                  for (let i = 0; i < count; i++) { await page!.js("document.querySelectorAll('.settings-nav-btn')[" + i + "].click(); return true;"); await sleep(400); }
-                  await click("#settings-close-btn");
-                }
-                cli("transcribe", sample); cli("import-meeting", sample, "--title", "again " + n, "--json"); console.log(new Date().toISOString(), "imported");
-                await quit(); console.log(new Date().toISOString(), "closed"); await install(); console.log(new Date().toISOString(), "installed"); await open();
-              }
-              else if (ONLY === "reinstall") { await quit(); console.log(new Date().toISOString(), "closed"); await install(); console.log(new Date().toISOString(), "installed"); await open(); }
-              else if (ONLY === "remove") { await quit(); await uninstall(); console.log(new Date().toISOString(), "removed"); await install(); console.log(new Date().toISOString(), "installed"); await open(); }
-              else if (ONLY === "restart") { await quit(); console.log(new Date().toISOString(), "closed"); await open(); }
-              else if (ONLY === "settings") {
-                await click("#settings-open-btn"); await sleep(500);
-                const count = await page!.js<number>("return document.querySelectorAll('.settings-nav-btn').length;");
-                for (let i = 0; i < count; i++) { await page!.js("document.querySelectorAll('.settings-nav-btn')[" + i + "].click(); return true;"); await sleep(500); await page!.png(); console.log(new Date().toISOString(), "page", i); }
-                await click("#settings-close-btn");
-              } else await sleep(5000);
-            }
-            console.log("the loop ended"); return;
-          `.replaceAll("ONLY", JSON.stringify(only));
-          put('  let error: string | undefined;\n  try { await body();', '  console.log(new Date().toISOString(), "start:", name);\n');
-          if (only === "full" || only === "plain") {}
-          else if (only === "nothing") put('  await check("the installer installs the app"', loop);
-          else put('  if (hasWindowControl) {\n    await check("setup does not come back"', loop);
-          writeFileSync(file, text);
-          END
-          bun change.ts && grep -c 'start:' tools/checks/installed_app.ts
-      - name: Turn off the installer's file compression
-        if: matrix.only != 'full'
+      - name: Turn off the installer's file compression, which saves time
         run: |
           $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\compact.exe'
           New-Item $key -Force | Out-Null
           Set-ItemProperty $key Debugger 'cmd.exe /c rem'
-          compact.exe /C /EXE:LZX README.md
-          "ended with $LASTEXITCODE, and should have said nothing"
-      - name: Start the test on its own
+      - name: Prepare the reporter
+        run: |
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\reporter" | Out-Null
+          Set-Location "$env:RUNNER_TEMP\reporter"
+          npm init -y | Out-Null
+          npm install --silent --ignore-scripts @actions/artifact@2.3.2
+          @'
+          import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readdirSync } from "node:fs";
+          import { execFileSync } from "node:child_process";
+          Object.assign(process.env, JSON.parse(readFileSync("env.json", "utf8")));
+          const { DefaultArtifactClient } = await import("@actions/artifact");
+          const client = new DefaultArtifactClient(), [, , work, copy] = process.argv;
+          const run = (cmd, args) => { try { return execFileSync(cmd, args, { encoding: "utf8", timeout: 8000, maxBuffer: 1 << 26 }); } catch (e) { return `failed: ${e.message}`; } };
+          const end = Date.now() + 360_000;
+          for (let n = 1; Date.now() < end; n++) {
+            const dir = `out/${n}`; mkdirSync(dir, { recursive: true });
+            const programs = run("tasklist", ["/FO", "CSV", "/NH"]);
+            writeFileSync(`${dir}/when.txt`, new Date().toISOString());
+            writeFileSync(`${dir}/programs.csv`, programs);
+            if (n % 3 === 0) writeFileSync(`${dir}/events.txt`, run("wevtutil", ["qe", "System", "/c:25", "/rd:true", "/f:text"]) + run("wevtutil", ["qe", "Application", "/c:15", "/rd:true", "/f:text"]));
+            for (const f of ["test.txt", "ended.txt"]) if (existsSync(`${work}/${f}`)) copyFileSync(`${work}/${f}`, `${dir}/${f}`);
+            const diag = "C:/actions-runner/cached/_diag";
+            for (const base of [diag, "C:/actions-runner/_diag"]) if (existsSync(base)) for (const f of readdirSync(base).filter(f => f.startsWith("Runner_"))) try { writeFileSync(`${dir}/${f}`, readFileSync(`${base}/${f}`, "utf8").split("\n").slice(-60).join("\n")); } catch {}
+            try { await client.uploadArtifact(`alive-try${process.env.GITHUB_RUN_ATTEMPT}-${copy}-${String(n).padStart(2, "0")}`, readdirSync(dir).map(f => `${dir}/${f}`), dir, { retentionDays: 3 }); }
+            catch (e) { console.log(new Date().toISOString(), "upload failed", e.message); }
+            if (existsSync(`${work}/ended.txt`)) break;
+            await new Promise(done => setTimeout(done, 5000));
+          }
+          '@ | Set-Content reporter.mjs
+      # What the reporter needs to save files to this run; it never leaves the machine.
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const keep = {};
+            for (const k of ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_RESULTS_URL', 'GITHUB_SERVER_URL', 'GITHUB_RUN_ATTEMPT', 'GITHUB_REPOSITORY', 'GITHUB_RUN_ID', 'GITHUB_WORKSPACE', 'RUNNER_TEMP']) keep[k] = process.env[k];
+            require('fs').writeFileSync(`${process.env.RUNNER_TEMP}/reporter/env.json`, JSON.stringify(keep));
+      - name: Start the reporter and the test on their own
         run: |
           $installer = (Get-ChildItem installer -Recurse -File | Select-Object -First 1).FullName
-          $bun = (Get-Command bun).Source
+          $bun = (Get-Command bun).Source; $node = (Get-Command node).Source; $reporter = "$env:RUNNER_TEMP\reporter"
           @"
           @echo off
           set CI=true
@@ -103,293 +90,24 @@ jobs:
           "$bun" tools\checks\installed_app.ts "$installer" test-models report > test.txt 2>&1
           echo exit %errorlevel% > ended.txt
           "@ | Set-Content run.cmd -Encoding ascii
-          @'
-          param($n, $seconds)
-          Get-Process -Id $PID | ForEach-Object { $_.PriorityClass = 'High' }
-          Get-Process Runner.Listener, Runner.Worker, hosted-compute-agent, provjobd* -ErrorAction SilentlyContinue | ForEach-Object { try { $_.PriorityClass = 'High' } catch {} }
-          $end = (Get-Date).AddSeconds($seconds)
-          while ((Get-Date) -lt $end -and -not (Test-Path ended.txt)) { Start-Sleep 1 }
-          $to = "look/$n"; New-Item -ItemType Directory -Force $to | Out-Null
-          Get-Date -Format o | Set-Content "$to/when.txt"
-          (Get-CimInstance Win32_Processor | Select-Object -First 1).Name | Set-Content "$to/cpu.txt"
-          foreach ($f in 'test.txt', 'ended.txt') { if (Test-Path $f) { Copy-Item $f $to } }
-          Copy-Item "$env:LOCALAPPDATA/Taurscribe/logs" "$to/logs" -Recurse -ErrorAction SilentlyContinue
-          Copy-Item report "$to/report" -Recurse -ErrorAction SilentlyContinue
-          Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, Priority, ThreadCount, WorkingSetSize, KernelModeTime, UserModeTime, CommandLine | Export-Csv "$to/programs.csv"
-          Get-CimInstance Win32_OperatingSystem | Select-Object FreePhysicalMemory, FreeVirtualMemory | Export-Csv "$to/memory.csv"
-          Get-Process taurscribe -ErrorAction SilentlyContinue | ForEach-Object { $app = $_.Id; $_.Threads | Select-Object @{n='App';e={$app}}, Id, ThreadState, WaitReason, CurrentPriority, TotalProcessorTime } | Export-Csv "$to/threads.csv"
-          $quiet = if ((Test-Path test.txt) -and -not (Test-Path ended.txt)) { ((Get-Date) - (Get-Item test.txt).LastWriteTime).TotalSeconds } else { 0 }
-          "quiet for $quiet s"
-          if ($quiet -gt 30) {
-            $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
-            "debugger here: $(Test-Path $cdb)" | Set-Content "$to/stuck.txt"
-            Get-Process taurscribe | ForEach-Object { & $cdb -pv -p $_.Id -c '!runaway 7; ~*kc 40; lm; q' 2>&1 | Add-Content "$to/stuck.txt" }
+          @"
+          @echo off
+          cd /d "$reporter"
+          "$node" reporter.mjs "$PWD" ${{ matrix.copy }} > reporter.log 2>&1
+          "@ | Set-Content report.cmd -Encoding ascii
+          $text = Get-Content tools\checks\installed_app.ts -Raw
+          $mark = "  let error: string | undefined;`n  try { await body();"
+          if (-not $text.Contains($mark)) { throw 'the test changed' }
+          $text.Replace($mark, "  console.log(new Date().toISOString(), `"start:`", name);`n$mark") | Set-Content tools\checks\installed_app.ts -NoNewline
+          foreach ($file in 'report.cmd', 'run.cmd') {
+            $made = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "cmd.exe /c `"$PWD\$file`""; CurrentDirectory = "$PWD" }
+            if ($made.ReturnValue -ne 0) { throw "could not start $file" }
           }
-          Get-Content "$to/test.txt" -ErrorAction SilentlyContinue
-          Import-Csv "$to/programs.csv" | Where-Object { $_.Name -match 'taurscribe|webview|syncthing|bun|uninst|setup|WerFault' } | Format-Table ProcessId, ParentProcessId, Name, ThreadCount, UserModeTime -AutoSize
-          '@ | Set-Content look.ps1
-          $made = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "cmd.exe /c `"$PWD\run.cmd`""; CurrentDirectory = "$PWD" }
-          if ($made.ReturnValue -ne 0) { throw "could not start: $($made.ReturnValue)" }
-      - name: Look 1
-        id: look1
-        timeout-minutes: 3
-        run: ./look.ps1 1 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-1
-          path: look/1
-      - name: Look 2
-        id: look2
-        timeout-minutes: 3
-        run: ./look.ps1 2 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-2
-          path: look/2
-      - name: Look 3
-        id: look3
-        timeout-minutes: 3
-        run: ./look.ps1 3 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-3
-          path: look/3
-      - name: Look 4
-        id: look4
-        timeout-minutes: 3
-        run: ./look.ps1 4 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-4
-          path: look/4
-      - name: Look 5
-        id: look5
-        timeout-minutes: 3
-        run: ./look.ps1 5 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-5
-          path: look/5
-      - name: Look 6
-        id: look6
-        timeout-minutes: 3
-        run: ./look.ps1 6 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-6
-          path: look/6
-      - name: Look 7
-        id: look7
-        timeout-minutes: 3
-        run: ./look.ps1 7 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-7
-          path: look/7
-      - name: Look 8
-        id: look8
-        timeout-minutes: 3
-        run: ./look.ps1 8 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-8
-          path: look/8
-      - name: Look 9
-        id: look9
-        timeout-minutes: 3
-        run: ./look.ps1 9 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-9
-          path: look/9
-      - name: Look 10
-        id: look10
-        timeout-minutes: 3
-        run: ./look.ps1 10 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-10
-          path: look/10
-      - name: Look 11
-        id: look11
-        timeout-minutes: 3
-        run: ./look.ps1 11 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-11
-          path: look/11
-      - name: Look 12
-        id: look12
-        timeout-minutes: 3
-        run: ./look.ps1 12 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-12
-          path: look/12
-      - name: Look 13
-        id: look13
-        timeout-minutes: 3
-        run: ./look.ps1 13 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-13
-          path: look/13
-      - name: Look 14
-        id: look14
-        timeout-minutes: 3
-        run: ./look.ps1 14 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-14
-          path: look/14
-      - name: Look 15
-        id: look15
-        timeout-minutes: 3
-        run: ./look.ps1 15 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-15
-          path: look/15
-      - name: Look 16
-        id: look16
-        timeout-minutes: 3
-        run: ./look.ps1 16 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-16
-          path: look/16
-      - name: Look 17
-        id: look17
-        timeout-minutes: 3
-        run: ./look.ps1 17 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-17
-          path: look/17
-      - name: Look 18
-        id: look18
-        timeout-minutes: 3
-        run: ./look.ps1 18 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-18
-          path: look/18
-      - name: Look 19
-        id: look19
-        timeout-minutes: 3
-        run: ./look.ps1 19 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-19
-          path: look/19
-      - name: Look 20
-        id: look20
-        timeout-minutes: 3
-        run: ./look.ps1 20 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-20
-          path: look/20
-      - name: Look 21
-        id: look21
-        timeout-minutes: 3
-        run: ./look.ps1 21 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-21
-          path: look/21
-      - name: Look 22
-        id: look22
-        timeout-minutes: 3
-        run: ./look.ps1 22 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-22
-          path: look/22
-      - name: Look 23
-        id: look23
-        timeout-minutes: 3
-        run: ./look.ps1 23 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-23
-          path: look/23
-      - name: Look 24
-        id: look24
-        timeout-minutes: 3
-        run: ./look.ps1 24 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-24
-          path: look/24
-      - name: Look 25
-        id: look25
-        timeout-minutes: 3
-        run: ./look.ps1 25 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-25
-          path: look/25
-      - name: Look 26
-        id: look26
-        timeout-minutes: 3
-        run: ./look.ps1 26 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-26
-          path: look/26
-      - name: Look 27
-        id: look27
-        timeout-minutes: 3
-        run: ./look.ps1 27 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-27
-          path: look/27
-      - name: Look 28
-        id: look28
-        timeout-minutes: 3
-        run: ./look.ps1 28 2
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-28
-          path: look/28
-      - name: Look 29
-        id: look29
-        timeout-minutes: 3
-        run: ./look.ps1 29 60
-      - uses: actions/upload-artifact@v4
-        timeout-minutes: 3
-        with:
-          name: try${{ github.run_attempt }}-${{ matrix.only }}-${{ matrix.copy }}-29
-          path: look/29
-      - name: It ended by itself
-        run: if (-not (Test-Path ended.txt)) { throw 'the test never ended' } else { Get-Content ended.txt }
+      - name: Wait for the test to end
+        run: |
+          $end = (Get-Date).AddSeconds(240)
+          while ((Get-Date) -lt $end -and -not (Test-Path ended.txt)) { Start-Sleep 2; Get-Date -Format T }
+          Start-Sleep 12
+          Get-Content test.txt
+          Get-Content "$env:RUNNER_TEMP\reporter\reporter.log" | Select-Object -Last 6
+          if (-not (Test-Path ended.txt)) { throw 'the test never ended' }
