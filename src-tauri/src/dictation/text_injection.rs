@@ -288,6 +288,14 @@ pub(crate) fn is_remote_viewer(path: &str) -> bool {
     windows_row(path).plan == PastePlan::PasteAndWait
 }
 
+/// Terminals that send Ctrl+V to the program inside instead of pasting: Git
+/// Bash, for one, showed nothing. Windows Terminal does paste with Ctrl+V.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn pastes_with_shift_insert(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
+    ["mintty.exe", "wezterm-gui.exe", "alacritty.exe", "putty.exe"].contains(&name.as_str())
+}
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn windows_timing(path: &str) -> clipboard::PasteTiming {
     if is_remote_viewer(path) {
@@ -376,7 +384,7 @@ fn insert_windows(text: &str, on_pasted: &dyn Fn()) -> Result<(), String> {
         windows_timing(&front),
         windows_row(&front).nudge_clipboard,
         Some(on_pasted),
-        &clipboard::simulate_windows_ctrl_v,
+        &|| clipboard::simulate_windows_paste(pastes_with_shift_insert(&front)),
     )
 }
 
@@ -429,7 +437,9 @@ fn is_secure_input_active() -> bool {
 
 #[cfg(test)]
 mod paste_plan_tests {
-    use super::{is_remote_desktop_client, should_prefer_clipboard_paste, windows_row, PastePlan};
+    use super::{
+        is_remote_desktop_client, pastes_with_shift_insert, should_prefer_clipboard_paste, windows_row, PastePlan,
+    };
 
     #[test]
     fn remote_desktop_clients_are_recognised_by_bundle_id() {
@@ -590,6 +600,21 @@ mod paste_plan_tests {
             r"C:\jumpdesktop.exe\editor.exe",
         ] {
             assert_eq!(windows_row(name).plan, PastePlan::Paste, "{name}");
+        }
+    }
+
+    #[test]
+    fn terminals_that_ignore_ctrl_v_get_shift_insert() {
+        for name in [
+            r"C:\Program Files\Git\usr\bin\mintty.exe",
+            "wezterm-gui.exe",
+            "Alacritty.exe",
+            "putty.exe",
+        ] {
+            assert!(pastes_with_shift_insert(name), "{name}");
+        }
+        for name in ["WindowsTerminal.exe", "Code.exe", "JumpClient.exe", ""] {
+            assert!(!pastes_with_shift_insert(name), "{name}");
         }
     }
 

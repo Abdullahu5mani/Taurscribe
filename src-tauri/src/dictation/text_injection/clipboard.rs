@@ -564,9 +564,15 @@ pub(crate) fn wait_for_windows_modifiers() -> Result<(), String> {
     }
 }
 
+/// Presses Ctrl+V, or Shift+Insert, in the window in front.
 #[cfg(target_os = "windows")]
-pub(crate) fn simulate_windows_ctrl_v() -> Result<(), String> {
+pub(crate) fn simulate_windows_paste(shift_insert: bool) -> Result<(), String> {
     use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+    let (modifier, key) = if shift_insert {
+        (Key::LShift, Key::Insert)
+    } else {
+        (Key::LControl, ctrl_v_key())
+    };
     #[link(name = "user32")]
     extern "system" {
         fn GetForegroundWindow() -> *mut std::ffi::c_void;
@@ -583,19 +589,19 @@ pub(crate) fn simulate_windows_ctrl_v() -> Result<(), String> {
         Enigo::new(&Settings::default()).map_err(|e| format!("Windows keyboard initialization failed: {e:?}"))?;
     // Jump's Windows-to-Mac profile converts left Ctrl specifically to Command.
     // Explicit sides and separate key transitions also work with remote keyboard hooks.
-    keyboard
-        .key(Key::LControl, Direction::Press)
-        .map_err(|e| format!("Windows rejected Ctrl: {e}. The target may be running as administrator."))?;
+    keyboard.key(modifier, Direction::Press).map_err(|e| {
+        format!("Windows rejected the paste shortcut: {e}. The target may be running as administrator.")
+    })?;
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let paste = keyboard.key(ctrl_v_key(), Direction::Press);
+    let paste = keyboard.key(key, Direction::Press);
     std::thread::sleep(std::time::Duration::from_millis(60));
     // Always release both keys, including when an earlier SendInput fails.
-    let release_v = keyboard.key(ctrl_v_key(), Direction::Release);
+    let release_key = keyboard.key(key, Direction::Release);
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let release = keyboard.key(Key::LControl, Direction::Release);
+    let release = keyboard.key(modifier, Direction::Release);
     paste.map_err(|e| format!("Windows rejected paste: {e}. The target may be running as administrator."))?;
-    release_v.map_err(|e| format!("Windows could not release V: {e}"))?;
-    release.map_err(|e| format!("Windows could not release Ctrl: {e}"))
+    release_key.map_err(|e| format!("Windows could not release the paste key: {e}"))?;
+    release.map_err(|e| format!("Windows could not release the paste shortcut: {e}"))
 }
 
 /// The V of Ctrl+V. Windows matches shortcuts by virtual key, and enigo sends
