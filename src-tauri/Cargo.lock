@@ -7601,7 +7601,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 [[package]]
 name = "whisper-rs"
 version = "0.15.1"
-source = "git+https://codeberg.org/tazz4843/whisper-rs.git#d38738df8dc54b12d2918494586ba0817c3cb12f"
+source = "git+https://github.com/tazz4843/whisper-rs?rev=d38738df8dc54b12d2918494586ba0817c3cb12f#d38738df8dc54b12d2918494586ba0817c3cb12f"
 dependencies = [
  "libc",
  "whisper-rs-sys",
@@ -7610,7 +7610,7 @@ dependencies = [
 [[package]]
 name = "whisper-rs-sys"
 version = "0.14.1"
-source = "git+https://codeberg.org/tazz4843/whisper-rs.git#d38738df8dc54b12d2918494586ba0817c3cb12f"
+source = "git+https://github.com/tazz4843/whisper-rs?rev=d38738df8dc54b12d2918494586ba0817c3cb12f#d38738df8dc54b12d2918494586ba0817c3cb12f"
 dependencies = [
  "bindgen 0.71.1",
  "cfg-if",

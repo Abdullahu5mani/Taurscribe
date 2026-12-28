@@ -130,7 +130,7 @@ symphonia = { version = "0.5", features = ["mp3", "aac", "flac", "ogg", "wav", "
 
 # 1. Base / CPU Fallback (ARM Windows/Linux)
 # -------------------------------------------------------------------------
-whisper-rs = { git = "https://codeberg.org/tazz4843/whisper-rs.git" }
+whisper-rs = { git = "https://github.com/tazz4843/whisper-rs", rev = "d38738df8dc54b12d2918494586ba0817c3cb12f" }
 ort = { version = "=2.0.0-rc.12", default-features = false, features = [
     "std",
     "ndarray",
@@ -171,7 +171,7 @@ tauri-plugin-updater = "2"
 # Metal runs the whole model on the GPU; CoreML additionally moves the encoder to
 # the Neural Engine when its .mlmodelc companion is downloaded. whisper-rs turns
 # Metal OFF unless the feature is set.
-whisper-rs = { git = "https://codeberg.org/tazz4843/whisper-rs.git", features = [
+whisper-rs = { git = "https://github.com/tazz4843/whisper-rs", rev = "d38738df8dc54b12d2918494586ba0817c3cb12f", features = [
     "metal",
     "coreml",
 ] }
@@ -263,7 +263,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Threading",
 ] }
 
-whisper-rs = { git = "https://codeberg.org/tazz4843/whisper-rs.git" }
+whisper-rs = { git = "https://github.com/tazz4843/whisper-rs", rev = "d38738df8dc54b12d2918494586ba0817c3cb12f" }
 ort = { version = "=2.0.0-rc.12", features = [
     "download-binaries",
     "directml",
@@ -284,7 +284,7 @@ llama-cpp-sys-2 = "=0.1.157"
 # -------------------------------------------------------------------------
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 transcribe-cpp = { git = "https://github.com/handy-computer/transcribe.cpp", rev = "fcdf11c", default-features = false }
-whisper-rs = { git = "https://codeberg.org/tazz4843/whisper-rs.git" }
+whisper-rs = { git = "https://github.com/tazz4843/whisper-rs", rev = "d38738df8dc54b12d2918494586ba0817c3cb12f" }
 ort = { version = "=2.0.0-rc.12", features = [
     "download-binaries",
     "xnnpack",
@@ -317,7 +317,7 @@ ort = { version = "=2.0.0-rc.12", features = [
 # XNNPACK: CPU optimization for ARM processors (Raspberry Pi, etc.)
 # -------------------------------------------------------------------------
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
-whisper-rs = { git = "https://codeberg.org/tazz4843/whisper-rs.git" }
+whisper-rs = { git = "https://github.com/tazz4843/whisper-rs", rev = "d38738df8dc54b12d2918494586ba0817c3cb12f" }
 ort = { version = "=2.0.0-rc.12", features = ["download-binaries", "xnnpack", "half"] }
 
 [dev-dependencies]
