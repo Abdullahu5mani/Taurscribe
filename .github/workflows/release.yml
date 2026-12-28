@@ -559,6 +559,12 @@ jobs:
           fi
           # The smoke test's benchmark tool, built with the same flavor and env.
           FEAT="${{ matrix.features }}"
+          if [ "${{ matrix.os_name }}" = "Windows" ]; then
+            # build-windows.ts keeps the shared ggml's settings to itself; without them
+            # the tool mixes two ggml versions and crashes listing the devices.
+            ggml_stack_env=$(bun scripts/ggml-stack.ts --target ${{ matrix.target }} ${FEAT:+--features $FEAT}) || exit $?
+            while IFS='=' read -r key value; do export "$key=$value"; done <<< "$ggml_stack_env"
+          fi
           (cd src-tauri && cargo build --release --target ${{ matrix.target }} --features "dev-tools${FEAT:+,$FEAT}" --bin engine_bench)
         shell: bash
         env:
@@ -616,7 +622,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist-windows-portable" | Out-Null
           $files = [System.Collections.Generic.List[string]]::new()
           if (Test-Path "$releaseDir\taurscribe.exe") { $files.Add("$releaseDir\taurscribe.exe") }
-          Get-ChildItem "$releaseDir\*.dll" -ErrorAction SilentlyContinue | ForEach-Object { $files.Add($_.FullName) }
+          Get-ChildItem "$releaseDir\*.dll" -Exclude taurscribe_lib.dll -ErrorAction SilentlyContinue | ForEach-Object { $files.Add($_.FullName) }
           if ($files.Count -eq 0) {
             Write-Warning "No files found for portable zip"
           } else {

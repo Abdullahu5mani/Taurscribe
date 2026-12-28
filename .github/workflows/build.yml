@@ -652,7 +652,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist-windows-portable" | Out-Null
           $files = [System.Collections.Generic.List[string]]::new()
           if (Test-Path "$releaseDir\taurscribe.exe") { $files.Add("$releaseDir\taurscribe.exe") }
-          Get-ChildItem "$releaseDir\*.dll" -ErrorAction SilentlyContinue | ForEach-Object { $files.Add($_.FullName) }
+          Get-ChildItem "$releaseDir\*.dll" -Exclude taurscribe_lib.dll -ErrorAction SilentlyContinue | ForEach-Object { $files.Add($_.FullName) }
           if ($files.Count -eq 0) {
             Write-Warning "No files found for portable zip"
           } else {
