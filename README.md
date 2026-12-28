@@ -115,7 +115,9 @@ Cohere runs through [transcribe.cpp](https://github.com/handy-computer/transcrib
 
 ## Install
 
-Installers for macOS (Apple Silicon and Intel, macOS 14 or later), Windows (x64 and ARM64) and Linux (x64 `.deb` and tarball) are built on every push. You can get them from the latest [Build & Test run](https://github.com/Abdullahu5mani/Taurscribe/actions/workflows/build.yml). The [v0.1.0 release](https://github.com/Abdullahu5mani/Taurscribe/releases) predates the current engines, and a new release is coming.
+Download it from the [latest release](https://github.com/Abdullahu5mani/Taurscribe/releases/latest). There are installers for macOS (Apple Silicon and Intel, macOS 14 or later), Windows (x64 and ARM64) and Linux (x64 `.deb` and tarball).
+
+The installers aren't signed with a paid certificate yet, so your computer will warn you the first time. On a Mac, open it once, then go to System Settings → Privacy & Security and click **Open Anyway**. On Windows, click **More info**, then **Run anyway**.
 
 The first time you open it, a short setup asks what you'll use it for, recommends models that suit your computer, and walks you through the permissions it needs (microphone, and on macOS accessibility so it can paste).
 
