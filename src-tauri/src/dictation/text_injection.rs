@@ -293,7 +293,15 @@ pub(crate) fn is_remote_viewer(path: &str) -> bool {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn pastes_with_shift_insert(path: &str) -> bool {
     let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
-    ["mintty.exe", "wezterm-gui.exe", "alacritty.exe", "putty.exe"].contains(&name.as_str())
+    [
+        "mintty.exe",
+        "wezterm-gui.exe",
+        "alacritty.exe",
+        "tabby.exe",
+        "hyper.exe",
+        "putty.exe",
+    ]
+    .contains(&name.as_str())
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -609,6 +617,8 @@ mod paste_plan_tests {
             r"C:\Program Files\Git\usr\bin\mintty.exe",
             "wezterm-gui.exe",
             "Alacritty.exe",
+            "Tabby.exe",
+            "Hyper.exe",
             "putty.exe",
         ] {
             assert!(pastes_with_shift_insert(name), "{name}");
