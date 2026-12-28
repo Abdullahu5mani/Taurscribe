@@ -931,35 +931,14 @@ fn bn2_behaviour_next_generation_is_unique_under_contention() {
 }
 
 // ============================================================================
-// NEW BUG B-N3 (P2, macOS): Unchecked CFType -> AXUIElementRef cast in
-//   text_injection::ax_insert + missing autoreleasepool on NSPasteboard calls
-//   in text_injection_clipboard_snapshot.rs (including 100-iter echo thread)
+// NEW BUG B-N3 (P2, macOS): Missing autoreleasepool on NSPasteboard calls in
+//   text_injection_clipboard_snapshot.rs (including 100-iter echo thread)
 // ============================================================================
 
 #[cfg(target_os = "macos")]
 #[test]
-fn bn3_ax_insert_checks_cftype_and_clipboard_snapshot_drains_autoreleasepool() {
-    // 1. text_injection::ax_insert casts AXFocusedUIElement directly to AXUIElementRef
-    //    without checking CFGetTypeID(focused) == AXUIElementGetTypeID().
-    let ti_src = include_str!("../dictation/text_injection.rs");
-    let ax_insert_body = extract_fn_body(ti_src, "fn ax_insert(");
-    // The check may be inline or in `is_ax_element`, but it must run on
-    // `focused` before the cast to AXUIElementRef.
-    let helper = extract_fn_body(ti_src, "pub(crate) fn is_ax_element(");
-    let helper_checks = helper.contains("AXUIElementGetTypeID") && helper.contains("CFGetTypeID");
-    let cast_at = ax_insert_body.find("as accessibility_sys::AXUIElementRef");
-    let checked_before_cast = match (ax_insert_body.find("is_ax_element(focused)"), cast_at) {
-        (Some(check), Some(cast)) => helper_checks && check < cast,
-        _ => false,
-    };
-    assert!(
-        (ax_insert_body.contains("AXUIElementGetTypeID") && ax_insert_body.contains("CFGetTypeID"))
-            || checked_before_cast,
-        "B-N3: text_injection::ax_insert casts AXFocusedUIElement CFTypeRef to AXUIElementRef \
-         without verifying CFGetTypeID == AXUIElementGetTypeID"
-    );
-
-    // 2. text_injection_clipboard_snapshot.rs macOS platform::{token, unchanged_since, clear}
+fn bn3_clipboard_snapshot_drains_autoreleasepool() {
+    // text_injection_clipboard_snapshot.rs macOS platform::{token, unchanged_since, clear}
     //    call NSPasteboard::generalPasteboard() without autoreleasepool, leaking ObjC objects
     //    on Tokio blocking workers and up to 100x on the raw `clipboard-echo` OS thread.
     let snap_src = include_str!("../dictation/text_injection/clipboard/snapshot.rs");
@@ -980,27 +959,6 @@ fn bn3_ax_insert_checks_cftype_and_clipboard_snapshot_drains_autoreleasepool() {
              without autoreleasepool (leaks on worker and clipboard-echo threads)"
         );
     }
-}
-
-/// Behaviour: the AXFocusedUIElement type check accepts a real AXUIElement
-/// and refuses null and other CF types.
-#[cfg(target_os = "macos")]
-#[test]
-fn bn3_behaviour_is_ax_element_rejects_non_elements() {
-    use crate::dictation::text_injection::is_ax_element;
-    use core_foundation::base::{CFType, TCFType};
-    use core_foundation::string::CFString;
-
-    assert!(!is_ax_element(std::ptr::null()));
-    let s = CFString::new("focused?");
-    assert!(!is_ax_element(s.as_CFTypeRef()));
-    assert!(!is_ax_element(
-        unsafe { core_foundation::base::kCFNull } as core_foundation::base::CFTypeRef
-    ));
-    let system = unsafe { accessibility_sys::AXUIElementCreateSystemWide() };
-    assert!(!system.is_null());
-    let system = unsafe { CFType::wrap_under_create_rule(system as _) };
-    assert!(is_ax_element(system.as_CFTypeRef()));
 }
 
 // ============================================================================

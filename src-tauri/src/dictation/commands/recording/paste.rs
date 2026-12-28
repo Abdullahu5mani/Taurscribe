@@ -71,9 +71,7 @@ pub(crate) fn type_text_refusal(
 }
 
 /// COMMAND: Insert text into the focused application.
-/// macOS:         AXUIElement (kAXSelectedTextAttribute) — inserts at cursor, no clipboard touch
-///                → fallback: clipboard + Cmd+V
-/// Windows/Linux: clipboard save → set text → Ctrl+V → restore clipboard
+/// clipboard save → set text → Cmd+V / Ctrl+V → restore clipboard
 /// Returns Err with a short error code on failure so the frontend can show
 /// a "couldn't paste" indicator without silently dropping the transcript.
 ///
