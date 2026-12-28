@@ -665,7 +665,7 @@ const PASTE_FAILED_LABEL: &str = "Not pasted · see Taurscribe";
 
 /// Font size and width of the body label for `phase`.
 fn label_fit(phase: &str) -> (f64, f64) {
-    if phase == "paste_failed" {
+    if matches!(phase, "paste_failed" | "transcription_failed") {
         (COMPACT_FONT_SIZE, WIDE_LABEL_W)
     } else {
         (BODY_FONT_SIZE, BODY_LABEL_W)
@@ -695,6 +695,7 @@ fn phase_look(phase: &str) -> Option<PhaseLook> {
         "cancelled" => ("Discarded", Some(("xmark.circle.fill", GREY))),
         "too_short" => ("Too short", Some(("exclamationmark.circle.fill", AMBER))),
         "nothing_heard" => ("Nothing heard", Some(("waveform.slash", AMBER))),
+        "transcription_failed" => ("Failed · audio saved", Some(("exclamationmark.circle.fill", AMBER))),
         "paste_failed" => (PASTE_FAILED_LABEL, Some(("exclamationmark.circle.fill", AMBER))),
         "no_model" => ("No model loaded", Some(("exclamationmark.circle.fill", AMBER))),
         "start_failed" => ("Couldn't start", Some(("exclamationmark.circle.fill", AMBER))),
@@ -881,6 +882,7 @@ mod tests {
                 "cancelled",
                 "too_short",
                 "nothing_heard",
+                "transcription_failed",
                 "paste_failed",
                 "no_model",
                 "start_failed",

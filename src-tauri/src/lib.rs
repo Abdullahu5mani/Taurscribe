@@ -662,6 +662,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     start_background_services(app);
     start_auto_unload_watchdog(app.handle().clone());
     app::low_memory::start_watcher(app.handle().clone());
+    #[cfg(target_os = "windows")]
+    speech::card_recovery::start(app.handle().clone());
     library::meeting_sync::start_background_sync(app.handle().clone());
     library::sync_setup::resume_at_launch(app.handle().clone());
 
@@ -770,6 +772,12 @@ fn remove_retired_models() {
 
 /// The tray icon and the main window's first appearance.
 fn setup_tray_and_window(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    // Reopened by itself from the tray: stay there.
+    #[cfg(target_os = "windows")]
+    if speech::card_recovery::take_reopened() {
+        app::webview_recovery::keep_hidden();
+        app::commands::window::MAIN_WINDOW_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // Setup System Tray
     // The window starts invisible; the frontend shows it once loaded unless
     // "start hidden" is on. If the frontend never gets that far (a crash

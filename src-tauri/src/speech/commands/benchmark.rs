@@ -181,9 +181,13 @@ fn load_asr(
             whisper.lock()?.initialize(Some(model), device == gpu::CPU_DEVICE)?;
         }
         _ => {
-            gguf.ok_or("No such engine")?
-                .lock()?
-                .initialize(Some(model), device == gpu::CPU_DEVICE)?;
+            let mut gguf = gguf.ok_or("No such engine")?.lock()?;
+            gguf.initialize(Some(model), device == gpu::CPU_DEVICE)?;
+            // The processor's speed must not be shown as the card's.
+            if gguf.gpu_refused() {
+                gguf.unload();
+                return Err("The graphics card refused the model".into());
+            }
         }
     }
     Ok(())

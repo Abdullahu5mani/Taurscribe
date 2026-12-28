@@ -4,7 +4,7 @@ import { OverlayPill, type Phase } from "../OverlayApp";
 
 const OVERLAY_PHASES: Phase[] = [
   "recording", "paused", "model_loading", "transcribing", "correcting", "done",
-  "cancelled", "too_short", "nothing_heard", "paste_failed", "start_failed", "no_model",
+  "cancelled", "too_short", "nothing_heard", "transcription_failed", "paste_failed", "start_failed", "no_model",
 ];
 
 export default function OverlayGallery() {

@@ -17,6 +17,8 @@ export type Phase =
     | "no_model"
     | "model_loading"
     | "nothing_heard"
+    /** Speech was heard but couldn't be transcribed; the audio is in History. */
+    | "transcription_failed"
     /** A hotkey start was refused; the reason is in the app's window. */
     | "start_failed";
 
@@ -75,6 +77,8 @@ function getStatusLabel(phase: Phase) {
             return "Loading model…";
         case "nothing_heard":
             return "Nothing heard";
+        case "transcription_failed":
+            return "Failed · audio saved";
         case "start_failed":
             return "Couldn't start";
     }
@@ -221,7 +225,7 @@ export function OverlayApp() {
 }
 
 const PROCESSING = new Set<Phase>(["transcribing", "correcting", "model_loading"]);
-const WARNING = new Set<Phase>(["no_model", "too_short", "nothing_heard", "paste_failed", "start_failed"]);
+const WARNING = new Set<Phase>(["no_model", "too_short", "nothing_heard", "transcription_failed", "paste_failed", "start_failed"]);
 
 function PhaseGlyph({ phase }: { phase: Phase }) {
     if (phase === "recording") return <span className="ov-dot" aria-hidden="true" />;
