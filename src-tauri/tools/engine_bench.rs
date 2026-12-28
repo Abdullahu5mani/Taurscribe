@@ -18,6 +18,9 @@ const LLM_TEXT: &str = "so um basically what I wanted to say is that the the qua
     sarah mentioned that it might be off by like ten percent or something";
 
 fn main() {
+    // As the app does at startup, before anything uses ggml.
+    taurscribe_lib::speech::gpu::skip_missing_vulkan();
+    taurscribe_lib::speech::gpu::hide_old_nvidia_cards();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cpu = args.iter().any(|a| a == "--cpu");
     let runs = args
