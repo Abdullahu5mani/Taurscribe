@@ -254,12 +254,12 @@ pub(super) fn paste_clipboard(
     }
     // 150 ms was too short for heavy apps (Word, LibreOffice) that process
     // paste asynchronously through their own undo/format pipeline.
-    std::thread::sleep(std::time::Duration::from_millis(timing.restore_ms));
+    wait_to_restore(timing);
     // A frozen app has not read the clipboard yet: restoring now would paste
     // the user's old text there instead of the transcript.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if target.was_frozen() {
-        std::thread::sleep(std::time::Duration::from_millis(timing.restore_ms));
+        wait_to_restore(timing);
     }
     // Jump clipboard sync or a user's new Copy takes precedence over restoring stale data.
     clipboard.finish();
@@ -278,6 +278,22 @@ pub(super) fn paste_clipboard(
         }
     }
     Ok(())
+}
+
+/// The time the app in front gets to read the transcript. A remote computer may
+/// send the transcript back on top of what the user copies meanwhile, so a
+/// remote paste keeps track of that copy.
+fn wait_to_restore(timing: PasteTiming) {
+    let wait = std::time::Duration::from_millis(timing.restore_ms);
+    if !timing.remote_client {
+        return std::thread::sleep(wait);
+    }
+    let until = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _guard = clipboard_lock();
+        snapshot::follow_user_copy();
+    }
 }
 
 /// Whether the transcript is on the clipboard for the keystroke, writing it

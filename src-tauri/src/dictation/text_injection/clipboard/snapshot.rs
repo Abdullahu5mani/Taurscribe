@@ -68,6 +68,8 @@ struct Pending {
     snapshot: Snapshot,
     written: Written,
     marks: Marks,
+    /// The last clipboard change looked at by `follow_user_copy`.
+    seen: platform::Token,
 }
 
 /// The restore still owed for the paste in progress.
@@ -90,26 +92,77 @@ fn should_restore(unchanged: bool, remote_client: bool, holds_our_text: impl FnO
 pub(super) fn write_transcript(text: &str, remote_client: bool) -> Result<(), String> {
     stop_echo_watch();
     let marks = Marks::for_paste(remote_client);
-    let snapshot = platform::take();
-    if let Snapshot::Unrestorable(why) = &snapshot {
-        log::info!("[INSERT] The previous clipboard can't be restored after this paste: {why}");
+    // A copy landing between the save and the write is saved again.
+    for _ in 0..WRITE_TRIES {
+        let before = platform::token();
+        let mut snapshot = platform::take();
+        if matches!(snapshot, Snapshot::Empty) {
+            // macOS: an app that is copying empties the clipboard, then fills it.
+            std::thread::sleep(COPY_TIME);
+            snapshot = platform::take();
+        }
+        let token = match platform::write_text(text, marks, &before) {
+            Ok(Some(token)) => token,
+            Ok(None) => continue,
+            Err(e) => {
+                // The write may have emptied the clipboard before it failed.
+                put_back(snapshot, marks, &platform::token());
+                return Err(e);
+            }
+        };
+        if let Snapshot::Unrestorable(why) = &snapshot {
+            log::info!("[INSERT] The previous clipboard can't be restored after this paste: {why}");
+        }
+        *pending() = Some(Pending {
+            snapshot,
+            written: Written {
+                token,
+                text: text.to_owned(),
+                remote_client,
+            },
+            marks,
+            seen: token,
+        });
+        return Ok(());
     }
-    if let Err(e) = platform::write_text(text, marks) {
-        // The write may have emptied the clipboard before it failed.
-        put_back(snapshot, marks);
-        return Err(e);
-    }
-    let written = Written {
-        token: platform::token(),
-        text: text.to_owned(),
-        remote_client,
+    Err("the clipboard kept changing".into())
+}
+
+/// How often a paste saves the clipboard again because it changed meanwhile.
+const WRITE_TRIES: usize = 5;
+/// How long an app may take between emptying the clipboard and filling it.
+const COPY_TIME: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// What the user copied, when the clipboard holds something other than `text`.
+/// None too when it couldn't be read, changed again while it was, or is empty:
+/// an app may have only just started copying.
+fn user_copy(text: &str, now: &platform::Token) -> Option<Snapshot> {
+    let ours = match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+        Ok(current) => same_text(&current, text),
+        Err(arboard::Error::ContentNotAvailable) => false,
+        Err(_) => return None,
     };
-    *pending() = Some(Pending {
-        snapshot,
-        written,
-        marks,
-    });
-    Ok(())
+    if ours {
+        return None;
+    }
+    let copy = platform::take();
+    (platform::is_now(now) && !matches!(copy, Snapshot::Empty)).then_some(copy)
+}
+
+/// While a remote paste waits to restore: something the user copies becomes
+/// what goes back, in case the remote computer's copy of the transcript then
+/// lands on top of it. Call with the clipboard lock held.
+pub(super) fn follow_user_copy() {
+    let mut pending = pending();
+    let Some(owed) = pending.as_mut() else { return };
+    if platform::is_now(&owed.seen) {
+        return;
+    }
+    let now = platform::token();
+    if let Some(copy) = user_copy(&owed.written.text, &now) {
+        owed.snapshot = copy;
+        owed.seen = now;
+    }
 }
 
 /// Puts back what the last paste saved, unless something newer was copied
@@ -120,17 +173,19 @@ pub(super) fn restore_pending() -> bool {
         snapshot,
         written,
         marks,
+        ..
     }) = pending().take()
     else {
         return false;
     };
+    let now = platform::token();
     let unchanged = platform::unchanged_since(&written.token, &written.text);
     if should_restore(unchanged, written.remote_client, || platform::holds_text(&written.text)) {
         // A remote desktop client may copy the transcript back from the
         // remote computer a few seconds later; watch for that and undo it.
         let echo = (written.remote_client && !matches!(snapshot, Snapshot::Unrestorable(_)))
             .then(|| (snapshot.clone(), written.text.clone()));
-        if put_back(snapshot, marks) {
+        if put_back(snapshot, marks, &now) {
             log::info!("[INSERT] Put the previous clipboard back");
             if let Some((snapshot, text)) = echo {
                 watch_for_echo(snapshot, text, marks);
@@ -170,17 +225,20 @@ pub(super) fn forget_pending() {
     pending().take();
 }
 
-/// Writes the saved clipboard back; true when it did.
-fn put_back(snapshot: Snapshot, marks: Marks) -> bool {
+/// Writes the saved clipboard back; true when it did. Anything copied since
+/// `now` stays: getting hold of the clipboard can take a moment.
+fn put_back(snapshot: Snapshot, marks: Marks, now: &platform::Token) -> bool {
     let result = match snapshot {
-        Snapshot::Empty => platform::clear(),
-        Snapshot::Saved(saved) => platform::restore(saved, marks),
+        Snapshot::Empty => platform::clear(now),
+        Snapshot::Saved(saved) => platform::restore(saved, marks, now),
         Snapshot::Unrestorable(_) => return false,
     };
-    if let Err(e) = &result {
-        log::warn!("[INSERT] Couldn't restore the previous clipboard: {e}");
+    match &result {
+        Ok(true) => {}
+        Ok(false) => log::info!("[INSERT] Something was copied just now; leaving it"),
+        Err(e) => log::warn!("[INSERT] Couldn't restore the previous clipboard: {e}"),
     }
-    result.is_ok()
+    result == Ok(true)
 }
 
 /// How long after the restore a remote client's copy of the transcript is undone.
@@ -198,8 +256,8 @@ enum EchoStep {
     Wait,
     /// The transcript came back: put the saved clipboard back again.
     Restore,
-    /// Something else was copied: it is the user's now.
-    Stop,
+    /// Something else was copied: it is the user's, and what goes back from now on.
+    Follow,
 }
 
 fn echo_step(changed: bool, holds_transcript: impl FnOnce() -> bool) -> EchoStep {
@@ -208,7 +266,7 @@ fn echo_step(changed: bool, holds_transcript: impl FnOnce() -> bool) -> EchoStep
     } else if holds_transcript() {
         EchoStep::Restore
     } else {
-        EchoStep::Stop
+        EchoStep::Follow
     }
 }
 
@@ -221,8 +279,9 @@ fn same_text(a: &str, b: &str) -> bool {
 
 /// For `ECHO_WINDOW` after the restore, puts the saved clipboard back again
 /// whenever the transcript reappears on it (the remote computer's clipboard
-/// synced back), and stops at the first other change or the next paste.
-fn watch_for_echo(snapshot: Snapshot, text: String, marks: Marks) {
+/// synced back), and stops at the next paste. Something the user copies
+/// meanwhile replaces the saved clipboard.
+fn watch_for_echo(mut snapshot: Snapshot, text: String, marks: Marks) {
     use std::sync::atomic::Ordering;
     let generation = ECHO_WATCH.load(Ordering::SeqCst);
     let mut token = platform::token();
@@ -237,6 +296,7 @@ fn watch_for_echo(snapshot: Snapshot, text: String, marks: Marks) {
                     return;
                 }
                 let changed = !platform::unchanged_since(&token, &text);
+                let now = platform::token();
                 let holds_transcript = || {
                     arboard::Clipboard::new()
                         .and_then(|mut c| c.get_text())
@@ -244,15 +304,25 @@ fn watch_for_echo(snapshot: Snapshot, text: String, marks: Marks) {
                 };
                 match echo_step(changed, holds_transcript) {
                     EchoStep::Wait => {}
-                    EchoStep::Stop => return,
+                    // Linux can't tell a new copy from the one just put back.
+                    EchoStep::Follow if cfg!(not(any(target_os = "macos", target_os = "windows"))) => return,
+                    EchoStep::Follow => match user_copy(&text, &now) {
+                        Some(Snapshot::Unrestorable(_)) => return,
+                        Some(copy) => {
+                            snapshot = copy;
+                            token = now;
+                        }
+                        None => {}
+                    },
                     EchoStep::Restore => {
                         log::info!(
                             "[INSERT] The remote desktop copied the transcript back; putting your clipboard back again"
                         );
-                        if !put_back(snapshot.clone(), marks) {
+                        if put_back(snapshot.clone(), marks, &now) {
+                            token = platform::token();
+                        } else if platform::is_now(&now) {
                             return;
                         }
-                        token = platform::token();
                     }
                 }
             }
@@ -295,6 +365,11 @@ mod platform {
     // times on the clipboard-echo thread, none of which has a pool.
     pub(super) fn token() -> Token {
         autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount())
+    }
+
+    /// Nothing was copied since `token`.
+    pub(super) fn is_now(token: &Token) -> bool {
+        self::token() == *token
     }
 
     pub(super) fn unchanged_since(token: &Token, _text: &str) -> bool {
@@ -344,18 +419,19 @@ mod platform {
         })
     }
 
-    pub(super) fn write_text(text: &str, marks: Marks) -> Result<(), String> {
+    /// The change it made, or None (nothing written) when `now` has passed.
+    pub(super) fn write_text(text: &str, marks: Marks, now: &Token) -> Result<Option<Token>, String> {
         autoreleasepool(|_| {
             let item = NSPasteboardItem::new();
             if !item.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }) {
                 return Err("the transcript couldn't be put on a pasteboard item".into());
             }
             mark(&item, marks);
-            write_items(vec![item])
+            write_items(vec![item], now)
         })
     }
 
-    pub(super) fn restore(saved: Saved, marks: Marks) -> Result<(), String> {
+    pub(super) fn restore(saved: Saved, marks: Marks, now: &Token) -> Result<bool, String> {
         autoreleasepool(|_| {
             let items = saved
                 .items
@@ -369,13 +445,12 @@ mod platform {
                     item
                 })
                 .collect();
-            write_items(items)
+            write_items(items, now).map(|written| written.is_some())
         })
     }
 
-    pub(super) fn clear() -> Result<(), String> {
-        autoreleasepool(|_| NSPasteboard::generalPasteboard().clearContents());
-        Ok(())
+    pub(super) fn clear(now: &Token) -> Result<bool, String> {
+        autoreleasepool(|_| write_items(Vec::new(), now)).map(|written| written.is_some())
     }
 
     /// Adds the hidden types the item doesn't carry already: restored content
@@ -393,16 +468,32 @@ mod platform {
         }
     }
 
-    fn write_items(items: Vec<Retained<NSPasteboardItem>>) -> Result<(), String> {
+    /// Copies that landed between a check and the write right after it.
+    #[cfg(test)]
+    pub(super) static COLLISIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn write_items(items: Vec<Retained<NSPasteboardItem>>, now: &Token) -> Result<Option<Token>, String> {
         let pasteboard = NSPasteboard::generalPasteboard();
-        pasteboard.clearContents();
+        if pasteboard.changeCount() != *now {
+            return Ok(None);
+        }
+        // The count of this very change: a copy right after it has a later one.
+        let count = pasteboard.clearContents();
+        if count != *now + 1 {
+            // macOS can't lock the clipboard, so a copy landing in the fraction
+            // of a millisecond since the check above can't be saved.
+            log::warn!("[INSERT] Something copied at the same instant as the paste was lost");
+            #[cfg(test)]
+            COLLISIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let written = Some(count);
         if items.is_empty() {
-            return Ok(());
+            return Ok(written);
         }
         let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
             items.into_iter().map(ProtocolObject::from_retained).collect();
         if pasteboard.writeObjects(&NSArray::from_retained_slice(&objects)) {
-            Ok(())
+            Ok(written)
         } else {
             Err("the pasteboard refused the write".into())
         }
@@ -469,6 +560,21 @@ mod platform {
         fn RegisterClipboardFormatW(name: *const u16) -> u32;
         fn GetClipboardOwner() -> Handle;
         fn IsHungAppWindow(window: Handle) -> i32;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class: *const u16,
+            name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: Handle,
+            menu: Handle,
+            instance: Handle,
+            param: Handle,
+        ) -> Handle;
+        fn DestroyWindow(window: Handle) -> i32;
     }
     #[link(name = "kernel32")]
     extern "system" {
@@ -506,11 +612,19 @@ mod platform {
         formats: Vec<(u32, Data)>,
     }
 
+    /// The parent of a window that only ever gets messages: nothing on screen.
+    const HWND_MESSAGE: Handle = -3isize as Handle;
+
     /// The clipboard sequence number: every write by any app raises it.
     pub(super) type Token = u32;
 
     pub(super) fn token() -> Token {
         super::super::clipboard_revision()
+    }
+
+    /// Nothing was copied since `token`.
+    pub(super) fn is_now(token: &Token) -> bool {
+        super::super::clipboard_revision() == *token
     }
 
     pub(super) fn unchanged_since(token: &Token, _text: &str) -> bool {
@@ -523,26 +637,51 @@ mod platform {
             .is_ok_and(|current| current == text)
     }
 
-    /// The clipboard, open until dropped.
-    struct Open;
+    /// The clipboard, open until dropped, in the name of a window of our own:
+    /// Windows lets everyone who opens it without one in at the same time.
+    struct Open {
+        window: Handle,
+    }
 
     impl Open {
         fn new() -> Result<Self, String> {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let none = std::ptr::null_mut();
+            let window = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    none,
+                    none,
+                    none,
+                )
+            };
             // Another app may hold it for a moment (clipboard managers read
             // every change).
             for _ in 0..20 {
-                if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
-                    return Ok(Open);
+                if unsafe { OpenClipboard(window) } != 0 {
+                    return Ok(Open { window });
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            unsafe { DestroyWindow(window) };
             Err("another app has the clipboard open".into())
         }
     }
 
     impl Drop for Open {
         fn drop(&mut self) {
-            unsafe { CloseClipboard() };
+            unsafe {
+                CloseClipboard();
+                DestroyWindow(self.window);
+            }
         }
     }
 
@@ -630,8 +769,14 @@ mod platform {
         }
     }
 
-    pub(super) fn write_text(text: &str, marks: Marks) -> Result<(), String> {
-        let _open = Open::new()?;
+    /// The change it made, or None when something was copied since `now` or
+    /// right after the write.
+    pub(super) fn write_text(text: &str, marks: Marks, now: &Token) -> Result<Option<Token>, String> {
+        let open = Open::new()?;
+        // Checked with the clipboard held: the copy may be what held it.
+        if !is_now(now) {
+            return Ok(None);
+        }
         unsafe { EmptyClipboard() };
         let utf16: Vec<u8> = text
             .encode_utf16()
@@ -642,11 +787,21 @@ mod platform {
             return Err("Windows refused the transcript".into());
         }
         mark(marks);
-        Ok(())
+        drop(open);
+        let written = token();
+        // A copy between the two lines above would pass for the transcript.
+        match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            Ok(current) if !super::same_text(&current, text) => Ok(None),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            _ => Ok(Some(written)),
+        }
     }
 
-    pub(super) fn restore(saved: Saved, marks: Marks) -> Result<(), String> {
+    pub(super) fn restore(saved: Saved, marks: Marks, now: &Token) -> Result<bool, String> {
         let _open = Open::new()?;
+        if !is_now(now) {
+            return Ok(false);
+        }
         unsafe { EmptyClipboard() };
         let mut failed = 0;
         for (format, data) in &saved.formats {
@@ -663,13 +818,39 @@ mod platform {
                 saved.formats.len()
             );
         }
-        Ok(())
+        Ok(true)
     }
 
-    pub(super) fn clear() -> Result<(), String> {
+    pub(super) fn clear(now: &Token) -> Result<bool, String> {
         let _open = Open::new()?;
+        if !is_now(now) {
+            return Ok(false);
+        }
         unsafe { EmptyClipboard() };
-        Ok(())
+        Ok(true)
+    }
+
+    /// A test's stand-in for another app: takes the clipboard, spends `hold`
+    /// putting its content together, then writes it.
+    #[cfg(test)]
+    pub(super) fn copy_slowly(text: &str, hold: std::time::Duration) {
+        let _open = loop {
+            if let Ok(open) = Open::new() {
+                break open;
+            }
+        };
+        std::thread::sleep(hold);
+        unsafe { EmptyClipboard() };
+        let utf16: Vec<u8> = text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_ne_bytes)
+            .collect();
+        assert!(
+            set_global(CF_UNICODETEXT, &utf16),
+            "{}",
+            std::io::Error::last_os_error()
+        );
     }
 
     /// Hides the content on the clipboard from history, the cloud clipboard
@@ -797,6 +978,11 @@ mod platform {
 
     pub(super) fn token() -> Token {}
 
+    /// Changes can't be told apart without a counter.
+    pub(super) fn is_now(_token: &Token) -> bool {
+        true
+    }
+
     /// Every read and write goes through the one handle kept for the life of
     /// the app: dropping the last handle stops serving the clipboard on X11.
     fn with<R>(f: impl FnOnce(&mut Clipboard) -> Result<R, Error>) -> Result<R, String> {
@@ -882,11 +1068,11 @@ mod platform {
         set
     }
 
-    pub(super) fn write_text(text: &str, marks: Marks) -> Result<(), String> {
-        with(|c| set(c, marks).text(text))
+    pub(super) fn write_text(text: &str, marks: Marks, _now: &Token) -> Result<Option<Token>, String> {
+        with(|c| set(c, marks).text(text)).map(Some)
     }
 
-    pub(super) fn restore(saved: Saved, marks: Marks) -> Result<(), String> {
+    pub(super) fn restore(saved: Saved, marks: Marks, _now: &Token) -> Result<bool, String> {
         let which = primary(
             !saved.files.is_empty(),
             saved.image.is_some(),
@@ -909,10 +1095,11 @@ mod platform {
             (Some(Primary::Text), Saved { text: Some(text), .. }) => set(c, marks).text(text),
             _ => Ok(()),
         })
+        .map(|()| true)
     }
 
-    pub(super) fn clear() -> Result<(), String> {
-        with(|c| c.clear())
+    pub(super) fn clear(_now: &Token) -> Result<bool, String> {
+        with(|c| c.clear()).map(|()| true)
     }
 }
 
@@ -924,7 +1111,7 @@ mod echo_tests {
     fn the_transcript_coming_back_is_undone_and_anything_else_is_kept() {
         assert_eq!(echo_step(false, || unreachable!()), EchoStep::Wait);
         assert_eq!(echo_step(true, || true), EchoStep::Restore);
-        assert_eq!(echo_step(true, || false), EchoStep::Stop);
+        assert_eq!(echo_step(true, || false), EchoStep::Follow);
     }
 
     #[test]
@@ -1063,6 +1250,190 @@ mod tests {
         }
         std::thread::sleep(ECHO_POLL * 5);
         assert_eq!(c.get_text().unwrap(), "before");
+        stop_echo_watch();
+    }
+
+    /// One test's turn on the clipboard they all share. None unless nobody's
+    /// clipboard is in use: only GitHub's machines and the test VMs.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn clipboard_turn() -> Option<MutexGuard<'static, ()>> {
+        static TURN: Mutex<()> = Mutex::new(());
+        ["GITHUB_ACTIONS", "TAURSCRIBE_CLIPBOARD_TESTS"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+            .then(|| TURN.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// A second program that copies when told to, as another app does. (Two
+    /// threads of one program can hold the Windows clipboard at the same time.)
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    struct OtherApp {
+        program: std::process::Child,
+        answers: std::io::BufReader<std::process::ChildStdout>,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    impl OtherApp {
+        fn start() -> Self {
+            use std::process::{Command, Stdio};
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let mut program = Command::new(std::env::current_exe().unwrap())
+                .args([&format!("{module}::other_app"), "--exact", "--ignored", "--nocapture"])
+                .env("TAURSCRIBE_OTHER_APP", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let answers = std::io::BufReader::new(program.stdout.take().unwrap());
+            Self { program, answers }
+        }
+
+        /// Copies `text` after `delay_us`. Windows: holds the clipboard open
+        /// for `hold_ms` first, as an app busy putting its content together does.
+        fn begin_copy(&mut self, text: &str, delay_us: u64, hold_ms: u64) {
+            use std::io::Write;
+            let order = format!("{delay_us}\t{hold_ms}\t{text}\n");
+            self.program
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(order.as_bytes())
+                .unwrap();
+        }
+
+        fn copied(&mut self) {
+            use std::io::BufRead;
+            let mut line = String::new();
+            while !line.contains("copied!") {
+                line.clear();
+                assert_ne!(self.answers.read_line(&mut line).unwrap(), 0, "the other app is gone");
+            }
+        }
+
+        fn copy(&mut self, text: &str) {
+            self.begin_copy(text, 0, 0);
+            self.copied();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    impl Drop for OtherApp {
+        fn drop(&mut self) {
+            drop(self.program.stdin.take());
+            let _ = self.program.wait();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    #[ignore = "started by OtherApp"]
+    fn other_app() {
+        if std::env::var_os("TAURSCRIBE_OTHER_APP").is_none() {
+            return;
+        }
+        for order in std::io::stdin().lines() {
+            let order = order.unwrap();
+            let mut parts = order.splitn(3, '\t');
+            let mut number = || parts.next().unwrap().parse::<u64>().unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(number()));
+            let hold = std::time::Duration::from_millis(number());
+            let text = parts.next().unwrap();
+            #[cfg(target_os = "windows")]
+            platform::copy_slowly(text, hold);
+            #[cfg(target_os = "macos")]
+            {
+                std::thread::sleep(hold);
+                // Fails when Taurscribe empties the clipboard in the middle of
+                // it; the test then finds the copy missing.
+                let _ = arboard::Clipboard::new().unwrap().set_text(text);
+            }
+            println!("copied!");
+        }
+    }
+
+    /// A copy made at any moment around a paste is what ends up on the clipboard.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_copy_at_any_moment_of_a_paste_is_kept() {
+        use std::time::Duration;
+        let Some(_turn) = clipboard_turn() else { return };
+        let lock = || super::super::clipboard_lock();
+        let mut other_app = OtherApp::start();
+        let mut lost = Vec::new();
+        for round in 0..200u64 {
+            let remote = round % 2 == 1;
+            let copied = format!("copied {round}");
+            other_app.copy("before");
+            // From before the transcript is written to after the restore.
+            other_app.begin_copy(&copied, round * 200, round % 4 * 5);
+            {
+                let _guard = lock();
+                write_transcript("the transcript", remote).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            {
+                let _guard = lock();
+                restore_pending();
+            }
+            other_app.copied();
+            stop_echo_watch();
+            let now = arboard::Clipboard::new().unwrap().get_text().unwrap_or_default();
+            if now != copied {
+                lost.push((round, now));
+            }
+        }
+        #[cfg(target_os = "windows")]
+        let unavoidable = 0;
+        #[cfg(target_os = "macos")]
+        let unavoidable = platform::COLLISIONS.load(std::sync::atomic::Ordering::SeqCst);
+        println!("{} of 200 copies lost, {unavoidable} unavoidable", lost.len());
+        assert!(lost.len() <= unavoidable, "{unavoidable} unavoidable, lost: {lost:?}");
+    }
+
+    /// The remote computer sends the transcript back on top of what the user
+    /// just copied: the copy returns, not what was there before the dictation.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn a_copy_buried_by_the_remote_computer_comes_back() {
+        let Some(_turn) = clipboard_turn() else { return };
+        let lock = || super::super::clipboard_lock();
+        let text = || arboard::Clipboard::new().unwrap().get_text().unwrap();
+        let mut other_app = OtherApp::start();
+        let paste = |other_app: &mut OtherApp| {
+            other_app.copy("before");
+            let _guard = lock();
+            write_transcript("the transcript", true).unwrap();
+        };
+        // While the paste still waits to restore.
+        paste(&mut other_app);
+        other_app.copy("copied");
+        {
+            let _guard = lock();
+            follow_user_copy();
+        }
+        other_app.copy("the transcript ");
+        {
+            let _guard = lock();
+            follow_user_copy();
+        }
+        other_app.copy("the transcript");
+        {
+            let _guard = lock();
+            assert!(restore_pending());
+        }
+        assert_eq!(text(), "copied");
+        stop_echo_watch();
+        // After the restore.
+        paste(&mut other_app);
+        {
+            let _guard = lock();
+            assert!(restore_pending());
+        }
+        other_app.copy("copied later");
+        std::thread::sleep(ECHO_POLL * 5);
+        other_app.copy("the transcript");
+        std::thread::sleep(ECHO_POLL * 5);
+        assert_eq!(text(), "copied later");
         stop_echo_watch();
     }
 
