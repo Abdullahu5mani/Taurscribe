@@ -950,7 +950,7 @@ fn bn3_clipboard_snapshot_drains_autoreleasepool() {
     for sig in [
         "pub(super) fn token()",
         "pub(super) fn unchanged_since(",
-        "pub(super) fn clear()",
+        "pub(super) fn clear(",
     ] {
         let body = extract_fn_body(mac_mod, sig);
         assert!(

@@ -35,6 +35,20 @@
 .wz-demo-key--hold { animation: wz-demo-press 3.1s var(--ease-smooth) 0.8s; }
 .wz-demo-key--toggle { animation: wz-demo-press 0.45s var(--ease-smooth) 0.7s, wz-demo-press 0.45s var(--ease-smooth) 3.6s; }
 
+/* Memory: what the overlay says, over how full the memory is */
+.wizard-memory-demo { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.wz-demo-memory { display: flex; flex-direction: column; min-width: 0; }
+.wz-demo-pill {
+  display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 11px; border-radius: 15px;
+  background: #1f1f22; color: rgba(255, 255, 255, 0.94); font-size: 11.5px; font-weight: 500; white-space: nowrap;
+}
+.wz-demo-pill i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #ff5a52; }
+.wz-demo-meter { height: 5px; margin-top: 10px; border-radius: 3px; background: rgba(var(--ink-rgb), 0.1); overflow: hidden; }
+.wz-demo-meter i { display: block; height: 100%; border-radius: inherit; background: var(--demo-when); transform-origin: left; animation: wz-demo-fill 0.7s var(--ease-smooth) var(--at) backwards; }
+.wz-demo-meter.is-full i { background: #ffb84d; }
+@keyframes wz-demo-fill { from { transform: scaleX(0.3); } }
+@media (max-width: 640px) { .wizard-memory-demo { grid-template-columns: minmax(0, 1fr); } }
+
 /* Clean-up */
 .wz-demo-line--out { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border-color); }
 .wz-demo del {

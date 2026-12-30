@@ -333,6 +333,7 @@ pub(super) fn spawn_background_model_load(
         .spawn(move || {
             let _hold = hold; // no exclusive model operation may start meanwhile
             let loading_guard = loading_guard;
+            let mut gpu_refused = false;
             let result: Result<String, String> = (|| {
                 log::info!("[INFO] Loading {engine:?} model '{model_id}' while recording");
                 let unload_others = background_load_may_unload_other_engines(&state);
@@ -364,7 +365,9 @@ pub(super) fn spawn_background_model_load(
                                 }
                             }
                         }
-                        target.initialize(Some(&model_id), force_cpu)
+                        let message = target.initialize(Some(&model_id), force_cpu)?;
+                        gpu_refused = target.gpu_refused();
+                        Ok(message)
                     }
                 }
             })();
@@ -377,7 +380,8 @@ pub(super) fn spawn_background_model_load(
                     crate::app::tray::update_tray_model_item(&app, true);
                     let _ = app.emit(
                         crate::app::events::RECORDING_MODEL_LOADING,
-                        serde_json::json!({ "loading": false, "model_id": model_id }),
+                        serde_json::json!({ "loading": false, "model_id": model_id, "gpu_refused": gpu_refused,
+                            "reopens": gpu_refused && crate::speech::card_recovery::will_reopen() }),
                     );
                 }
                 Err(error) => {

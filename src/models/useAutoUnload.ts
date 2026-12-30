@@ -18,6 +18,11 @@ export interface AutoUnloadOption {
 /** Settings key: load the chosen speech model at launch (unset means yes). */
 export const LOAD_MODEL_ON_LAUNCH_KEY = "load_model_on_launch";
 
+/** Settings key: dictate with a smaller model while memory is too low for the chosen one (low_memory.rs; unset means no). */
+export const SMALLER_MODEL_WHEN_LOW_KEY = "smaller_model_when_low";
+/** The model that stands in (gguf_asr.rs `STAND_IN`). */
+export const STAND_IN_MODEL_ID = "cohere-transcribe-2.0-nano";
+
 export const AUTO_UNLOAD_OPTIONS: AutoUnloadOption[] = [
     { label: "Immediately", shortLabel: "⚡ Instant", value: 1, description: "Unload right after each transcription. Frees memory at once, but every dictation waits for the model to load again" },
     { label: "5 minutes", shortLabel: "5m", value: 300, description: "Unload after 5 minutes of inactivity" },

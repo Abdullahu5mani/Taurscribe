@@ -54,6 +54,8 @@ pub const MODELS_CHANGED: &str = "models-changed";
 pub const MIC_WAITING: &str = "mic-waiting";
 /// A silent microphone was swapped for one that hears the user ({from, to}).
 pub const MIC_SWITCHED: &str = "mic-switched";
+/// What the overlay says about memory (low_memory.rs `Notice`), or null.
+pub const LOW_MEMORY: &str = "low-memory";
 pub const MODEL_AUTO_UNLOADED: &str = "model-auto-unloaded";
 pub const MODEL_UNLOADED: &str = "model-unloaded";
 pub const MY_VOICE_PROGRESS: &str = "my-voice-progress";

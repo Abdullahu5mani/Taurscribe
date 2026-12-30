@@ -62,7 +62,7 @@ interface UseRecordingParams {
 }
 
 /** `recording-model-loading`: a model loading beside a recording that already started. */
-type BackgroundLoadResult = { loading: boolean; model_id?: string; error?: string };
+type BackgroundLoadResult = { loading: boolean; model_id?: string; error?: string; gpu_refused?: boolean; reopens?: boolean };
 
 /**
  * Manages recording state and the start/stop recording handlers,
@@ -738,6 +738,17 @@ export function useRecording({
         }
         setLoadedEngine(backgroundLoadEngineRef.current ?? activeEngineRef.current);
         if (isRecordingRef.current) setHeaderStatus("Model loaded. Transcribing…", 2500);
+        if (payload.gpu_refused) {
+            showNotice({
+                level: "warning",
+                code: "gpu_refused",
+                title: "Using the processor for now",
+                message: payload.reopens
+                    ? "Your graphics card stopped responding to Taurscribe, usually because its driver restarted. Dictation runs on the processor, which is slower. Taurscribe reopens itself when you close its window and aren't using it, or you can quit and reopen it now."
+                    : "Your graphics card wouldn't take the speech model, so it runs on the processor, which is slower. Quit and reopen Taurscribe to use the card again. If this keeps happening, close apps that use a lot of graphics memory.",
+                sticky: true,
+            });
+        }
     };
     const applyBackgroundLoadResultRef = useRef(applyBackgroundLoadResult);
     applyBackgroundLoadResultRef.current = applyBackgroundLoadResult;
@@ -944,7 +955,7 @@ export function useRecording({
             // Measured by the backend from the audio captured.
             const recordingDurationMs = outcome.duration_ms ?? recordedMsAtStop;
             // Nothing to paste: say why and end the session.
-            const endWithoutText = async (overlayPhase: "too_short" | "nothing_heard", header: string, tray: string, notice: SessionNotice, overlayMs: number) => {
+            const endWithoutText = async (overlayPhase: "too_short" | "nothing_heard" | "transcription_failed", header: string, tray: string, notice: SessionNotice, overlayMs: number) => {
                 clip.finish();
                 ui.header(header, overlayPhase === "too_short" ? 5000 : 5500);
                 if (systemAudioMutedRef.current && live()) {
@@ -999,7 +1010,7 @@ export function useRecording({
             // audio in History, where it can be transcribed again.
             if (!finalTrans.trim() && outcome.history.status === "saved") {
                 onHistorySaved?.();
-                await endWithoutText("nothing_heard", "Transcription failed. Open it in Recent dictations to re-transcribe", "Transcription failed", {
+                await endWithoutText("transcription_failed", "Transcription failed. Open it in Recent dictations to re-transcribe", "Transcription failed", {
                     level: "warning",
                     code: "transcription_failed",
                     title: "Transcription failed",

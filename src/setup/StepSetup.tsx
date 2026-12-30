@@ -11,7 +11,10 @@ import {
   type DownloadableModel, type DownloadProgress,
 } from '../settings/types';
 import { changeStorageFolder, folderChanges, useTask } from '../settings/backgroundTasks';
-import { downloadState } from './setupShared';
+import { SMALLER_MODEL_WHEN_LOW_KEY, STAND_IN_MODEL_ID } from '../models/useAutoUnload';
+import { settingsStore } from '../settings/store';
+import { downloadState, persist } from './setupShared';
+import { MemoryDemo } from './demos';
 import { Check, Head, Nav, Switch } from './chrome';
 
 interface ModelsArea { area?: string; path: string; is_other_drive: boolean; available: boolean; used_bytes: number; free_bytes: number | null; drive_name: string | null }
@@ -45,6 +48,10 @@ export function StepSetup({ sysInfo, gpuReport, isMac, recommendation, primary, 
   onBack: () => void;
 }) {
   const [speakers, setSpeakers] = useState(true);
+  const [smallerWhenLow, setSmallerWhenLow] = useState(false);
+  useEffect(() => {
+    settingsStore().then(store => store.get<boolean>(SMALLER_MODEL_WHEN_LOW_KEY)).then(on => setSmallerWhenLow(on === true)).catch(() => {});
+  }, []);
   const [area, setArea] = useState<ModelsArea | null>(null);
   // A move goes on when the step is left, so it is followed outside it.
   const change = useTask(folderChanges.models);
@@ -80,6 +87,12 @@ export function StepSetup({ sysInfo, gpuReport, isMac, recommendation, primary, 
     picked.forEach(download);
     if (meetings && speakers) { download(DIARIZATION_MODEL_ID); download(SPEAKER_MODEL_ID); }
     onNext();
+  };
+  const chooseSmaller = (on: boolean) => {
+    setSmallerWhenLow(on);
+    persist(SMALLER_MODEL_WHEN_LOW_KEY, on).catch(() => {});
+    // The smaller model has to be there to take over.
+    if (on && speechModels.includes(STAND_IN_MODEL_ID) && !speechPicks.includes(STAND_IN_MODEL_ID)) setSpeechPicks([...speechPicks, STAND_IN_MODEL_ID]);
   };
   const allDone = downloaded(primary.id) && picked.every(downloaded) && (!meetings || !speakers || (downloaded(DIARIZATION_MODEL_ID) && downloaded(SPEAKER_MODEL_ID)));
 
@@ -148,6 +161,17 @@ export function StepSetup({ sysInfo, gpuReport, isMac, recommendation, primary, 
           <button type="button" id="wizard-storage-change-btn" data-testid="wizard-storage-change-btn" className="wz-btn wz-btn--small" onClick={changeFolder} disabled={change.running}>
             {change.running ? 'Moving…' : 'Change…'}
           </button>
+        </div>
+      </div>
+
+      <MemoryDemo />
+      <div className="wz-card">
+        <div className="wz-row" data-testid="wizard-memory">
+          <div className="wz-row-copy">
+            <span className="wz-row-title">When memory runs low</span>
+            <span className="wz-row-desc">The recording overlay tells you. Turn this on and a bigger model makes way for Cohere Transcribe 2 Nano until there is room again.</span>
+          </div>
+          <Switch id="wizard-toggle-smaller-when-low" label="Use a smaller model when memory is low" on={smallerWhenLow} onChange={chooseSmaller} />
         </div>
       </div>
 

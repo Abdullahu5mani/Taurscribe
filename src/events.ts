@@ -46,6 +46,7 @@ export const EVENTS = {
   modelsChanged: "models-changed",
   micWaiting: "mic-waiting",
   micSwitched: "mic-switched",
+  lowMemory: "low-memory",
   myVoiceProgress: "my-voice-progress",
   myVoiceSaved: "my-voice-saved",
   overlayState: "overlay-state",

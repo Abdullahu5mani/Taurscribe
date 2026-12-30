@@ -16,9 +16,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::app::low_memory::{Notice, Shortage};
+
 /// Loads slower than this log every sample, not just the summary.
 const SLOW: Duration = Duration::from_secs(4);
 const SAMPLE_EVERY: Duration = Duration::from_millis(500);
+/// A load short of memory is said on the overlay once it has run this long.
+const SAY_SHORTAGE_AFTER: Duration = Duration::from_secs(2);
 /// Native lines kept per load (ggml can print hundreds).
 const MAX_NATIVE_LINES: usize = 120;
 
@@ -199,6 +203,7 @@ pub struct LoadTrace {
     first: ProcessSample,
     stop: Arc<AtomicBool>,
     sampler: Option<std::thread::JoinHandle<Vec<Tick>>>,
+    short_of: Arc<Mutex<Option<Shortage>>>,
 }
 
 impl LoadTrace {
@@ -224,12 +229,19 @@ impl LoadTrace {
         NATIVE_LINES.store(0, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let short_of = Arc::new(Mutex::new(None));
+        let short = short_of.clone();
         let sampler = std::thread::Builder::new()
             .name("load-trace".into())
             .spawn(move || {
                 let mut ticks = Vec::new();
                 while !flag.load(Ordering::Relaxed) {
                     std::thread::sleep(SAMPLE_EVERY);
+                    if started.elapsed() >= SAY_SHORTAGE_AFTER && !flag.load(Ordering::Relaxed) {
+                        if let Some(short) = short.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            crate::app::low_memory::show_notice(Some(Notice::Slow(short)));
+                        }
+                    }
                     if let Some(process) = sample_process() {
                         let free = crate::app::low_memory::read().map(|m| m.available);
                         ticks.push(Tick {
@@ -248,7 +260,13 @@ impl LoadTrace {
             first,
             stop,
             sampler,
+            short_of,
         }
+    }
+
+    /// What this load is short of, to say on the overlay if it turns out slow.
+    pub(crate) fn short_of(&self, short: Option<Shortage>) {
+        *self.short_of.lock().unwrap_or_else(|e| e.into_inner()) = short;
     }
 
     /// Ends the trace: a summary always, every sample when the load was slow.

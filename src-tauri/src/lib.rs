@@ -333,8 +333,8 @@ pub fn run() {
     log::info!("[SUCCESS] VAD initialized successfully");
 
     // 3. Granite Speech 5 and Cohere Transcribe 2 managers (models load on demand).
-    let granite = GgufAsrManager::granite();
-    let cohere = GgufAsrManager::cohere();
+    let granite = GgufAsrManager::granite().for_dictation();
+    let cohere = GgufAsrManager::cohere().for_dictation();
 
     // 4. Build the Tauri App
     #[allow(unused_mut)]
@@ -662,6 +662,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     start_background_services(app);
     start_auto_unload_watchdog(app.handle().clone());
     app::low_memory::start_watcher(app.handle().clone());
+    #[cfg(target_os = "windows")]
+    speech::card_recovery::start(app.handle().clone());
     library::meeting_sync::start_background_sync(app.handle().clone());
     library::sync_setup::resume_at_launch(app.handle().clone());
 
@@ -770,6 +772,12 @@ fn remove_retired_models() {
 
 /// The tray icon and the main window's first appearance.
 fn setup_tray_and_window(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    // Reopened by itself from the tray: stay there.
+    #[cfg(target_os = "windows")]
+    if speech::card_recovery::take_reopened() {
+        app::webview_recovery::keep_hidden();
+        app::commands::window::MAIN_WINDOW_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // Setup System Tray
     // The window starts invisible; the frontend shows it once loaded unless
     // "start hidden" is on. If the frontend never gets that far (a crash
@@ -925,6 +933,10 @@ fn start_auto_unload_watchdog(auto_unload_handle: tauri::AppHandle) {
                 use tauri::Emitter;
                 log::info!("[MEMORY] Enough memory is free now: loading the speech model that was refused");
                 let _ = auto_unload_handle.emit(crate::app::events::TRAY_LOAD_MODEL, ());
+            }
+            // A smaller model stood in while memory was low: go back when there's room.
+            if ticks.is_multiple_of(6) {
+                crate::speech::commands::models::return_to_chosen_model(&auto_unload_handle);
             }
             speech::lanes::unload_idle(speech::lanes::IDLE_UNLOAD);
             let timeout = state.auto_unload_seconds.load(std::sync::atomic::Ordering::Relaxed);

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Icon, keyLabel } from './chrome';
 import type { HotkeyBinding } from '../dictation/hotkey';
+import { LOW_MEMORY_LABELS } from '../OverlayApp';
 import './demos.css';
 
 /** When an element appears, in seconds from the start of the loop. */
@@ -43,6 +44,22 @@ export function HotkeyDemo({ binding }: { binding: HotkeyBinding }) {
         <span className="wz-demo-caption">Message to Sam</span>
         <p className="wz-demo-typed" style={at(4.1)}>{said}</p>
       </div>
+    </Stage>
+  );
+}
+
+/** What the recording overlay says as memory fills up and frees again. */
+export function MemoryDemo() {
+  return (
+    <Stage id="wizard-memory-demo" seconds={8}
+      label={`Memory fills up: the overlay says ${LOW_MEMORY_LABELS.memory}. A smaller model takes over: ${LOW_MEMORY_LABELS.memory_smaller}. Memory is free again: ${LOW_MEMORY_LABELS.returned}.`}>
+      {([['Memory fills up', 'memory', 92], ['A smaller model takes over', 'memory_smaller', 60], ['Room again', 'returned', 38]] as const).map(([caption, notice, used], i) => (
+        <div key={notice} className="wz-demo-pop wz-demo-memory" style={at(0.4 + i * 1.9)}>
+          <span className="wz-demo-caption">{caption}</span>
+          <span className="wz-demo-pill"><i />{LOW_MEMORY_LABELS[notice]}</span>
+          <span className={`wz-demo-meter${used > 80 ? ' is-full' : ''}`}><i style={{ ...at(0.7 + i * 1.9), width: `${used}%` }} /></span>
+        </div>
+      ))}
     </Stage>
   );
 }

@@ -260,6 +260,65 @@ fn mark_asr_loaded(state: &AudioState) {
     crate::app::low_memory::clear_deferred_load();
 }
 
+/// Nothing dictated for this long before the chosen model is loaded again.
+const RETURN_AFTER_IDLE: u64 = 60;
+
+/// Goes back to the chosen model once the memory it needs is free again
+/// (gguf_asr.rs ran a smaller one meanwhile). Called every 30 s; does nothing
+/// while the app is in use.
+pub(crate) fn return_to_chosen_model(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+    let state = app.state::<AudioState>();
+    let engine = *state.active_engine.lock_or_recover();
+    let Some(manager) = state.gguf_manager(engine) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let idle = now.saturating_sub(state.last_activity_timestamp.load(Ordering::Relaxed)) >= RETURN_AFTER_IDLE
+        && state.recording_handle.lock_or_recover().is_none()
+        && state.manual_model_unload_available();
+    let wanted = || match manager.try_lock() {
+        Ok(manager) => manager.can_return_to_chosen(),
+        Err(_) => false,
+    };
+    if !idle || !wanted() {
+        return;
+    }
+    let Ok(operation) = state.begin_exclusive_model_operation() else {
+        return;
+    };
+    let Ok(loading) = crate::app::state::EngineLoadingGuard::acquire(&state) else {
+        return;
+    };
+    // A dictation that starts now joins this load (see `init_gguf`).
+    let model = state.gguf_snapshot(engine).and_then(|s| s.model_id);
+    let progress = operation.announce_load(engine, model.as_deref());
+    tray::refresh(app);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut manager = manager.lock_or_recover();
+        if let (Some(progress), Some(id)) = (&progress, model.as_deref()) {
+            progress.holds_engine(id);
+        }
+        log::info!("[MEMORY] Enough memory is free again: going back to the chosen speech model");
+        manager.return_to_chosen()
+    }))
+    .map_err(|_| "The model load panicked".to_string());
+    drop(loading);
+    let error = load_error(&result);
+    match &error {
+        // The activity clock stays: nobody used the model, so idle unload still counts from the last dictation.
+        None => state.model_loaded.store(true, Ordering::Relaxed),
+        Some(error) => log::warn!("[MEMORY] Could not go back to the chosen speech model: {error}"),
+    }
+    tray::reconcile_model_loaded_tray(app, &state);
+    if operation.finish_load() {
+        emit_joined_load_result(app, model, error);
+    }
+}
+
 /// Loads a Granite or Cohere model (unloading every other engine first) and
 /// makes that engine active. Runs on a blocking thread: loading takes seconds
 /// and would otherwise freeze the macOS main thread.

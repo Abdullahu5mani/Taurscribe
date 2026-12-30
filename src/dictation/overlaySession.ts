@@ -9,6 +9,7 @@ export type OverlayPhase =
     | "done"
     | "too_short"
     | "nothing_heard"
+    | "transcription_failed"
     | "paste_failed"
     | "cancelled"
     | "hidden";
@@ -17,6 +18,7 @@ const TERMINAL_OVERLAY_PHASES = new Set<OverlayPhase>([
     "done",
     "too_short",
     "nothing_heard",
+    "transcription_failed",
     "paste_failed",
     "cancelled",
     "hidden",

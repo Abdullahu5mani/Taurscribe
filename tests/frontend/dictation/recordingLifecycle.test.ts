@@ -508,6 +508,34 @@ test("a model that fails to load during a dictation keeps what was said and says
     expect(h.notices.at(-1).message).toContain("saved in History");
 });
 
+test("a dictation that couldn't be transcribed doesn't say nothing was heard", async () => {
+    const overlay: string[] = [];
+    responses.set("set_overlay_state", () => { overlay.push(argumentsByCommand.get("set_overlay_state").phase); });
+    const h = fixture({ overlay: true });
+    await h.handle.current.handleStartRecording(true);
+    await h.settle();
+    responses.set("stop_recording", () => ({ ok: true, data: { ...stopped().data, transcript: "", warnings: ["Final transcription failed: no model"] } }));
+    await h.handle.current.handleStopRecording();
+    await h.settle();
+    expect(overlay).toContain("transcription_failed");
+    expect(overlay).not.toContain("nothing_heard");
+});
+
+test("a model the graphics card refused keeps the dictation going and says it's on the processor", async () => {
+    responses.set("get_granite_status", () => ({ loaded: false, model_id: null }));
+    const h = fixture();
+    await h.handle.current.handleStartRecording();
+    await h.settle();
+    fire("recording-model-loading", { loading: false, model_id: "granite-test", gpu_refused: true });
+    await h.settle();
+    expect(h.handle.current.isRecording).toBe(true);
+    expect(h.notices.at(-1)).toMatchObject({ code: "gpu_refused", sticky: true });
+    expect(h.notices.at(-1).message).toContain("reopen Taurscribe");
+    fire("recording-model-loading", { loading: false, model_id: "granite-test", gpu_refused: true, reopens: true });
+    await h.settle();
+    expect(h.notices.at(-1).message).toContain("reopens itself");
+});
+
 test("a call recording waits for a model that is still loading instead of failing", async () => {
     // Loading at launch, then another model that this meeting can't share.
     const refusals: (() => unknown)[] = [

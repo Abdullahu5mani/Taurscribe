@@ -282,6 +282,21 @@ test("Load model when Taurscribe starts is saved, and locked off while the model
     expect(backend.settings.load_model_on_launch).toBe(true);
 });
 
+test("Use a smaller model when memory is low starts off, is saved, and says what it needs", async () => {
+    const view = renderTab(withDownloaded("cohere-transcribe-2.0"), { activeSpeechModelId: "cohere-transcribe-2.0" });
+    await openAdvanced();
+    const toggle = await screen.findByTestId("model-smaller-when-low-toggle") as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    expect(screen.getByTestId("model-smaller-when-low-note").textContent).toContain("Download Cohere Transcribe 2 Nano");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(backend.settings.smaller_model_when_low).toBe(true));
+    view.unmount();
+    renderTab(withDownloaded("cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"), { activeSpeechModelId: "cohere-transcribe-2.0" });
+    await openAdvanced();
+    await waitFor(() => expect((screen.getByTestId("model-smaller-when-low-toggle") as HTMLInputElement).checked).toBe(true));
+    expect(screen.getByTestId("model-smaller-when-low-note").textContent).toContain("then goes back to yours");
+});
+
 // Read once and kept by the app, so every test here has the same computer.
 const report = { build_flavor: "vulkan", compute_devices: [
     { id: "vulkan:NVIDIA GeForce RTX 5070", name: "NVIDIA GeForce RTX 5070", backend: "Vulkan", kind: "gpu", memory_gb: 12, usable: true, note: null },

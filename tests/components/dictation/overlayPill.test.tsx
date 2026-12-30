@@ -3,10 +3,11 @@
 import "../dom";
 import { afterEach, expect, test } from "bun:test";
 import { installBackend } from "../backend";
+import type { LowMemory } from "../../../src/OverlayApp";
 
 await installBackend();
 const { render, screen, cleanup } = await import("@testing-library/react");
-const { OverlayPill } = await import("../../../src/OverlayApp");
+const { LOW_MEMORY_LABELS, OverlayPill } = await import("../../../src/OverlayApp");
 afterEach(() => cleanup());
 
 const base = { elapsedMs: 3000, latencyMs: 400, levels: [0.2, 0.5] };
@@ -79,4 +80,28 @@ test("a microphone that hasn't sent sound yet says it's connecting instead of a 
     // Paused keeps its paused look.
     render(<OverlayPill {...base} phase="paused" micWaiting />);
     expect(screen.queryByTestId("overlay-mic-waiting")).toBeNull();
+});
+
+test("every memory notice is said while recording once, and while transcribing for as long as it lasts", () => {
+    for (const [notice, label] of Object.entries(LOW_MEMORY_LABELS) as [LowMemory, string][]) {
+        const { container } = render(<OverlayPill {...base} phase="recording" lowMemory={notice} lowMemoryNew />);
+        expect(screen.getByTestId("overlay-low-memory").textContent).toBe(label);
+        expect(container.querySelector(".ov-wave")).toBeNull();
+        // Its room comes from the timer.
+        expect(screen.getByTestId("overlay-time-label").textContent).toBe("");
+        expect(screen.getByTestId("overlay-pill").getAttribute("aria-label")).toContain(label);
+        cleanup();
+        // Said already: the waveform is back.
+        const later = render(<OverlayPill {...base} phase="recording" lowMemory={notice} />);
+        expect(later.container.querySelector(".ov-wave")).not.toBeNull();
+        cleanup();
+        render(<OverlayPill {...base} phase="transcribing" queued={2} lowMemory={notice} />);
+        expect(screen.getByTestId("overlay-label").textContent).toBe(notice === "returned" ? "Transcribing 3 clips…" : label);
+        cleanup();
+        render(<OverlayPill {...base} phase="done" lowMemory={notice} lowMemoryNew />);
+        expect(screen.getByTestId("overlay-label").textContent).toBe("Pasted");
+        cleanup();
+    }
+    render(<OverlayPill {...base} phase="transcription_failed" lowMemory="full" />);
+    expect(screen.getByTestId("overlay-label").textContent).toBe(LOW_MEMORY_LABELS.full);
 });

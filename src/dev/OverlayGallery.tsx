@@ -1,10 +1,10 @@
 /** Dev-only: every overlay phase side by side (#preview/overlay). */
 import { useEffect, useState } from "react";
-import { OverlayPill, type Phase } from "../OverlayApp";
+import { LOW_MEMORY_LABELS, OverlayPill, type LowMemory, type Phase } from "../OverlayApp";
 
 const OVERLAY_PHASES: Phase[] = [
   "recording", "paused", "model_loading", "transcribing", "correcting", "done",
-  "cancelled", "too_short", "nothing_heard", "paste_failed", "start_failed", "no_model",
+  "cancelled", "too_short", "nothing_heard", "transcription_failed", "paste_failed", "start_failed", "no_model",
 ];
 
 export default function OverlayGallery() {
@@ -41,6 +41,16 @@ export default function OverlayGallery() {
           <OverlayPill phase="recording" elapsedMs={t * 60} latencyMs={820} levels={levels} queued={1} waiting={1} />
         </div>
       </div>
+      {(Object.keys(LOW_MEMORY_LABELS) as LowMemory[]).map((notice) => (
+        <div key={notice} style={{ display: "flex", alignItems: "center", gap: 16 }}>
+          <code style={{ width: 110, color: "#fff", opacity: 0.7, fontSize: 12 }}>{notice}</code>
+          {(["recording", notice === "full" ? "transcription_failed" : "transcribing"] as Phase[]).map((phase) => (
+            <div key={phase} style={{ width: 236, height: 44 }}>
+              <OverlayPill phase={phase} elapsedMs={t * 60} latencyMs={820} levels={levels} lowMemory={notice} lowMemoryNew />
+            </div>
+          ))}
+        </div>
+      ))}
       {[["Janesh"], ["Janesh", "TMU", "Supabase"]].map((words) => (
         <div key={words.join()} style={{ display: "flex", alignItems: "center", gap: 16 }}>
           <code style={{ width: 110, color: "#fff", opacity: 0.7, fontSize: 12 }}>done +{words.length} words</code>

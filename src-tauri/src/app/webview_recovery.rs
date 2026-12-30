@@ -23,6 +23,11 @@ pub fn rebuilding() -> bool {
     REBUILDING.load(Ordering::SeqCst)
 }
 
+/// The page's first "show the window" is to be skipped.
+pub fn keep_hidden() {
+    KEEP_HIDDEN.store(true, Ordering::SeqCst);
+}
+
 /// Whether the page's first "show the window" is to be skipped (once).
 pub fn take_keep_hidden() -> bool {
     KEEP_HIDDEN.swap(false, Ordering::SeqCst)

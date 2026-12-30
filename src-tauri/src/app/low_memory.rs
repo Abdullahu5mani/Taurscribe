@@ -324,8 +324,143 @@ fn set_notice(app: &tauri::AppHandle, lines: Option<Vec<String>>) {
     crate::app::tray::refresh(app);
 }
 
+/// What a model load is short of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shortage {
+    Memory,
+    Graphics,
+}
+
+/// What the dictation overlay says about memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Notice {
+    /// Work is slow because this is short.
+    Slow(Shortage),
+    /// A smaller model runs because this is short.
+    Smaller(Shortage),
+    /// The model was refused: it doesn't fit.
+    Full,
+    /// The chosen model is back after a smaller one.
+    Returned,
+}
+
+impl Notice {
+    fn as_wire(self) -> &'static str {
+        match self {
+            Self::Slow(Shortage::Memory) => "memory",
+            Self::Slow(Shortage::Graphics) => "graphics",
+            Self::Smaller(Shortage::Memory) => "memory_smaller",
+            Self::Smaller(Shortage::Graphics) => "graphics_smaller",
+            Self::Full => "full",
+            Self::Returned => "returned",
+        }
+    }
+}
+
+static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+/// The notice from loading models, and the one the overlay has now.
+static NOTICES: std::sync::Mutex<(Option<Notice>, Option<Notice>)> = std::sync::Mutex::new((None, None));
+
+/// The model's own notice first; without one, whether the computer is low.
+fn overlay_notice(model: Option<Notice>, low_now: bool) -> Option<Notice> {
+    match model {
+        None | Some(Notice::Returned) if low_now => Some(Notice::Slow(Shortage::Memory)),
+        model => model,
+    }
+}
+
+/// What loading a model of `file_bytes` is short of. `card` is the graphics
+/// card's (free, total) memory, `strained` macOS's own word that memory is short.
+fn shortage(
+    file_bytes: u64,
+    mem: Option<SystemMemory>,
+    strained: Option<bool>,
+    card: Option<(u64, u64)>,
+) -> Option<Shortage> {
+    if card.is_some_and(|(free, _)| free < file_bytes.saturating_add(HEADROOM)) {
+        return Some(Shortage::Graphics);
+    }
+    let short = strained.unwrap_or_else(|| mem.is_some_and(|m| m.usable() < file_bytes.saturating_add(GIB)));
+    short.then_some(Shortage::Memory)
+}
+
+// A test's stand-in for the computer's memory: what is short, with the
+// smaller-model setting on.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PRETEND: std::cell::Cell<Option<Option<Shortage>>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn shortage_for(file_bytes: u64, card: Option<(u64, u64)>) -> Option<Shortage> {
+    #[cfg(test)]
+    if let Some(short) = PRETEND.get() {
+        return short;
+    }
+    shortage(file_bytes, read(), memory_strained(), card)
+}
+
+/// Settings key (settings.json): use a smaller speech model while memory is low.
+const SMALLER_MODEL_SETTING: &str = "smaller_model_when_low";
+
+pub(crate) fn smaller_model_enabled() -> bool {
+    #[cfg(test)]
+    if PRETEND.get().is_some() {
+        return true;
+    }
+    crate::app::settings_file::read_settings()
+        .and_then(|v| v.get(SMALLER_MODEL_SETTING).and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// macOS keeps little memory "available" when healthy, so ask how it copes.
+fn memory_strained() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut level: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        // SAFETY: a read-only sysctl that writes one int into `level`.
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"kern.memorystatus_vm_pressure_level".as_ptr(),
+                (&mut level as *mut libc::c_int).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // 1 is normal, 2 a warning, 4 critical.
+        Some(result == 0 && level >= 2)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// Sets what the dictation overlay says about the speech model and memory.
+pub(crate) fn show_notice(model: Option<Notice>) {
+    let mut notices = NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+    notices.0 = model;
+    let now = overlay_notice(model, is_low_now());
+    if notices.1 == now {
+        return;
+    }
+    notices.1 = now;
+    let wire = now.map(Notice::as_wire);
+    log::info!("[MEMORY] Overlay notice: {}", wire.unwrap_or("none"));
+    // Sent with the lock held, so two changes arrive in order.
+    if let Some(app) = APP.get() {
+        crate::app::overlay::set_low_memory(app, wire);
+    }
+}
+
+/// The computer became low on memory or recovered: say so if nothing else is said.
+fn refresh_notice() {
+    let model = NOTICES.lock().unwrap_or_else(|e| e.into_inner()).0;
+    show_notice(model);
+}
+
 /// Watches system memory and shows the tray notice while it stays low.
 pub fn start_watcher(app: tauri::AppHandle) {
+    let _ = APP.set(app.clone());
     if cfg!(target_os = "macos") {
         return;
     }
@@ -336,7 +471,9 @@ pub fn start_watcher(app: tauri::AppHandle) {
             let mut updated_at: Option<Instant> = None;
             loop {
                 if let Some(mem) = read() {
-                    LOW_NOW.store(mem.is_low(), std::sync::atomic::Ordering::Relaxed);
+                    if LOW_NOW.swap(mem.is_low(), std::sync::atomic::Ordering::Relaxed) != mem.is_low() {
+                        refresh_notice();
+                    }
                     if mem.is_low() {
                         crate::speech::lanes::unload_idle(Duration::ZERO);
                         low_readings += 1;
@@ -380,6 +517,42 @@ mod tests {
         // The same card idle, and the small model beside the game.
         assert!(card_error("Cohere 2B", 2_352 * MIB, 7 * GIB, 8 * GIB).is_none());
         assert!(card_error("Nano", 528 * MIB, 1_536 * MIB, 8 * GIB).is_none());
+    }
+
+    #[test]
+    fn the_overlay_puts_the_models_news_before_the_computers() {
+        use Notice::*;
+        assert_eq!(overlay_notice(None, false), None);
+        assert_eq!(overlay_notice(None, true), Some(Slow(Shortage::Memory)));
+        let smaller = Some(Smaller(Shortage::Memory));
+        assert_eq!(overlay_notice(smaller, true), smaller);
+        assert_eq!(overlay_notice(Some(Returned), false), Some(Returned));
+        assert_eq!(overlay_notice(Some(Returned), true), Some(Slow(Shortage::Memory)));
+    }
+
+    #[test]
+    fn a_load_says_which_memory_is_short() {
+        let model = 2_243 * MIB;
+        let mem = |available| {
+            Some(SystemMemory {
+                total: 15 * GIB,
+                available,
+                commit_available: Some(14 * GIB),
+            })
+        };
+        let card = Some((7 * GIB, 8 * GIB));
+        // The laptop load that took 51 s, then its usual 4 to 8 s ones.
+        assert_eq!(shortage(model, mem(2_765 * MIB), None, card), Some(Shortage::Memory));
+        assert_eq!(shortage(model, mem(4 * GIB), None, card), None);
+        // A game holds the card.
+        assert_eq!(
+            shortage(model, mem(8 * GIB), None, Some((GIB, 8 * GIB))),
+            Some(Shortage::Graphics)
+        );
+        // macOS: its own reading decides, not the little it calls available.
+        assert_eq!(shortage(model, mem(GIB), Some(false), None), None);
+        assert_eq!(shortage(model, mem(GIB), Some(true), None), Some(Shortage::Memory));
+        assert_eq!(shortage(model, None, None, None), None);
     }
 
     #[test]
