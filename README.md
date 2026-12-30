@@ -80,7 +80,7 @@ You download only the models you want, from the Models tab. Every download is ch
 | Model | Size | Languages | Notes |
 |---|---|---|---|
 | **Cohere Transcribe 2** Nano / 2B | 528 MB / 2.35 GB | 14 languages, detected automatically | The recommended one. Nano is quick; the 2B makes slightly fewer mistakes but is slower. |
-| **Whisper** Base / Small / Large V3 Turbo / Large V3 (OpenAI) | 186 MB / 651 MB / 2.8 GB / 4.3 GB on Apple Silicon, 57 MB / 181 MB / 547 MB / 1.1 GB elsewhere | About 100 languages | The widest language coverage. Turbo suits most people. On Apple Silicon it uses the Neural Engine for the encoder. |
+| **Whisper** Base / Small / Large V3 Turbo / Large V3 (OpenAI) | 186 MB / 651 MB / 2.8 GB / 1.1 GB on Apple Silicon, 57 MB / 181 MB / 547 MB / 1.1 GB elsewhere | About 100 languages | The widest language coverage. Turbo suits most people. On Apple Silicon it uses the Neural Engine for the encoder. |
 | **FlowScribe** | 366 MB | English | The cleanup model above. Optional. |
 | **Taurscribe Actions** | 2.54 GB | English | Finds action items in meetings. Built on Qwen3.5 4B. [Weights](https://huggingface.co/Abdullahu5mani/Taurscribe-Actions-4B-GGUF). Optional. |
 | Speaker models | 28 MB + 199 MB | Any | Voiceprints (CAM++) and speaker separation (Nemotron 3) for meetings. |

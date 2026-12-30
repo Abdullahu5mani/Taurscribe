@@ -387,6 +387,7 @@ mod tests {
             }
         }
         let mut ran = 0;
+        let mut wrong = Vec::new();
         for size in ["base", "small", "large-v3-turbo", "large-v3"] {
             let light = if size.starts_with("large") { "q5_0" } else { "q5_1" };
             for list_id in [size.to_string(), format!("{size}-{light}")] {
@@ -395,12 +396,13 @@ mod tests {
                 }
                 let result = measure(&format!("whisper-{list_id}"), false, &mut |_| {});
                 println!("SPEECH_BENCHMARK {result:?}");
-                assert_eq!(result.error, None, "{list_id}");
-                assert_eq!(result.engine, ASREngine::Whisper, "{list_id}");
-                assert!(result.wer <= 0.25, "{list_id}: {}", result.wer);
+                if result.error.is_some() || result.engine != ASREngine::Whisper || result.wer > 0.25 {
+                    wrong.push(list_id);
+                }
                 ran += 1;
             }
         }
+        assert!(wrong.is_empty(), "wrong or failed: {wrong:?}");
         assert!(ran > 0, "no Whisper files in {}", source.display());
     }
 }

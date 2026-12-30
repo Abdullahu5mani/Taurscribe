@@ -41,7 +41,8 @@ const SPEECH_CARDS: { id: string; role: string; languages: string; sizeName?: st
     ...["whisper-base", "whisper-base-q5_1"].map(id => ({ id, role: "Smallest", languages: "About 100", sizeName: "Base" })),
     ...["whisper-small", "whisper-small-q5_1"].map(id => ({ id, role: "Light", languages: "About 100", sizeName: "Small" })),
     ...["whisper-large-v3-turbo", "whisper-large-v3-turbo-q5_0"].map(id => ({ id, role: "Most languages", languages: "About 100", sizeName: "Turbo" })),
-    ...["whisper-large-v3", "whisper-large-v3-q5_0"].map(id => ({ id, role: "Largest", languages: "About 100", sizeName: "Large V3" })),
+    // The 5-bit build on every computer: the full one's Neural Engine encoder writes only commas.
+    { id: "whisper-large-v3-q5_0", role: "Full model", languages: "About 100", sizeName: "Large V3" },
 ];
 export const speechCardFacts = (id: string) => SPEECH_CARDS.find(c => c.id === id);
 export const bySpeechCardOrder = (a: DownloadableModel, b: DownloadableModel) =>

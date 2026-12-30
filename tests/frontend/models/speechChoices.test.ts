@@ -24,7 +24,7 @@ describe("speechChoices", () => {
             expect(r.choices.map(c => c.title)).toEqual(["Accurate", "More languages"]);
             // The larger Cohere Transcribe 2 and the other Whisper sizes are in Settings.
             expect(r.more.map(m => m.id).sort()).toEqual(["cohere-transcribe-2.0", ...(apple
-                ? ["whisper-base", "whisper-large-v3", "whisper-small"] : ["whisper-base-q5_1", "whisper-large-v3-q5_0", "whisper-small-q5_1"])]);
+                ? ["whisper-base", "whisper-large-v3-q5_0", "whisper-small"] : ["whisper-base-q5_1", "whisper-large-v3-q5_0", "whisper-small-q5_1"])]);
         }
     });
 

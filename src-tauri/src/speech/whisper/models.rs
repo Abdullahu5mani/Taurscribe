@@ -161,7 +161,8 @@ impl super::WhisperManager {
                         // not the non-existent "ggml-small.en-q5_1-encoder.mlmodelc".
                         let base_id = if let Some(pos) = id.find("-q") { &id[..pos] } else { &id };
                         let encoder_dir_name = format!("ggml-{}-encoder.mlmodelc", base_id);
-                        let has_coreml = models_dir.join(&encoder_dir_name).is_dir();
+                        let has_coreml =
+                            !super::encoder_is_broken(base_id) && models_dir.join(&encoder_dir_name).is_dir();
 
                         models.push(ModelInfo {
                             id,
