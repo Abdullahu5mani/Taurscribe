@@ -247,3 +247,19 @@ test("setup's last page switches to the model it says is ready, once", async () 
     await wait();
     expect(switched).toHaveLength(1);
 });
+
+test("setup shows what the overlay says when memory runs low, and saves the smaller-model switch", async () => {
+    const noop = () => {};
+    render(<SetupWizard onComplete={noop} handleDownload={noop} handleCancelDownload={noop} downloadProgress={{}} settingsModels={all}
+        enableDenoise={false} setEnableDenoise={noop} enableOverlay setEnableOverlay={noop} muteBackgroundAudio={false} setMuteBackgroundAudio={noop} />);
+    await wait();
+    fireEvent.click(screen.getByTestId("wizard-uses-next-btn"));
+    await wait();
+    const example = screen.getByTestId("wizard-memory-demo").textContent;
+    for (const said of ["Low memory · slower", "Low memory · small model", "Back to your model"]) expect(example).toContain(said);
+    const toggle = document.getElementById("wizard-toggle-smaller-when-low")!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(backend.settings.smaller_model_when_low).toBe(true));
+    expect(document.getElementById("wizard-toggle-smaller-when-low")!.getAttribute("aria-checked")).toBe("true");
+});

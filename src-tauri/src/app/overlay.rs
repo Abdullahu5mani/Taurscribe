@@ -164,6 +164,13 @@ pub fn mic_switched(app: &AppHandle, from: &str, to: &str) {
     mac::mic_switched(app);
 }
 
+/// What the overlay says about memory (low_memory.rs `Notice`); None says nothing.
+pub fn set_low_memory(app: &AppHandle, notice: Option<&'static str>) {
+    let _ = app.emit(crate::app::events::LOW_MEMORY, notice);
+    #[cfg(target_os = "macos")]
+    mac::set_low_memory(app, notice);
+}
+
 /// Feed a microphone level (0..1) to the overlay waveform. The Windows WebView
 /// listens to the "audio-level" event itself, so this only drives macOS.
 pub fn push_level(app: &AppHandle, level: f32) {

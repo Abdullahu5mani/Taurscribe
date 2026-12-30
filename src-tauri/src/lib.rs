@@ -333,8 +333,8 @@ pub fn run() {
     log::info!("[SUCCESS] VAD initialized successfully");
 
     // 3. Granite Speech 5 and Cohere Transcribe 2 managers (models load on demand).
-    let granite = GgufAsrManager::granite();
-    let cohere = GgufAsrManager::cohere();
+    let granite = GgufAsrManager::granite().for_dictation();
+    let cohere = GgufAsrManager::cohere().for_dictation();
 
     // 4. Build the Tauri App
     #[allow(unused_mut)]
@@ -933,6 +933,10 @@ fn start_auto_unload_watchdog(auto_unload_handle: tauri::AppHandle) {
                 use tauri::Emitter;
                 log::info!("[MEMORY] Enough memory is free now: loading the speech model that was refused");
                 let _ = auto_unload_handle.emit(crate::app::events::TRAY_LOAD_MODEL, ());
+            }
+            // A smaller model stood in while memory was low: go back when there's room.
+            if ticks.is_multiple_of(6) {
+                crate::speech::commands::models::return_to_chosen_model(&auto_unload_handle);
             }
             speech::lanes::unload_idle(speech::lanes::IDLE_UNLOAD);
             let timeout = state.auto_unload_seconds.load(std::sync::atomic::Ordering::Relaxed);

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { cmakeDefines, dropStaleWhisperBuilds, hasWhisperGgml, nativeSearchFlags } from "../../../scripts/ggml-stack";
+import { cmakeDefines, dropStaleWhisperBuilds, hasWhisperGgml, nativeSearchFlags, withLargeReads } from "../../../scripts/ggml-stack";
 
 test("native archive search paths with spaces remain one rustc argument", () => {
   const flags = nativeSearchFlags("/Volumes/ExternalSSD/Code Projects/lib",
@@ -107,4 +107,18 @@ test("every Windows target uses the shared ggml", () => {
   const source = require("fs").readFileSync(join(import.meta.dir, "../../../scripts/build-windows.ts"), "utf8") as string;
   const guard = /if \(([^\n]*)\) \{\n  Object\.assign\(process\.env, ggmlStackEnv\(/.exec(source);
   expect(guard?.[1]).toBe("!bundleOnly");
+});
+
+test("the weight loader reads large pieces, and a changed source stops the build", () => {
+  const reader = "std::ifstream fin(path_from_utf8(path), std::ios::binary);";
+  const source = `#include <cstring>\nnamespace transcribe::load_common {\nvoid other() { ${reader} }\n`
+    + `transcribe_status stream_tensor_data(\n) { ${reader} }\n}\n`;
+  const patched = withLargeReads(source);
+  expect(patched).toContain("#include <filesystem>");
+  expect(patched).toContain("std::fread(out, 1, want, file_)");
+  // Only the weight reader changes.
+  expect(patched.split(reader).length).toBe(2);
+  expect(patched.split("WeightFile fin(path_from_utf8(path));").length).toBe(2);
+  expect(() => withLargeReads(source.replace("stream_tensor_data", "renamed"))).toThrow("weight loader changed");
+  expect(() => withLargeReads(source.replace(/std::ifstream fin/g, "Reader fin"))).toThrow("weight loader changed");
 });

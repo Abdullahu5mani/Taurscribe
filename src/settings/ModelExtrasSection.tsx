@@ -2,7 +2,8 @@ import type { DownloadableModel, DownloadProgress } from './types';
 import { ModelRow } from './ModelRow';
 import { MEETING_SPEAKERS_ID, cancelMeetingSpeakers, deleteMeetingSpeakers, downloadMeetingSpeakers } from '../meetings/meetingSpeakers';
 import { ComputeDeviceCard } from './ComputeDeviceCard';
-import { AUTO_UNLOAD_OPTIONS } from '../models/useAutoUnload';
+import { AUTO_UNLOAD_OPTIONS, STAND_IN_MODEL_ID } from '../models/useAutoUnload';
+import { getEngineForModelId } from '../models/engineUtils';
 import './SpeechChoicesSection.css';
 import './ModelExtrasSection.css';
 import './ModelRow.css';
@@ -11,6 +12,7 @@ export function ModelExtrasSection({
     models, llmModels, actionModels, speakerBundle, speakerBundleProgress, rowProps, pulseModelIds,
     tickSize, advancedOpen, setAdvancedOpen, languageWithChoices, spokenLanguageCard,
     autoUnloadTimeout, handleUpdateAutoUnload, unloadsAfterEachUse, loadOnLaunch, handleLoadOnLaunch,
+    smallerWhenLow, handleSmallerWhenLow, activeSpeechModelId,
     onSelectComputeDevice, asrBackend, computeDevice, deviceSwitchBlocked, llmBackend, llmComputeDevice, onSelectLlmDevice,
     enableGrammarLM, transcriptionStyle, downloadProgress, onDownload, onDelete, onCancelDownload,
 }: {
@@ -37,6 +39,9 @@ export function ModelExtrasSection({
     unloadsAfterEachUse: boolean;
     loadOnLaunch: boolean;
     handleLoadOnLaunch: (enabled: boolean) => void;
+    smallerWhenLow: boolean;
+    handleSmallerWhenLow: (enabled: boolean) => void;
+    activeSpeechModelId?: string | null;
     onSelectComputeDevice?: (backend: "gpu" | "cpu", device?: string, label?: string) => Promise<void>;
     asrBackend: "gpu" | "cpu";
     computeDevice: string;
@@ -51,6 +56,14 @@ export function ModelExtrasSection({
     onDelete: (id: string, name: string) => Promise<void>;
     onCancelDownload: (id: string) => void;
 }) {
+    const standInReady = models.some(m => m.id === STAND_IN_MODEL_ID && m.downloaded);
+    const smallerNote = activeSpeechModelId === STAND_IN_MODEL_ID
+        ? 'You already use the smallest model, so there is nothing to switch to.'
+        : activeSpeechModelId && getEngineForModelId(activeSpeechModelId) === 'whisper'
+            ? 'Works with Cohere and Granite models, not Whisper.'
+            : !standInReady
+                ? 'Download Cohere Transcribe 2 Nano (528 MB) under Speech first.'
+                : 'Dictates with Cohere Transcribe 2 Nano while memory is too full for your model, then goes back to yours. It may make a few more mistakes.';
     return (
         <>
             {/* ── Extras: each one a feature, downloaded when wanted ── */}
@@ -172,6 +185,25 @@ export function ModelExtrasSection({
                                         checked={loadOnLaunch && !unloadsAfterEachUse}
                                         disabled={unloadsAfterEachUse}
                                         onChange={e => handleLoadOnLaunch(e.target.checked)}
+                                    />
+                                    <span className="slider round" />
+                                </label>
+                            </div>
+                            <div className="model-memory-launch">
+                                <div className="model-memory-launch-text">
+                                    <span className="setting-card-label">Use a smaller model when memory is low</span>
+                                    <p className="setting-card-desc" data-testid="model-smaller-when-low-note">{smallerNote}</p>
+                                </div>
+                                <label className="switch" htmlFor="model-smaller-when-low-toggle">
+                                    <input
+                                        id="model-smaller-when-low-toggle"
+                                        data-testid="model-smaller-when-low-toggle"
+                                        role="switch"
+                                        aria-checked={smallerWhenLow}
+                                        aria-label="Use a smaller model when memory is low"
+                                        type="checkbox"
+                                        checked={smallerWhenLow}
+                                        onChange={e => handleSmallerWhenLow(e.target.checked)}
                                     />
                                     <span className="slider round" />
                                 </label>

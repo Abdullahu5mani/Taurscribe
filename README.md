@@ -22,7 +22,7 @@ Press **Ctrl + Option** on a Mac (**Ctrl + Win** on Windows and Linux) in any ap
   <img src="assets/readme/overlay.gif" width="360" alt="The recording overlay: live waveform and timer, then Transcribing, then Pasted" />
 </p>
 
-Every dictation also goes into the feed in the main window, so you can copy it, fix it or search for it later. Fix a word once and Taurscribe can remember it for next time. You can start the next dictation while the last one is still being worked on, and they paste in order. The model unloads itself after a while if you don't use it, so it isn't holding onto memory all day.
+Every dictation also goes into the feed in the main window, so you can copy it, fix it or search for it later. Fix a word once and Taurscribe can remember it for next time. You can start the next dictation while the last one is still being worked on, and they paste in order. The model unloads itself after a while if you don't use it, so it isn't holding onto memory all day. When memory runs low the overlay says so, and Taurscribe can switch to a smaller model until there's room again.
 
 ## FlowScribe: cleanup that knows what you meant
 

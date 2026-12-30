@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { DownloadableModel, DownloadProgress } from './types';
 import { meetingSpeakersModel, meetingSpeakersProgress } from '../meetings/meetingSpeakers';
-import { LOAD_MODEL_ON_LAUNCH_KEY } from '../models/useAutoUnload';
+import { LOAD_MODEL_ON_LAUNCH_KEY, SMALLER_MODEL_WHEN_LOW_KEY } from '../models/useAutoUnload';
 import { settingsStore } from "./store";
 import { log } from "../shared/log";
 import { useSpeechMachine } from "../models/useSpeechMachine";
@@ -59,6 +59,7 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
     const [tickSize, setTickSize] = useState('');
     const [autoUnloadTimeout, setAutoUnloadTimeout] = useState<number>(1800);
     const [loadOnLaunch, setLoadOnLaunch] = useState(true);
+    const [smallerWhenLow, setSmallerWhenLow] = useState(false);
     // Unset means detect (whisper.rs), so that is what the picker shows.
     const [spokenLanguage, setSpokenLanguage] = useState('auto');
     const [pulseModelIds, setPulseModelIds] = useState<Set<string>>(new Set());
@@ -74,6 +75,7 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
                     setAutoUnloadTimeout(savedTimeout);
                 }
                 setLoadOnLaunch((await store.get<boolean>(LOAD_MODEL_ON_LAUNCH_KEY)) !== false);
+                setSmallerWhenLow((await store.get<boolean>(SMALLER_MODEL_WHEN_LOW_KEY)) === true);
             })
             .catch(() => { });
     }, []);
@@ -98,6 +100,17 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
             await store.save();
         } catch (e) {
             log.error('Failed to save the load-at-launch setting:', e);
+        }
+    };
+
+    const handleSmallerWhenLow = async (enabled: boolean) => {
+        setSmallerWhenLow(enabled);
+        try {
+            const store = await settingsStore();
+            await store.set(SMALLER_MODEL_WHEN_LOW_KEY, enabled);
+            await store.save();
+        } catch (e) {
+            log.error('Failed to save the smaller-model setting:', e);
         }
     };
 
@@ -261,6 +274,7 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
                 languageWithChoices={languageWithChoices} spokenLanguageCard={spokenLanguageCard}
                 autoUnloadTimeout={autoUnloadTimeout} handleUpdateAutoUnload={handleUpdateAutoUnload}
                 unloadsAfterEachUse={unloadsAfterEachUse} loadOnLaunch={loadOnLaunch} handleLoadOnLaunch={handleLoadOnLaunch}
+                smallerWhenLow={smallerWhenLow} handleSmallerWhenLow={handleSmallerWhenLow} activeSpeechModelId={activeSpeechModelId}
                 onSelectComputeDevice={onSelectComputeDevice} asrBackend={asrBackend} computeDevice={computeDevice}
                 deviceSwitchBlocked={deviceSwitchBlocked} llmBackend={llmBackend} llmComputeDevice={llmComputeDevice}
                 onSelectLlmDevice={onSelectLlmDevice} enableGrammarLM={enableGrammarLM} transcriptionStyle={transcriptionStyle}

@@ -94,6 +94,12 @@ struct State {
     mic_switched_until: Option<Instant>,
     /// The paste put the user's previous clipboard back.
     clipboard_restored: bool,
+    /// What to say about memory (low_memory.rs `Notice`).
+    low_memory: Option<&'static str>,
+    /// Not said while recording yet: the next recording shows it for a moment.
+    low_memory_news: bool,
+    /// In place of the waveform until then.
+    low_memory_until: Option<Instant>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -111,6 +117,9 @@ fn state() -> &'static Mutex<State> {
             mic_waiting: false,
             mic_switched_until: None,
             clipboard_restored: false,
+            low_memory: None,
+            low_memory_news: false,
+            low_memory_until: None,
         })
     })
 }
@@ -297,6 +306,7 @@ pub fn set_state(app: &AppHandle, payload: OverlayStatePayload) {
         st.waiting = payload.waiting.unwrap_or(0);
         st.clipboard_restored = payload.clipboard_restored.unwrap_or(false);
     }
+    say_low_memory_news(app);
     let _ = app.run_on_main_thread(apply_phase);
 }
 
@@ -309,6 +319,34 @@ pub fn set_mic_waiting(app: &AppHandle, waiting: bool) {
         st.mic_waiting = waiting;
     }
     let _ = app.run_on_main_thread(apply_phase);
+}
+
+pub fn set_low_memory(app: &AppHandle, short: Option<&'static str>) {
+    {
+        let mut st = state().lock_or_recover();
+        st.low_memory = short;
+        st.low_memory_news = short.is_some();
+        st.low_memory_until = None;
+    }
+    say_low_memory_news(app);
+    let _ = app.run_on_main_thread(apply_phase);
+}
+
+/// Starts the moment in which a recording shows news about memory.
+fn say_low_memory_news(app: &AppHandle) {
+    {
+        let mut st = state().lock_or_recover();
+        if !st.low_memory_news || st.phase != "recording" {
+            return;
+        }
+        st.low_memory_news = false;
+        st.low_memory_until = Some(Instant::now() + LOW_MEMORY_FOR);
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(LOW_MEMORY_FOR);
+        let _ = app.run_on_main_thread(apply_phase);
+    });
 }
 
 /// Says "Switched mic" in place of the waveform for a moment.
@@ -663,9 +701,9 @@ const BODY_LABEL_W: f64 = W - BODY_X - 14.0;
 const WIDE_LABEL_W: f64 = W - BODY_X - 4.0;
 const PASTE_FAILED_LABEL: &str = "Not pasted · see Taurscribe";
 
-/// Font size and width of the body label for `phase`.
-fn label_fit(phase: &str) -> (f64, f64) {
-    if matches!(phase, "paste_failed" | "transcription_failed") {
+/// Font size and width of the body label for `phase`, or for a memory notice.
+fn label_fit(phase: &str, notice: bool) -> (f64, f64) {
+    if notice || matches!(phase, "paste_failed" | "transcription_failed") {
         (COMPACT_FONT_SIZE, WIDE_LABEL_W)
     } else {
         (BODY_FONT_SIZE, BODY_LABEL_W)
@@ -680,6 +718,18 @@ type PhaseLook = (&'static str, Option<(&'static str, Rgb)>);
 const MIC_WAITING_LABEL: &str = "Connecting mic…";
 const MIC_SWITCHED_LABEL: &str = "Switched mic";
 const MIC_SWITCHED_FOR: Duration = Duration::from_millis(1500);
+/// As the web overlay's (OverlayApp.tsx).
+const LOW_MEMORY_FOR: Duration = Duration::from_millis(2500);
+fn low_memory_label(short: &str) -> &'static str {
+    match short {
+        "graphics" => "Low VRAM · slower",
+        "memory_smaller" => "Low memory · small model",
+        "graphics_smaller" => "Low VRAM · small model",
+        "full" => "Memory full · close apps",
+        "returned" => "Back to your model",
+        _ => "Low memory · slower",
+    }
+}
 /// Replaces "Pasted" once the paste has put the user's clipboard back.
 const CLIPBOARD_RESTORED_LABEL: &str = "Clipboard restored";
 
@@ -705,7 +755,7 @@ fn phase_look(phase: &str) -> Option<PhaseLook> {
 
 fn apply_phase() {
     let Some(ui) = UI.get() else { return };
-    let (phase, profile, queued, waiting, mic_waiting, mic_switched, clipboard_restored) = {
+    let (phase, profile, queued, waiting, mic_waiting, mic_switched, clipboard_restored, low_memory, low_memory_new) = {
         let st = state().lock_or_recover();
         (
             st.phase.clone(),
@@ -715,6 +765,8 @@ fn apply_phase() {
             st.mic_waiting,
             st.mic_switched_until.is_some_and(|until| Instant::now() < until),
             st.clipboard_restored,
+            st.low_memory,
+            st.low_memory_until.is_some_and(|until| Instant::now() < until),
         )
     };
     if phase.is_empty() || phase == "hidden" {
@@ -723,6 +775,14 @@ fn apply_phase() {
     let live = phase == "recording" || phase == "paused";
     // The spinner takes the dot's place while the mic connects.
     let connecting = phase == "recording" && mic_waiting && !mic_switched;
+    let low_label = low_memory
+        .filter(|notice| match phase.as_str() {
+            "recording" => low_memory_new && !connecting && !mic_switched,
+            "transcribing" | "model_loading" => *notice != "returned",
+            "transcription_failed" | "no_model" | "start_failed" => *notice == "full",
+            _ => false,
+        })
+        .map(low_memory_label);
     unsafe {
         let dot = obj(ui.dot);
         let _: () = msg_send![class("CATransaction"), begin];
@@ -752,11 +812,13 @@ fn apply_phase() {
         set_hidden(ui.profile, profile.is_none());
         set_hidden(
             ui.bar_box,
-            !live || connecting || (phase == "recording" && mic_switched),
+            !live || connecting || (phase == "recording" && (mic_switched || low_label.is_some())),
         );
         // The timer shows only while recording: "Pasted" carries no latency.
-        set_hidden(ui.time, !live);
-        let (size, width) = label_fit(&phase);
+        // A memory notice needs its room, and the queue's, for a moment.
+        let notice = low_label.is_some();
+        set_hidden(ui.time, !live || notice);
+        let (size, width) = label_fit(&phase, notice);
         let font: *mut AnyObject = msg_send![class("NSFont"), systemFontOfSize: size, weight: 0.23_f64];
         let label = obj(ui.label);
         let _: () = msg_send![label, setFont: font];
@@ -765,7 +827,7 @@ fn apply_phase() {
         // While the next clip records, earlier ones show their count, with
         // a spinner while any is still transcribing (the rest only wait to
         // paste); once it stops, the label counts all.
-        let show_queue = live && queued > 0;
+        let show_queue = live && queued > 0 && !notice;
         set_hidden(ui.queue_label, !show_queue);
         set_text(ui.queue_label, &queued.to_string());
         let queue_spinner = obj(ui.queue_spinner);
@@ -795,11 +857,17 @@ fn apply_phase() {
             set_hidden(ui.icon, true);
             set_text(ui.label, MIC_SWITCHED_LABEL);
             set_hidden(ui.label, false);
+        } else if let (true, Some(text)) = (live, low_label) {
+            set_hidden(ui.icon, true);
+            set_text(ui.label, text);
+            set_hidden(ui.label, false);
         } else if live {
             set_hidden(ui.icon, true);
             set_hidden(ui.label, true);
         } else if let Some((text, glyph)) = phase_look(&phase) {
-            if phase == "transcribing" && queued > 0 {
+            if let Some(text) = low_label {
+                set_text(ui.label, text);
+            } else if phase == "transcribing" && queued > 0 {
                 set_text(ui.label, &format!("Transcribing {} clips…", queued + 1));
             } else if phase == "done" && clipboard_restored {
                 set_text(ui.label, CLIPBOARD_RESTORED_LABEL);
@@ -888,7 +956,7 @@ mod tests {
                 "start_failed",
             ] {
                 let text = phase_look(phase).unwrap().0;
-                let (size, width) = label_fit(phase);
+                let (size, width) = label_fit(phase, false);
                 let font: *mut AnyObject = msg_send![super::class("NSFont"), systemFontOfSize: size, weight: 0.23_f64];
                 let attrs: *mut AnyObject =
                     msg_send![super::class("NSDictionary"), dictionaryWithObject: font, forKey: &*attribute];
@@ -897,6 +965,36 @@ mod tests {
                 assert!(
                     measured.width + 4.0 <= width,
                     "{phase}: '{text}' is {:.1} pt in a {width} pt label",
+                    measured.width
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn memory_notices_fit_the_capsule() {
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::{NSSize, NSString};
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let attribute = NSString::from_str("NSFont");
+            let (size, width) = label_fit("recording", true);
+            let font: *mut AnyObject = msg_send![super::class("NSFont"), systemFontOfSize: size, weight: 0.23_f64];
+            let attrs: *mut AnyObject =
+                msg_send![super::class("NSDictionary"), dictionaryWithObject: font, forKey: &*attribute];
+            for notice in [
+                "memory",
+                "graphics",
+                "memory_smaller",
+                "graphics_smaller",
+                "full",
+                "returned",
+            ] {
+                let text = super::low_memory_label(notice);
+                let measured: NSSize = msg_send![&*NSString::from_str(text), sizeWithAttributes: attrs];
+                assert!(
+                    measured.width + 4.0 <= width,
+                    "{notice}: '{text}' is {:.1} pt in a {width} pt label",
                     measured.width
                 );
             }

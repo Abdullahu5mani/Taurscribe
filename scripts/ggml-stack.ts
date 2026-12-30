@@ -32,7 +32,7 @@
  * because whisper-rs links it unconditionally on macOS.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { basename, dirname, join } from "path";
 import { spawnSync } from "child_process";
 import { createHash } from "crypto";
@@ -51,6 +51,56 @@ const GGML_COMPAT_SHIM = `
 #define GGML_KQ_MASK_PAD 1
 #endif
 `;
+
+/** transcribe.cpp reads weights through std::ifstream, which Microsoft's library
+ * turns into 4 KB disk reads: 2.2 GB took 50 s on a laptop short of memory,
+ * where Windows can't keep the file cached. fread asks for each 16 MB piece in
+ * one read. Only the weight reader changes, and only on Windows. */
+const LOADER = join("src", "transcribe-load-common.cpp");
+const LOADER_READER = `
+// Taurscribe (scripts/ggml-stack.ts): reads each piece of the weights in one go.
+class WeightFile {
+  public:
+    explicit WeightFile(const std::filesystem::path & path) : file_(_wfopen(path.c_str(), L"rbS")), ok_(file_ != nullptr) {}
+    ~WeightFile() { if (file_ != nullptr) std::fclose(file_); }
+    WeightFile(const WeightFile &) = delete;
+    WeightFile & operator=(const WeightFile &) = delete;
+    void seekg(std::streamoff at) { ok_ = ok_ && _fseeki64(file_, at, SEEK_SET) == 0; }
+    void read(char * out, std::streamsize n) {
+        const size_t want = static_cast<size_t>(n);
+        ok_ = ok_ && std::fread(out, 1, want, file_) == want;
+    }
+    bool operator!() const { return !ok_; }
+
+  private:
+    std::FILE * file_;
+    bool        ok_;
+};
+`;
+
+/** The weight loader with `WeightFile` in place of std::ifstream. Throws when
+ * the source no longer looks as expected, so an update can't drop the fix. */
+export function withLargeReads(source: string): string {
+  const swap = (text: string, from: string, to: string) => {
+    if (!text.includes(from)) throw new Error(`transcribe.cpp's weight loader changed; "${from}" not found`);
+    return text.replace(from, to);
+  };
+  const at = source.indexOf("transcribe_status stream_tensor_data(");
+  if (at === -1) throw new Error("transcribe.cpp's weight loader changed; stream_tensor_data not found");
+  const head = swap(swap(source.slice(0, at), "#include <cstring>\n", "#include <cstring>\n#include <filesystem>\n"),
+    "namespace transcribe::load_common {\n", `namespace transcribe::load_common {\n${LOADER_READER}`);
+  return head + swap(source.slice(at), "std::ifstream fin(path_from_utf8(path), std::ios::binary);",
+    "WeightFile fin(path_from_utf8(path));");
+}
+
+/** A copy of transcribe.cpp's source in `dir` with the patched loader. */
+function patchedSource(source: string, dir: string): string {
+  rmSync(dir, { recursive: true, force: true });
+  const skip = new Set([".git", "samples", "reports", "docs", "bindings"]);
+  cpSync(source, dir, { recursive: true, filter: (from) => dirname(from) !== source || !skip.has(basename(from)) });
+  writeFileSync(join(dir, LOADER), withLargeReads(readFileSync(join(source, LOADER), "utf8").replace(/\r\n/g, "\n")));
+  return dir;
+}
 
 function run(cmd: string, args: string[], cwd?: string) {
   console.error(`[ggml-stack] ${cmd} ${args.join(" ")}`);
@@ -207,8 +257,9 @@ export function ggmlStackEnv(featureList: string | null, target: string | null):
   const features = (featureList ?? "").split(",").map((f) => f.trim()).filter(Boolean).sort();
   const { dir: source, rev } = transcribeSource(target);
   const defines = cmakeDefines(features, triple);
+  const windows = triple.includes("windows");
   const key = createHash("sha256")
-    .update(JSON.stringify({ rev, defines, target: triple, compat: GGML_COMPAT_SHIM,
+    .update(JSON.stringify({ rev, defines, target: triple, compat: GGML_COMPAT_SHIM, ...(windows ? { loader: LOADER_READER } : {}),
       macos: triple.endsWith("apple-darwin") ? readFileSync(join(root, "scripts", "ggml-macos.cmake"), "utf8") : "",
       cuda: process.env.CMAKE_CUDA_ARCHITECTURES ?? "", gen: process.env.CMAKE_GENERATOR ?? "" }))
     .digest("hex")
@@ -225,7 +276,7 @@ export function ggmlStackEnv(featureList: string | null, target: string | null):
   if (!existsSync(stamp)) {
     console.error(`[ggml-stack] building transcribe.cpp ${rev.slice(0, 8)} (${features.join(",") || "cpu"}) into ${prefix}`);
     mkdirSync(build, { recursive: true });
-    run("cmake", ["-S", source, "-B", build, ...defines]);
+    run("cmake", ["-S", windows ? patchedSource(source, `${build}-src`) : source, "-B", build, ...defines]);
     run("cmake", ["--build", build, "--config", "Release", "--parallel"]);
     run("cmake", ["--install", build, "--config", "Release", "--prefix", prefix]);
     const header = join(prefix, "include", "ggml.h");

@@ -97,6 +97,9 @@ export function OverlayApp() {
     const [micWaiting, setMicWaiting] = useState(false);
     const [micSwitched, setMicSwitched] = useState(false);
     const [clipboardRestored, setClipboardRestored] = useState(false);
+    const [lowMemory, setLowMemory] = useState<LowMemory | null>(null);
+    // "waiting": not said while recording yet; the next recording shows it for a moment.
+    const [lowMemoryNews, setLowMemoryNews] = useState<"waiting" | "showing" | null>(null);
     const levels = useAudioWaveform(overlayActive && phase === "recording", BAR_COUNT);
     const sessionStartedAtRef = useRef(Date.now());
     const pauseStartedAtRef = useRef<number | null>(null);
@@ -133,6 +136,32 @@ export function OverlayApp() {
             unlisten?.();
         };
     }, []);
+
+    useEffect(() => {
+        let disposed = false;
+        let unlisten: (() => void) | undefined;
+        listen<LowMemory | null>(EVENTS.lowMemory, event => {
+            setLowMemory(event.payload);
+            setLowMemoryNews(event.payload ? "waiting" : null);
+        }).then(fn => {
+            if (disposed) fn(); else unlisten = fn;
+        });
+        return () => {
+            disposed = true;
+            unlisten?.();
+        };
+    }, []);
+
+    const recording = overlayActive && phase === "recording";
+    useEffect(() => {
+        if (recording) setLowMemoryNews(news => news === "waiting" ? "showing" : news);
+        else setLowMemoryNews(news => news === "showing" ? null : news);
+    }, [recording, lowMemory]);
+    useEffect(() => {
+        if (lowMemoryNews !== "showing") return;
+        const timer = setTimeout(() => setLowMemoryNews(null), LOW_MEMORY_MS);
+        return () => clearTimeout(timer);
+    }, [lowMemoryNews, lowMemory]);
 
     useEffect(() => {
         let unlisten: (() => void) | undefined;
@@ -221,7 +250,7 @@ export function OverlayApp() {
     // Hidden: draw nothing, so showing the window again never flashes the last
     // dictation's result before the new state arrives.
     if (!overlayActive) return null;
-    return <OverlayPill profile={profile} phase={phase} elapsedMs={elapsedMs} latencyMs={latencyMs} levels={levels} queued={queued} waiting={waiting} words={words} micWaiting={micWaiting} micSwitched={micSwitched} clipboardRestored={clipboardRestored} />;
+    return <OverlayPill profile={profile} phase={phase} elapsedMs={elapsedMs} latencyMs={latencyMs} levels={levels} queued={queued} waiting={waiting} words={words} micWaiting={micWaiting} micSwitched={micSwitched} clipboardRestored={clipboardRestored} lowMemory={lowMemory} lowMemoryNew={lowMemoryNews === "showing"} />;
 }
 
 const PROCESSING = new Set<Phase>(["transcribing", "correcting", "model_loading"]);
@@ -263,10 +292,26 @@ export const MIC_WAITING_LABEL = "Connecting mic…";
 /** Shown for a moment when a silent microphone was swapped for a working one. */
 export const MIC_SWITCHED_LABEL = "Switched mic";
 const MIC_SWITCHED_MS = 1500;
+/** What the overlay says about memory (low_memory.rs `Notice`). */
+export type LowMemory = "memory" | "graphics" | "memory_smaller" | "graphics_smaller" | "full" | "returned";
+export const LOW_MEMORY_LABELS: Record<LowMemory, string> = {
+    memory: "Low memory · slower",
+    graphics: "Low VRAM · slower",
+    memory_smaller: "Low memory · small model",
+    graphics_smaller: "Low VRAM · small model",
+    full: "Memory full · close apps",
+    returned: "Back to your model",
+};
+const LOW_MEMORY_MS = 2500;
+function saysLowMemory(phase: Phase, notice: LowMemory, isNew: boolean): boolean {
+    if (phase === "recording") return isNew;
+    if (phase === "transcribing" || phase === "model_loading") return notice !== "returned";
+    return notice === "full" && (phase === "transcription_failed" || phase === "no_model" || phase === "start_failed");
+}
 /** Replaces "Pasted" once the paste has put the user's clipboard back. */
 export const CLIPBOARD_RESTORED_LABEL = "Clipboard restored";
 
-export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queued = 0, waiting = 0, words = [], micWaiting = false, micSwitched = false, clipboardRestored = false }: {
+export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queued = 0, waiting = 0, words = [], micWaiting = false, micSwitched = false, clipboardRestored = false, lowMemory = null, lowMemoryNew = false }: {
     profile?: string;
     phase: Phase;
     elapsedMs: number;
@@ -284,6 +329,10 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
     micSwitched?: boolean;
     /** The paste has put the user's previous clipboard back. */
     clipboardRestored?: boolean;
+    /** What to say about memory, if anything. */
+    lowMemory?: LowMemory | null;
+    /** It just became so: said once in place of the waveform. */
+    lowMemoryNew?: boolean;
 }) {
     const ready = Math.min(waiting, queued);
     const queueTitle = ready === queued
@@ -294,6 +343,9 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
     const isLive = phase === "recording" || phase === "paused";
     const isDone = phase === "done";
     const tone = isLive ? "live" : PROCESSING.has(phase) ? "busy" : isDone ? "ok" : WARNING.has(phase) ? "warn" : "muted";
+    const lowLabel = lowMemory && saysLowMemory(phase, lowMemory, lowMemoryNew) ? LOW_MEMORY_LABELS[lowMemory] : null;
+    // A memory notice needs the room of the timer and the queue for a moment.
+    const showsTime = isLive && !lowLabel;
     const usedWords = isDone ? words : [];
     // The words it used say more; otherwise "Clipboard restored" replaces "Pasted".
     const restoredLabel = isDone && clipboardRestored && !usedWords.length;
@@ -309,7 +361,7 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
             className={`overlay-pill ov ov--${tone} ov--${phase}`}
             role="status"
             aria-live="polite"
-            aria-label={`Recording Overlay: ${getStatusLabel(phase)}`}
+            aria-label={`Recording Overlay: ${getStatusLabel(phase)}${lowLabel ? `. ${lowLabel}` : ""}`}
         >
             {profile && <span style={{position:"absolute",bottom:2,left:40,fontSize:9,maxWidth:170,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{profile}</span>}
             <PhaseGlyph phase={phase} />
@@ -318,6 +370,8 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
                 <span className="ov-label" data-testid="overlay-mic-switched">{MIC_SWITCHED_LABEL}</span>
             ) : phase === "recording" && micWaiting ? (
                 <span className="ov-label" data-testid="overlay-mic-waiting">{MIC_WAITING_LABEL}</span>
+            ) : isLive && lowLabel ? (
+                <span className="ov-label" data-testid="overlay-low-memory">{lowLabel}</span>
             ) : isLive ? (
                 <div className="ov-wave" aria-hidden="true">
                     {levels.map((level, index) => (
@@ -338,11 +392,12 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
                         // The check mark already says it pasted; the pill has room for the words.
                         ? <>Used <span className="ov-words" data-testid="overlay-words">{usedWords.join(", ")}</span></>
                         : restoredLabel ? CLIPBOARD_RESTORED_LABEL
+                        : lowLabel ? lowLabel
                         : phase === "transcribing" && queued > 0 ? `Transcribing ${queued + 1} clips…` : getStatusLabel(phase)}
                 </span>
             )}
 
-            {isLive && queued > 0 && (
+            {isLive && !lowLabel && queued > 0 && (
                 <span
                     id="overlay-queue-badge"
                     data-testid="overlay-queue-badge"
@@ -359,11 +414,11 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
             <span
                 id="overlay-time-label"
                 data-testid="overlay-time-label"
-                className={`ov-meta${isLive ? "" : " ov-meta--empty"}`}
+                className={`ov-meta${showsTime ? "" : " ov-meta--empty"}`}
                 aria-label={`Overlay status: ${status}`}
             >
                 {/* Done says just "Pasted"; the time it took stays in the accessible status. */}
-                {isLive ? formatElapsed(elapsedMs) : ""}
+                {showsTime ? formatElapsed(elapsedMs) : ""}
             </span>
         </div>
     );
