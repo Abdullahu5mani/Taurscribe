@@ -140,14 +140,15 @@ test("the labels are the plain names Settings uses, without sizes or quantizatio
   for (const label of labels) expect(label).not.toMatch(/\(|Q\d|F16|470M|TDT/);
 });
 
-test("one current build of each speech model per kind of machine, and every recommendation is one of them", () => {
+test("one current build of each speech model and size per kind of machine, and every recommendation is one of them", () => {
   const catalog = JSON.parse(readFileSync(join(root, "src/models/modelCatalog.json"), "utf8")) as
     { id: string; type: string; retired?: boolean; appleSiliconOnly?: boolean; notAppleSilicon?: boolean }[];
   const offered = (apple: boolean) => catalog.filter(m => !m.retired && !(m.appleSiliconOnly && !apple) && !(m.notAppleSilicon && apple));
   for (const apple of [true, false]) {
-    for (const type of ["Whisper"]) {
-      expect(offered(apple).filter(m => m.type === type)).toHaveLength(1);
-    }
+    // Whisper comes in four sizes: full precision on Apple Silicon, smaller builds elsewhere.
+    expect(offered(apple).filter(m => m.type === "Whisper").map(m => m.id).sort()).toEqual(apple
+      ? ["whisper-base", "whisper-large-v3-q5_0", "whisper-large-v3-turbo", "whisper-small"]
+      : ["whisper-base-q5_1", "whisper-large-v3-q5_0", "whisper-large-v3-turbo-q5_0", "whisper-small-q5_1"]);
     // Cohere Transcribe 2 comes in two sizes: Nano and 2B.
     expect(offered(apple).filter(m => m.type === "Cohere").map(m => m.id).sort()).toEqual(["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"]);
     const ids = new Set(offered(apple).map(m => m.id));

@@ -1,10 +1,10 @@
-// The two speech choices Settings › Models and the engine picker offer:
+// The two speech choices the engine picker offers (Settings › Models shows every model):
 // which model each one is on a given computer, which is recommended, and
 // what is left for "More models".
 import { describe, expect, mock, test } from "bun:test";
 import { renderHook } from "../hookHarness";
 import { DIARIZATION_MODEL_ID, MODELS, SPEAKER_MODEL_ID, type DownloadableModel } from "../../../src/settings/types";
-import { asUseCase, catalogModelFor, modelFriendlyName, offeredOnThisMachine, speechChoices } from "../../../src/models/speechChoices";
+import { asUseCase, catalogModelFor, modelFriendlyName, offeredOnThisMachine, speechChoices, totalSize } from "../../../src/models/speechChoices";
 import type { SystemInfo } from "../../../src/models/modelRecommendations";
 
 const sys = (ram: number, extra: Partial<SystemInfo> = {}): SystemInfo => ({
@@ -22,8 +22,9 @@ describe("speechChoices", () => {
             const r = pick(info, apple);
             expect(ids(r)).toEqual({ accurate: "cohere-transcribe-2.0-nano", languages: apple ? "whisper-large-v3-turbo" : "whisper-large-v3-turbo-q5_0" });
             expect(r.choices.map(c => c.title)).toEqual(["Accurate", "More languages"]);
-            // The larger Cohere Transcribe 2 waits under More models.
-            expect(r.more.map(m => m.id)).toEqual(["cohere-transcribe-2.0"]);
+            // The larger Cohere Transcribe 2 and the other Whisper sizes are in Settings.
+            expect(r.more.map(m => m.id).sort()).toEqual(["cohere-transcribe-2.0", ...(apple
+                ? ["whisper-base", "whisper-large-v3-q5_0", "whisper-small"] : ["whisper-base-q5_1", "whisper-large-v3-q5_0", "whisper-small-q5_1"])]);
         }
     });
 
@@ -41,7 +42,7 @@ describe("speechChoices", () => {
             const r = pick(apple ? mac : cuda, apple);
             const all = [...r.choices.map(c => c.model), ...r.more];
             expect(new Set(all.map(m => m.id)).size).toBe(all.length);
-            expect(all.map(m => m.type).sort()).toEqual(["Cohere", "Cohere", "Whisper"]);
+            expect(all.map(m => m.type).sort()).toEqual(["Cohere", "Cohere", "Whisper", "Whisper", "Whisper", "Whisper"]);
             for (const m of all) {
                 expect(m.retired).toBeFalsy();
                 expect(offeredOnThisMachine(MODELS, apple)).toContain(m);
@@ -67,6 +68,12 @@ test("every model Settings offers has a plain name, a one-line benefit and its e
     // Licences stay reachable: they moved to Details, they were not dropped.
     expect(MODELS.find(m => m.id === "cohere-transcribe-2.0-nano")!.details).toContain("Apache-2.0");
     expect(MODELS.find(m => m.id === "granite-speech-5")!.details).toContain("Apache-2.0");
+});
+
+test("totalSize adds catalog sizes", () => {
+    const of = (...sizes: string[]) => sizes.map(size => ({ size }) as DownloadableModel);
+    expect(totalSize(of("31 MB", "142 MB"))).toBe("173 MB");
+    expect(totalSize(of("1.5 GB", "568 MB"))).toBe("2.1 GB");
 });
 
 test("catalogModelFor finds a model by the id the app holds, Whisper's list form included", () => {
@@ -130,7 +137,7 @@ const under = (root: any, id: string) => {
     return nodes(host).filter(n => n.type === ModelRow);
 };
 
-test("Models tab speech choices and More models use the catalog ids, and a finished download is not in progress", async () => {
+test("Models tab cards and older models use the catalog ids, and a finished download is not in progress", async () => {
     const installed = new Set(["granite-speech-5", DIARIZATION_MODEL_ID, SPEAKER_MODEL_ID]);
     const models = MODELS.map(m => installed.has(m.id) ? { ...m, downloaded: true, verified: true } : m);
     const machine = { sysInfo: cuda, isAppleSilicon: false, useCase: "quick_notes" as const };
@@ -148,11 +155,11 @@ test("Models tab speech choices and More models use the catalog ids, and a finis
         onCancelDownload() {},
     }));
     await tab.settle();
-    expect(under(tab.handle.current, "models-speech-choices").map(row => row.props.model.id)).toEqual(expected.choices.map(c => c.model.id));
-    expect(under(tab.handle.current, "models-speech-choices").map(row => row.props.title)).toEqual(["Accurate", "More languages"]);
+    expect(under(tab.handle.current, "models-speech-choices").map(row => row.props.model.id)).toEqual(["cohere-transcribe-2.0-nano", "cohere-transcribe-2.0", "whisper-large-v3-turbo-q5_0"]);
+    expect(under(tab.handle.current, "models-speech-choices").filter(row => row.props.recommended).map(row => row.props.model.id)).toEqual(expected.choices.filter(c => c.recommended).map(c => c.model.id));
     nodes(tab.handle.current).find(n => n.props?.["data-testid"] === "models-more-toggle").props.onClick();
     await tab.settle();
-    expect(under(tab.handle.current, "models-more").map(row => row.props.model.id)).toEqual([...expected.more.map(m => m.id), "granite-speech-5"]); // the Granite already here
+    expect(under(tab.handle.current, "models-more").map(row => row.props.model.id)).toEqual(["granite-speech-5"]); // the Granite already here
 
     const renderRow = async (id: string) => {
         const row = nodes(tab.handle.current).find(n => n.type === ModelRow && n.props.model.id === id);

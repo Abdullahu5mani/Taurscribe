@@ -33,6 +33,30 @@ export interface SpeechMachine {
     useCase: OnboardingUseCase;
 }
 
+/** What each offered model is the pick for, and how many languages it knows,
+ *  in the order Settings › Models shows them. `sizeName` names a Whisper size. */
+const SPEECH_CARDS: { id: string; role: string; languages: string; sizeName?: string }[] = [
+    { id: "cohere-transcribe-2.0-nano", role: "Best for most people", languages: "14" },
+    { id: "cohere-transcribe-2.0", role: "Fewest dictation mistakes", languages: "14" },
+    ...["whisper-base", "whisper-base-q5_1"].map(id => ({ id, role: "Smallest", languages: "About 100", sizeName: "Base" })),
+    ...["whisper-small", "whisper-small-q5_1"].map(id => ({ id, role: "Light", languages: "About 100", sizeName: "Small" })),
+    ...["whisper-large-v3-turbo", "whisper-large-v3-turbo-q5_0"].map(id => ({ id, role: "Most languages", languages: "About 100", sizeName: "Turbo" })),
+    // The 5-bit build on every computer: the full one's Neural Engine encoder writes only commas.
+    { id: "whisper-large-v3-q5_0", role: "Full model", languages: "About 100", sizeName: "Large V3" },
+];
+export const speechCardFacts = (id: string) => SPEECH_CARDS.find(c => c.id === id);
+export const bySpeechCardOrder = (a: DownloadableModel, b: DownloadableModel) =>
+    SPEECH_CARDS.findIndex(c => c.id === a.id) - SPEECH_CARDS.findIndex(c => c.id === b.id);
+
+/** "528 MB" + "1.5 GB" as one size, as the catalog writes them. */
+export function totalSize(models: DownloadableModel[]): string {
+    const mb = models.reduce((sum, m) => {
+        const [, value, unit] = /^([\d.]+)\s*(MB|GB)$/.exec(m.size) ?? [];
+        return sum + (value ? Number(value) * (unit === "GB" ? 1000 : 1) : 0);
+    }, 0);
+    return mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+}
+
 const SPEECH_TYPES = ["Whisper", "Granite", "Cohere"];
 const USE_CASES: OnboardingUseCase[] = ["quick_notes", "coding", "meetings", "multilingual"];
 

@@ -182,6 +182,69 @@ impl Default for WhisperManager {
     }
 }
 
+/// Whether a model's Neural Engine encoder writes nonsense. Large V3's does:
+/// only commas, for the full and the 5-bit weights, where Metal gets the same
+/// clip right. `base_id` is the list id without its "-q5_0".
+fn encoder_is_broken(base_id: &str) -> bool {
+    base_id == "large-v3"
+}
+
+/// The path whisper.cpp opens a model by. It looks for the encoder beside that
+/// path whenever it makes a state, so a model whose encoder is broken is opened
+/// through a link in a folder without one.
+struct OpenPath {
+    path: std::path::PathBuf,
+    link_dir: Option<std::path::PathBuf>,
+}
+
+impl OpenPath {
+    fn new(model_path: &std::path::Path) -> Result<Self, String> {
+        let plain = Self {
+            path: model_path.to_path_buf(),
+            link_dir: None,
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let stem = model_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let id = stem.trim_start_matches("ggml-");
+            let base_id = id.split("-q").next().unwrap_or(id);
+            let encoder = model_path.with_file_name(format!("ggml-{base_id}-encoder.mlmodelc"));
+            if encoder_is_broken(base_id) && encoder.is_dir() {
+                static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let dir = std::env::temp_dir().join(format!(
+                    "taurscribe-whisper-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                let link = dir.join(model_path.file_name().unwrap_or_default());
+                std::fs::create_dir_all(&dir)
+                    .and_then(|()| std::os::unix::fs::symlink(model_path, &link))
+                    .map_err(|e| format!("Could not open {} without its encoder: {e}", model_path.display()))?;
+                log::info!("[INFO] Skipping {}: it does not work", encoder.display());
+                return Ok(Self {
+                    path: link,
+                    link_dir: Some(dir),
+                });
+            }
+        }
+        Ok(plain)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for OpenPath {
+    // The weights are read by the time the context exists; only the name is kept.
+    fn drop(&mut self) {
+        if let Some(dir) = &self.link_dir {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
 impl WhisperManager {
     /// Create a new Whisper Manager (Constructor)
     pub fn new() -> Self {
@@ -433,6 +496,8 @@ impl WhisperManager {
         params.flash_attn(true); // Flash Attention: fused QK^T·V kernel — faster + less VRAM on CUDA/Metal
 
         // Attempt load
+        let opened = OpenPath::new(model_path)?;
+        let model_path = opened.path();
         let model_path_text = model_path
             .to_str()
             .ok_or_else(|| format!("The model path {} cannot be read as text", model_path.display()))?;
@@ -500,6 +565,8 @@ impl WhisperManager {
         params.use_gpu(false);
         params.flash_attn(false);
 
+        let opened = OpenPath::new(model_path)?;
+        let model_path = opened.path();
         let model_path_text = model_path
             .to_str()
             .ok_or_else(|| format!("The model path {} cannot be read as text", model_path.display()))?;
@@ -1152,5 +1219,34 @@ mod tests {
             stored_device_key(true, &Target::Auto, &Target::Auto),
             Target::Auto.key()
         );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod open_path_tests {
+    use super::OpenPath;
+
+    #[test]
+    fn large_v3_is_opened_away_from_its_broken_encoder_and_others_are_not() {
+        let dir = std::env::temp_dir().join(format!("taurscribe-open-path-{}", std::process::id()));
+        for id in ["large-v3", "large-v3-turbo"] {
+            std::fs::create_dir_all(dir.join(format!("ggml-{id}-encoder.mlmodelc"))).unwrap();
+        }
+        for id in ["large-v3", "large-v3-q5_0", "large-v3-turbo"] {
+            let model = dir.join(format!("ggml-{id}.bin"));
+            std::fs::write(&model, id).unwrap();
+            let opened = OpenPath::new(&model).unwrap();
+            let path = opened.path().to_path_buf();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), id);
+            if id == "large-v3-turbo" {
+                assert_eq!(path, model);
+                continue;
+            }
+            assert!(!path.with_file_name("ggml-large-v3-encoder.mlmodelc").exists());
+            drop(opened);
+            assert!(!path.parent().unwrap().exists(), "the link is removed");
+            assert!(model.exists(), "the model itself is kept");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -737,7 +737,7 @@
 .settings-sheet .model-memory-card { margin-bottom: 0; }
 .settings-sheet .model-group-header { margin-bottom: 10px; }
 
-/* Models: three choices first, everything else behind "More models" and "Advanced". */
+/* Models: the models offered side by side, everything else as slim rows below. */
 .settings-sheet .model-meta { flex-wrap: wrap; row-gap: 2px; margin-top: 8px; }
 .settings-sheet .model-meta-name { color: var(--text-secondary); }
 .settings-sheet .model-details-toggle svg { transition: transform var(--motion-quick) ease; }

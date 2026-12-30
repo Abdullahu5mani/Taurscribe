@@ -349,12 +349,11 @@ pub fn get_model_config(model_id: &str) -> Option<ModelConfig> {
             "ggml-large-v2-q8_0.bin",
             "fef54e6d898246a65c8285bfa83bd1807e27fadf54d5d4e81754c47634737e8c",
         )),
-        "whisper-large-v3" => Some(whisper_with_coreml(
+        // No Neural Engine encoder: Large V3's writes only commas (whisper.rs,
+        // `encoder_is_broken`).
+        "whisper-large-v3" => Some(single_file_whisper(
             "ggml-large-v3.bin",
             "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2",
-            "ggml-large-v3-encoder.mlmodelc",
-            "ggml-large-v3-encoder.mlmodelc.zip",
-            "47837be7594a29429ec08620043390c4d6d467f8bd362df09e9390ace76a55a4",
         )),
         "whisper-large-v3-q5_0" => Some(single_file_whisper(
             "ggml-large-v3-q5_0.bin",
@@ -642,11 +641,6 @@ mod ane_tests {
             "ggml-medium.en-encoder.mlmodelc",
         ),
         (
-            "whisper-large-v3",
-            "ggml-large-v3.bin",
-            "ggml-large-v3-encoder.mlmodelc",
-        ),
-        (
             "whisper-large-v3-turbo",
             "ggml-large-v3-turbo.bin",
             "ggml-large-v3-turbo-encoder.mlmodelc",
@@ -685,6 +679,8 @@ mod ane_tests {
             "whisper-small-q5_1",
             "whisper-medium-q5_0",
             "whisper-large-v3-turbo-q5_0",
+            "whisper-large-v3",
+            "whisper-large-v3-q5_0",
         ] {
             let config = get_model_config(model_id).expect("quantized registry entry");
             assert_eq!(config.files.len(), 1, "{model_id} must not auto-pull ANE bundle");

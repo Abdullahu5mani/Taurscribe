@@ -1,5 +1,5 @@
-// Settings › Models: one "Speech model" card with two choices picked
-// for this computer (one recommended), every other model under "More models",
+// Settings › Models: a card for every speech model offered on this computer,
+// by family (two Cohere, one Whisper), one of them recommended,
 // extras as plain rows, Tick listed as built in, and memory/hardware settings
 // under a collapsed "Advanced". Retired models show only when on disk, and a
 // user on one keeps it.
@@ -34,33 +34,47 @@ const renderTab = (models = withDownloaded(), extra: Record<string, unknown> = {
     render(<ModelsTab models={models} downloadProgress={{}} onDownload={() => {}} onDelete={async () => {}} onCancelDownload={() => {}} {...extra} />);
 const choices = async () => await screen.findByTestId("models-speech-choices");
 const openAdvanced = async () => { fireEvent.click(await screen.findByTestId("models-advanced-toggle")); return await screen.findByTestId("models-advanced"); };
-const openMore = async () => { await choices(); fireEvent.click(screen.getByTestId("models-more-toggle")); return await screen.findByTestId("models-more"); };
+const openOlder = async () => { await choices(); fireEvent.click(screen.getByTestId("models-more-toggle")); return await screen.findByTestId("models-group-older"); };
 
-test("a new user on a GPU computer sees two plain choices, sized from the catalog, with one recommended", async () => {
+const OFFERED = ["cohere-transcribe-2.0-nano", "cohere-transcribe-2.0", "whisper-large-v3-turbo-q5_0"];
+
+test("a new user sees every speech model offered, by family, sized from the catalog, with one recommended", async () => {
     const { container } = renderTab();
-    const card = await choices();
-    const rows = Array.from(card.querySelectorAll("[data-testid^='model-row-']"));
-    expect(rows.map((r) => r.getAttribute("data-testid"))).toEqual(
-        ["model-row-cohere-transcribe-2.0-nano", "model-row-whisper-large-v3-turbo-q5_0"]);
-    expect(rows.map((r) => r.querySelector("h3")!.textContent)).toEqual(["Accurate", "More languages"]);
-    for (const id of ["cohere-transcribe-2.0-nano", "whisper-large-v3-turbo-q5_0"]) {
+    const cards = await choices();
+    const rows = (host: Element) => Array.from(host.querySelectorAll("[data-testid^='model-row-']"));
+    expect(rows(cards).map((r) => r.getAttribute("data-testid"))).toEqual(OFFERED.map((id) => `model-row-${id}`));
+    expect(rows(cards).map((r) => r.querySelector("h3")!.textContent)).toEqual(["Cohere Transcribe 2 Nano", "Cohere Transcribe 2", "Whisper Large V3 Turbo"]);
+    expect(rows(within(cards).getByTestId("models-family-cohere"))).toHaveLength(2);
+    expect(rows(within(cards).getByTestId("models-family-whisper"))).toHaveLength(1);
+    for (const id of OFFERED) {
         expect(screen.getByTestId(`model-row-${id}`).textContent).toContain(model(id).size);
         expect(screen.getByTestId(`model-download-btn-${id}`)).toBeDefined();
     }
-    // The model behind each choice is small print under it.
-    expect(rows.map((r) => r.querySelector(".model-meta-name")!.textContent)).toEqual(["uses Cohere Transcribe 2 Nano", "uses Whisper"]);
-    // Exactly one "Recommended for this computer": Cohere Transcribe 2 Nano, the default.
+    expect(screen.getByTestId("model-row-cohere-transcribe-2.0").textContent).toContain("Languages14");
+    expect(screen.getByTestId("model-row-whisper-large-v3-turbo-q5_0").textContent).toContain("LanguagesAbout 100");
+    // Exactly one is recommended: Cohere Transcribe 2 Nano, the default.
     expect(container.querySelectorAll("[data-testid^='model-recommended-badge-']")).toHaveLength(1);
-    expect(screen.getByTestId("model-recommended-badge-cohere-transcribe-2.0-nano").textContent).toBe("Recommended for this computer");
-    // The other model, older models and the technical wording are not on the first screen.
-    expect(screen.queryByTestId("model-row-cohere-transcribe-2.0")).toBeNull();
-    expect(screen.queryByTestId("models-group-older")).toBeNull();
+    expect(screen.getByTestId("model-recommended-badge-cohere-transcribe-2.0-nano").textContent).toBe("Recommended");
+    // Nothing older on this computer, so nothing about older models; no technical wording either.
+    expect(screen.queryByTestId("models-more-toggle")).toBeNull();
     expect(container.textContent).not.toContain("Granite");
     expect(container.textContent).not.toMatch(/GGUF|Q5_0|Q8|F16|Q4_K_M|transcribe\.cpp|CoreML|Experimental/);
-    // Nor are the memory and hardware settings.
+    // Nor are the memory and hardware settings on the first screen.
     expect(screen.queryByTestId("models-advanced")).toBeNull();
     expect(screen.queryByTestId("model-load-on-launch-toggle")).toBeNull();
     expect(screen.queryByTestId("whisper-spoken-language-select")).toBeNull();
+});
+
+test("a card shows only a speed measured on this computer, and none before a test", async () => {
+    const speed = (id: string, ms: number, error: string | null = null) => ({ model_id: id, load_ms: 900, dictation_ms: ms, realtime_factor: 50, wer: 0, backend: "Vulkan", error });
+    renderTab(withDownloaded(...OFFERED));
+    expect((await choices()).textContent).not.toContain("11 s of speech");
+    cleanup();
+    backend.settings.speech_benchmark = { date: "2026-12-29T00:00:00Z", results: [speed("cohere-transcribe-2.0-nano", 140), speed("cohere-transcribe-2.0", 280), speed("whisper-large-v3-turbo-q5_0", 0, "no memory")] };
+    renderTab(withDownloaded(...OFFERED));
+    await waitFor(() => expect(screen.getByTestId("model-row-cohere-transcribe-2.0-nano").textContent).toContain("11 s of speech0.14 s"));
+    expect(screen.getByTestId("model-row-cohere-transcribe-2.0").textContent).toContain("0.28 s");
+    expect(screen.getByTestId("model-row-whisper-large-v3-turbo-q5_0").textContent).toContain("Not tested");
 });
 
 test("the recommendation follows what setup said Taurscribe is used for: Cohere Transcribe 2 Nano for meetings too", async () => {
@@ -71,15 +85,43 @@ test("the recommendation follows what setup said Taurscribe is used for: Cohere 
     expect(screen.queryByTestId("model-recommended-badge-granite-speech-5")).toBeNull();
 });
 
-test("without a GPU the same two choices are offered, and Cohere Transcribe 2 is under More models", async () => {
+test("the Whisper card offers four sizes; picking one changes what the card shows and downloads", async () => {
+    const asked: string[] = [];
+    renderTab(withDownloaded("whisper-small-q5_1"), { onDownload: (id: string) => asked.push(id), activeSpeechModelId: "small-q5_1" });
+    const family = within(await choices()).getByTestId("models-family-whisper");
+    const sizes = Array.from(within(family).getByTestId("whisper-sizes").querySelectorAll("button"));
+    expect(sizes.map((b) => b.getAttribute("aria-label"))).toEqual(["Whisper Base, 57 MB", "Whisper Small, 181 MB, downloaded", "Whisper Turbo, 547 MB", "Whisper Large V3, 1.1 GB"]);
+    // It opens on the size in use.
+    expect(within(family).getByTestId("model-in-use-badge-whisper-small-q5_1")).toBeDefined();
+    fireEvent.click(within(family).getByTestId("model-delete-btn-whisper-small-q5_1"));
+    fireEvent.click(screen.getByTestId("whisper-size-whisper-large-v3-q5_0"));
+    expect(screen.getByTestId("whisper-size-whisper-large-v3-q5_0").getAttribute("aria-pressed")).toBe("true");
+    expect(family.querySelector("h3")!.textContent).toBe("Whisper Large V3");
+    fireEvent.click(screen.getByTestId("model-download-btn-whisper-large-v3-q5_0"));
+    expect(asked).toEqual(["whisper-large-v3-q5_0"]);
+    // A delete prompt left open does not follow to another size and back.
+    fireEvent.click(screen.getByTestId("whisper-size-whisper-small-q5_1"));
+    expect(screen.queryByTestId("model-confirm-delete-yes-whisper-small-q5_1")).toBeNull();
+});
+
+test("a Whisper build meant for another computer stays reachable, and an offered size's encoder is not listed as older", async () => {
+    renderTab(withDownloaded("whisper-small"));
+    expect(within(await openOlder()).getByTestId("model-delete-btn-whisper-small")).toBeDefined();
+    cleanup();
+    appleSilicon = true;
+    renderTab(withDownloaded("whisper-small", "whisper-small-coreml"));
+    await choices();
+    expect(screen.getByTestId("model-row-whisper-small")).toBeDefined();
+    expect(screen.queryByTestId("models-more-toggle")).toBeNull();
+});
+
+test("without a GPU the same three models are offered, and Nano is recommended", async () => {
     system = CPU_LAPTOP;
     renderTab();
-    const card = await choices();
-    expect(Array.from(card.querySelectorAll("h3")).map((h) => h.textContent)).toEqual(["Accurate", "More languages"]);
+    const cards = await choices();
+    for (const id of OFFERED) expect(within(cards).getByTestId(`model-row-${id}`)).toBeDefined();
     expect(screen.queryByTestId("model-row-granite-speech-5")).toBeNull();
     expect(screen.getByTestId("model-recommended-badge-cohere-transcribe-2.0-nano")).toBeDefined();
-    const more = await openMore();
-    expect(within(more).getByTestId("model-row-cohere-transcribe-2.0").querySelector("h3")!.textContent).toBe("Cohere Transcribe 2");
 });
 
 test("Apple Silicon is offered its own Whisper build, not the other one", async () => {
@@ -91,23 +133,17 @@ test("Apple Silicon is offered its own Whisper build, not the other one", async 
     expect(screen.queryByTestId("model-row-whisper-large-v3-turbo-q5_0")).toBeNull();
 });
 
-test("More models holds the other model; Download asks for exactly that model", async () => {
+test("Download on a card asks for exactly that model", async () => {
     const asked: string[] = [];
     renderTab(withDownloaded(), { onDownload: (id: string) => asked.push(id) });
-    const more = await openMore();
-    expect(more.textContent).toContain("Cohere Transcribe 2");
-    fireEvent.click(within(more).getByTestId("model-download-btn-cohere-transcribe-2.0"));
-    fireEvent.click(screen.getByTestId("model-download-btn-cohere-transcribe-2.0-nano"));
-    expect(asked).toEqual(["cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"]);
-    expect(more.textContent).not.toContain("Granite");
-    // Closing it again hides the rows.
-    fireEvent.click(screen.getByTestId("models-more-toggle"));
-    expect(screen.queryByTestId("models-more")).toBeNull();
+    await choices();
+    for (const id of OFFERED) fireEvent.click(screen.getByTestId(`model-download-btn-${id}`));
+    expect(asked).toEqual(OFFERED);
 });
 
 test("Details keeps the exact model, build and licence reachable", async () => {
     renderTab();
-    await openMore();
+    await choices();
     expect(screen.queryByTestId("model-details-cohere-transcribe-2.0")).toBeNull();
     const toggle = screen.getByTestId("model-details-toggle-cohere-transcribe-2.0");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
@@ -159,14 +195,14 @@ test("switching is off, with the reason, while the app can't change models", asy
     expect(used).toEqual([]);
 });
 
-test("a user on an older model keeps it: it is shown in use under More models, opened for them, and nothing is switched", async () => {
+test("a user on an older model keeps it: it is shown in use under Older models, opened for them, and nothing is switched", async () => {
     const used: string[] = [];
     // Whisper Tiny (English), as the app holds a Whisper id.
     renderTab(withDownloaded("whisper-tiny-en", "granite-speech-5-nc", "granite-speech-5"), { activeSpeechModelId: "tiny.en", onUseSpeechModel: (id: string) => used.push(id) });
     await choices();
     const older = await screen.findByTestId("models-group-older");
     expect(screen.getByTestId("models-more-toggle").getAttribute("aria-expanded")).toBe("true");
-    expect(within(older).getByText("Older models")).toBeDefined();
+    expect(screen.getByTestId("models-more-toggle").textContent).toContain("Older models");
     expect(within(older).getByTestId("model-in-use-badge-whisper-tiny-en")).toBeDefined();
     expect(within(older).queryByTestId("model-use-btn-whisper-tiny-en")).toBeNull();
     // It can still be deleted, and the other older model can still be chosen.
@@ -184,11 +220,10 @@ test("a downloaded retired model is listed only under Older models", async () =>
     const retired = model("granite-speech-5-nc");
     renderTab(withDownloaded("granite-speech-5-nc"));
     await choices();
-    // Not in use, so More models stays closed until asked for.
+    // Not in use, so Older models stays closed until asked for.
     expect(screen.queryByTestId("models-group-older")).toBeNull();
-    expect(screen.getByTestId("models-more-toggle").textContent).toContain("1 older on this computer");
-    await openMore();
-    const older = screen.getByTestId("models-group-older");
+    expect(screen.getByTestId("models-more-toggle").textContent).toContain(`1 on this computer · ${retired.size}`);
+    const older = await openOlder();
     expect(older.textContent).toContain(retired.name);
     const mentions = screen.getAllByText((_, el) => !!el && el.children.length === 0 && (el.textContent ?? "").trim() === retired.name);
     expect(mentions.every((el) => older.contains(el))).toBe(true);
@@ -246,15 +281,12 @@ test("the spoken language sits with the choices while Whisper is the model in us
     expect(within(advanced).queryByTestId("whisper-spoken-language-select")).toBeNull();
 });
 
-test("a link to an engine lands on its choice, once, even with a second model under More models", async () => {
+test("a link to an engine lands on its first card, once", async () => {
     let handled = 0;
     renderTab(withDownloaded(), { scrollTarget: "cohere2", onScrollHandled: () => { handled++; } });
     const card = await choices();
     expect(within(card).getByTestId("models-group-cohere2")).toBeDefined();
     await waitFor(() => expect(handled).toBe(1), { timeout: 2000 });
-    // Its choice is on the first screen, so More models stays closed; opened, only the first row is the link's target.
-    expect(screen.queryByTestId("models-more")).toBeNull();
-    await openMore();
     expect(screen.getAllByTestId("models-group-cohere2")).toHaveLength(1);
     expect(screen.queryByTestId("models-group-granite")).toBeNull();
     expect(screen.getByTestId("models-group-actions")).toBeDefined();

@@ -370,4 +370,39 @@ mod tests {
         );
         assert!(result.wer <= 0.25, "{}", result.wer);
     }
+
+    /// Loads and times every Whisper size Settings offers, both builds of each,
+    /// from the folder TAURSCRIBE_TEST_MODELS names. Skips the ones not there.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs Whisper files in the folder TAURSCRIBE_TEST_MODELS names"]
+    fn whisper_sizes_on_this_computer() {
+        let source = std::path::PathBuf::from(std::env::var("TAURSCRIBE_TEST_MODELS").expect("TAURSCRIBE_TEST_MODELS"));
+        let models = crate::app::utils::get_models_dir().unwrap();
+        for entry in std::fs::read_dir(&source).unwrap().flatten() {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.starts_with("ggml-") && !text.ends_with(".zip") && !models.join(&name).exists() {
+                std::os::unix::fs::symlink(entry.path(), models.join(&name)).unwrap();
+            }
+        }
+        let mut ran = 0;
+        let mut wrong = Vec::new();
+        for size in ["base", "small", "large-v3-turbo", "large-v3"] {
+            let light = if size.starts_with("large") { "q5_0" } else { "q5_1" };
+            for list_id in [size.to_string(), format!("{size}-{light}")] {
+                if !source.join(format!("ggml-{list_id}.bin")).exists() {
+                    continue;
+                }
+                let result = measure(&format!("whisper-{list_id}"), false, &mut |_| {});
+                println!("SPEECH_BENCHMARK {result:?}");
+                if result.error.is_some() || result.engine != ASREngine::Whisper || result.wer > 0.25 {
+                    wrong.push(list_id);
+                }
+                ran += 1;
+            }
+        }
+        assert!(wrong.is_empty(), "wrong or failed: {wrong:?}");
+        assert!(ran > 0, "no Whisper files in {}", source.display());
+    }
 }
