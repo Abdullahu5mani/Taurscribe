@@ -6,9 +6,10 @@ import { LOAD_MODEL_ON_LAUNCH_KEY, SMALLER_MODEL_WHEN_LOW_KEY } from '../models/
 import { settingsStore } from "./store";
 import { log } from "../shared/log";
 import { useSpeechMachine } from "../models/useSpeechMachine";
-import { catalogModelFor, isSpeechModel, offeredOnThisMachine, speechChoices, modelFriendlyName } from "../models/speechChoices";
+import { whisperModelIdFor } from "../models/modelRecommendations";
+import { bySpeechCardOrder, catalogModelFor, isSpeechModel, offeredOnThisMachine, speechChoices, modelFriendlyName } from "../models/speechChoices";
 import { SpeechBenchmark } from '../models/SpeechBenchmark';
-import { getEngineForModelId } from "../models/engineUtils";
+import { SPEECH_BENCHMARK_KEY, type SavedSpeechBenchmark, type SpeechBenchResult } from '../models/speechBenchmarkResults';
 import { SpeechChoicesSection } from './SpeechChoicesSection';
 import { ModelExtrasSection } from './ModelExtrasSection';
 import { alignModelSize, type AlignStatus } from "../meetings/AlignSettings";
@@ -50,11 +51,12 @@ interface ModelsTabProps {
 }
 
 export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCancelDownload, scrollTarget, onScrollHandled, asrBackend = "gpu", computeDevice = "auto", onSelectComputeDevice, deviceSwitchBlocked = false, llmBackend, llmComputeDevice, onSelectLlmDevice, enableGrammarLM, transcriptionStyle, activeSpeechModelId, onUseSpeechModel, speechSwitchBlockedReason }: ModelsTabProps) {
-    // Hardware and use, for the three choices; null while it is being read.
+    // Hardware and use, for the models offered; null while it is being read.
     const machine = useSpeechMachine();
     const isAppleSilicon = machine?.isAppleSilicon ?? false;
     // null: follow the default (open when the model in use is listed there).
-    const [moreOpen, setMoreOpen] = useState<boolean | null>(null);
+    const [olderOpen, setOlderOpen] = useState<boolean | null>(null);
+    const [pickedSize, setPickedSize] = useState<string | null>(null);
     const [advancedOpen, setAdvancedOpen] = useState(false);
     const [tickSize, setTickSize] = useState('');
     const [autoUnloadTimeout, setAutoUnloadTimeout] = useState<number>(1800);
@@ -64,6 +66,7 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
     const [spokenLanguage, setSpokenLanguage] = useState('auto');
     const [pulseModelIds, setPulseModelIds] = useState<Set<string>>(new Set());
     const [testOpen, setTestOpen] = useState(false);
+    const [speeds, setSpeeds] = useState<SpeechBenchResult[]>([]);
     useEffect(() => {
         invoke<AlignStatus | null>('get_align_status').then(s => setTickSize(alignModelSize(s))).catch(() => setTickSize(alignModelSize(null)));
         settingsStore()
@@ -74,6 +77,7 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
                 if (savedTimeout !== null && savedTimeout !== undefined) {
                     setAutoUnloadTimeout(savedTimeout);
                 }
+                setSpeeds((await store.get<SavedSpeechBenchmark>(SPEECH_BENCHMARK_KEY))?.results ?? []);
                 setLoadOnLaunch((await store.get<boolean>(LOAD_MODEL_ON_LAUNCH_KEY)) !== false);
                 setSmallerWhenLow((await store.get<boolean>(SMALLER_MODEL_WHEN_LOW_KEY)) === true);
             })
@@ -140,12 +144,17 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
     /** ANE badge: Apple Silicon + full-precision Whisper model with bundled encoder. */
     const aneBadgeFor = (m: DownloadableModel) => isAppleSilicon && m.aneCapable === true;
 
-    // Up to three choices picked for this computer; every other current model
-    // is under "More models", with retired ones that are still on disk.
+    // Every model offered on this computer is a card, the Cohere
+    // family then Whisper; retired ones still on disk are under "Older models".
     const { choices, more } = machine ? speechChoices(models, machine) : { choices: [], more: [] };
+    const cards = [...choices.map(c => c.model), ...more].sort(bySpeechCardOrder);
     const offered = offeredOnThisMachine(models, isAppleSilicon);
-    const olderModels = models.filter(m => m.retired && m.downloaded);
-    const whisperModel = offered.find(m => m.type === 'Whisper');
+    // Also a speech model for another kind of computer that is here anyway. An
+    // encoder that came with an offered Whisper is part of that one, not older.
+    const olderModels = models.filter(m => m.downloaded
+        && (m.retired || (!!machine && isSpeechModel(m) && !offered.includes(m)))
+        && !offered.some(o => o.downloaded && m.id === `${o.id}-coreml`));
+    const whisperModel = offered.find(m => m.id === whisperModelIdFor(isAppleSilicon));
     const whisperEncoder = offered.find(m => m.type === 'CoreML');
     const llmModels = models.filter(m => m.type === 'LLM' && !m.retired && m.id !== 'taurscribe-actions-4b-q4');
     const actionModels = models.filter(m => m.id === 'taurscribe-actions-4b-q4');
@@ -154,8 +163,7 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
     const speakerBundleProgress = meetingSpeakersProgress(models, downloadProgress);
 
     const activeModel = catalogModelFor(models, activeSpeechModelId);
-    const activeIsOutsideChoices = !!machine && !!activeModel && !choices.some(c => c.model.id === activeModel.id);
-    const showMore = moreOpen ?? activeIsOutsideChoices;
+    const showOlder = olderOpen ?? olderModels.some(m => m.id === activeModel?.id);
     // The language setting is Whisper's; it sits with the choices while Whisper is in use.
     const languageWithChoices = activeModel?.type === 'Whisper';
 
@@ -166,11 +174,9 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
         const engineTarget = ['whisper', 'granite', 'cohere2'].includes(scrollTarget);
         if (!engineTarget && scrollTarget !== 'actions') return;
         const targetModel = engineTarget
-            ? offered.find(m => isSpeechModel(m) && getEngineForModelId(m.id) === scrollTarget)
+            ? choices.find(c => c.engine === scrollTarget)?.model
             : actionModels[0];
         const targetModelId = targetModel && !targetModel.downloaded ? targetModel.id : undefined;
-        // A model outside the three choices is under "More models": open it first.
-        if (engineTarget && targetModel && !choices.some(c => c.model.id === targetModel.id)) setMoreOpen(true);
 
         const timer = setTimeout(() => {
             const el = document.getElementById(`models-group-${scrollTarget}`);
@@ -247,26 +253,27 @@ export function ModelsTab({ models, downloadProgress, onDownload, onDelete, onCa
     return (
         <div className="models-tab">
             <SpeechChoicesSection
-                machine={machine} choices={choices} more={more} olderModels={olderModels} showMore={showMore}
-                setMoreOpen={setMoreOpen} languageWithChoices={languageWithChoices} spokenLanguageCard={spokenLanguageCard}
+                machine={machine} offered={cards} pickedSize={pickedSize} setPickedSize={setPickedSize} recommendedId={choices.find(c => c.recommended)?.model.id} speeds={speeds}
+                olderModels={olderModels} showOlder={showOlder} setOlderOpen={setOlderOpen}
+                languageWithChoices={languageWithChoices} spokenLanguageCard={spokenLanguageCard}
                 pulseModelIds={pulseModelIds} rowProps={rowProps} aneBadgeFor={aneBadgeFor} activeModel={activeModel}
                 onUseSpeechModel={onUseSpeechModel} speechSwitchBlockedReason={speechSwitchBlockedReason}
-                whisperEncoder={whisperEncoder} whisperModel={whisperModel}
-            />
-            <div className="setting-card" id="models-speech-test" data-testid="models-speech-test">
-                <div className="setting-card-header">
-                    <span className="setting-card-label">Speed on this computer</span>
-                    <button type="button" id="models-speech-test-btn" data-testid="models-speech-test-btn" className="ghost-btn"
-                        aria-expanded={testOpen} onClick={() => setTestOpen(o => !o)}>
-                        {testOpen ? 'Close' : 'Test speed'}
-                    </button>
+                whisperEncoder={whisperModel?.downloaded && !whisperEncoder?.downloaded ? whisperEncoder : undefined}
+            >
+                <div className="models-speed" id="models-speech-test" data-testid="models-speech-test">
+                    <div className="models-speed-line">
+                        <p className="setting-card-desc">Not sure? Time the models you have on this computer.</p>
+                        <button type="button" id="models-speech-test-btn" data-testid="models-speech-test-btn" className="ghost-btn"
+                            aria-expanded={testOpen} onClick={() => setTestOpen(o => !o)}>
+                            {testOpen ? 'Close' : 'Test speed'}
+                        </button>
+                    </div>
+                    {testOpen && (
+                        <SpeechBenchmark idPrefix="models" models={testable} showSaved onTested={run => setSpeeds(run.results)}
+                            onUseDictation={(id) => onUseSpeechModel?.(id)} />
+                    )}
                 </div>
-                <p className="setting-card-desc">Suggests a model for dictation, live meeting text and the final meeting transcript.</p>
-                {testOpen && (
-                    <SpeechBenchmark idPrefix="models" models={testable} showSaved
-                        onUseDictation={(id) => onUseSpeechModel?.(id)} />
-                )}
-            </div>
+            </SpeechChoicesSection>
             <ModelExtrasSection
                 models={models} llmModels={llmModels} actionModels={actionModels} speakerBundle={speakerBundle}
                 speakerBundleProgress={speakerBundleProgress} rowProps={rowProps} pulseModelIds={pulseModelIds}

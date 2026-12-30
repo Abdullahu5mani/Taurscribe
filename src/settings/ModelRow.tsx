@@ -24,13 +24,15 @@ interface ModelRowProps {
     onUse?: () => void;
     /** Why switching is off for now ("Stop recording first."). */
     useBlockedReason?: string;
+    /** Drawn as a card beside the other speech models: what it is the pick for, and its facts. */
+    card?: { role?: string; facts: { label: string; value: string; /** 0–1, a bar under the value. */ bar?: number }[]; /** Switches the card between a family's sizes. */ picker?: React.ReactNode };
 }
 
 type DeletePhase = 'idle' | 'confirm' | 'deleting' | 'deleted';
 
 const SPEECH_TYPES: DownloadableModel['type'][] = ['Whisper', 'Granite', 'Cohere'];
 
-export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCancelDownload, showAneBadge, pageUrls, title, recommended, inUse, onUse, useBlockedReason }: ModelRowProps) {
+export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCancelDownload, showAneBadge, pageUrls, title, recommended, inUse, onUse, useBlockedReason, card }: ModelRowProps) {
     // The exact model, with its family when the name leaves it out ("Whisper Large V3 Turbo").
     const exactName = model.name.toLowerCase().includes(model.type.toLowerCase()) || !SPEECH_TYPES.includes(model.type)
         ? model.name : `${model.type} ${model.name}`;
@@ -44,6 +46,14 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
     const [deletePhase, setDeletePhase] = useState<DeletePhase>('idle');
     const [deleteError, setDeleteError] = useState<string | null>(null);
     const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    // A card can switch to another size: its delete prompt must not follow.
+    const shownId = useRef(model.id);
+    useEffect(() => {
+        shownId.current = model.id;
+        setDeletePhase('idle');
+        setDeleteError(null);
+    }, [model.id]);
 
     // Auto-cancel the confirm prompt after 4s of inactivity
     useEffect(() => {
@@ -67,9 +77,11 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
         setDeleteError(null);
         try {
             await onDelete(model.id, model.name);
+            if (shownId.current !== model.id) return;
             setDeletePhase('deleted');
             setTimeout(() => setDeletePhase('idle'), 1500);
         } catch (err) {
+            if (shownId.current !== model.id) return;
             setDeletePhase('idle');
             setDeleteError(err instanceof Error ? err.message : 'Delete failed');
             setTimeout(() => setDeleteError(null), 5000);
@@ -86,9 +98,15 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
         : model.type === 'Whisper' || model.type === 'CoreML' ? 'model-tag--whisper'
         : 'model-tag--default';
 
+    const pick = recommended && (
+        <span className="model-group-badge model-group-badge--pick" data-testid={`model-recommended-badge-${model.id}`}>
+            {card ? 'Recommended' : 'Recommended for this computer'}
+        </span>
+    );
+
     return (
         <div
-            className="model-item"
+            className={`model-item${card ? ' model-item--card' : ''}${inUse ? ' model-item--in-use' : ''}`}
             id={`model-row-${model.id}`}
             data-testid={`model-row-${model.id}`}
             role="region"
@@ -96,13 +114,10 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
             aria-label={`Model ${model.name.includes(model.type) ? model.name : `${model.type} ${model.name}`}`}
         >
             <div className="model-info">
+                {card && <div className="model-card-top">{pick || <span className="model-card-role">{card.role}</span>}</div>}
                 <div className="model-title-row">
                     <h3>{heading}</h3>
-                    {recommended && (
-                        <span className="model-group-badge model-group-badge--pick" data-testid={`model-recommended-badge-${model.id}`}>
-                            Recommended for this computer
-                        </span>
-                    )}
+                    {!card && pick}
                     {model.beta && (
                         <span
                             className="model-group-badge model-group-badge--warn"
@@ -114,10 +129,22 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
                     )}
                 </div>
                 <p className="model-desc">{model.tagline ?? model.description}</p>
+                {card?.picker}
+                {card && (
+                    <dl className="model-card-facts">
+                        {card.facts.map(f => (
+                            <div key={f.label}>
+                                <dt>{f.label}</dt>
+                                <dd>{f.value}</dd>
+                                {f.bar !== undefined && <span className="model-card-bar" aria-hidden="true"><i style={{ width: `${f.bar && Math.max(4, f.bar * 100)}%` }} /></span>}
+                            </div>
+                        ))}
+                    </dl>
+                )}
                 <div className="model-meta">
                     {/* Under a plain title ("Fast") the model behind it is small print. */}
                     {heading !== friendly && <span className="model-meta-name">{SPEECH_TYPES.includes(model.type) ? `uses ${friendly}` : friendly}</span>}
-                    <span>{model.size}</span>
+                    {!card && <span>{model.size}</span>}
                     <button
                         type="button"
                         className="model-page-link model-details-toggle"
@@ -288,7 +315,7 @@ export function ModelRow({ model, downloadProgress, onDownload, onDelete, onCanc
                                 <>
                                     {inUse && (
                                         <span className="model-in-use" data-testid={`model-in-use-badge-${model.id}`}>
-                                            <IconCheck size={14} /> In use
+                                            <IconCheck size={14} /> {card ? 'In use for dictation' : 'In use'}
                                         </span>
                                     )}
                                     {onUse && !inUse && (

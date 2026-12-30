@@ -41,7 +41,7 @@ async function applyMeetingModels(recs: Recommendations) {
  * suggests one for dictation, live meeting text and the final meeting pass.
  * Shared by the setup wizard and Settings › Models.
  */
-export function SpeechBenchmark({ idPrefix, wizard = false, models, pending = [], showSaved = false, onUseDictation, onDone, onSkip }: {
+export function SpeechBenchmark({ idPrefix, wizard = false, models, pending = [], showSaved = false, onUseDictation, onDone, onSkip, onTested }: {
   idPrefix: string;
   /** Styled as a setup step. */
   wizard?: boolean;
@@ -55,6 +55,8 @@ export function SpeechBenchmark({ idPrefix, wizard = false, models, pending = []
   onUseDictation: (id: string) => void;
   /** After "Use these" or "Keep the defaults". */
   onDone?: () => void;
+  /** A new test finished and was saved. */
+  onTested?: (run: SavedSpeechBenchmark) => void;
   /** Shown as a Skip button when given. */
   onSkip?: () => void;
 }) {
@@ -93,6 +95,7 @@ export function SpeechBenchmark({ idPrefix, wizard = false, models, pending = []
         await settingsStore().then(async store => { await store.set(SPEECH_BENCHMARK_KEY, run); await store.save(); }).catch(() => {});
         if (!alive.current) return;
         setSaved(run);
+        onTested?.(run);
         setPhase('results');
       } else if (alive.current) {
         setError(res?.error?.message ?? 'The test could not run');

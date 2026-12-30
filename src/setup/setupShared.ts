@@ -37,7 +37,7 @@ export function finalPassModels(models: DownloadableModel[], platform: string, a
   return models
     .filter(m => m.type in rank && (m.type !== 'Whisper' || /large/i.test(m.id)) && !m.retired
       && (!m.macosOnly || platform === 'macos') && (!m.windowsOnly || platform === 'windows')
-      && (!m.appleSiliconOnly || appleSilicon))
+      && (!m.appleSiliconOnly || appleSilicon) && !(m.notAppleSilicon && appleSilicon))
     .sort((a, b) => (rank[a.type] ?? 9) - (rank[b.type] ?? 9) || (a.id === FINAL_MODEL_ID ? -1 : b.id === FINAL_MODEL_ID ? 1 : 0));
 }
 

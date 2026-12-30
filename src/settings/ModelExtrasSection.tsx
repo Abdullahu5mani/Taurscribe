@@ -71,7 +71,7 @@ export function ModelExtrasSection({
                 <div className="model-group-header">
                     <h3 className="settings-section-title">Extras</h3>
                 </div>
-                <div className="model-list">
+                <div className="model-list model-list--slim">
                     <div id="models-group-postprocessing" data-testid="models-group-postprocessing" className="model-item-wrapper">
                         {llmModels.map(m => <ModelRow key={m.id} model={m} {...rowProps} />)}
                     </div>
