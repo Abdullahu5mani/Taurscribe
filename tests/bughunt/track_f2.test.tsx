@@ -884,7 +884,7 @@ test("f2_n4_overlay_app_must_clear_mic_waiting_when_hidden_and_reopened", async 
     // Session 1: recording starts, mic enters waiting state ("Connecting mic…")
     await act(async () => {
         backend.emit("overlay-state", { phase: "recording" });
-        backend.emit("mic-waiting", true);
+        backend.emit("mic-waiting", "connecting");
     });
     expect(screen.getByTestId("overlay-mic-waiting")).toBeDefined();
 

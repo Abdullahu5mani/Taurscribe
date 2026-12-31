@@ -1,6 +1,7 @@
 //! The microphone while recording: choosing it, its level, and switching when it goes quiet.
 
 use super::*;
+use crate::app::overlay::MicSilence;
 
 /// How long a start waits for a running background chunk before opening the microphone.
 pub(super) const START_CHUNK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -185,58 +186,96 @@ pub(super) fn spawn_level_thread(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            if let Some(waiting) = mic.update(heard.load(Ordering::Relaxed), std::time::Instant::now()) {
-                crate::app::overlay::set_mic_waiting(&app, waiting);
+            let sound = heard.load(Ordering::Relaxed);
+            if let Some(silence) = mic.update(sound, std::time::Instant::now(), silent_because) {
+                crate::app::overlay::set_mic_waiting(&app, silence);
             }
             let level = f32::from_bits(audio_level.swap(0, Ordering::Relaxed));
             let _ = app.emit(crate::app::events::AUDIO_LEVEL, level);
             crate::app::overlay::push_level(&app, level);
         }
-        if mic.shown {
-            crate::app::overlay::set_mic_waiting(&app, false);
+        if mic.shown.is_some() {
+            crate::app::overlay::set_mic_waiting(&app, None);
         }
     })
 }
 
-/// Shows "Connecting mic…" while an opened microphone stays silent. A
-/// Bluetooth headset switching into call mode sends nothing for about a
-/// second; a working mic sends at least its noise floor at once.
+/// Why macOS would give an opened microphone only silence, if it is macOS: it
+/// reports no error for either. Asks for a permission that was never answered
+/// (an update can reset it); the dialog is macOS's own.
+fn silent_because() -> Option<MicSilence> {
+    if crate::app::own_file::replaced() {
+        log::warn!(
+            "[MIC] The app's file was replaced while it ran; macOS keeps the microphone silent until it reopens"
+        );
+        return Some(MicSilence::Reopen);
+    }
+    let permission = crate::app::commands::permissions::check_microphone_permission_blocking();
+    let silence = silence_for_permission(&permission)?;
+    log::warn!("[MIC] The microphone permission is {permission}");
+    if silence == MicSilence::Asking {
+        tauri::async_runtime::spawn(crate::app::commands::permissions::request_microphone_permission());
+    }
+    Some(silence)
+}
+
+pub(super) fn silence_for_permission(permission: &str) -> Option<MicSilence> {
+    match permission {
+        "undetermined" => Some(MicSilence::Asking),
+        "denied" | "restricted" => Some(MicSilence::NotAllowed),
+        _ => None,
+    }
+}
+
+/// Says why an opened microphone stays silent. A Bluetooth headset switching
+/// into call mode sends nothing for about a second; a working mic sends at
+/// least its noise floor at once.
 pub(super) struct MicWait {
     pub(super) opened: std::time::Instant,
     pub(super) heard: bool,
-    pub(super) shown: bool,
+    pub(super) shown: Option<MicSilence>,
 }
 
 impl MicWait {
     /// Silence shorter than this isn't worth a label.
     pub(super) const GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+    /// No microphone takes this long to connect.
+    pub(super) const TOO_LONG: std::time::Duration = std::time::Duration::from_secs(5);
 
     pub(super) fn new(opened: std::time::Instant) -> Self {
         Self {
             opened,
             heard: false,
-            shown: false,
+            shown: None,
         }
     }
 
-    /// The new "waiting" state to show, when it changes.
-    pub(super) fn update(&mut self, heard: bool, now: std::time::Instant) -> Option<bool> {
+    /// What to show, when it changes. `because` is asked once, at the first label.
+    pub(super) fn update(
+        &mut self,
+        heard: bool,
+        now: std::time::Instant,
+        because: impl FnOnce() -> Option<MicSilence>,
+    ) -> Option<Option<MicSilence>> {
         if self.heard {
             return None;
         }
+        let waited = now - self.opened;
         if heard {
             self.heard = true;
             log::info!(
                 "[TIMING] first sound from the microphone after {} ms",
-                (now - self.opened).as_millis()
+                waited.as_millis()
             );
-            return std::mem::take(&mut self.shown).then_some(false);
+            return self.shown.take().map(|_| None);
         }
-        if !self.shown && now - self.opened >= Self::GRACE {
-            self.shown = true;
-            return Some(true);
-        }
-        None
+        let next = match self.shown {
+            None if waited >= Self::GRACE => because().unwrap_or(MicSilence::Connecting),
+            Some(MicSilence::Connecting) if waited >= Self::TOO_LONG => MicSilence::NoSound,
+            _ => return None,
+        };
+        self.shown = Some(next);
+        Some(Some(next))
     }
 }
 

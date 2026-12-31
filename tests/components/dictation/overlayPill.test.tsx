@@ -58,7 +58,7 @@ test("the matched app profile is named on the capsule", () => {
 });
 
 test("moving to a working microphone is said in place of the waveform", () => {
-    const { container } = render(<OverlayPill {...base} phase="recording" micSwitched micWaiting />);
+    const { container } = render(<OverlayPill {...base} phase="recording" micSwitched micWaiting="connecting" />);
     expect(screen.getByTestId("overlay-mic-switched").textContent).toBe("Switched mic");
     expect(container.querySelector(".ov-wave")).toBeNull();
     cleanup();
@@ -67,18 +67,18 @@ test("moving to a working microphone is said in place of the waveform", () => {
 });
 
 test("a microphone that hasn't sent sound yet says it's connecting instead of a flat waveform", () => {
-    const { container } = render(<OverlayPill {...base} phase="recording" micWaiting />);
+    const { container } = render(<OverlayPill {...base} phase="recording" micWaiting="connecting" />);
     expect(screen.getByTestId("overlay-mic-waiting").textContent).toBe("Connecting mic…");
     expect(container.querySelector(".ov-wave")).toBeNull();
     cleanup();
 
-    const sound = render(<OverlayPill {...base} phase="recording" micWaiting={false} />);
+    const sound = render(<OverlayPill {...base} phase="recording" micWaiting={null} />);
     expect(screen.queryByTestId("overlay-mic-waiting")).toBeNull();
     expect(sound.container.querySelector(".ov-wave")).not.toBeNull();
     cleanup();
 
     // Paused keeps its paused look.
-    render(<OverlayPill {...base} phase="paused" micWaiting />);
+    render(<OverlayPill {...base} phase="paused" micWaiting="connecting" />);
     expect(screen.queryByTestId("overlay-mic-waiting")).toBeNull();
 });
 
@@ -104,4 +104,13 @@ test("every memory notice is said while recording once, and while transcribing f
     }
     render(<OverlayPill {...base} phase="transcription_failed" lowMemory="full" />);
     expect(screen.getByTestId("overlay-label").textContent).toBe(LOW_MEMORY_LABELS.full);
+});
+
+test("a mic that stays silent says why instead of connecting for ever", () => {
+    for (const [why, label] of [["no_sound", "No sound from mic"], ["asking", "Allow the mic"],
+        ["not_allowed", "Mic not allowed"], ["reopen", "Reopen Taurscribe"]] as const) {
+        const { unmount } = render(<OverlayPill {...base} phase="recording" micWaiting={why} />);
+        expect(screen.getByTestId("overlay-mic-waiting").textContent).toBe(label);
+        unmount();
+    }
 });

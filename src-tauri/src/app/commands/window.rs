@@ -186,6 +186,7 @@ pub fn relaunch_app(app: tauri::AppHandle) {
     // A sync command runs on the main thread, where `restart()` skips the
     // exit events; `request_restart` goes through `RunEvent::Exit`, so the
     // exit cleanup (Syncthing, CLI endpoint, engine unload) still runs.
+    crate::app::updater::keep_version_on_exit();
     app.request_restart();
 }
 

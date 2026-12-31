@@ -1,6 +1,6 @@
 [package]
 name = "taurscribe"
-version = "1.0.2"
+version = "1.0.3"
 description = "Local speech-to-text dictation and meeting transcription"
 authors = ["Abdullah Usmani"]
 edition = "2021"

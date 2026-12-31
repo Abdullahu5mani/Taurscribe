@@ -30,18 +30,18 @@ test("the banner stays hidden until an update is ready", async () => {
     expect(screen.queryByTestId("update-banner")).toBeNull();
 });
 
-test("a ready update on macOS says it starts next launch, and Restart now installs", async () => {
-    backend.handlers.set("get_update_status", () => ({ state: "ready", version: "0.2.1", notes: null, installed: true }));
+test("a ready update on macOS says it installs on quit, and Restart now installs", async () => {
+    backend.handlers.set("get_update_status", () => ({ state: "ready", version: "0.2.1", notes: null, installs_on_quit: true }));
     render(<UpdateBanner />);
     await flush();
-    expect(screen.getByTestId("update-banner").textContent).toContain("starts the next time Taurscribe opens");
+    expect(screen.getByTestId("update-banner").textContent).toContain("installs when you restart or quit");
     fireEvent.click(screen.getByTestId("update-restart-btn"));
     await flush();
     expect(installs).toBe(1);
 });
 
 test("Later hides the banner for that version", async () => {
-    backend.handlers.set("get_update_status", () => ({ state: "ready", version: "0.2.1", notes: null, installed: false }));
+    backend.handlers.set("get_update_status", () => ({ state: "ready", version: "0.2.1", notes: null, installs_on_quit: false }));
     render(<UpdateBanner />);
     await flush();
     expect(screen.getByTestId("update-banner").textContent).toContain("Restart to install it");
@@ -50,7 +50,7 @@ test("Later hides the banner for that version", async () => {
 });
 
 test("a refused restart (recording) shows why", async () => {
-    backend.handlers.set("get_update_status", () => ({ state: "ready", version: "0.2.1", notes: null, installed: true }));
+    backend.handlers.set("get_update_status", () => ({ state: "ready", version: "0.2.1", notes: null, installs_on_quit: true }));
     backend.handlers.set("install_update", () => { throw "Taurscribe is recording. Try again when it's done."; });
     render(<UpdateBanner />);
     await flush();
