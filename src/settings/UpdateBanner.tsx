@@ -3,9 +3,9 @@ import { installUpdate, useUpdateStatus } from "./useUpdateStatus";
 import "./UpdateBanner.css";
 
 /**
- * "Taurscribe 0.2.1 is ready" once an update has downloaded. On macOS it is
- * already installed and only waits for a restart; on Windows the installer
- * runs when you press the button.
+ * "Taurscribe 0.2.1 is ready" once an update has downloaded. On macOS it
+ * installs when you restart or quit; on Windows the installer runs when you
+ * press the button.
  */
 export function UpdateBanner() {
     const status = useUpdateStatus();
@@ -30,7 +30,7 @@ export function UpdateBanner() {
         <div id="update-banner" className="update-banner" role="status" data-testid="update-banner">
             <span className="update-banner-text">
                 <strong>Taurscribe {status.version}</strong> is ready.{" "}
-                {status.installed ? "It starts the next time Taurscribe opens." : "Restart to install it."}
+                {status.installs_on_quit ? "It installs when you restart or quit." : "Restart to install it."}
                 {error && <span className="update-banner-error"> {error}</span>}
             </span>
             <span className="update-banner-actions">

@@ -7,9 +7,10 @@
 //!
 //! Flow: a minute after start, and every six hours, ask for `latest.json`.
 //! When it names a newer version, download it in the background and verify it.
-//! - macOS: the new app replaces the old bundle on disk right away while this
-//!   one keeps running; the next launch is the new version. The banner offers
-//!   "Restart now".
+//! - macOS: the download waits in memory and replaces the app when it quits, or
+//!   on "Restart now". Never while it runs: macOS checks a running app against
+//!   its files on disk, and once they were swapped it gave the microphone only
+//!   silence ("Connecting mic…" for ever).
 //! - Windows: the installer can only run with the app closed, so the download
 //!   waits in memory until the user presses "Restart to update".
 //!
@@ -52,11 +53,11 @@ pub enum UpdateStatus {
         version: String,
         percent: Option<u8>,
     },
-    /// Downloaded and verified. On macOS also already installed on disk.
+    /// Downloaded and verified. On macOS quitting installs it too.
     Ready {
         version: String,
         notes: Option<String>,
-        installed: bool,
+        installs_on_quit: bool,
     },
     Error {
         message: String,
@@ -66,7 +67,7 @@ pub enum UpdateStatus {
 }
 
 static STATUS: Mutex<UpdateStatus> = Mutex::new(UpdateStatus::Idle);
-/// The verified download, kept until it is installed (Windows) or restarted into.
+/// The verified download, kept until it is installed.
 static PENDING: Mutex<Option<(Update, Vec<u8>)>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -85,9 +86,10 @@ impl Drop for CheckRunning {
         RUNNING.store(false, Ordering::Release);
     }
 }
-/// Set while an update is being installed ("Restart now", the macOS install
-/// right after the download, or the install once the app is idle): only one
-/// of them may install a given download.
+/// Set by a restart that must stay on this version (`keep_version_on_exit`).
+static KEEP_VERSION: AtomicBool = AtomicBool::new(false);
+/// Set while an update is being installed ("Restart now", or quitting on
+/// macOS): only one of them may install a given download.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 /// Holds `INSTALLING` for one install. Dropping it (also on a panic) frees it.
@@ -312,7 +314,7 @@ async fn check_inner(app: &AppHandle, manual: bool) -> Result<UpdateStatus, Stri
     let progress_version = version.clone();
     // `download` checks the signature against the built-in public key and
     // fails on any mismatch, so `bytes` is known-good.
-    let mut bytes = update
+    let bytes = update
         .download(
             move |chunk, total| {
                 received += chunk;
@@ -339,43 +341,17 @@ async fn check_inner(app: &AppHandle, manual: bool) -> Result<UpdateStatus, Stri
         bytes.len() / 1_000_000
     );
 
-    // macOS: swapping the bundle on disk doesn't touch the running copy, so do
-    // it now unless something is being recorded (a crash mid-swap would leave
-    // a half-written app while you work).
-    let mut installed = false;
-    if cfg!(target_os = "macos") && busy_reason(app).is_none() {
-        // Skipped while "Restart now" is installing the same update.
-        if let Some(claim) = InstallClaim::try_acquire() {
-            // Unpacking 150+ MB is blocking work: not on an async worker.
-            let installing = update.clone();
-            let (result, returned) = tauri::async_runtime::spawn_blocking(move || {
-                let _claim = claim;
-                let result = installing.install(&bytes);
-                (result, bytes)
-            })
-            .await
-            .map_err(|e| format!("The update didn't install: {e}"))?;
-            bytes = returned;
-            result.map_err(|e| format!("The update didn't install: {e}"))?;
-            installed = true;
-            log::info!("[UPDATE] Installed {version}; it runs from the next launch");
-        }
-    }
-    // Kept only while it still has to be installed: once installed (macOS),
-    // the 100-300 MB download would just sit in memory until exit.
-    if !installed {
-        *PENDING.lock_or_recover() = Some((update, bytes));
-    }
+    *PENDING.lock_or_recover() = Some((update, bytes));
     let status = UpdateStatus::Ready {
         version,
         notes,
-        installed,
+        installs_on_quit: cfg!(target_os = "macos"),
     };
     set_status(app, status.clone());
     Ok(status)
 }
 
-/// Install (if not done yet) and restart into the new version. Blocking:
+/// Install and restart into the new version. Blocking:
 /// `install_update` runs it off the main thread and the async workers.
 pub fn install_and_restart(app: &AppHandle) -> Result<(), String> {
     if let Some(reason) = busy_reason(app) {
@@ -384,19 +360,16 @@ pub fn install_and_restart(app: &AppHandle) -> Result<(), String> {
     // One install at a time: the download is taken out of PENDING by
     // whoever holds the claim, so it can't be installed twice.
     let _claim = InstallClaim::try_acquire().ok_or("The update is already being installed. Try again in a moment.")?;
-    let installed = matches!(*STATUS.lock_or_recover(), UpdateStatus::Ready { installed: true, .. });
-    if !installed {
-        let (update, bytes) = PENDING
-            .lock_or_recover()
-            .take()
-            .ok_or("No update has been downloaded")?;
-        log::info!("[UPDATE] Installing {} and restarting", update.version);
-        // Windows: this starts the installer and exits the app.
-        if let Err(e) = update.install(&bytes) {
-            // Kept for another try.
-            *PENDING.lock_or_recover() = Some((update, bytes));
-            return Err(format!("The update didn't install: {e}"));
-        }
+    let (update, bytes) = PENDING
+        .lock_or_recover()
+        .take()
+        .ok_or("No update has been downloaded")?;
+    log::info!("[UPDATE] Installing {} and restarting", update.version);
+    // Windows: this starts the installer and exits the app.
+    if let Err(e) = update.install(&bytes) {
+        // Kept for another try.
+        *PENDING.lock_or_recover() = Some((update, bytes));
+        return Err(format!("The update didn't install: {e}"));
     }
     log::info!("[UPDATE] Restarting into the new version");
     // Through RunEvent::Exit, so the exit cleanup runs (`restart()` called
@@ -421,70 +394,33 @@ pub fn start(app: &AppHandle) {
         tokio::time::sleep(FIRST_CHECK).await;
         loop {
             let _ = check_and_fetch(&app, false).await;
-            // macOS: an update found while recording waits for the app to be idle.
-            install_when_idle(&app).await;
             tokio::time::sleep(CHECK_EVERY).await;
         }
     });
 }
 
-async fn install_when_idle(app: &AppHandle) {
-    if !cfg!(target_os = "macos") {
+/// The next exit is a restart that must come back as this same version: one made
+/// to pick up a new macOS permission, which an update would drop again.
+pub fn keep_version_on_exit() {
+    KEEP_VERSION.store(true, Ordering::Release);
+}
+
+/// macOS, as the last step of quitting: puts the downloaded update in place, so
+/// the next launch is the new version.
+pub fn install_on_exit() {
+    if !cfg!(target_os = "macos") || KEEP_VERSION.load(Ordering::Acquire) {
         return;
     }
-    for _ in 0..(CHECK_EVERY.as_secs() / 30) {
-        let waiting = matches!(*STATUS.lock_or_recover(), UpdateStatus::Ready { installed: false, .. });
-        if !waiting {
-            return;
-        }
-        if busy_reason(app).is_none() {
-            // "Restart now" is installing it already.
-            let Some(_claim) = InstallClaim::try_acquire() else {
-                return;
-            };
-            let Some((update, bytes)) = PENDING.lock_or_recover().take() else {
-                return;
-            };
-            let (version, notes) = (update.version.clone(), update.body.clone());
-            let installed = tauri::async_runtime::spawn_blocking(move || {
-                let result = update.install(&bytes);
-                (result, update, bytes)
-            })
-            .await;
-            let Ok((result, update, bytes)) = installed else {
-                set_status(
-                    app,
-                    UpdateStatus::Error {
-                        message: "The update didn't install".into(),
-                    },
-                );
-                return;
-            };
-            match result {
-                Ok(()) => {
-                    log::info!("[UPDATE] Installed {version} now that the app is idle");
-                    set_status(
-                        app,
-                        UpdateStatus::Ready {
-                            version,
-                            notes,
-                            installed: true,
-                        },
-                    );
-                }
-                Err(e) => {
-                    *PENDING.lock_or_recover() = Some((update, bytes));
-                    set_status(
-                        app,
-                        UpdateStatus::Error {
-                            message: format!("The update didn't install: {e}"),
-                        },
-                    );
-                }
-            }
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(30)).await;
+    // "Restart now" may be installing it already.
+    let Some(_claim) = InstallClaim::try_acquire() else {
+        return;
+    };
+    let Some((update, bytes)) = PENDING.lock_or_recover().take() else {
+        return;
+    };
+    match update.install(&bytes) {
+        Ok(()) => log::info!("[UPDATE] Installed {} while quitting", update.version),
+        Err(e) => log::warn!("[UPDATE] The update didn't install while quitting: {e}"),
     }
 }
 
@@ -552,11 +488,11 @@ mod tests {
         let ready = UpdateStatus::Ready {
             version: "0.2.1".into(),
             notes: None,
-            installed: true,
+            installs_on_quit: true,
         };
         let json = serde_json::to_value(ready).unwrap();
         assert_eq!(json["state"], "ready");
         assert_eq!(json["version"], "0.2.1");
-        assert_eq!(json["installed"], true);
+        assert_eq!(json["installs_on_quit"], true);
     }
 }

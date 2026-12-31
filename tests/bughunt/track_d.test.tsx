@@ -39,7 +39,7 @@ test("D-05: UpdatesCard disables 'Restart now' while install_update is in flight
         state: "ready",
         version: "0.2.1",
         notes: null,
-        installed: false,
+        installs_on_quit: false,
     }));
     backend.handlers.set(
         "install_update",
@@ -80,7 +80,7 @@ test("D-N1: useUpdateStatus does not let a late get_update_status snapshot clobb
             state: "ready",
             version: "0.2.1",
             notes: null,
-            installed: true,
+            installs_on_quit: true,
         });
     });
     expect(screen.queryByTestId("update-banner")).not.toBeNull();
@@ -102,7 +102,7 @@ test("D-N2: UpdatesCard clears stale action error when updater status advances t
         state: "ready",
         version: "0.2.1",
         notes: null,
-        installed: false,
+        installs_on_quit: false,
     }));
     backend.handlers.set("install_update", () => {
         throw "Taurscribe is recording. Try again when it's done.";
@@ -115,18 +115,18 @@ test("D-N2: UpdatesCard clears stale action error when updater status advances t
     await flush();
     expect(screen.getByTestId("update-status-line").textContent).toContain("Taurscribe is recording");
 
-    // Recording finishes and install_when_idle completes on macOS, emitting a newer status.
+    // Recording finishes and the updater emits a newer status.
     await act(async () => {
         backend.emit(EVENTS.updateStatus, {
             state: "ready",
             version: "0.2.1",
             notes: null,
-            installed: true,
+            installs_on_quit: true,
         });
     });
 
-    // Status line must show the new installed state rather than staying stuck on the old error.
+    // Status line must show the new state rather than staying stuck on the old error.
     const line = screen.getByTestId("update-status-line").textContent ?? "";
-    expect(line).toContain("Version 0.2.1 is installed");
+    expect(line).toContain("Version 0.2.1 is downloaded");
     expect(line).not.toContain("Taurscribe is recording");
 });

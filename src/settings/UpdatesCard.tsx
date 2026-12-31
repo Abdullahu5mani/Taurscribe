@@ -13,8 +13,8 @@ export function describeUpdate(status: UpdateStatus): string {
         case "up_to_date": return `Up to date (checked ${new Date(status.checked_at * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}).`;
         case "available": return `Version ${status.version} is available.`;
         case "downloading": return `Downloading ${status.version}${status.percent != null ? ` · ${status.percent}%` : "…"}`;
-        case "ready": return status.installed
-            ? `Version ${status.version} is installed. It starts the next time Taurscribe opens.`
+        case "ready": return status.installs_on_quit
+            ? `Version ${status.version} is downloaded. It installs when you restart or quit.`
             : `Version ${status.version} is downloaded. Restart to install it.`;
         case "error": return status.message;
         case "unsupported": return "This copy of Taurscribe can't update itself. Download the new version from the releases page.";

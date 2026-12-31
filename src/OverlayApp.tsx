@@ -94,7 +94,7 @@ export function OverlayApp() {
     const [latencyMs, setLatencyMs] = useState<number | null>(null);
     const [elapsedMs, setElapsedMs] = useState(0);
     // The microphone is open but has sent no sound yet (a Bluetooth headset connecting).
-    const [micWaiting, setMicWaiting] = useState(false);
+    const [micWaiting, setMicWaiting] = useState<MicSilence | null>(null);
     const [micSwitched, setMicSwitched] = useState(false);
     const [clipboardRestored, setClipboardRestored] = useState(false);
     const [lowMemory, setLowMemory] = useState<LowMemory | null>(null);
@@ -110,7 +110,7 @@ export function OverlayApp() {
     useEffect(() => {
         let disposed = false;
         let unlisten: (() => void) | undefined;
-        listen<boolean>(EVENTS.micWaiting, event => setMicWaiting(event.payload === true)).then(fn => {
+        listen<MicSilence | null>(EVENTS.micWaiting, event => setMicWaiting(event.payload)).then(fn => {
             if (disposed) fn(); else unlisten = fn;
         });
         return () => {
@@ -173,7 +173,7 @@ export function OverlayApp() {
                 isOverlayActiveRef.current = false;
                 setOverlayActive(false);
                 // A session can end without a closing mic-waiting event: don't carry it into the next.
-                setMicWaiting(false);
+                setMicWaiting(null);
                 previousPhaseRef.current = "hidden";
                 return;
             }
@@ -288,7 +288,15 @@ function PhaseGlyph({ phase }: { phase: Phase }) {
 }
 
 /** Pure view of the overlay capsule; also rendered by the dev preview. */
-export const MIC_WAITING_LABEL = "Connecting mic…";
+export type MicSilence = "connecting" | "no_sound" | "asking" | "not_allowed" | "reopen";
+/** Why an open microphone is silent (overlay.rs `MicSilence`). */
+export const MIC_SILENCE_LABELS: Record<MicSilence, string> = {
+    connecting: "Connecting mic…",
+    no_sound: "No sound from mic",
+    asking: "Allow the mic",
+    not_allowed: "Mic not allowed",
+    reopen: "Reopen Taurscribe",
+};
 /** Shown for a moment when a silent microphone was swapped for a working one. */
 export const MIC_SWITCHED_LABEL = "Switched mic";
 const MIC_SWITCHED_MS = 1500;
@@ -311,7 +319,7 @@ function saysLowMemory(phase: Phase, notice: LowMemory, isNew: boolean): boolean
 /** Replaces "Pasted" once the paste has put the user's clipboard back. */
 export const CLIPBOARD_RESTORED_LABEL = "Clipboard restored";
 
-export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queued = 0, waiting = 0, words = [], micWaiting = false, micSwitched = false, clipboardRestored = false, lowMemory = null, lowMemoryNew = false }: {
+export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queued = 0, waiting = 0, words = [], micWaiting = null, micSwitched = false, clipboardRestored = false, lowMemory = null, lowMemoryNew = false }: {
     profile?: string;
     phase: Phase;
     elapsedMs: number;
@@ -324,7 +332,7 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
     /** Shown after "Pasted": the user's words this dictation used. */
     words?: string[];
     /** The microphone is open but has sent no sound yet. */
-    micWaiting?: boolean;
+    micWaiting?: MicSilence | null;
     /** The recording just moved to another microphone. */
     micSwitched?: boolean;
     /** The paste has put the user's previous clipboard back. */
@@ -369,7 +377,7 @@ export function OverlayPill({ profile, phase, elapsedMs, latencyMs, levels, queu
             {phase === "recording" && micSwitched ? (
                 <span className="ov-label" data-testid="overlay-mic-switched">{MIC_SWITCHED_LABEL}</span>
             ) : phase === "recording" && micWaiting ? (
-                <span className="ov-label" data-testid="overlay-mic-waiting">{MIC_WAITING_LABEL}</span>
+                <span className="ov-label" data-testid="overlay-mic-waiting">{MIC_SILENCE_LABELS[micWaiting]}</span>
             ) : isLive && lowLabel ? (
                 <span className="ov-label" data-testid="overlay-low-memory">{lowLabel}</span>
             ) : isLive ? (

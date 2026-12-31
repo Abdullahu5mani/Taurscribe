@@ -9,6 +9,7 @@ pub mod log_file;
 pub mod low_memory;
 pub mod memory;
 pub(crate) mod overlay;
+pub(crate) mod own_file;
 pub mod platform_tuning;
 pub(crate) mod settings_file;
 pub(crate) mod state;

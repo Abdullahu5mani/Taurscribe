@@ -10,7 +10,7 @@ export type UpdateStatus =
     | { state: "up_to_date"; checked_at: number }
     | { state: "available"; version: string; notes: string | null }
     | { state: "downloading"; version: string; percent: number | null }
-    | { state: "ready"; version: string; notes: string | null; installed: boolean }
+    | { state: "ready"; version: string; notes: string | null; installs_on_quit: boolean }
     | { state: "error"; message: string }
     | { state: "unsupported" };
 

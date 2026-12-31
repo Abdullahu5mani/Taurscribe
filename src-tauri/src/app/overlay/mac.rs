@@ -89,7 +89,7 @@ struct State {
     pause_started: Option<Instant>,
     levels: [f32; BAR_COUNT],
     /// The microphone is open but has sent no sound yet.
-    mic_waiting: bool,
+    mic_waiting: Option<super::MicSilence>,
     /// The recording just moved to another microphone: say so until then.
     mic_switched_until: Option<Instant>,
     /// The paste put the user's previous clipboard back.
@@ -114,7 +114,7 @@ fn state() -> &'static Mutex<State> {
             paused_total: Duration::ZERO,
             pause_started: None,
             levels: [0.0; BAR_COUNT],
-            mic_waiting: false,
+            mic_waiting: None,
             mic_switched_until: None,
             clipboard_restored: false,
             low_memory: None,
@@ -310,7 +310,7 @@ pub fn set_state(app: &AppHandle, payload: OverlayStatePayload) {
     let _ = app.run_on_main_thread(apply_phase);
 }
 
-pub fn set_mic_waiting(app: &AppHandle, waiting: bool) {
+pub fn set_mic_waiting(app: &AppHandle, waiting: Option<super::MicSilence>) {
     {
         let mut st = state().lock_or_recover();
         if st.mic_waiting == waiting {
@@ -715,7 +715,17 @@ type Rgb = (f64, f64, f64);
 type PhaseLook = (&'static str, Option<(&'static str, Rgb)>);
 
 /// Label, leading glyph (SF Symbol name and colour) for non-live phases.
-const MIC_WAITING_LABEL: &str = "Connecting mic…";
+/// As the web overlay's (OverlayApp.tsx).
+fn mic_silence_label(silence: super::MicSilence) -> &'static str {
+    use super::MicSilence::*;
+    match silence {
+        Connecting => "Connecting mic…",
+        NoSound => "No sound from mic",
+        Asking => "Allow the mic",
+        NotAllowed => "Mic not allowed",
+        Reopen => "Reopen Taurscribe",
+    }
+}
 const MIC_SWITCHED_LABEL: &str = "Switched mic";
 const MIC_SWITCHED_FOR: Duration = Duration::from_millis(1500);
 /// As the web overlay's (OverlayApp.tsx).
@@ -773,8 +783,8 @@ fn apply_phase() {
         return;
     }
     let live = phase == "recording" || phase == "paused";
-    // The spinner takes the dot's place while the mic connects.
-    let connecting = phase == "recording" && mic_waiting && !mic_switched;
+    let silence = mic_waiting.filter(|_| phase == "recording" && !mic_switched);
+    let connecting = silence.is_some();
     let low_label = low_memory
         .filter(|notice| match phase.as_str() {
             "recording" => low_memory_new && !connecting && !mic_switched,
@@ -837,7 +847,9 @@ fn apply_phase() {
             let _: () = msg_send![queue_spinner, stopAnimation: std::ptr::null::<AnyObject>()];
         }
 
-        let processing = connecting || matches!(phase.as_str(), "transcribing" | "correcting" | "model_loading");
+        // The spinner takes the dot's place while the mic connects.
+        let processing = silence == Some(super::MicSilence::Connecting)
+            || matches!(phase.as_str(), "transcribing" | "correcting" | "model_loading");
         let spinner = obj(ui.spinner);
         if processing {
             let _: () = msg_send![spinner, startAnimation: std::ptr::null::<AnyObject>()];
@@ -849,9 +861,13 @@ fn apply_phase() {
             set_symbol(ui.icon, "pause.fill", rgba(1.0, 0.72, 0.3, 1.0));
             set_hidden(ui.icon, false);
             set_hidden(ui.label, true);
-        } else if connecting {
-            set_hidden(ui.icon, true);
-            set_text(ui.label, MIC_WAITING_LABEL);
+        } else if let Some(silence) = silence {
+            // No glyph while the spinner is in its place.
+            if silence != super::MicSilence::Connecting {
+                set_symbol(ui.icon, "exclamationmark.circle.fill", rgba(1.0, 0.72, 0.3, 1.0));
+            }
+            set_hidden(ui.icon, silence == super::MicSilence::Connecting);
+            set_text(ui.label, mic_silence_label(silence));
             set_hidden(ui.label, false);
         } else if phase == "recording" && mic_switched {
             set_hidden(ui.icon, true);

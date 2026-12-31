@@ -613,7 +613,8 @@ pub fn run() {
             }
             tauri::RunEvent::Exit => {
                 release_outside_resources();
-                cleanup_before_exit(app_handle)
+                cleanup_before_exit(app_handle);
+                app::updater::install_on_exit();
             }
             _ => {}
         }
@@ -628,6 +629,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     speech::commands::downloader::scan_and_clean_stale_downloads();
     startup_step("models folder scanned");
 
+    app::own_file::remember();
     // Background update checks (release builds; see updater.rs).
     app::updater::start(app.handle());
 

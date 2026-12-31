@@ -146,12 +146,27 @@ pub fn set_state(app: &AppHandle, mut payload: OverlayStatePayload) {
     let _ = (app, payload);
 }
 
-/// Says "Connecting mic…" in place of the waveform while the microphone is
-/// open but silent (a Bluetooth headset switching into call mode).
-pub fn set_mic_waiting(app: &AppHandle, waiting: bool) {
-    let _ = app.emit(crate::app::events::MIC_WAITING, waiting);
+/// Why the microphone is open but silent, shown in place of the waveform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicSilence {
+    /// Usually a Bluetooth headset switching into call mode.
+    Connecting,
+    /// Still nothing after a few seconds.
+    NoSound,
+    /// macOS is asking the user to allow the microphone.
+    Asking,
+    /// The user has the microphone switched off for Taurscribe.
+    NotAllowed,
+    /// The app's file was replaced while it ran (see own_file.rs).
+    Reopen,
+}
+
+/// Says why the microphone is silent; None once it isn't.
+pub fn set_mic_waiting(app: &AppHandle, silence: Option<MicSilence>) {
+    let _ = app.emit(crate::app::events::MIC_WAITING, silence);
     #[cfg(target_os = "macos")]
-    mac::set_mic_waiting(app, waiting);
+    mac::set_mic_waiting(app, silence);
 }
 
 /// Says that the recording moved from a silent microphone to `to`.

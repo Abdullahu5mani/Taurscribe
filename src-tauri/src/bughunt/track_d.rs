@@ -410,10 +410,17 @@ fn d04_updater_install_hook_runs_app_exit_cleanup_and_never_blocks_async_workers
         !updater_src.contains(".restart()"),
         "restart() skips RunEvent::Exit on the main thread"
     );
-    for (start, end) in [
-        ("async fn check_inner(", "pub fn install_and_restart("),
-        ("async fn install_when_idle(", "#[tauri::command]"),
-    ] {
+    // Swapping a running Mac app silences its microphone: only the restart and
+    // the exit handler may install.
+    {
+        let (start, end) = ("async fn check_inner(", "pub fn install_and_restart(");
+        assert!(
+            !section(updater_src, start, end).contains(".install("),
+            "installed while running"
+        );
+        assert_eq!(updater_src.matches(".install(&bytes)").count(), 2);
+        let exit = section(include_str!("../lib.rs"), "tauri::RunEvent::Exit =>", "_ => {}");
+        assert!(exit.contains("app::updater::install_on_exit()"));
         let body = section(updater_src, start, end);
         for (at, _) in body.match_indices(".install(&bytes)") {
             let before = &body[..at];
@@ -434,7 +441,7 @@ fn d04_updater_install_hook_runs_app_exit_cleanup_and_never_blocks_async_workers
 fn d05_updater_claims_pending_exclusively_before_install() {
     let updater_src = prod_source(include_str!("../app/updater.rs"));
     let restart_body = section(updater_src, "pub fn install_and_restart(", "pub fn start(");
-    let idle_body = section(updater_src, "async fn install_when_idle(", "#[tauri::command]");
+    let idle_body = section(updater_src, "pub fn install_on_exit(", "#[tauri::command]");
 
     let restart_keeps_pending_ref = restart_body.contains("pending.as_ref()");
     let idle_keeps_pending_ref = idle_body.contains("pending.as_ref()");
@@ -442,7 +449,7 @@ fn d05_updater_claims_pending_exclusively_before_install() {
 
     assert!(
         (!restart_keeps_pending_ref && !idle_keeps_pending_ref) || has_installing_guard,
-        "D-05: install_and_restart and install_when_idle both borrow PENDING via as_ref() without an exclusive take() or INSTALLING guard (restart_as_ref={restart_keeps_pending_ref}, idle_as_ref={idle_keeps_pending_ref}, installing_guard={has_installing_guard})"
+        "D-05: install_and_restart and install_on_exit both borrow PENDING via as_ref() without an exclusive take() or INSTALLING guard (restart_as_ref={restart_keeps_pending_ref}, idle_as_ref={idle_keeps_pending_ref}, installing_guard={has_installing_guard})"
     );
 }
 
@@ -714,7 +721,7 @@ fn d09_behaviour_endpoint_override_only_in_debug_builds() {
 fn d10_updater_handles_target_not_found_and_gates_linux_and_portable() {
     let updater_src = prod_source(include_str!("../app/updater.rs"));
     let check_body = section(updater_src, "async fn check_inner(", "pub fn install_and_restart(");
-    let start_body = section(updater_src, "pub fn start(", "async fn install_when_idle(");
+    let start_body = section(updater_src, "pub fn start(", "pub fn install_on_exit(");
 
     let handles_target_not_found = check_body.contains("TargetNotFound");
     let gates_linux = start_body.contains("target_os = \"linux\"")
@@ -757,20 +764,20 @@ fn d10_behaviour_updates_supported_only_where_an_update_can_install() {
 fn d11_updater_releases_pending_guards_running_and_uses_indeterminate_progress() {
     let updater_src = prod_source(include_str!("../app/updater.rs"));
     let check_body = section(updater_src, "async fn check_inner(", "pub fn install_and_restart(");
-    let idle_body = section(updater_src, "async fn install_when_idle(", "#[tauri::command]");
+    let idle_body = section(updater_src, "pub fn install_on_exit(", "#[tauri::command]");
 
     let has_running_drop_guard = updater_src.contains("impl Drop for");
     let initial_percent_indeterminate = !check_body.contains("percent: Some(0)");
-    let skips_pending_when_installed = check_body.contains("if !installed")
-        && !check_body.contains("\n    *PENDING.lock_or_recover() = Some((update, bytes));");
-    let clears_pending_after_idle_install = idle_body.contains(".take()") || idle_body.contains("= None");
+    let restart_body = section(updater_src, "pub fn install_and_restart(", "pub fn start(");
+    let clears_pending_after_restart = restart_body.contains(".take()");
+    let clears_pending_after_exit_install = idle_body.contains(".take()") || idle_body.contains("= None");
 
     assert!(
         has_running_drop_guard
             && initial_percent_indeterminate
-            && skips_pending_when_installed
-            && clears_pending_after_idle_install,
-        "D-11: updater pins PENDING RAM, lacks RUNNING Drop guard, or sticks at 0% (running_drop={has_running_drop_guard}, indeterminate_percent={initial_percent_indeterminate}, skips_pending_installed={skips_pending_when_installed}, clears_pending_idle={clears_pending_after_idle_install})"
+            && clears_pending_after_restart
+            && clears_pending_after_exit_install,
+        "D-11: updater pins PENDING RAM, lacks RUNNING Drop guard, or sticks at 0% (running_drop={has_running_drop_guard}, indeterminate_percent={initial_percent_indeterminate}, skips_pending_installed={clears_pending_after_restart}, clears_pending_idle={clears_pending_after_exit_install})"
     );
 }
 
